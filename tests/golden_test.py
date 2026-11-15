@@ -152,6 +152,22 @@ def check_expression(case: dict[str, object]) -> str:
             f"((McEntityMovePacket *)(void *)decoded)->on_ground == "
             f"{'true' if expected['on_ground'] else 'false'}"
         )
+    if kind == "entity_teleport" and "yaw" in expected:
+        # 1.21.2+: float yaw and pitch, the delta movement and the Relative bitmask.
+        return (
+            f"((McEntityTeleportPacket *)(void *)decoded)->entity_id == {expected['entity_id']} && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->x == {expected['x']} && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->y == {expected['y']} && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->z == {expected['z']} && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->delta_x == {expected['delta_x']} && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->delta_y == {expected['delta_y']} && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->delta_z == {expected['delta_z']} && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->yaw == {expected['yaw']}F && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->pitch == {expected['pitch']}F && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->relative_flags == {expected['relative_flags']}U && "
+            f"((McEntityTeleportPacket *)(void *)decoded)->on_ground == "
+            f"{'true' if expected['on_ground'] else 'false'}"
+        )
     if kind == "entity_teleport":
         return (
             f"((McEntityTeleportPacket *)(void *)decoded)->entity_id == {expected['entity_id']} && "

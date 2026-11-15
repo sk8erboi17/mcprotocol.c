@@ -477,6 +477,21 @@ static void encode_entity_teleport(McPacket *body, int protocol)
 {
     if (protocol <= 5) assert(mc_packet_i32(body, 9));
     else assert(mc_packet_varint(body, 9));
+    if (protocol >= 768) {
+        /* 1.21.2+: position, delta movement, float yaw and pitch, the
+         * Relative bitmask (here x and yaw: bits 0 and 3), on_ground. */
+        assert(mc_packet_double(body, 10.0));
+        assert(mc_packet_double(body, 65.0));
+        assert(mc_packet_double(body, -3.0));
+        assert(mc_packet_double(body, 0.25));
+        assert(mc_packet_double(body, -0.5));
+        assert(mc_packet_double(body, 0.75));
+        assert(mc_packet_float(body, 90.0F));
+        assert(mc_packet_float(body, 45.0F));
+        assert(mc_packet_i32(body, 0x09));
+        assert(mc_packet_bool(body, true));
+        return;
+    }
     if (protocol <= 47) {
         assert(mc_packet_i32(body, 320));
         assert(mc_packet_i32(body, 2080));
@@ -549,6 +564,18 @@ static void test_clientbound_tier_a(void)
         assert(decode(protocol, MC_PACKET_CLIENTBOUND, "entity_teleport",
             body.data, body.length, &decoded) == MC_FAMILY_ENTITY_TELEPORT);
         assert(fabs(decoded.entity_teleport.x - 10.0) < 0.0001);
+        assert(decoded.entity_teleport.entity_id == 9);
+        assert(decoded.entity_teleport.y == 65.0 && decoded.entity_teleport.z == -3.0);
+        if (protocol > 5) assert(decoded.entity_teleport.on_ground);
+        if (protocol >= 768) {
+            assert(decoded.entity_teleport.delta_x == 0.25
+                && decoded.entity_teleport.delta_y == -0.5
+                && decoded.entity_teleport.delta_z == 0.75);
+            assert(decoded.entity_teleport.yaw == 90.0F
+                && decoded.entity_teleport.pitch == 45.0F);
+            assert(decoded.entity_teleport.relative_flags == 0x09U);
+            assert((decoded.entity_teleport.presence & MC_MOVE_HAS_DELTA) != 0U);
+        }
         assert_exact_rejections(protocol, MC_PACKET_CLIENTBOUND,
             "entity_teleport", body.data, body.length);
 

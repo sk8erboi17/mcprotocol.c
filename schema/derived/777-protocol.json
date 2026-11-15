@@ -4537,17 +4537,12 @@
              "type": "anonymousNbt"
             },
             {
-             "name": "flags",
-             "type": [
-              "bitflags",
-              {
-               "flags": [
-                "friendly_fire",
-                "see_friendly_invisible"
-               ],
-               "type": "u8"
-              }
-             ]
+             "name": "prefix",
+             "type": "anonymousNbt"
+            },
+            {
+             "name": "suffix",
+             "type": "anonymousNbt"
             },
             {
              "name": "nameTagVisibility",
@@ -4581,15 +4576,23 @@
             },
             {
              "name": "formatting",
-             "type": "varint"
+             "type": [
+              "option",
+              "varint"
+             ]
             },
             {
-             "name": "prefix",
-             "type": "anonymousNbt"
-            },
-            {
-             "name": "suffix",
-             "type": "anonymousNbt"
+             "name": "flags",
+             "type": [
+              "bitflags",
+              {
+               "flags": [
+                "friendly_fire",
+                "see_friendly_invisible"
+               ],
+               "type": "u8"
+              }
+             ]
             }
            ]
           ],
@@ -4601,17 +4604,12 @@
              "type": "anonymousNbt"
             },
             {
-             "name": "flags",
-             "type": [
-              "bitflags",
-              {
-               "flags": [
-                "friendly_fire",
-                "see_friendly_invisible"
-               ],
-               "type": "u8"
-              }
-             ]
+             "name": "prefix",
+             "type": "anonymousNbt"
+            },
+            {
+             "name": "suffix",
+             "type": "anonymousNbt"
             },
             {
              "name": "nameTagVisibility",
@@ -4645,15 +4643,23 @@
             },
             {
              "name": "formatting",
-             "type": "varint"
+             "type": [
+              "option",
+              "varint"
+             ]
             },
             {
-             "name": "prefix",
-             "type": "anonymousNbt"
-            },
-            {
-             "name": "suffix",
-             "type": "anonymousNbt"
+             "name": "flags",
+             "type": [
+              "bitflags",
+              {
+               "flags": [
+                "friendly_fire",
+                "see_friendly_invisible"
+               ],
+               "type": "u8"
+              }
+             ]
             }
            ]
           ]

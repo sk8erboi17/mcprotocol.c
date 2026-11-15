@@ -22235,6 +22235,28 @@ static bool typed_decode_entity_teleport(McReader *reader, int protocol,
         }
         decoded.presence = MC_MOVE_HAS_POSITION | MC_MOVE_HAS_DELTA
             | MC_MOVE_HAS_ROTATION | MC_MOVE_HAS_ON_GROUND;
+    } else if (protocol >= 768) {
+        /* 1.21.2+ entity_teleport (ClientboundTeleportEntityPacket): a full
+         * PositionMoveRotation (position and delta movement as doubles, yaw
+         * and pitch as floats), the Relative set as an int bitmask, then
+         * on_ground. Checked against the STREAM_CODEC of the 1.21.11 and
+         * 26.3 server classes. */
+        int32_t relatives = 0;
+        if (!mc_reader_double(reader, &decoded.x)
+            || !mc_reader_double(reader, &decoded.y)
+            || !mc_reader_double(reader, &decoded.z)
+            || !mc_reader_double(reader, &decoded.delta_x)
+            || !mc_reader_double(reader, &decoded.delta_y)
+            || !mc_reader_double(reader, &decoded.delta_z)
+            || !mc_reader_float(reader, &decoded.yaw)
+            || !mc_reader_float(reader, &decoded.pitch)
+            || !mc_reader_i32(reader, &relatives)
+            || !mc_reader_bool(reader, &decoded.on_ground)) {
+            return false;
+        }
+        decoded.relative_flags = (uint32_t)relatives;
+        decoded.presence = MC_MOVE_HAS_POSITION | MC_MOVE_HAS_DELTA
+            | MC_MOVE_HAS_ROTATION | MC_MOVE_HAS_ON_GROUND;
     } else if (protocol <= 47) {
         int32_t x = 0;
         int32_t y = 0;

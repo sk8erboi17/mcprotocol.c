@@ -1076,6 +1076,9 @@ typedef struct {
     /* Protocol 777+ sync_entity_position: 0 = linear path, otherwise the
      * number of stepped points; x/y/z hold the final point. */
     uint32_t step_count;
+    /* Protocol 768+ entity_teleport: the Relative set as sent (bit 0 x,
+     * 1 y, 2 z, 3 yaw, 4 pitch, 5-7 delta x/y/z, 8 rotate delta). */
+    uint32_t relative_flags;
 } McEntityTeleportPacket;
 
 typedef struct {
