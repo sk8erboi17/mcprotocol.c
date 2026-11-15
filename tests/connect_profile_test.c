@@ -27,12 +27,18 @@ typedef struct ServerObservation {
     bool settings;
     bool configuration_finished;
     bool known_packs_echoed;
+    bool keep_alive_echoed;
     int teleport_confirms;
     double confirmed_x;
     double confirmed_y;
     float confirmed_yaw;
     bool valid;
 } ServerObservation;
+
+/* A configuration keepalive id above 2^31, as a server up for 25 days sends. */
+static const unsigned char KEEP_ALIVE[] = {
+    0x00U, 0x00U, 0x00U, 0x00U, 0x80U, 0x03U, 0x5aU, 0x8cU,
+};
 
 /* Clientbound select_known_packs body used by the 777 scenario. */
 static const unsigned char KNOWN_PACKS[] = {
@@ -114,6 +120,12 @@ static void observe_serverbound(void *userdata, McState state, int32_t packet_id
             && strcmp(name, "finish_configuration") == 0) {
         observation->configuration_finished = payload_size == 0U;
         observation->valid = observation->configuration_finished;
+    } else if (state == MC_STATE_CONFIGURATION
+            && strcmp(name, "keep_alive") == 0) {
+        /* A configuration keepalive is echoed byte for byte, as in PLAY. */
+        observation->keep_alive_echoed = payload_size == sizeof(KEEP_ALIVE)
+            && memcmp(payload, KEEP_ALIVE, sizeof(KEEP_ALIVE)) == 0;
+        observation->valid = observation->keep_alive_echoed;
     } else if (state == MC_STATE_CONFIGURATION
             && strcmp(name, "select_known_packs") == 0) {
         /* 776+ echoes the concrete pack list instead of an empty selection. */
@@ -387,6 +399,10 @@ static int run_server(McServer *server)
         || poll_until(peer, &observation.login_acknowledged,
             error, sizeof(error)) != 0
         || mc_client_set_state(peer, MC_STATE_CONFIGURATION,
+            error, sizeof(error)) != 0
+        || mc_client_send_named(peer, "keep_alive", KEEP_ALIVE,
+            sizeof(KEEP_ALIVE), error, sizeof(error)) != 0
+        || poll_until(peer, &observation.keep_alive_echoed,
             error, sizeof(error)) != 0
         || mc_client_send_named(peer, "finish_configuration", NULL, 0U,
             error, sizeof(error)) != 0

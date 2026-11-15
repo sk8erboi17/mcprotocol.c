@@ -29109,12 +29109,32 @@ static int configuration(McClient *client,
     int finish_id = client->profile->protocol >= 766 ? 0x03 : 0x02;
     const int32_t known_packs_id = mc_packet_id(client->profile->protocol,
         MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "select_known_packs");
+    /* Keepalives are answered here as in PLAY. Paper sends one every second
+     * from the start of CONFIGURATION and carries the unanswered ones into
+     * PLAY, where answering a later one first is "out-of-order" and kicks:
+     * a configuration longer than a second (a slow link, a busy server)
+     * would otherwise end the session right after joining. */
+    const int32_t keep_alive_id = mc_packet_id(client->profile->protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "keep_alive");
+    const int32_t keep_alive_response = mc_packet_id(client->profile->protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_SERVERBOUND, "keep_alive");
     for (unsigned int index = 0U; index < MC_CONFIG_PACKETS; ++index) {
         McFrame frame;
         McCursor body;
         int32_t packet_id = -1;
         if (read_protocol_packet(client, MC_STATE_CONFIGURATION, &frame,
                 &packet_id, &body, error, error_size) != 0) return -1;
+
+        if (keep_alive_id >= 0 && keep_alive_response >= 0
+            && packet_id == keep_alive_id
+            && (client->automatic_replies & MC_AUTOMATIC_KEEP_ALIVE) != 0U) {
+            int replied = send_frame(client, keep_alive_response,
+                body.data + body.offset, body.size - body.offset,
+                error, error_size);
+            free(frame.data);
+            if (replied != 0) return -1;
+            continue;
+        }
 
         if (client->profile->protocol >= 776 && !information_sent) {
             unsigned char storage[128];
