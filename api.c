@@ -62767,108 +62767,7869 @@ static bool mc777_light_faces_occlude(uint16_t face_a,
  * codec of every component type, Java equals over values, and the
  * registry-aware CRC32C HashOps encoding the client sends in
  * container_click. */
+/* ---- value trees ----
+ * A component value goes through two shapes. The 777 stream codec bytes are
+ * read into the shape its persistent Codec decodes (a DynamicOps tree, also
+ * what an NBT payload gives through NbtOps), and the Codec port turns that
+ * tree into what Codec.encode hands to HashOps (Java values reduced to the
+ * HashOps primitives). Both live in one arena freed per call. */
+
+enum {
+    MC777_HV_EMPTY = 0, MC777_HV_BYTE, MC777_HV_SHORT, MC777_HV_INT,
+    MC777_HV_LONG, MC777_HV_FLOAT, MC777_HV_DOUBLE, MC777_HV_STRING,
+    MC777_HV_BOOL, MC777_HV_LIST, MC777_HV_MAP, MC777_HV_BYTES,
+    MC777_HV_INTS, MC777_HV_LONGS, MC777_HV_REF
+};
+
+#define MC777_HF_SET 1U   /* a Set: equals ignores the order */
+#define MC777_HF_DONE 2U  /* already the encoded form of its Codec */
+#define MC777_HF_NET 4U   /* a DataComponentPatch read from the stream */
+#define MC777_HF_NOEQ 8U  /* a map value its owner's equals ignores */
+
+enum {
+    MC777_HM_HASH = 0,    /* RegistryOps(HashOps): holders by key */
+    MC777_HM_EQUAL,       /* Objects.equals: holders by registry id */
+    MC777_HM_VALIDATE     /* stream decode only, no registries */
+};
+
+#define MC777_H_MAX_DEPTH 1100U
+
+typedef struct Mc777HEntry Mc777HEntry;
+
+typedef struct Mc777HVal {
+    uint8_t kind;
+    uint8_t flags;
+    size_t count;               /* entries, UTF-16 units or array length */
+    int64_t i;                  /* integers, booleans, REF ids */
+    uint64_t bits;              /* raw float / double bits */
+    const uint16_t *s;          /* STRING (UTF-16) */
+    const char *reg;            /* REF registry */
+    const unsigned char *bytes; /* BYTES */
+    const int32_t *ints;        /* INTS */
+    const int64_t *longs;       /* LONGS */
+    Mc777HEntry *first;
+    Mc777HEntry *last;
+} Mc777HVal;
+
+struct Mc777HEntry {
+    Mc777HEntry *next;
+    const Mc777HVal *key;       /* MAP only */
+    const Mc777HVal *val;
+};
+
+typedef struct Mc777HBlock {
+    struct Mc777HBlock *next;
+    size_t used;
+    size_t cap;
+    max_align_t data[];
+} Mc777HBlock;
+
+typedef struct {
+    Mc777HBlock *blocks;
+    const McInventory *inv;
+    int mode;
+    bool failed;
+    McErrorCode code;
+    unsigned depth;
+} Mc777HCtx;
+
+static void mc777_h_init(Mc777HCtx *c, const McInventory *inventory, int mode)
+{
+    memset(c, 0, sizeof(*c));
+    c->inv = inventory;
+    c->mode = mode;
+    c->code = MC_ERROR_NONE;
+}
+
+static void mc777_h_release(Mc777HCtx *c)
+{
+    Mc777HBlock *block = c->blocks;
+    while (block != NULL) {
+        Mc777HBlock *next = block->next;
+        free(block);
+        block = next;
+    }
+    c->blocks = NULL;
+}
+
+static bool mc777_h_fail(Mc777HCtx *c, McErrorCode code)
+{
+    if (!c->failed) {
+        c->failed = true;
+        c->code = code;
+    }
+    return false;
+}
+
+static void *mc777_h_failp(Mc777HCtx *c, McErrorCode code)
+{
+    (void)mc777_h_fail(c, code);
+    return NULL;
+}
+
+/* DataResult.error from a Codec: the value cannot be decoded or encoded */
+static void *mc777_h_bad(Mc777HCtx *c)
+{
+    return mc777_h_failp(c, MC_ERROR_INVALID_PACKET_BODY);
+}
+
+static void *mc777_h_alloc(Mc777HCtx *c, size_t size)
+{
+    const size_t unit = sizeof(max_align_t);
+    size_t units = 0U;
+    void *result = NULL;
+    if (c->failed) return NULL;
+    if (size == 0U) size = 1U;
+    if (size > SIZE_MAX - unit) return mc777_h_failp(c, MC_ERROR_OUT_OF_MEMORY);
+    units = (size + unit - 1U) / unit;
+    if (c->blocks == NULL || c->blocks->cap - c->blocks->used < units) {
+        size_t cap = units > 2048U ? units : 2048U;
+        Mc777HBlock *block = NULL;
+        if (cap > (SIZE_MAX - sizeof(Mc777HBlock)) / unit) {
+            return mc777_h_failp(c, MC_ERROR_OUT_OF_MEMORY);
+        }
+        block = malloc(sizeof(Mc777HBlock) + cap * unit);
+        if (block == NULL) return mc777_h_failp(c, MC_ERROR_OUT_OF_MEMORY);
+        block->next = c->blocks;
+        block->used = 0U;
+        block->cap = cap;
+        c->blocks = block;
+    }
+    result = &c->blocks->data[c->blocks->used];
+    c->blocks->used += units;
+    return result;
+}
+
+static Mc777HVal *mc777_h_new(Mc777HCtx *c, uint8_t kind)
+{
+    Mc777HVal *value = mc777_h_alloc(c, sizeof(Mc777HVal));
+    if (value == NULL) return NULL;
+    memset(value, 0, sizeof(*value));
+    value->kind = kind;
+    return value;
+}
+
+static const Mc777HVal *mc777_h_num(Mc777HCtx *c, uint8_t kind, int64_t value)
+{
+    Mc777HVal *result = mc777_h_new(c, kind);
+    if (result != NULL) result->i = value;
+    return result;
+}
+
+static const Mc777HVal *mc777_h_int(Mc777HCtx *c, int32_t value)
+{
+    return mc777_h_num(c, MC777_HV_INT, value);
+}
+
+static const Mc777HVal *mc777_h_long(Mc777HCtx *c, int64_t value)
+{
+    return mc777_h_num(c, MC777_HV_LONG, value);
+}
+
+static const Mc777HVal *mc777_h_bool(Mc777HCtx *c, bool value)
+{
+    return mc777_h_num(c, MC777_HV_BOOL, value ? 1 : 0);
+}
+
+static const Mc777HVal *mc777_h_float(Mc777HCtx *c, uint32_t bits)
+{
+    Mc777HVal *result = mc777_h_new(c, MC777_HV_FLOAT);
+    if (result != NULL) result->bits = bits;
+    return result;
+}
+
+static const Mc777HVal *mc777_h_double(Mc777HCtx *c, uint64_t bits)
+{
+    Mc777HVal *result = mc777_h_new(c, MC777_HV_DOUBLE);
+    if (result != NULL) result->bits = bits;
+    return result;
+}
+
+static const Mc777HVal *mc777_h_str(Mc777HCtx *c, const uint16_t *units,
+    size_t count)
+{
+    Mc777HVal *result = mc777_h_new(c, MC777_HV_STRING);
+    if (result == NULL) return NULL;
+    result->s = units;
+    result->count = count;
+    return result;
+}
+
+static const Mc777HVal *mc777_h_ascii(Mc777HCtx *c, const char *text)
+{
+    const size_t count = strlen(text);
+    uint16_t *units = mc777_h_alloc(c, (count + 1U) * sizeof(uint16_t));
+    if (units == NULL) return NULL;
+    for (size_t index = 0U; index < count; ++index) {
+        units[index] = (uint16_t)(unsigned char)text[index];
+    }
+    return mc777_h_str(c, units, count);
+}
+
+static const Mc777HVal *mc777_h_ref(Mc777HCtx *c, const char *registry,
+    int32_t id)
+{
+    Mc777HVal *result = mc777_h_new(c, MC777_HV_REF);
+    if (result == NULL) return NULL;
+    result->reg = registry;
+    result->i = id;
+    return result;
+}
+
+static Mc777HVal *mc777_h_map(Mc777HCtx *c)
+{
+    return mc777_h_new(c, MC777_HV_MAP);
+}
+
+static Mc777HVal *mc777_h_list(Mc777HCtx *c)
+{
+    return mc777_h_new(c, MC777_HV_LIST);
+}
+
+static bool mc777_h_append(Mc777HCtx *c, Mc777HVal *container,
+    const Mc777HVal *key, const Mc777HVal *value)
+{
+    Mc777HEntry *entry = NULL;
+    if (container == NULL || value == NULL || c->failed) return false;
+    entry = mc777_h_alloc(c, sizeof(Mc777HEntry));
+    if (entry == NULL) return false;
+    entry->next = NULL;
+    entry->key = key;
+    entry->val = value;
+    if (container->last != NULL) container->last->next = entry;
+    else container->first = entry;
+    container->last = entry;
+    container->count++;
+    return true;
+}
+
+static bool mc777_h_add(Mc777HCtx *c, Mc777HVal *list, const Mc777HVal *value)
+{
+    return mc777_h_append(c, list, NULL, value);
+}
+
+static bool mc777_h_put(Mc777HCtx *c, Mc777HVal *map, const char *key,
+    const Mc777HVal *value)
+{
+    const Mc777HVal *name = NULL;
+    if (map == NULL || value == NULL || c->failed) return false;
+    name = mc777_h_ascii(c, key);
+    return name != NULL && mc777_h_append(c, map, name, value);
+}
+
+/* String.equals against an ASCII literal */
+static bool mc777_h_is(const Mc777HVal *value, const char *text)
+{
+    size_t count = 0U;
+    if (value == NULL || value->kind != MC777_HV_STRING) return false;
+    count = strlen(text);
+    if (value->count != count) return false;
+    for (size_t index = 0U; index < count; ++index) {
+        if (value->s[index] != (uint16_t)(unsigned char)text[index]) return false;
+    }
+    return true;
+}
+
+static bool mc777_h_str_equal(const Mc777HVal *a, const Mc777HVal *b)
+{
+    return a->count == b->count
+        && (a->count == 0U
+            || memcmp(a->s, b->s, a->count * sizeof(uint16_t)) == 0);
+}
+
+/* MapLike.get(String) over a decoded map (later duplicates win) */
+static const Mc777HVal *mc777_h_get(const Mc777HVal *map, const char *name)
+{
+    const Mc777HVal *found = NULL;
+    if (map == NULL || map->kind != MC777_HV_MAP) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        if (mc777_h_is(entry->key, name)) found = entry->val;
+    }
+    return found;
+}
+
+
+/* ---- HashOps over CRC32C ---- */
+
+typedef struct {
+    uint32_t crc;
+} Mc777HHasher;
+
+/* Hashing.crc32c().newHasher() */
+static void mc777_h_hstart(Mc777HHasher *hasher)
+{
+    hasher->crc = 0xffffffffU;
+}
+
+/* Crc32cHasher.update */
+static void mc777_h_hput(Mc777HHasher *hasher, const unsigned char *data,
+    size_t size)
+{
+    uint32_t crc = hasher->crc;
+    for (size_t index = 0U; index < size; ++index) {
+        crc ^= data[index];
+        for (unsigned bit = 0U; bit < 8U; ++bit) {
+            crc = (crc >> 1) ^ (0x82f63b78U & (0U - (crc & 1U)));
+        }
+    }
+    hasher->crc = crc;
+}
+
+/* Guava Hasher.putByte, the HashOps hasher input */
+static void mc777_h_hbyte(Mc777HHasher *hasher, unsigned value)
+{
+    const unsigned char byte = (unsigned char)(value & 0xffU);
+    mc777_h_hput(hasher, &byte, 1U);
+}
+
+/* Hasher.putShort/putInt/putLong (little endian) */
+static void mc777_h_hle(Mc777HHasher *hasher, uint64_t value, unsigned bytes)
+{
+    unsigned char buffer[8];
+    for (unsigned index = 0U; index < bytes; ++index) {
+        buffer[index] = (unsigned char)((value >> (8U * index)) & 0xffU);
+    }
+    mc777_h_hput(hasher, buffer, bytes);
+}
+
+/* Guava HashCode.asInt */
+static int32_t mc777_h_as_int(uint32_t value)
+{
+    if (value <= (uint32_t)INT32_MAX) return (int32_t)value;
+    return (int32_t)(value - 2147483648U) - INT32_MAX - 1;
+}
+
+/* HashCode.asInt of the finished CRC32C */
+static uint32_t mc777_h_hdone(Mc777HHasher *hasher)
+{
+    return hasher->crc ^ 0xffffffffU;
+}
+
+typedef struct {
+    uint32_t key;
+    uint32_t value;
+} Mc777HPair;
+
+/* HashOps.MAP_ENTRY_ORDER: Comparator.comparingLong(padToLong(key)).thenComparingLong(padToLong(value)) */
+static int mc777_h_pair_order(const void *a, const void *b)
+{
+    const Mc777HPair *left = a;
+    const Mc777HPair *right = b;
+    if (left->key != right->key) return left->key < right->key ? -1 : 1;
+    if (left->value != right->value) return left->value < right->value ? -1 : 1;
+    return 0;
+}
+
+/* HashOps: the HashCode of an encoded value (create*, createMap, createList) */
+static bool mc777_h_hash(Mc777HCtx *c, const Mc777HVal *value, uint32_t *out)
+{
+    Mc777HHasher hasher;
+    bool ok = true;
+    if (c->failed) return false;
+    if (value == NULL) return mc777_h_fail(c, MC_ERROR_INTERNAL);
+    if (c->depth > MC777_H_MAX_DEPTH) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
+    c->depth++;
+    mc777_h_hstart(&hasher);
+    switch (value->kind) {
+    case MC777_HV_EMPTY:
+        mc777_h_hbyte(&hasher, 1U);
+        break;
+    case MC777_HV_MAP: {
+        Mc777HPair *pairs = NULL;
+        size_t index = 0U;
+        if (value->count > 0U) {
+            if (value->count > SIZE_MAX / sizeof(Mc777HPair)) {
+                ok = mc777_h_fail(c, MC_ERROR_OUT_OF_MEMORY);
+                break;
+            }
+            pairs = mc777_h_alloc(c, value->count * sizeof(Mc777HPair));
+            if (pairs == NULL) {
+                ok = false;
+                break;
+            }
+        }
+        for (const Mc777HEntry *entry = value->first; entry != NULL; entry = entry->next) {
+            if (!mc777_h_hash(c, entry->key, &pairs[index].key)
+                || !mc777_h_hash(c, entry->val, &pairs[index].value)) {
+                ok = false;
+                break;
+            }
+            ++index;
+        }
+        if (!ok) break;
+        if (index > 1U) qsort(pairs, index, sizeof(Mc777HPair), mc777_h_pair_order);
+        mc777_h_hbyte(&hasher, 2U);
+        for (size_t at = 0U; at < index; ++at) {
+            mc777_h_hle(&hasher, pairs[at].key, 4U);
+            mc777_h_hle(&hasher, pairs[at].value, 4U);
+        }
+        mc777_h_hbyte(&hasher, 3U);
+        break;
+    }
+    case MC777_HV_LIST:
+        mc777_h_hbyte(&hasher, 4U);
+        for (const Mc777HEntry *entry = value->first; entry != NULL; entry = entry->next) {
+            uint32_t element = 0U;
+            if (!mc777_h_hash(c, entry->val, &element)) {
+                ok = false;
+                break;
+            }
+            mc777_h_hle(&hasher, element, 4U);
+        }
+        mc777_h_hbyte(&hasher, 5U);
+        break;
+    case MC777_HV_BYTE:
+        mc777_h_hbyte(&hasher, 6U);
+        mc777_h_hle(&hasher, (uint64_t)value->i, 1U);
+        break;
+    case MC777_HV_SHORT:
+        mc777_h_hbyte(&hasher, 7U);
+        mc777_h_hle(&hasher, (uint64_t)value->i, 2U);
+        break;
+    case MC777_HV_INT:
+        mc777_h_hbyte(&hasher, 8U);
+        mc777_h_hle(&hasher, (uint64_t)value->i, 4U);
+        break;
+    case MC777_HV_LONG:
+        mc777_h_hbyte(&hasher, 9U);
+        mc777_h_hle(&hasher, (uint64_t)value->i, 8U);
+        break;
+    case MC777_HV_FLOAT:
+        mc777_h_hbyte(&hasher, 10U);
+        mc777_h_hle(&hasher, value->bits, 4U);
+        break;
+    case MC777_HV_DOUBLE:
+        mc777_h_hbyte(&hasher, 11U);
+        mc777_h_hle(&hasher, value->bits, 8U);
+        break;
+    case MC777_HV_STRING:
+        mc777_h_hbyte(&hasher, 12U);
+        mc777_h_hle(&hasher, (uint64_t)value->count, 4U);
+        for (size_t index = 0U; index < value->count; ++index) {
+            mc777_h_hle(&hasher, value->s[index], 2U);
+        }
+        break;
+    case MC777_HV_BOOL:
+        mc777_h_hbyte(&hasher, 13U);
+        mc777_h_hbyte(&hasher, value->i != 0 ? 1U : 0U);
+        break;
+    case MC777_HV_BYTES:
+        mc777_h_hbyte(&hasher, 14U);
+        if (value->count > 0U) mc777_h_hput(&hasher, value->bytes, value->count);
+        mc777_h_hbyte(&hasher, 15U);
+        break;
+    case MC777_HV_INTS:
+        mc777_h_hbyte(&hasher, 16U);
+        for (size_t index = 0U; index < value->count; ++index) {
+            mc777_h_hle(&hasher, (uint64_t)(int64_t)value->ints[index], 4U);
+        }
+        mc777_h_hbyte(&hasher, 17U);
+        break;
+    case MC777_HV_LONGS:
+        mc777_h_hbyte(&hasher, 18U);
+        for (size_t index = 0U; index < value->count; ++index) {
+            mc777_h_hle(&hasher, (uint64_t)value->longs[index], 8U);
+        }
+        mc777_h_hbyte(&hasher, 19U);
+        break;
+    default:
+        ok = mc777_h_fail(c, MC_ERROR_INVALID_STATE);
+        break;
+    }
+    c->depth--;
+    if (!ok || c->failed) return false;
+    *out = mc777_h_hdone(&hasher);
+    return true;
+}
+
+/* Float.floatToIntBits (NaN collapsed), as Float.equals compares */
+static uint32_t mc777_h_float_key(uint32_t bits)
+{
+    if ((bits & 0x7f800000U) == 0x7f800000U && (bits & 0x007fffffU) != 0U) {
+        return 0x7fc00000U;
+    }
+    return bits;
+}
+
+/* Double.doubleToLongBits (NaN collapsed) */
+static uint64_t mc777_h_double_key(uint64_t bits)
+{
+    if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)
+        && (bits & UINT64_C(0x000fffffffffffff)) != 0U) {
+        return UINT64_C(0x7ff8000000000000);
+    }
+    return bits;
+}
+
+static bool mc777_h_equal(const Mc777HVal *a, const Mc777HVal *b);
+
+/* ---- key index: the hash lookups Java maps make, instead of quadratic scans ----
+ * Maps up to MC777_H_INDEX_MIN entries are scanned; past that an open-addressing
+ * table over the entries' keys (mc777_h_equal) is kept beside the entry list. */
+
+#define MC777_H_INDEX_MIN 8U
+
+typedef struct {
+    Mc777HEntry **slots;
+    size_t capacity;            /* a power of two; 0 while the map is scanned */
+    size_t used;
+    uint32_t seed;
+} Mc777HIndex;
+
+/* FNV-1a over the parts of a key mc777_h_equal compares (strings, integers, REF ids) */
+static uint32_t mc777_h_key_hash(const Mc777HVal *key, uint32_t seed)
+{
+    uint32_t hash = 2166136261U ^ seed;
+    if (key == NULL) return hash;
+    hash = (hash ^ key->kind) * 16777619U;
+    switch (key->kind) {
+    case MC777_HV_STRING:
+        for (size_t index = 0U; index < key->count; ++index) {
+            hash = (hash ^ (key->s[index] & 0xffU)) * 16777619U;
+            hash = (hash ^ (uint32_t)(key->s[index] >> 8)) * 16777619U;
+        }
+        break;
+    case MC777_HV_BYTE:
+    case MC777_HV_SHORT:
+    case MC777_HV_INT:
+    case MC777_HV_LONG:
+    case MC777_HV_BOOL:
+    case MC777_HV_REF: {
+        uint64_t value = (uint64_t)key->i;
+        for (int part = 0; part < 8; ++part) {
+            hash = (hash ^ (uint32_t)(value & 0xffU)) * 16777619U;
+            value >>= 8;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return hash;
+}
+
+static void mc777_h_index_init(Mc777HIndex *index)
+{
+    index->slots = NULL;
+    index->capacity = 0U;
+    index->used = 0U;
+    /* a per-call seed keeps crafted colliding keys from lining up */
+    index->seed = (uint32_t)((uintptr_t)index >> 4) * 2654435761U;
+}
+
+/* puts entry into a table with room, replacing an equal key's entry */
+static void mc777_h_index_slot(Mc777HEntry **slots, size_t capacity, uint32_t seed, Mc777HEntry *entry,
+    size_t *used)
+{
+    size_t at = mc777_h_key_hash(entry->key, seed) & (capacity - 1U);
+    while (slots[at] != NULL) {
+        if (mc777_h_equal(slots[at]->key, entry->key)) {
+            slots[at] = entry;
+            return;
+        }
+        at = (at + 1U) & (capacity - 1U);
+    }
+    slots[at] = entry;
+    ++*used;
+}
+
+/* the entry of map whose key equals key (the last one of equal keys), or NULL */
+static Mc777HEntry *mc777_h_index_find(const Mc777HIndex *index, const Mc777HVal *map, const Mc777HVal *key)
+{
+    Mc777HEntry *found = NULL;
+    if (index->capacity == 0U) {
+        for (Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+            if (mc777_h_equal(entry->key, key)) found = entry;
+        }
+        return found;
+    }
+    for (size_t at = mc777_h_key_hash(key, index->seed) & (index->capacity - 1U); index->slots[at] != NULL;
+         at = (at + 1U) & (index->capacity - 1U)) {
+        if (mc777_h_equal(index->slots[at]->key, key)) return index->slots[at];
+    }
+    return NULL;
+}
+
+/* takes note of map->last, just appended; builds or grows the table once the map is large */
+static bool mc777_h_index_note(Mc777HCtx *c, Mc777HIndex *index, const Mc777HVal *map)
+{
+    if (map->count <= MC777_H_INDEX_MIN) return true;
+    if (index->capacity == 0U || (index->used + 1U) * 2U > index->capacity) {
+        size_t capacity = index->capacity == 0U ? 32U : index->capacity * 2U;
+        Mc777HEntry **slots = NULL;
+        while (capacity < map->count * 2U) capacity *= 2U;
+        slots = mc777_h_alloc(c, capacity * sizeof(*slots));
+        if (slots == NULL) return false;
+        memset(slots, 0, capacity * sizeof(*slots));
+        index->slots = slots;
+        index->capacity = capacity;
+        index->used = 0U;
+        for (Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+            mc777_h_index_slot(slots, capacity, index->seed, entry, &index->used);
+        }
+        return true;
+    }
+    mc777_h_index_slot(index->slots, index->capacity, index->seed, map->last, &index->used);
+    return true;
+}
+
+
+/* List.equals, or Set.equals for MC777_HF_SET lists */
+static bool mc777_h_list_equal(const Mc777HVal *a, const Mc777HVal *b)
+{
+    if (a->count != b->count) return false;
+    if ((a->flags & MC777_HF_SET) == 0U || (b->flags & MC777_HF_SET) == 0U) {
+        const Mc777HEntry *right = b->first;
+        for (const Mc777HEntry *left = a->first; left != NULL; left = left->next) {
+            if (right == NULL || !mc777_h_equal(left->val, right->val)) return false;
+            right = right->next;
+        }
+        return true;
+    }
+    for (const Mc777HEntry *left = a->first; left != NULL; left = left->next) {
+        bool found = false;
+        for (const Mc777HEntry *right = b->first; right != NULL && !found; right = right->next) {
+            found = mc777_h_equal(left->val, right->val);
+        }
+        if (!found) return false;
+    }
+    for (const Mc777HEntry *right = b->first; right != NULL; right = right->next) {
+        bool found = false;
+        for (const Mc777HEntry *left = a->first; left != NULL && !found; left = left->next) {
+            found = mc777_h_equal(left->val, right->val);
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+/* Map.equals: same keys mapping to equal values, in any order */
+/* a map entry its owner's equals compares */
+static bool mc777_h_eq_entry(const Mc777HEntry *entry)
+{
+    return entry->val == NULL || (entry->val->flags & MC777_HF_NOEQ) == 0U;
+}
+
+static bool mc777_h_map_equal(const Mc777HVal *a, const Mc777HVal *b)
+{
+    size_t left_count = 0U;
+    size_t right_count = 0U;
+    for (const Mc777HEntry *entry = a->first; entry != NULL; entry = entry->next) {
+        if (mc777_h_eq_entry(entry)) left_count++;
+    }
+    for (const Mc777HEntry *entry = b->first; entry != NULL; entry = entry->next) {
+        if (mc777_h_eq_entry(entry)) right_count++;
+    }
+    if (left_count != right_count) return false;
+    if (right_count > MC777_H_INDEX_MIN) {
+        /* a table over b's keys (malloc: equality has no context arena) */
+        size_t capacity = 32U;
+        size_t used = 0U;
+        Mc777HEntry **slots = NULL;
+        bool equal = true;
+        uint32_t seed = (uint32_t)((uintptr_t)&used >> 4) * 2654435761U;
+        while (capacity < right_count * 2U) capacity *= 2U;
+        slots = calloc(capacity, sizeof(*slots));
+        if (slots != NULL) {
+            for (const Mc777HEntry *right = b->first; right != NULL; right = right->next) {
+                /* the list owns its entries; the table only points at them */
+                if (mc777_h_eq_entry(right)) mc777_h_index_slot(slots, capacity, seed, (Mc777HEntry *)right, &used);
+            }
+            for (const Mc777HEntry *left = a->first; left != NULL && equal; left = left->next) {
+                const Mc777HEntry *match = NULL;
+                if (!mc777_h_eq_entry(left)) continue;
+                for (size_t at = mc777_h_key_hash(left->key, seed) & (capacity - 1U); slots[at] != NULL;
+                     at = (at + 1U) & (capacity - 1U)) {
+                    if (mc777_h_equal(slots[at]->key, left->key)) {
+                        match = slots[at];
+                        break;
+                    }
+                }
+                equal = match != NULL && mc777_h_equal(left->val, match->val);
+            }
+            free(slots);
+            return equal;
+        }
+    }
+    for (const Mc777HEntry *left = a->first; left != NULL; left = left->next) {
+        const Mc777HEntry *match = NULL;
+        if (!mc777_h_eq_entry(left)) continue;
+        for (const Mc777HEntry *right = b->first; right != NULL; right = right->next) {
+            if (mc777_h_eq_entry(right) && mc777_h_equal(left->key, right->key)) match = right;
+        }
+        if (match == NULL || !mc777_h_equal(left->val, match->val)) return false;
+    }
+    return true;
+}
+
+/* Objects.equals over two encoded values */
+static bool mc777_h_equal(const Mc777HVal *a, const Mc777HVal *b)
+{
+    if (a == b) return true;
+    if (a == NULL || b == NULL || a->kind != b->kind) return false;
+    switch (a->kind) {
+    case MC777_HV_EMPTY:
+        return true;
+    case MC777_HV_BYTE:
+    case MC777_HV_SHORT:
+    case MC777_HV_INT:
+    case MC777_HV_LONG:
+    case MC777_HV_BOOL:
+        return a->i == b->i;
+    case MC777_HV_FLOAT:
+        return mc777_h_float_key((uint32_t)a->bits) == mc777_h_float_key((uint32_t)b->bits);
+    case MC777_HV_DOUBLE:
+        return mc777_h_double_key(a->bits) == mc777_h_double_key(b->bits);
+    case MC777_HV_STRING:
+        return mc777_h_str_equal(a, b);
+    case MC777_HV_LIST:
+        return mc777_h_list_equal(a, b);
+    case MC777_HV_MAP:
+        return mc777_h_map_equal(a, b);
+    case MC777_HV_BYTES:
+        return a->count == b->count
+            && (a->count == 0U || memcmp(a->bytes, b->bytes, a->count) == 0);
+    case MC777_HV_INTS:
+        if (a->count != b->count) return false;
+        for (size_t index = 0U; index < a->count; ++index) {
+            if (a->ints[index] != b->ints[index]) return false;
+        }
+        return true;
+    case MC777_HV_LONGS:
+        if (a->count != b->count) return false;
+        for (size_t index = 0U; index < a->count; ++index) {
+            if (a->longs[index] != b->longs[index]) return false;
+        }
+        return true;
+    case MC777_HV_REF:
+        return a->i == b->i && strcmp(a->reg, b->reg) == 0;
+    default:
+        return false;
+    }
+}
+
+/* ---- strings ---- */
+
+/* a UTF-8 continuation byte, as String.decodeUTF8_UTF16 tests it */
+static bool mc777_h_cont(unsigned value)
+{
+    return (value & 0xc0U) == 0x80U;
+}
+
+/* String(bytes, UTF_8): String.decodeUTF8_UTF16 with replacement */
+static bool mc777_h_utf8(Mc777HCtx *c, const unsigned char *src, size_t size,
+    const uint16_t **out, size_t *count)
+{
+    uint16_t *dst = mc777_h_alloc(c, (size + 1U) * sizeof(uint16_t));
+    size_t sp = 0U;
+    size_t dp = 0U;
+    if (dst == NULL) return false;
+    while (sp < size) {
+        const unsigned b1 = src[sp++];
+        if (b1 < 0x80U) {
+            dst[dp++] = (uint16_t)b1;
+        } else if ((b1 & 0xe0U) == 0xc0U && (b1 & 0x1eU) != 0U) {
+            if (sp < size) {
+                const unsigned b2 = src[sp++];
+                if (!mc777_h_cont(b2)) {
+                    dst[dp++] = 0xfffdU;
+                    sp--;
+                } else {
+                    dst[dp++] = (uint16_t)(((b1 & 0x1fU) << 6) | (b2 & 0x3fU));
+                }
+                continue;
+            }
+            dst[dp++] = 0xfffdU;
+            break;
+        } else if ((b1 & 0xf0U) == 0xe0U) {
+            if (sp + 1U < size) {
+                const unsigned b2 = src[sp++];
+                const unsigned b3 = src[sp++];
+                if ((b1 == 0xe0U && (b2 & 0xe0U) == 0x80U) || !mc777_h_cont(b2)
+                    || !mc777_h_cont(b3)) {
+                    dst[dp++] = 0xfffdU;
+                    sp -= 3U;
+                    /* String.malformed3 */
+                    sp += ((b1 == 0xe0U && (b2 & 0xe0U) == 0x80U) || !mc777_h_cont(b2)) ? 1U : 2U;
+                } else {
+                    const unsigned ch = ((b1 & 0x0fU) << 12) | ((b2 & 0x3fU) << 6) | (b3 & 0x3fU);
+                    dst[dp++] = (ch >= 0xd800U && ch <= 0xdfffU) ? 0xfffdU : (uint16_t)ch;
+                }
+                continue;
+            }
+            if (sp < size && ((b1 == 0xe0U && (src[sp] & 0xe0U) == 0x80U) || !mc777_h_cont(src[sp]))) {
+                dst[dp++] = 0xfffdU;
+                continue;
+            }
+            dst[dp++] = 0xfffdU;
+            break;
+        } else if ((b1 & 0xf8U) == 0xf0U) {
+            if (sp + 2U < size) {
+                const unsigned b2 = src[sp++];
+                const unsigned b3 = src[sp++];
+                const unsigned b4 = src[sp++];
+                const uint32_t uc = ((uint32_t)(b1 & 0x07U) << 18) | ((uint32_t)(b2 & 0x3fU) << 12)
+                    | ((uint32_t)(b3 & 0x3fU) << 6) | (uint32_t)(b4 & 0x3fU);
+                if (!mc777_h_cont(b2) || !mc777_h_cont(b3) || !mc777_h_cont(b4)
+                    || uc < 0x10000U || uc > 0x10ffffU) {
+                    dst[dp++] = 0xfffdU;
+                    sp -= 4U;
+                    /* String.malformed4 */
+                    if (b1 > 0xf4U || (b1 == 0xf0U && (b2 < 0x90U || b2 > 0xbfU))
+                        || (b1 == 0xf4U && (b2 & 0xf0U) != 0x80U) || !mc777_h_cont(b2)) {
+                        sp += 1U;
+                    } else if (!mc777_h_cont(b3)) {
+                        sp += 2U;
+                    } else {
+                        sp += 3U;
+                    }
+                } else {
+                    const uint32_t off = uc - 0x10000U;
+                    dst[dp++] = (uint16_t)(0xd800U + (off >> 10));
+                    dst[dp++] = (uint16_t)(0xdc00U + (off & 0x3ffU));
+                }
+                continue;
+            }
+            if (b1 > 0xf4U || (sp < size
+                && ((b1 == 0xf0U && (src[sp] < 0x90U || src[sp] > 0xbfU))
+                    || (b1 == 0xf4U && (src[sp] & 0xf0U) != 0x80U)
+                    || !mc777_h_cont(src[sp])))) {
+                dst[dp++] = 0xfffdU;
+                continue;
+            }
+            sp++;
+            dst[dp++] = 0xfffdU;
+            if (sp < size && !mc777_h_cont(src[sp])) continue;
+            break;
+        } else {
+            dst[dp++] = 0xfffdU;
+        }
+    }
+    *out = dst;
+    *count = dp;
+    return true;
+}
+
+/* DataInputStream.readUTF payload (modified UTF-8, strict) */
+static bool mc777_h_mutf8(Mc777HCtx *c, const unsigned char *src, size_t size,
+    const uint16_t **out, size_t *count)
+{
+    uint16_t *dst = mc777_h_alloc(c, (size + 1U) * sizeof(uint16_t));
+    size_t at = 0U;
+    size_t dp = 0U;
+    if (dst == NULL) return false;
+    while (at < size) {
+        const unsigned b1 = src[at];
+        switch (b1 >> 4) {
+        case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+            dst[dp++] = (uint16_t)b1;
+            at += 1U;
+            break;
+        case 12: case 13:
+            if (at + 2U > size || !mc777_h_cont(src[at + 1U])) return mc777_h_bad(c) != NULL;
+            dst[dp++] = (uint16_t)(((b1 & 0x1fU) << 6) | (src[at + 1U] & 0x3fU));
+            at += 2U;
+            break;
+        case 14:
+            if (at + 3U > size || !mc777_h_cont(src[at + 1U]) || !mc777_h_cont(src[at + 2U])) {
+                return mc777_h_bad(c) != NULL;
+            }
+            dst[dp++] = (uint16_t)(((b1 & 0x0fU) << 12) | ((src[at + 1U] & 0x3fU) << 6)
+                | (src[at + 2U] & 0x3fU));
+            at += 3U;
+            break;
+        default:
+            return mc777_h_bad(c) != NULL;
+        }
+    }
+    *out = dst;
+    *count = dp;
+    return true;
+}
+
+/* ---- stream codec primitives ---- */
+
+/* a stream decode failure (DecoderException out of the StreamCodec) */
+static bool mc777_h_rfail(Mc777HCtx *c, McReader *reader)
+{
+    (void)reader;
+    return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+}
+
+/* VarInt.read */
+static bool mc777_h_rvarint(Mc777HCtx *c, McReader *reader, int32_t *value)
+{
+    return mc_reader_varint(reader, value) || mc777_h_rfail(c, reader);
+}
+
+/* ByteBufCodecs.BOOL (ByteBuf.readBoolean: any non-zero byte) */
+static bool mc777_h_rbool(Mc777HCtx *c, McReader *reader, bool *value)
+{
+    uint8_t byte = 0U;
+    if (!mc_reader_u8(reader, &byte)) return mc777_h_rfail(c, reader);
+    *value = byte != 0U;
+    return true;
+}
+
+/* ByteBufCodecs.readCount: a VarInt count, at most max */
+static bool mc777_h_rcount(Mc777HCtx *c, McReader *reader, int32_t max,
+    int32_t *count)
+{
+    if (!mc777_h_rvarint(c, reader, count)) return false;
+    if (*count > max || *count < 0) return mc777_h_rfail(c, reader);
+    return true;
+}
+
+/* Utf8String.read(buf, maxLength) */
+static const Mc777HVal *mc777_h_rstring(Mc777HCtx *c, McReader *reader,
+    int32_t max)
+{
+    int32_t length = 0;
+    McBytes bytes;
+    const uint16_t *units = NULL;
+    size_t count = 0U;
+    if (!mc777_h_rvarint(c, reader, &length)) return NULL;
+    if (length < 0 || (int64_t)length > (int64_t)max * 3) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    if (!mc_reader_bytes(reader, (size_t)length, &bytes)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    if (!mc777_h_utf8(c, bytes.data, bytes.size, &units, &count)) return NULL;
+    if (count > (size_t)max) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    return mc777_h_str(c, units, count);
+}
+
+/* ByteBufCodecs.INT decode */
+static const Mc777HVal *mc777_h_rint(Mc777HCtx *c, McReader *reader)
+{
+    int32_t value = 0;
+    if (!mc_reader_i32(reader, &value)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    return mc777_h_int(c, value);
+}
+
+/* ByteBufCodecs.VAR_INT decode */
+static const Mc777HVal *mc777_h_rvarint_v(Mc777HCtx *c, McReader *reader)
+{
+    int32_t value = 0;
+    if (!mc777_h_rvarint(c, reader, &value)) return NULL;
+    return mc777_h_int(c, value);
+}
+
+/* ByteBufCodecs.LONG decode */
+static const Mc777HVal *mc777_h_rlong(Mc777HCtx *c, McReader *reader)
+{
+    int64_t value = 0;
+    if (!mc_reader_i64(reader, &value)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    return mc777_h_long(c, value);
+}
+
+/* ByteBufCodecs.BOOL decode */
+static const Mc777HVal *mc777_h_rbool_v(Mc777HCtx *c, McReader *reader)
+{
+    bool value = false;
+    if (!mc777_h_rbool(c, reader, &value)) return NULL;
+    return mc777_h_bool(c, value);
+}
+
+/* ByteBufCodecs.FLOAT decode */
+static const Mc777HVal *mc777_h_rfloat(Mc777HCtx *c, McReader *reader)
+{
+    int32_t raw = 0;
+    if (!mc_reader_i32(reader, &raw)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    return mc777_h_float(c, (uint32_t)raw);
+}
+
+/* ByteBufCodecs.DOUBLE decode */
+static const Mc777HVal *mc777_h_rdouble(Mc777HCtx *c, McReader *reader)
+{
+    int64_t raw = 0;
+    if (!mc_reader_i64(reader, &raw)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    return mc777_h_double(c, (uint64_t)raw);
+}
+
+/* ByteBufCodecs.optional: the presence flag */
+static bool mc777_h_ropt(Mc777HCtx *c, McReader *reader, bool *present)
+{
+    return mc777_h_rbool(c, reader, present);
+}
+
+/* ---- Identifier ---- */
+
+/* Identifier.validNamespaceChar */
+static bool mc777_h_ns_char(uint16_t ch)
+{
+    return ch == '_' || ch == '-' || (ch >= 'a' && ch <= 'z')
+        || (ch >= '0' && ch <= '9') || ch == '.';
+}
+
+/* Identifier.validPathChar */
+static bool mc777_h_path_char(uint16_t ch)
+{
+    return mc777_h_ns_char(ch) || ch == '/';
+}
+
+/* Identifier.parse (bySeparator ':'), as Identifier.toString; NULL when invalid */
+static const Mc777HVal *mc777_h_identifier(Mc777HCtx *c, const Mc777HVal *text)
+{
+    size_t colon = SIZE_MAX;
+    size_t ns_len = 0U;
+    const uint16_t *ns = NULL;
+    const uint16_t *path = NULL;
+    size_t path_len = 0U;
+    uint16_t *units = NULL;
+    static const uint16_t minecraft[] = { 'm', 'i', 'n', 'e', 'c', 'r', 'a', 'f', 't' };
+    if (c->failed) return NULL;
+    if (text == NULL || text->kind != MC777_HV_STRING) return mc777_h_bad(c);
+    for (size_t index = 0U; index < text->count; ++index) {
+        if (text->s[index] == ':') {
+            colon = index;
+            break;
+        }
+    }
+    if (colon == SIZE_MAX || colon == 0U) {
+        ns = minecraft;
+        ns_len = 9U;
+        path = colon == SIZE_MAX ? text->s : text->s + 1U;
+        path_len = colon == SIZE_MAX ? text->count : text->count - 1U;
+    } else {
+        ns = text->s;
+        ns_len = colon;
+        path = text->s + colon + 1U;
+        path_len = text->count - colon - 1U;
+        if (ns_len == 2U && ns[0] == '.' && ns[1] == '.') return mc777_h_bad(c);
+        for (size_t index = 0U; index < ns_len; ++index) {
+            if (!mc777_h_ns_char(ns[index])) return mc777_h_bad(c);
+        }
+    }
+    for (size_t index = 0U; index < path_len; ++index) {
+        if (!mc777_h_path_char(path[index])) return mc777_h_bad(c);
+    }
+    if (ns != minecraft && (colon != SIZE_MAX && colon != 0U)) return text;
+    units = mc777_h_alloc(c, (ns_len + 1U + path_len + 1U) * sizeof(uint16_t));
+    if (units == NULL) return NULL;
+    memcpy(units, ns, ns_len * sizeof(uint16_t));
+    units[ns_len] = ':';
+    if (path_len > 0U) memcpy(units + ns_len + 1U, path, path_len * sizeof(uint16_t));
+    return mc777_h_str(c, units, ns_len + 1U + path_len);
+}
+
+/* Identifier.STREAM_CODEC.decode (STRING_UTF8 then Identifier.parse) */
+static const Mc777HVal *mc777_h_ridentifier(Mc777HCtx *c, McReader *reader)
+{
+    const Mc777HVal *text = mc777_h_rstring(c, reader, 32767);
+    return text == NULL ? NULL : mc777_h_identifier(c, text);
+}
+
+/* ---- NBT (network form: type byte, no root name) ---- */
+
+typedef struct {
+    int64_t usage;
+    int64_t quota;
+    int depth;
+} Mc777HAccounter;
+
+/* NbtAccounter.accountBytes */
+static bool mc777_h_account(Mc777HCtx *c, Mc777HAccounter *accounter,
+    int64_t size)
+{
+    if (size < 0 || accounter->usage + size > accounter->quota) {
+        return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    }
+    accounter->usage += size;
+    return true;
+}
+
+/* NbtAccounter.pushDepth */
+static bool mc777_h_push_depth(Mc777HCtx *c, Mc777HAccounter *accounter)
+{
+    if (accounter->depth >= 512) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
+    accounter->depth++;
+    return true;
+}
+
+/* DataInput.readUTF */
+static const Mc777HVal *mc777_h_nbt_utf(Mc777HCtx *c, McReader *reader)
+{
+    uint16_t length = 0U;
+    McBytes bytes;
+    const uint16_t *units = NULL;
+    size_t count = 0U;
+    if (!mc_reader_u16(reader, &length) || !mc_reader_bytes(reader, length, &bytes)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    if (!mc777_h_mutf8(c, bytes.data, bytes.size, &units, &count)) return NULL;
+    return mc777_h_str(c, units, count);
+}
+
+static const Mc777HVal *mc777_h_nbt_load(Mc777HCtx *c, McReader *reader,
+    Mc777HAccounter *accounter, unsigned type);
+
+/* ListTag.tryUnwrap: a compound holding only "" stands for its value */
+static const Mc777HVal *mc777_h_nbt_unwrap(const Mc777HVal *value)
+{
+    if (value->kind == MC777_HV_MAP && value->count == 1U
+        && value->first->key->count == 0U) {
+        return value->first->val;
+    }
+    return value;
+}
+
+/* TagType.load of an int/long/byte array (24 bytes plus elements) */
+static const Mc777HVal *mc777_h_nbt_array(Mc777HCtx *c, McReader *reader,
+    Mc777HAccounter *accounter, uint8_t kind, unsigned width)
+{
+    int32_t length = 0;
+    Mc777HVal *result = NULL;
+    if (!mc777_h_account(c, accounter, 24)) return NULL;
+    if (!mc_reader_i32(reader, &length)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    if (!mc777_h_account(c, accounter, (int64_t)width * (int64_t)length)) return NULL;
+    if ((size_t)length > mc_reader_remaining(reader) / width) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    result = mc777_h_new(c, kind);
+    if (result == NULL) return NULL;
+    result->count = (size_t)length;
+    if (kind == MC777_HV_BYTES) {
+        McBytes bytes;
+        if (!mc_reader_bytes(reader, (size_t)length, &bytes)) {
+            (void)mc777_h_rfail(c, reader);
+            return NULL;
+        }
+        result->bytes = bytes.data;
+    } else if (kind == MC777_HV_INTS) {
+        int32_t *ints = mc777_h_alloc(c, ((size_t)length + 1U) * sizeof(int32_t));
+        if (ints == NULL) return NULL;
+        for (int32_t index = 0; index < length; ++index) {
+            if (!mc_reader_i32(reader, &ints[index])) {
+                (void)mc777_h_rfail(c, reader);
+                return NULL;
+            }
+        }
+        result->ints = ints;
+    } else {
+        int64_t *longs = mc777_h_alloc(c, ((size_t)length + 1U) * sizeof(int64_t));
+        if (longs == NULL) return NULL;
+        for (int32_t index = 0; index < length; ++index) {
+            if (!mc_reader_i64(reader, &longs[index])) {
+                (void)mc777_h_rfail(c, reader);
+                return NULL;
+            }
+        }
+        result->longs = longs;
+    }
+    return result;
+}
+
+/* TagTypes.getType(type).load(input, accounter) */
+static const Mc777HVal *mc777_h_nbt_load(Mc777HCtx *c, McReader *reader,
+    Mc777HAccounter *accounter, unsigned type)
+{
+    if (c->failed) return NULL;
+    switch (type) {
+    case 0:
+        if (!mc777_h_account(c, accounter, 8)) return NULL;
+        return mc777_h_new(c, MC777_HV_EMPTY);
+    case 1: {
+        int8_t value = 0;
+        if (!mc777_h_account(c, accounter, 9)) return NULL;
+        if (!mc_reader_i8(reader, &value)) {
+            (void)mc777_h_rfail(c, reader);
+            return NULL;
+        }
+        return mc777_h_num(c, MC777_HV_BYTE, value);
+    }
+    case 2: {
+        int16_t value = 0;
+        if (!mc777_h_account(c, accounter, 10)) return NULL;
+        if (!mc_reader_i16(reader, &value)) {
+            (void)mc777_h_rfail(c, reader);
+            return NULL;
+        }
+        return mc777_h_num(c, MC777_HV_SHORT, value);
+    }
+    case 3:
+        if (!mc777_h_account(c, accounter, 12)) return NULL;
+        return mc777_h_rint(c, reader);
+    case 4:
+        if (!mc777_h_account(c, accounter, 16)) return NULL;
+        return mc777_h_rlong(c, reader);
+    case 5: {
+        const Mc777HVal *value = NULL;
+        if (!mc777_h_account(c, accounter, 12)) return NULL;
+        value = mc777_h_rfloat(c, reader);
+        /* FloatTag.valueOf: data == 0.0F is FloatTag.ZERO (-0.0 becomes 0.0) */
+        if (value != NULL && (value->bits & 0x7fffffffU) == 0U) return mc777_h_float(c, 0U);
+        return value;
+    }
+    case 6: {
+        const Mc777HVal *value = NULL;
+        if (!mc777_h_account(c, accounter, 16)) return NULL;
+        value = mc777_h_rdouble(c, reader);
+        /* DoubleTag.valueOf: data == 0.0 is DoubleTag.ZERO (-0.0 becomes 0.0) */
+        if (value != NULL && (value->bits & 0x7fffffffffffffffULL) == 0U) return mc777_h_double(c, 0U);
+        return value;
+    }
+    case 7:
+        return mc777_h_nbt_array(c, reader, accounter, MC777_HV_BYTES, 1U);
+    case 8: {
+        const Mc777HVal *text = NULL;
+        if (!mc777_h_account(c, accounter, 36)) return NULL;
+        text = mc777_h_nbt_utf(c, reader);
+        if (text == NULL || !mc777_h_account(c, accounter, 2 * (int64_t)text->count)) return NULL;
+        return text;
+    }
+    case 9: {
+        uint8_t element = 0U;
+        int32_t count = 0;
+        Mc777HVal *list = NULL;
+        if (!mc777_h_push_depth(c, accounter)) return NULL;
+        if (!mc777_h_account(c, accounter, 36)) return NULL;
+        if (!mc_reader_u8(reader, &element) || !mc_reader_i32(reader, &count)) {
+            (void)mc777_h_rfail(c, reader);
+            return NULL;
+        }
+        if (count < 0 || (element == 0U && count > 0)) return mc777_h_bad(c);
+        if (!mc777_h_account(c, accounter, 4 * (int64_t)count)) return NULL;
+        if (element > 12U && count > 0) return mc777_h_bad(c);
+        list = mc777_h_list(c);
+        for (int32_t index = 0; index < count && list != NULL; ++index) {
+            const Mc777HVal *item = mc777_h_nbt_load(c, reader, accounter, element);
+            if (item == NULL) return NULL;
+            if (!mc777_h_add(c, list, mc777_h_nbt_unwrap(item))) return NULL;
+        }
+        accounter->depth--;
+        return list;
+    }
+    case 10: {
+        Mc777HVal *map = NULL;
+        Mc777HIndex index;
+        mc777_h_index_init(&index);
+        if (!mc777_h_push_depth(c, accounter)) return NULL;
+        if (!mc777_h_account(c, accounter, 48)) return NULL;
+        map = mc777_h_map(c);
+        if (map == NULL) return NULL;
+        for (;;) {
+            uint8_t child = 0U;
+            const Mc777HVal *key = NULL;
+            const Mc777HVal *value = NULL;
+            Mc777HEntry *existing = NULL;
+            if (!mc_reader_u8(reader, &child)) {
+                (void)mc777_h_rfail(c, reader);
+                return NULL;
+            }
+            if (child == 0U) break;
+            key = mc777_h_nbt_utf(c, reader);
+            if (key == NULL || !mc777_h_account(c, accounter, 28)
+                || !mc777_h_account(c, accounter, 2 * (int64_t)key->count)) {
+                return NULL;
+            }
+            if (child > 12U) return mc777_h_bad(c);
+            value = mc777_h_nbt_load(c, reader, accounter, child);
+            if (value == NULL) return NULL;
+            /* CompoundTag's HashMap.put: a repeated key keeps its place, takes the new value */
+            existing = mc777_h_index_find(&index, map, key);
+            if (existing != NULL) {
+                existing->val = value;
+            } else {
+                if (!mc777_h_append(c, map, key, value) || !mc777_h_index_note(c, &index, map)) return NULL;
+                if (!mc777_h_account(c, accounter, 36)) return NULL;
+            }
+        }
+        accounter->depth--;
+        return map;
+    }
+    case 11:
+        return mc777_h_nbt_array(c, reader, accounter, MC777_HV_INTS, 4U);
+    case 12:
+        return mc777_h_nbt_array(c, reader, accounter, MC777_HV_LONGS, 8U);
+    default:
+        return mc777_h_bad(c);
+    }
+}
+
+/* ByteBufCodecs.tagCodec(NbtAccounter::defaultQuota).decode: any non-end tag */
+static const Mc777HVal *mc777_h_rtag(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HAccounter accounter = { 0, 2097152, 0 };
+    uint8_t type = 0U;
+    if (!mc_reader_u8(reader, &type)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    if (type == 0U) return mc777_h_bad(c);
+    return mc777_h_nbt_load(c, reader, &accounter, type);
+}
+
+/* ByteBufCodecs.COMPOUND_TAG.decode */
+static const Mc777HVal *mc777_h_rcompound(Mc777HCtx *c, McReader *reader)
+{
+    const Mc777HVal *tag = mc777_h_rtag(c, reader);
+    if (tag != NULL && tag->kind != MC777_HV_MAP) return mc777_h_bad(c);
+    return tag;
+}
+
+/* ---- DynamicOps decoding (NbtOps and the stream-built trees) ---- */
+
+static bool mc777_h_numeric(const Mc777HVal *value)
+{
+    return value != NULL && value->kind >= MC777_HV_BYTE
+        && value->kind <= MC777_HV_DOUBLE;
+}
+
+/* Double.longBitsToDouble */
+static double mc777_h_bits_double(uint64_t bits)
+{
+    double result = 0.0;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+/* Float.intBitsToFloat */
+static float mc777_h_bits_float(uint32_t bits)
+{
+    float result = 0.0F;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
+/* Float.floatToRawIntBits */
+static uint32_t mc777_h_float_bits(float value)
+{
+    uint32_t bits = 0U;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+/* Double.doubleToRawLongBits */
+static uint64_t mc777_h_double_bits(double value)
+{
+    uint64_t bits = 0U;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+/* Java (int) of a double: NaN is 0, out of range saturates */
+static int32_t mc777_h_d2i(double value)
+{
+    if (value != value) return 0;
+    if (value >= 2147483647.0) return INT32_MAX;
+    if (value <= -2147483648.0) return INT32_MIN;
+    return (int32_t)value;
+}
+
+/* Java (long) of a double */
+static int64_t mc777_h_d2l(double value)
+{
+    if (value != value) return 0;
+    if (value >= 9223372036854775807.0) return INT64_MAX;
+    if (value <= -9223372036854775807.0 - 1.0) return INT64_MIN;
+    return (int64_t)value;
+}
+
+/* Number.doubleValue of a numeric value */
+static double mc777_h_as_double(const Mc777HVal *value)
+{
+    switch (value->kind) {
+    case MC777_HV_FLOAT:
+        return (double)mc777_h_bits_float((uint32_t)value->bits);
+    case MC777_HV_DOUBLE:
+        return mc777_h_bits_double(value->bits);
+    default:
+        return (double)value->i;
+    }
+}
+
+/* Number.longValue */
+static int64_t mc777_h_as_long(const Mc777HVal *value)
+{
+    if (value->kind == MC777_HV_FLOAT || value->kind == MC777_HV_DOUBLE) {
+        return mc777_h_d2l(mc777_h_as_double(value));
+    }
+    return value->i;
+}
+
+/* Number.intValue */
+static int32_t mc777_h_as_i32(const Mc777HVal *value)
+{
+    if (value->kind == MC777_HV_FLOAT || value->kind == MC777_HV_DOUBLE) {
+        return mc777_h_d2i(mc777_h_as_double(value));
+    }
+    return mc777_h_as_int((uint32_t)((uint64_t)value->i & 0xffffffffU));
+}
+
+/* Number.floatValue */
+static uint32_t mc777_h_as_float(const Mc777HVal *value)
+{
+    switch (value->kind) {
+    case MC777_HV_FLOAT:
+        return (uint32_t)value->bits;
+    case MC777_HV_DOUBLE:
+        return mc777_h_float_bits((float)mc777_h_bits_double(value->bits));
+    default:
+        return mc777_h_float_bits((float)value->i);
+    }
+}
+
+/* Codec.INT.decode */
+static bool mc777_h_d_int(Mc777HCtx *c, const Mc777HVal *value, int32_t *out)
+{
+    if (c->failed) return false;
+    if (!mc777_h_numeric(value)) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    *out = mc777_h_as_i32(value);
+    return true;
+}
+
+/* Codec.LONG.decode */
+static bool mc777_h_d_long(Mc777HCtx *c, const Mc777HVal *value, int64_t *out)
+{
+    if (c->failed) return false;
+    if (!mc777_h_numeric(value)) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    *out = mc777_h_as_long(value);
+    return true;
+}
+
+/* Codec.FLOAT.decode */
+static bool mc777_h_d_float(Mc777HCtx *c, const Mc777HVal *value, uint32_t *out)
+{
+    if (c->failed) return false;
+    if (!mc777_h_numeric(value)) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    *out = mc777_h_as_float(value);
+    return true;
+}
+
+/* Codec.DOUBLE.decode */
+static bool mc777_h_d_double(Mc777HCtx *c, const Mc777HVal *value, uint64_t *out)
+{
+    if (c->failed) return false;
+    if (!mc777_h_numeric(value)) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    if (value->kind == MC777_HV_DOUBLE) *out = value->bits;
+    else *out = mc777_h_double_bits(mc777_h_as_double(value));
+    return true;
+}
+
+/* Codec.BYTE.decode (Number.byteValue) */
+static bool mc777_h_d_byte(Mc777HCtx *c, const Mc777HVal *value, int32_t *out)
+{
+    int32_t wide = 0;
+    if (!mc777_h_d_int(c, value, &wide)) return false;
+    if (value->kind == MC777_HV_LONG) wide = mc777_h_as_int((uint32_t)((uint64_t)value->i & 0xffffffffU));
+    *out = (int32_t)(int8_t)(uint8_t)((uint32_t)wide & 0xffU);
+    return true;
+}
+
+/* Codec.BOOL.decode (NbtOps.getBooleanValue: a number other than 0) */
+static bool mc777_h_d_bool(Mc777HCtx *c, const Mc777HVal *value, bool *out)
+{
+    if (c->failed) return false;
+    if (value != NULL && value->kind == MC777_HV_BOOL) {
+        *out = value->i != 0;
+        return true;
+    }
+    if (!mc777_h_numeric(value)) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    *out = mc777_h_as_double(value) != 0.0;
+    return true;
+}
+
+/* Codec.STRING.decode */
+static const Mc777HVal *mc777_h_d_string(Mc777HCtx *c, const Mc777HVal *value)
+{
+    if (c->failed) return NULL;
+    if (value == NULL || value->kind != MC777_HV_STRING) return mc777_h_bad(c);
+    return value;
+}
+
+/* DynamicOps.getList: a list, or the elements of an array tag */
+static const Mc777HVal *mc777_h_d_list(Mc777HCtx *c, const Mc777HVal *value)
+{
+    Mc777HVal *list = NULL;
+    if (c->failed) return NULL;
+    if (value == NULL) return mc777_h_bad(c);
+    if (value->kind == MC777_HV_LIST) return value;
+    if (value->kind != MC777_HV_BYTES && value->kind != MC777_HV_INTS
+        && value->kind != MC777_HV_LONGS) {
+        return mc777_h_bad(c);
+    }
+    list = mc777_h_list(c);
+    for (size_t index = 0U; index < value->count && list != NULL; ++index) {
+        const Mc777HVal *item = NULL;
+        if (value->kind == MC777_HV_BYTES) {
+            item = mc777_h_num(c, MC777_HV_BYTE, (int8_t)value->bytes[index]);
+        } else if (value->kind == MC777_HV_INTS) {
+            item = mc777_h_int(c, value->ints[index]);
+        } else {
+            item = mc777_h_long(c, value->longs[index]);
+        }
+        if (!mc777_h_add(c, list, item)) return NULL;
+    }
+    return list;
+}
+
+/* DynamicOps.getMap */
+static const Mc777HVal *mc777_h_d_map(Mc777HCtx *c, const Mc777HVal *value)
+{
+    if (c->failed) return NULL;
+    if (value == NULL || value->kind != MC777_HV_MAP) return mc777_h_bad(c);
+    return value;
+}
+
+/* a DataResult error a caller may recover from (Codec.either, withAlternative, lenient fields) */
+static bool mc777_h_recover(Mc777HCtx *c)
+{
+    if (c->failed && c->code == MC_ERROR_INVALID_PACKET_BODY) {
+        c->failed = false;
+        c->code = MC_ERROR_NONE;
+        return true;
+    }
+    return false;
+}
+
+/* Float.compareTo */
+static int mc777_h_fcmp(uint32_t a, uint32_t b)
+{
+    const float left = mc777_h_bits_float(a);
+    const float right = mc777_h_bits_float(b);
+    int32_t lk = 0;
+    int32_t rk = 0;
+    if (left < right) return -1;
+    if (left > right) return 1;
+    lk = mc777_h_as_int(mc777_h_float_key(a));
+    rk = mc777_h_as_int(mc777_h_float_key(b));
+    return lk == rk ? 0 : (lk < rk ? -1 : 1);
+}
+
+#define MC777_H_F0 0x00000000U          /* 0.0F */
+#define MC777_H_F1 0x3f800000U          /* 1.0F */
+#define MC777_H_FMAX 0x7f7fffffU        /* Float.MAX_VALUE */
+
+/* ---- persistent Codec primitives: decode the tree and encode for HashOps ---- */
+
+/* Codec.INT / ExtraCodecs.intRange(min, max) */
+static const Mc777HVal *mc777_h_c_int(Mc777HCtx *c, const Mc777HVal *in,
+    int32_t min, int32_t max)
+{
+    int32_t value = 0;
+    if (!mc777_h_d_int(c, in, &value)) return NULL;
+    if (value < min || value > max) return mc777_h_bad(c);
+    return mc777_h_int(c, value);
+}
+
+/* Codec.INT */
+static const Mc777HVal *mc777_h_c_any_int(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_int(c, in, INT32_MIN, INT32_MAX);
+}
+
+/* Codec.LONG */
+static const Mc777HVal *mc777_h_c_long(Mc777HCtx *c, const Mc777HVal *in)
+{
+    int64_t value = 0;
+    if (!mc777_h_d_long(c, in, &value)) return NULL;
+    return mc777_h_long(c, value);
+}
+
+/* Codec.DOUBLE */
+static const Mc777HVal *mc777_h_c_double(Mc777HCtx *c, const Mc777HVal *in)
+{
+    uint64_t value = 0U;
+    if (!mc777_h_d_double(c, in, &value)) return NULL;
+    return mc777_h_double(c, value);
+}
+
+/* ExtraCodecs.floatRange (min inclusive) or the min-exclusive variant */
+static const Mc777HVal *mc777_h_c_float_range(Mc777HCtx *c, const Mc777HVal *in,
+    uint32_t min, bool min_exclusive, uint32_t max)
+{
+    uint32_t value = 0U;
+    int low = 0;
+    if (!mc777_h_d_float(c, in, &value)) return NULL;
+    low = mc777_h_fcmp(value, min);
+    if ((min_exclusive ? low <= 0 : low < 0) || mc777_h_fcmp(value, max) > 0) {
+        return mc777_h_bad(c);
+    }
+    return mc777_h_float(c, value);
+}
+
+/* Codec.FLOAT */
+static const Mc777HVal *mc777_h_c_float(Mc777HCtx *c, const Mc777HVal *in)
+{
+    uint32_t value = 0U;
+    if (!mc777_h_d_float(c, in, &value)) return NULL;
+    return mc777_h_float(c, value);
+}
+
+/* ExtraCodecs.NON_NEGATIVE_FLOAT */
+static const Mc777HVal *mc777_h_c_nonneg_float(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_float_range(c, in, MC777_H_F0, false, MC777_H_FMAX);
+}
+
+/* ExtraCodecs.POSITIVE_FLOAT */
+static const Mc777HVal *mc777_h_c_pos_float(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_float_range(c, in, MC777_H_F0, true, MC777_H_FMAX);
+}
+
+/* Codec.BOOL */
+static const Mc777HVal *mc777_h_c_bool(Mc777HCtx *c, const Mc777HVal *in)
+{
+    bool value = false;
+    if (!mc777_h_d_bool(c, in, &value)) return NULL;
+    return mc777_h_bool(c, value);
+}
+
+/* Codec.STRING / Codec.string(0, max) (UTF-16 length) */
+static const Mc777HVal *mc777_h_c_string(Mc777HCtx *c, const Mc777HVal *in,
+    size_t max)
+{
+    const Mc777HVal *value = mc777_h_d_string(c, in);
+    if (value != NULL && value->count > max) return mc777_h_bad(c);
+    return value;
+}
+
+/* Codec.STRING */
+static const Mc777HVal *mc777_h_c_any_string(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_string(c, in, SIZE_MAX);
+}
+
+/* Identifier.CODEC */
+static const Mc777HVal *mc777_h_c_identifier(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *text = mc777_h_d_string(c, in);
+    return text == NULL ? NULL : mc777_h_identifier(c, text);
+}
+
+/* ExtraCodecs.UNSIGNED_BYTE */
+static const Mc777HVal *mc777_h_c_ubyte(Mc777HCtx *c, const Mc777HVal *in)
+{
+    int32_t value = 0;
+    if (in != NULL && in->kind == MC777_HV_INT && (in->flags & MC777_HF_DONE) != 0U) {
+        value = (int32_t)in->i;
+    } else {
+        if (!mc777_h_d_byte(c, in, &value)) return NULL;
+        value &= 0xff;
+    }
+    if (value > 255) return mc777_h_bad(c);
+    return mc777_h_num(c, MC777_HV_BYTE, (int8_t)(uint8_t)((uint32_t)value & 0xffU));
+}
+
+/* the int an UNSIGNED_BYTE field holds when its Java value came from a stream codec */
+static const Mc777HVal *mc777_h_ubyte_value(Mc777HCtx *c, int32_t value)
+{
+    Mc777HVal *result = mc777_h_new(c, MC777_HV_INT);
+    if (result == NULL) return NULL;
+    result->i = value;
+    result->flags = MC777_HF_DONE;
+    return result;
+}
+
+/* the key of a registry id: registry_data keys, the static registries, the synced name table */
+static const char *mc777_h_key_of(const Mc777HCtx *c, const char *registry, int32_t id)
+{
+    const char *key = mc777_inv_registry_key(c->inv, registry, id);
+    if (key == NULL && c->inv != NULL && id >= 0) {
+        for (size_t index = 0U; index < c->inv->registry_count; ++index) {
+            const Mc777Registry *entry = &c->inv->registries[index];
+            if (entry->registry != NULL && strcmp(entry->registry, registry) == 0
+                && (size_t)id < entry->key_count) {
+                key = entry->keys[id];
+            }
+        }
+    }
+    if (key == NULL) key = mc777_static_registry_key(registry, id);
+    return key;
+}
+
+/* the inventory's registry_data / update_tags entry of a registry */
+static const Mc777Registry *mc777_h_registry(const Mc777HCtx *c, const char *registry)
+{
+    if (c->inv == NULL) return NULL;
+    for (size_t index = 0U; index < c->inv->registry_count; ++index) {
+        const Mc777Registry *entry = &c->inv->registries[index];
+        if (entry->registry != NULL && strcmp(entry->registry, registry) == 0) return entry;
+    }
+    return NULL;
+}
+
+/* the client knows every key of the registry (registry_data, the static registries) */
+static bool mc777_h_registry_known(const Mc777HCtx *c, const char *registry)
+{
+    const Mc777Registry *entry = mc777_h_registry(c, registry);
+    if (entry != NULL && entry->key_count > 0U) return true;
+    if (mc777_inv_registry_key(c->inv, registry, 0) != NULL) return true;
+    return mc777_static_registry_key(registry, 0) != NULL;
+}
+
+/* HolderGetter.get(ResourceKey) fails: a key the client's registry does not hold (only when
+   hashing, and only for a registry whose keys the client knows) */
+static bool mc777_h_key_missing(const Mc777HCtx *c, const char *registry, const Mc777HVal *key)
+{
+    const Mc777Registry *entry = NULL;
+    if (c->mode != MC777_HM_HASH || c->inv == NULL) return false;
+    entry = mc777_h_registry(c, registry);
+    if (entry != NULL && entry->key_count > 0U) {
+        for (size_t index = 0U; index < entry->key_count; ++index) {
+            if (entry->keys[index] != NULL && mc777_h_is(key, entry->keys[index])) return false;
+        }
+        return true;
+    }
+    if (mc777_static_registry_key(registry, 0) == NULL) return false;
+    for (int32_t id = 0; id < INT32_MAX; ++id) {
+        const char *name = mc777_static_registry_key(registry, id);
+        if (name == NULL) break;
+        if (mc777_h_is(key, name)) return false;
+    }
+    return true;
+}
+
+/* HolderGetter.get(TagKey) fails: a tag update_tags did not bind (only when hashing, and only
+   for a registry the client holds tags of) */
+static bool mc777_h_tag_missing(const Mc777HCtx *c, const char *registry, const Mc777HVal *tag)
+{
+    const Mc777Registry *entry = NULL;
+    if (c->mode != MC777_HM_HASH) return false;
+    entry = mc777_h_registry(c, registry);
+    if (entry == NULL || entry->tag_count == 0U) return false;
+    for (size_t index = 0U; index < entry->tag_count; ++index) {
+        if (entry->tags[index].name != NULL && mc777_h_is(tag, entry->tags[index].name)) return false;
+    }
+    return true;
+}
+
+/* RegistryFixedCodec.encode: a reference holder as its key; decode: a key the registry holds */
+static const Mc777HVal *mc777_h_c_holder(Mc777HCtx *c, const Mc777HVal *in,
+    const char *registry)
+{
+    const Mc777HVal *id = NULL;
+    if (c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_REF) {
+        const char *key = NULL;
+        if (c->mode != MC777_HM_HASH) return in;
+        key = mc777_h_key_of(c, in->reg, (int32_t)in->i);
+        if (key != NULL) return mc777_h_ascii(c, key);
+        /* Registry.get(int) is empty: the stream codec rejected the id; without the
+           registry's keys the holder cannot be named */
+        return mc777_h_failp(c, mc777_h_registry_known(c, in->reg)
+            ? MC_ERROR_INVALID_PACKET_BODY : MC_ERROR_INVALID_STATE);
+    }
+    id = mc777_h_c_identifier(c, in);
+    if (id != NULL && mc777_h_key_missing(c, registry, id)) return mc777_h_bad(c);
+    return id;
+}
+
+typedef const Mc777HVal *(*Mc777HCodec)(Mc777HCtx *c, const Mc777HVal *in);
+
+/* RegistryFileCodec: a key, or the inline element through its codec */
+static const Mc777HVal *mc777_h_c_holder_inline(Mc777HCtx *c,
+    const Mc777HVal *in, const char *registry, Mc777HCodec element)
+{
+    if (c->failed) return NULL;
+    if (in != NULL && (in->kind == MC777_HV_REF || in->kind == MC777_HV_STRING)) {
+        const Mc777HVal *key = mc777_h_c_holder(c, in, registry);
+        if (key != NULL || in->kind == MC777_HV_REF || !mc777_h_recover(c)) return key;
+    }
+    return element(c, in);
+}
+
+/* HolderSetCodec: "#tag", one key, or a list of keys */
+static const Mc777HVal *mc777_h_c_holder_set(Mc777HCtx *c, const Mc777HVal *in,
+    const char *registry)
+{
+    const Mc777HVal *list = NULL;
+    Mc777HVal *out = NULL;
+    if (c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_STRING && in->count > 0U && in->s[0] == '#') {
+        const Mc777HVal *tag = mc777_h_str(c, in->s + 1U, in->count - 1U);
+        const Mc777HVal *id = tag == NULL ? NULL : mc777_h_identifier(c, tag);
+        uint16_t *units = NULL;
+        if (id == NULL) return NULL;
+        if (mc777_h_tag_missing(c, registry, id)) return mc777_h_bad(c);
+        if (id->s == tag->s) return in;
+        units = mc777_h_alloc(c, (id->count + 2U) * sizeof(uint16_t));
+        if (units == NULL) return NULL;
+        units[0] = '#';
+        memcpy(units + 1U, id->s, id->count * sizeof(uint16_t));
+        return mc777_h_str(c, units, id->count + 1U);
+    }
+    if (in != NULL && in->kind != MC777_HV_LIST && in->kind != MC777_HV_BYTES
+        && in->kind != MC777_HV_INTS && in->kind != MC777_HV_LONGS) {
+        return mc777_h_c_holder(c, in, registry);
+    }
+    list = mc777_h_d_list(c, in);
+    out = mc777_h_list(c);
+    if (list == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+        if (!mc777_h_add(c, out, mc777_h_c_holder(c, entry->val, registry))) return NULL;
+    }
+    if (out->count == 1U) return out->first->val;
+    return out;
+}
+
+/* StringRepresentable.fromEnum: the serialized name */
+static const Mc777HVal *mc777_h_c_enum(Mc777HCtx *c, const Mc777HVal *in,
+    const char *const *names, size_t count)
+{
+    const Mc777HVal *text = mc777_h_d_string(c, in);
+    if (text == NULL) return NULL;
+    for (size_t index = 0U; index < count; ++index) {
+        if (names[index] != NULL && mc777_h_is(text, names[index])) return text;
+    }
+    return mc777_h_bad(c);
+}
+
+/* the serialized name of a stream id (ByteBufCodecs.idMapper over ByIdMap) */
+static const Mc777HVal *mc777_h_enum_name(Mc777HCtx *c,
+    const char *const *names, size_t count, int32_t id)
+{
+    if (id < 0 || (size_t)id >= count || names[id] == NULL) return mc777_h_bad(c);
+    return mc777_h_ascii(c, names[id]);
+}
+
+/* ByIdMap.continuous with OutOfBoundsStrategy.ZERO / CLAMP / WRAP */
+static int32_t mc777_h_by_id(int32_t id, int32_t count, int strategy)
+{
+    if (id >= 0 && id < count) return id;
+    if (strategy == 0) return 0;
+    if (strategy == 1) return id < 0 ? 0 : count - 1;
+    return (int32_t)(((id % count) + count) % count);
+}
+
+/* a stream idMapper read: VarInt through ByIdMap.continuous */
+static const Mc777HVal *mc777_h_renum(Mc777HCtx *c, McReader *reader,
+    const char *const *names, int32_t count, int strategy)
+{
+    int32_t id = 0;
+    if (!mc777_h_rvarint(c, reader, &id)) return NULL;
+    return mc777_h_enum_name(c, names, (size_t)count, mc777_h_by_id(id, count, strategy));
+}
+
+/* ByteBufCodecs.holderRegistry / registry: a registry id */
+static const Mc777HVal *mc777_h_rholder(Mc777HCtx *c, McReader *reader,
+    const char *registry)
+{
+    int32_t id = 0;
+    if (!mc777_h_rvarint(c, reader, &id)) return NULL;
+    if (id < 0) return mc777_h_bad(c);
+    return mc777_h_ref(c, registry, id);
+}
+
+typedef const Mc777HVal *(*Mc777HReader)(Mc777HCtx *c, McReader *reader);
+
+/* ByteBufCodecs.holder(registry, direct): 0 then the direct value, or id + 1 */
+static const Mc777HVal *mc777_h_rholder_inline(Mc777HCtx *c, McReader *reader,
+    const char *registry, Mc777HReader direct)
+{
+    int32_t id = 0;
+    if (!mc777_h_rvarint(c, reader, &id)) return NULL;
+    if (id == 0) return direct(c, reader);
+    if (id < 0) return mc777_h_bad(c);
+    return mc777_h_ref(c, registry, id - 1);
+}
+
+/* ByteBufCodecs.holderSet: VarInt 0 and a tag, or count + 1 registry ids */
+static const Mc777HVal *mc777_h_rholder_set(Mc777HCtx *c, McReader *reader,
+    const char *registry)
+{
+    int32_t count = 0;
+    Mc777HVal *list = NULL;
+    if (!mc777_h_rvarint(c, reader, &count)) return NULL;
+    if (count == 0) {
+        const Mc777HVal *tag = mc777_h_ridentifier(c, reader);
+        uint16_t *units = NULL;
+        if (tag == NULL) return NULL;
+        units = mc777_h_alloc(c, (tag->count + 2U) * sizeof(uint16_t));
+        if (units == NULL) return NULL;
+        units[0] = '#';
+        memcpy(units + 1U, tag->s, tag->count * sizeof(uint16_t));
+        return mc777_h_str(c, units, tag->count + 1U);
+    }
+    if (count < 0) return mc777_h_bad(c);
+    list = mc777_h_list(c);
+    for (int32_t index = 0; index < count - 1 && list != NULL; ++index) {
+        if (!mc777_h_add(c, list, mc777_h_rholder(c, reader, registry))) return NULL;
+    }
+    return list;
+}
+
+/* ByteBufCodecs.list(max) of one reader */
+static const Mc777HVal *mc777_h_rlist(Mc777HCtx *c, McReader *reader,
+    int32_t max, Mc777HReader element)
+{
+    int32_t count = 0;
+    Mc777HVal *list = NULL;
+    if (!mc777_h_rcount(c, reader, max, &count)) return NULL;
+    list = mc777_h_list(c);
+    for (int32_t index = 0; index < count && list != NULL; ++index) {
+        if (!mc777_h_add(c, list, element(c, reader))) return NULL;
+    }
+    return list;
+}
+
+/* Codec.listOf(min, max) of one codec */
+static const Mc777HVal *mc777_h_c_list(Mc777HCtx *c, const Mc777HVal *in,
+    Mc777HCodec element, size_t min, size_t max)
+{
+    const Mc777HVal *list = mc777_h_d_list(c, in);
+    Mc777HVal *out = mc777_h_list(c);
+    if (list == NULL || out == NULL) return NULL;
+    if (list->count < min || list->count > max) return mc777_h_bad(c);
+    for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+        if (!mc777_h_add(c, out, element(c, entry->val))) return NULL;
+    }
+    return out;
+}
+
+/* field "name" through codec; false only on failure, *out NULL when absent */
+static bool mc777_h_field(Mc777HCtx *c, const Mc777HVal *map, const char *name,
+    Mc777HCodec codec, const Mc777HVal **out)
+{
+    const Mc777HVal *raw = mc777_h_get(map, name);
+    *out = NULL;
+    if (c->failed) return false;
+    if (raw == NULL) return true;
+    *out = codec(c, raw);
+    return *out != NULL;
+}
+
+/* fieldOf(name).forGetter: required, copied to the output map */
+static bool mc777_h_req(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name, Mc777HCodec codec)
+{
+    const Mc777HVal *value = NULL;
+    if (!mc777_h_field(c, in, name, codec, &value)) return false;
+    if (value == NULL) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    return mc777_h_put(c, out, name, value);
+}
+
+/* optionalFieldOf(name): written when present */
+static bool mc777_h_opt(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name, Mc777HCodec codec)
+{
+    const Mc777HVal *value = NULL;
+    if (!mc777_h_field(c, in, name, codec, &value)) return false;
+    return value == NULL || mc777_h_put(c, out, name, value);
+}
+
+/* lenientOptionalFieldOf(name): a value that does not decode is absent */
+static bool mc777_h_lenient(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name, Mc777HCodec codec)
+{
+    const Mc777HVal *value = NULL;
+    if (!mc777_h_field(c, in, name, codec, &value)) {
+        if (!mc777_h_recover(c)) return false;
+        return true;
+    }
+    return value == NULL || mc777_h_put(c, out, name, value);
+}
+
+/* optionalFieldOf(name, default): omitted when Objects.equals(value, default) */
+static bool mc777_h_def(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name, Mc777HCodec codec, const Mc777HVal *fallback)
+{
+    const Mc777HVal *value = NULL;
+    if (!mc777_h_field(c, in, name, codec, &value)) return false;
+    if (value == NULL || mc777_h_equal(value, fallback)) return true;
+    return mc777_h_put(c, out, name, value);
+}
+
+/* lenientOptionalFieldOf(name, default) */
+static bool mc777_h_def_lenient(Mc777HCtx *c, const Mc777HVal *in,
+    Mc777HVal *out, const char *name, Mc777HCodec codec, const Mc777HVal *fallback)
+{
+    const Mc777HVal *value = NULL;
+    if (!mc777_h_field(c, in, name, codec, &value)) {
+        return mc777_h_recover(c);
+    }
+    if (value == NULL || mc777_h_equal(value, fallback)) return true;
+    return mc777_h_put(c, out, name, value);
+}
+
+/* ExtraCodecs.optionalAlwaysPresentFieldOf: written even when it is the default */
+static bool mc777_h_always(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name, Mc777HCodec codec, const Mc777HVal *fallback)
+{
+    const Mc777HVal *value = NULL;
+    if (!mc777_h_field(c, in, name, codec, &value)) return false;
+    return mc777_h_put(c, out, name, value != NULL ? value : fallback);
+}
+
+/* small builders for codec-shaped stream trees */
+static bool mc777_h_set(Mc777HCtx *c, Mc777HVal *map, const char *name,
+    const Mc777HVal *value)
+{
+    return mc777_h_put(c, map, name, value);
+}
+
+/* an Optional stream field: put only when the presence flag is set */
+static bool mc777_h_set_opt(Mc777HCtx *c, McReader *reader, Mc777HVal *map,
+    const char *name, Mc777HReader element)
+{
+    bool present = false;
+    if (!mc777_h_ropt(c, reader, &present)) return false;
+    return !present || mc777_h_put(c, map, name, element(c, reader));
+}
+
+/* ExtraCodecs.NON_NEGATIVE_INT */
+static const Mc777HVal *mc777_h_c_nonneg_int(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_int(c, in, 0, INT32_MAX);
+}
+
+/* ExtraCodecs.POSITIVE_INT */
+static const Mc777HVal *mc777_h_c_pos_int(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_int(c, in, 1, INT32_MAX);
+}
+
+/* Unit.CODEC (MapCodec.unitCodec): any map decodes, encodes as {} */
+static const Mc777HVal *mc777_h_c_unit(Mc777HCtx *c, const Mc777HVal *in)
+{
+    if (mc777_h_d_map(c, in) == NULL) return NULL;
+    return mc777_h_map(c);
+}
+
+/* an int for a default value */
+static const Mc777HVal *mc777_h_fdef(Mc777HCtx *c, uint32_t bits)
+{
+    return mc777_h_float(c, bits);
+}
+
+/* ---- chat Component (ComponentSerialization.CODEC over NbtOps) ---- */
+
+typedef struct {
+    bool literal;                /* PlainTextContents */
+    const Mc777HVal *text;       /* literal text */
+    Mc777HVal *fields;           /* encoded contents fields otherwise */
+    Mc777HVal *siblings;         /* encoded siblings */
+    Mc777HVal *style;            /* encoded Style fields ({} is Style.EMPTY) */
+} Mc777HComp;
+
+static const Mc777HVal *mc777_h_c_component(Mc777HCtx *c, const Mc777HVal *in);
+static Mc777HComp *mc777_h_d_component(Mc777HCtx *c, const Mc777HVal *in);
+static const Mc777HVal *mc777_h_c_template(Mc777HCtx *c, const Mc777HVal *in);
+static bool mc777_h_template_fields(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out);
+static const Mc777HVal *mc777_h_c_profile(Mc777HCtx *c, const Mc777HVal *in);
+
+/* MutableComponent encoded by ComponentSerialization.createCodec (tryCollapseToString first) */
+static const Mc777HVal *mc777_h_e_component(Mc777HCtx *c, const Mc777HComp *comp)
+{
+    Mc777HVal *out = NULL;
+    if (comp == NULL || c->failed) return NULL;
+    if (comp->literal && comp->siblings->count == 0U && comp->style->count == 0U) {
+        return comp->text;
+    }
+    out = mc777_h_map(c);
+    if (out == NULL) return NULL;
+    if (comp->literal) {
+        if (!mc777_h_put(c, out, "text", comp->text)) return NULL;
+    } else {
+        for (const Mc777HEntry *entry = comp->fields->first; entry != NULL; entry = entry->next) {
+            if (!mc777_h_append(c, out, entry->key, entry->val)) return NULL;
+        }
+    }
+    if (comp->siblings->count > 0U && !mc777_h_put(c, out, "extra", comp->siblings)) return NULL;
+    for (const Mc777HEntry *entry = comp->style->first; entry != NULL; entry = entry->next) {
+        if (!mc777_h_append(c, out, entry->key, entry->val)) return NULL;
+    }
+    return out;
+}
+
+static Mc777HComp *mc777_h_new_comp(Mc777HCtx *c)
+{
+    Mc777HComp *comp = mc777_h_alloc(c, sizeof(Mc777HComp));
+    if (comp == NULL) return NULL;
+    memset(comp, 0, sizeof(*comp));
+    comp->fields = mc777_h_map(c);
+    comp->siblings = mc777_h_list(c);
+    comp->style = mc777_h_map(c);
+    if (comp->fields == NULL || comp->siblings == NULL || comp->style == NULL) return NULL;
+    return comp;
+}
+
+/* ExtraCodecs.nonEmptyList(ComponentSerialization.CODEC.listOf()), encoded */
+static const Mc777HVal *mc777_h_c_component_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *list = mc777_h_c_list(c, in, mc777_h_c_component, 1U, SIZE_MAX);
+    return list;
+}
+
+/* TextColor.CODEC: parseColor then serialize */
+static const Mc777HVal *mc777_h_c_text_color(Mc777HCtx *c, const Mc777HVal *in)
+{
+    static const char *const named[] = {
+        "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple",
+        "gold", "gray", "dark_gray", "blue", "green", "aqua", "red",
+        "light_purple", "yellow", "white"
+    };
+    const Mc777HVal *text = mc777_h_d_string(c, in);
+    int64_t value = 0;
+    size_t at = 1U;
+    bool negative = false;
+    char buffer[8];
+    if (text == NULL) return NULL;
+    if (text->count == 0U || text->s[0] != '#') {
+        return mc777_h_c_enum(c, text, named, sizeof(named) / sizeof(named[0]));
+    }
+    /* Integer.parseInt(color.substring(1), 16) */
+    if (at < text->count && (text->s[at] == '-' || text->s[at] == '+')) {
+        negative = text->s[at] == '-';
+        ++at;
+    }
+    if (at >= text->count) return mc777_h_bad(c);
+    for (; at < text->count; ++at) {
+        const uint16_t ch = text->s[at];
+        int digit = -1;
+        if (ch >= '0' && ch <= '9') digit = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') digit = ch - 'a' + 10;
+        else if (ch >= 'A' && ch <= 'F') digit = ch - 'A' + 10;
+        if (digit < 0) return mc777_h_bad(c);
+        value = value * 16 + digit;
+        if (value > (int64_t)INT32_MAX + 1) return mc777_h_bad(c);
+    }
+    if (negative) value = -value;
+    if (value > INT32_MAX || value < 0 || value > 0xffffff) return mc777_h_bad(c);
+    for (int digit = 5; digit >= 0; --digit) {
+        const unsigned nibble = (unsigned)(value >> (4 * (5 - digit))) & 0xfU;
+        buffer[1 + digit] = (char)(nibble < 10U ? '0' + (int)nibble : 'A' + (int)nibble - 10);
+    }
+    buffer[0] = '#';
+    buffer[7] = '\0';
+    return mc777_h_ascii(c, buffer);
+}
+
+/* ExtraCodecs.ARGB_COLOR_CODEC / RGB_COLOR_CODEC: an int, or a float vector */
+static const Mc777HVal *mc777_h_c_color(Mc777HCtx *c, const Mc777HVal *in,
+    size_t components)
+{
+    const Mc777HVal *list = NULL;
+    uint32_t channel[4] = { 0U, 0U, 0U, 0U };
+    size_t index = 0U;
+    uint32_t argb = 0U;
+    if (mc777_h_numeric(in)) return mc777_h_c_any_int(c, in);
+    list = mc777_h_d_list(c, in);
+    if (list == NULL) return NULL;
+    if (list->count != components) return mc777_h_bad(c);
+    for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+        if (!mc777_h_d_float(c, entry->val, &channel[index++])) return NULL;
+    }
+    /* ARGB.colorFromFloat(alpha, r, g, b) with ARGB.as8BitChannel = Mth.floor(v * 255.0F) */
+    {
+        uint32_t order[4];
+        if (components == 3U) {
+            order[0] = MC777_H_F1;
+            order[1] = channel[0];
+            order[2] = channel[1];
+            order[3] = channel[2];
+        } else {
+            order[0] = channel[3];
+            order[1] = channel[0];
+            order[2] = channel[1];
+            order[3] = channel[2];
+        }
+        for (index = 0U; index < 4U; ++index) {
+            const float scaled = mc777_h_bits_float(order[index]) * 255.0F;
+            int32_t floor_value = mc777_h_d2i((double)scaled);
+            if ((double)floor_value > (double)scaled) floor_value -= 1;
+            argb = (argb << 8) | ((uint32_t)floor_value & 0xffU);
+        }
+    }
+    return mc777_h_int(c, mc777_h_as_int(argb));
+}
+
+/* ExtraCodecs.ARGB_COLOR_CODEC */
+static const Mc777HVal *mc777_h_c_argb(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_color(c, in, 4U);
+}
+
+/* ExtraCodecs.RGB_COLOR_CODEC */
+static const Mc777HVal *mc777_h_c_rgb(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_color(c, in, 3U);
+}
+
+/* ExtraCodecs.CHAT_STRING */
+static const Mc777HVal *mc777_h_c_chat_string(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *text = mc777_h_d_string(c, in);
+    if (text == NULL) return NULL;
+    for (size_t index = 0U; index < text->count; ++index) {
+        const uint16_t ch = text->s[index];
+        if (ch == 167U || ch < 32U || ch == 127U) return mc777_h_bad(c);
+    }
+    return text;
+}
+
+/* ExtraCodecs.UNTRUSTED_URI: Util.parseAndValidateUntrustedUri, then URI.toString */
+static const Mc777HVal *mc777_h_c_untrusted_uri(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *text = mc777_h_d_string(c, in);
+    size_t colon = 0U;
+    if (text == NULL) return NULL;
+    while (colon < text->count && text->s[colon] != ':') ++colon;
+    if (colon == 0U || colon >= text->count) return mc777_h_bad(c);
+    for (size_t index = 0U; index < colon; ++index) {
+        const uint16_t ch = text->s[index];
+        const bool alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        if (!alpha && (index == 0U || !((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.'))) {
+            return mc777_h_bad(c);
+        }
+    }
+    if (!((colon == 4U || colon == 5U)
+        && (text->s[0] | 0x20U) == 'h' && (text->s[1] | 0x20U) == 't'
+        && (text->s[2] | 0x20U) == 't' && (text->s[3] | 0x20U) == 'p'
+        && (colon == 4U || (text->s[4] | 0x20U) == 's'))) {
+        return mc777_h_bad(c);
+    }
+    for (size_t index = colon + 1U; index < text->count; ++index) {
+        const uint16_t ch = text->s[index];
+        if (ch <= 32U || ch == 127U || ch == '"' || ch == '<' || ch == '>' || ch == '\\'
+            || ch == '^' || ch == '`' || ch == '{' || ch == '|' || ch == '}') {
+            return mc777_h_bad(c);
+        }
+    }
+    if (colon + 1U >= text->count) return mc777_h_bad(c);
+    return text;
+}
+
+/* ExtraCodecs.NBT (Codec.PASSTHROUGH): NbtOps.convertTo(HashOps) */
+static const Mc777HVal *mc777_h_c_tag(Mc777HCtx *c, const Mc777HVal *in)
+{
+    if (c->failed) return NULL;
+    if (in == NULL || in->kind == MC777_HV_REF) return mc777_h_bad(c);
+    return in;
+}
+
+/* CustomData.COMPOUND_TAG_CODEC / CompoundTag.CODEC: a compound passed through */
+static const Mc777HVal *mc777_h_c_compound(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_d_map(c, in);
+}
+
+/* UUIDUtil.CODEC: four ints */
+static bool mc777_h_d_uuid_ints(Mc777HCtx *c, const Mc777HVal *in, int32_t *ints)
+{
+    const Mc777HVal *list = NULL;
+    size_t index = 0U;
+    if (in != NULL && in->kind == MC777_HV_INTS) {
+        if (in->count != 4U) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+        memcpy(ints, in->ints, 4U * sizeof(int32_t));
+        return true;
+    }
+    list = mc777_h_d_list(c, in);
+    if (list == NULL) return false;
+    if (list->count != 4U) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+        if (!mc777_h_numeric(entry->val)) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+        ints[index++] = mc777_h_as_i32(entry->val);
+    }
+    return true;
+}
+
+/* UUIDUtil.uuidToIntArray */
+static const Mc777HVal *mc777_h_uuid_value(Mc777HCtx *c, const int32_t *ints)
+{
+    Mc777HVal *out = mc777_h_new(c, MC777_HV_INTS);
+    int32_t *copy = mc777_h_alloc(c, 4U * sizeof(int32_t));
+    if (out == NULL || copy == NULL) return NULL;
+    memcpy(copy, ints, 4U * sizeof(int32_t));
+    out->ints = copy;
+    out->count = 4U;
+    return out;
+}
+
+/* UUIDUtil.CODEC */
+static const Mc777HVal *mc777_h_c_uuid(Mc777HCtx *c, const Mc777HVal *in)
+{
+    int32_t ints[4];
+    if (!mc777_h_d_uuid_ints(c, in, ints)) return NULL;
+    return mc777_h_uuid_value(c, ints);
+}
+
+/* Long.parseLong(text, begin, end, 16) */
+static bool mc777_h_parse_hex_long(const Mc777HVal *text, size_t begin, size_t end,
+    int64_t *out)
+{
+    bool negative = false;
+    uint64_t limit = (uint64_t)INT64_MAX;
+    uint64_t value = 0U;
+    if (begin >= end) return false;
+    if (text->s[begin] == '-' || text->s[begin] == '+') {
+        negative = text->s[begin] == '-';
+        if (negative) limit = (uint64_t)INT64_MAX + 1U;
+        if (++begin >= end) return false;
+    }
+    for (size_t index = begin; index < end; ++index) {
+        const uint16_t ch = text->s[index];
+        unsigned digit = 16U;
+        if (ch >= '0' && ch <= '9') digit = (unsigned)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') digit = (unsigned)(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') digit = (unsigned)(ch - 'A' + 10);
+        if (digit >= 16U) return false;
+        if (value > (limit - digit) / 16U) return false;
+        value = value * 16U + digit;
+    }
+    *out = negative ? (int64_t)(0U - value) : (int64_t)value;
+    return true;
+}
+
+/* UUIDUtil.STRING_CODEC: UUID.fromString, encoded by UUIDUtil.CODEC */
+static const Mc777HVal *mc777_h_c_uuid_string(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *text = mc777_h_d_string(c, in);
+    size_t dash[5];
+    size_t found = 0U;
+    int64_t part[5];
+    uint64_t msb = 0U;
+    uint64_t lsb = 0U;
+    int32_t ints[4];
+    if (text == NULL) return NULL;
+    if (text->count > 36U) return mc777_h_bad(c);
+    for (size_t index = 0U; index < text->count && found < 5U; ++index) {
+        if (text->s[index] == '-') dash[found++] = index;
+    }
+    if (found != 4U) return mc777_h_bad(c);
+    if (!mc777_h_parse_hex_long(text, 0U, dash[0], &part[0])
+        || !mc777_h_parse_hex_long(text, dash[0] + 1U, dash[1], &part[1])
+        || !mc777_h_parse_hex_long(text, dash[1] + 1U, dash[2], &part[2])
+        || !mc777_h_parse_hex_long(text, dash[2] + 1U, dash[3], &part[3])
+        || !mc777_h_parse_hex_long(text, dash[3] + 1U, text->count, &part[4])) {
+        return mc777_h_bad(c);
+    }
+    msb = ((uint64_t)part[0] & 0xffffffffU) << 16;
+    msb = (msb | ((uint64_t)part[1] & 0xffffU)) << 16;
+    msb |= (uint64_t)part[2] & 0xffffU;
+    lsb = ((uint64_t)part[3] & 0xffffU) << 48;
+    lsb |= (uint64_t)part[4] & UINT64_C(0xffffffffffff);
+    ints[0] = mc777_h_as_int((uint32_t)(msb >> 32));
+    ints[1] = mc777_h_as_int((uint32_t)(msb & 0xffffffffU));
+    ints[2] = mc777_h_as_int((uint32_t)(lsb >> 32));
+    ints[3] = mc777_h_as_int((uint32_t)(lsb & 0xffffffffU));
+    return mc777_h_uuid_value(c, ints);
+}
+
+/* UUIDUtil.LENIENT_CODEC: withAlternative(CODEC, STRING_CODEC) */
+static const Mc777HVal *mc777_h_c_uuid_lenient(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *out = mc777_h_c_uuid(c, in);
+    if (out != NULL || !mc777_h_recover(c)) return out;
+    return mc777_h_c_uuid_string(c, in);
+}
+
+/* RegistryFileCodec(DIALOG): only references are supported */
+static const Mc777HVal *mc777_h_c_dialog_direct(Mc777HCtx *c, const Mc777HVal *in)
+{
+    (void)in;
+    return mc777_h_failp(c, MC_ERROR_INVALID_STATE);
+}
+
+/* Dialog.CODEC (RegistryFileCodec of Registries.DIALOG) */
+static const Mc777HVal *mc777_h_c_dialog(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_inline(c, in, "minecraft:dialog", mc777_h_c_dialog_direct);
+}
+
+/* BuiltInRegistries.ENTITY_TYPE.holderByNameCodec */
+static const Mc777HVal *mc777_h_c_entity_type(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, "minecraft:entity_type");
+}
+
+/* ClickEvent.CODEC: Action.CODEC.dispatch("action", ...) */
+static const Mc777HVal *mc777_h_c_click(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    const Mc777HVal *action = map == NULL ? NULL : mc777_h_d_string(c, mc777_h_get(map, "action"));
+    Mc777HVal *out = mc777_h_map(c);
+    if (action == NULL || out == NULL) return NULL;
+    if (!mc777_h_put(c, out, "action", action)) return NULL;
+    if (mc777_h_is(action, "open_url")) {
+        if (!mc777_h_req(c, map, out, "url", mc777_h_c_untrusted_uri)) return NULL;
+    } else if (mc777_h_is(action, "run_command") || mc777_h_is(action, "suggest_command")) {
+        if (!mc777_h_req(c, map, out, "command", mc777_h_c_chat_string)) return NULL;
+    } else if (mc777_h_is(action, "show_dialog")) {
+        if (!mc777_h_req(c, map, out, "dialog", mc777_h_c_dialog)) return NULL;
+    } else if (mc777_h_is(action, "change_page")) {
+        if (!mc777_h_req(c, map, out, "page", mc777_h_c_pos_int)) return NULL;
+    } else if (mc777_h_is(action, "copy_to_clipboard")) {
+        if (!mc777_h_req(c, map, out, "value", mc777_h_c_any_string)) return NULL;
+    } else if (mc777_h_is(action, "custom")) {
+        if (!mc777_h_req(c, map, out, "id", mc777_h_c_identifier)) return NULL;
+        if (!mc777_h_opt(c, map, out, "payload", mc777_h_c_tag)) return NULL;
+    } else {
+        return mc777_h_bad(c); /* unknown, or open_file (not allowed from the server) */
+    }
+    return out;
+}
+
+/* HoverEvent.CODEC: Action.CODEC.dispatch("action", ...) */
+static const Mc777HVal *mc777_h_c_hover(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    const Mc777HVal *action = map == NULL ? NULL : mc777_h_d_string(c, mc777_h_get(map, "action"));
+    Mc777HVal *out = mc777_h_map(c);
+    if (action == NULL || out == NULL) return NULL;
+    if (!mc777_h_put(c, out, "action", action)) return NULL;
+    if (mc777_h_is(action, "show_text")) {
+        if (!mc777_h_req(c, map, out, "value", mc777_h_c_component)) return NULL;
+    } else if (mc777_h_is(action, "show_item")) {
+        if (!mc777_h_template_fields(c, map, out)) return NULL;
+    } else if (mc777_h_is(action, "show_entity")) {
+        if (!mc777_h_req(c, map, out, "id", mc777_h_c_entity_type)) return NULL;
+        if (!mc777_h_req(c, map, out, "uuid", mc777_h_c_uuid_lenient)) return NULL;
+        if (!mc777_h_opt(c, map, out, "name", mc777_h_c_component)) return NULL;
+    } else {
+        return mc777_h_bad(c);
+    }
+    return out;
+}
+
+/* Style.Serializer.MAP_CODEC (Style.create keeps only the present fields) */
+static bool mc777_h_d_style(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *style)
+{
+    return mc777_h_opt(c, in, style, "color", mc777_h_c_text_color)
+        && mc777_h_opt(c, in, style, "shadow_color", mc777_h_c_argb)
+        && mc777_h_opt(c, in, style, "bold", mc777_h_c_bool)
+        && mc777_h_opt(c, in, style, "italic", mc777_h_c_bool)
+        && mc777_h_opt(c, in, style, "underlined", mc777_h_c_bool)
+        && mc777_h_opt(c, in, style, "strikethrough", mc777_h_c_bool)
+        && mc777_h_opt(c, in, style, "obfuscated", mc777_h_c_bool)
+        && mc777_h_opt(c, in, style, "click_event", mc777_h_c_click)
+        && mc777_h_opt(c, in, style, "hover_event", mc777_h_c_hover)
+        && mc777_h_opt(c, in, style, "insertion", mc777_h_c_any_string)
+        && mc777_h_opt(c, in, style, "font", mc777_h_c_identifier);
+}
+
+/* TranslatableContents.ARG_CODEC: a Java primitive, else a Component (collapsed to its string) */
+static const Mc777HVal *mc777_h_c_translate_arg(Mc777HCtx *c, const Mc777HVal *in)
+{
+    if (c->failed) return NULL;
+    if (mc777_h_numeric(in) || (in != NULL && (in->kind == MC777_HV_STRING || in->kind == MC777_HV_BOOL))) {
+        return in;
+    }
+    return mc777_h_c_component(c, in);
+}
+
+/* EntitySelector.COMPILABLE_CODEC (the selector syntax is not checked) */
+static const Mc777HVal *mc777_h_c_selector(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_d_string(c, in);
+}
+
+/* ScoreContents.INNER_CODEC */
+static const Mc777HVal *mc777_h_c_score(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, map, out, "name", mc777_h_c_any_string)) return NULL;
+    if (!mc777_h_req(c, map, out, "objective", mc777_h_c_any_string)) return NULL;
+    return out;
+}
+
+/* AtlasSprite.DEFAULT_ATLAS */
+static const Mc777HVal *mc777_h_c_atlas_default(Mc777HCtx *c)
+{
+    return mc777_h_ascii(c, "minecraft:blocks");
+}
+
+/* a legacy component matcher (StrictEither of the "type" dispatch and the fuzzy list) */
+typedef bool (*Mc777HMapPart)(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out);
+
+/* ComponentSerialization.createLegacyComponentMatcher */
+static bool mc777_h_match(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *type_field, const char *const *names, const Mc777HMapPart *parts,
+    size_t count)
+{
+    const Mc777HVal *type = mc777_h_get(in, type_field);
+    if (c->failed) return false;
+    if (type != NULL) {
+        const Mc777HVal *name = mc777_h_d_string(c, type);
+        if (name == NULL) return false;
+        for (size_t index = 0U; index < count; ++index) {
+            if (mc777_h_is(name, names[index])) return parts[index](c, in, out);
+        }
+        return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    }
+    /* ComponentSerialization.FuzzyCodec.decode: the first codec that decodes */
+    for (size_t index = 0U; index < count; ++index) {
+        Mc777HVal *attempt = mc777_h_map(c);
+        if (attempt == NULL) return false;
+        if (parts[index](c, in, attempt)) {
+            for (const Mc777HEntry *entry = attempt->first; entry != NULL; entry = entry->next) {
+                if (!mc777_h_append(c, out, entry->key, entry->val)) return false;
+            }
+            return true;
+        }
+        if (!mc777_h_recover(c)) return false;
+    }
+    return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+}
+
+/* EntityDataSource.MAP_CODEC */
+static bool mc777_h_src_entity(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_req(c, in, out, "entity", mc777_h_c_selector);
+}
+
+/* BlockDataSource.MAP_CODEC */
+static bool mc777_h_src_block(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_req(c, in, out, "block", mc777_h_c_any_string);
+}
+
+/* StorageDataSource.MAP_CODEC */
+static bool mc777_h_src_storage(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_req(c, in, out, "storage", mc777_h_c_identifier);
+}
+
+/* AtlasSprite.MAP_CODEC */
+static bool mc777_h_obj_atlas(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_def(c, in, out, "atlas", mc777_h_c_identifier, mc777_h_c_atlas_default(c))
+        && mc777_h_req(c, in, out, "sprite", mc777_h_c_identifier);
+}
+
+/* PlayerSprite.MAP_CODEC */
+static bool mc777_h_obj_player(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_req(c, in, out, "player", mc777_h_c_profile)
+        && mc777_h_def(c, in, out, "hat", mc777_h_c_bool, mc777_h_bool(c, true));
+}
+
+/* PlainTextContents.MAP_CODEC */
+static bool mc777_h_contents_text(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_req(c, in, out, "text", mc777_h_c_any_string);
+}
+
+/* TranslatableContents.MAP_CODEC */
+static bool mc777_h_contents_translatable(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    const Mc777HVal *with = NULL;
+    if (!mc777_h_req(c, in, out, "translate", mc777_h_c_any_string)) return false;
+    if (!mc777_h_lenient(c, in, out, "fallback", mc777_h_c_any_string)) return false;
+    with = mc777_h_get(in, "with");
+    if (with != NULL) {
+        const Mc777HVal *args = mc777_h_c_list(c, with, mc777_h_c_translate_arg, 0U, SIZE_MAX);
+        if (args == NULL) return false;
+        if (args->count > 0U && !mc777_h_put(c, out, "with", args)) return false;
+    }
+    return true;
+}
+
+/* KeybindContents.MAP_CODEC */
+static bool mc777_h_contents_keybind(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_req(c, in, out, "keybind", mc777_h_c_any_string);
+}
+
+/* ScoreContents.MAP_CODEC */
+static bool mc777_h_contents_score(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_req(c, in, out, "score", mc777_h_c_score);
+}
+
+/* SelectorContents.MAP_CODEC */
+static bool mc777_h_contents_selector(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_req(c, in, out, "selector", mc777_h_c_selector)
+        && mc777_h_opt(c, in, out, "separator", mc777_h_c_component);
+}
+
+/* NbtContents.MAP_CODEC */
+static bool mc777_h_contents_nbt(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    static const char *const names[] = { "entity", "block", "storage" };
+    static const Mc777HMapPart parts[] = { mc777_h_src_entity, mc777_h_src_block, mc777_h_src_storage };
+    const Mc777HVal *interpret = NULL;
+    const Mc777HVal *plain = NULL;
+    if (!mc777_h_req(c, in, out, "nbt", mc777_h_c_any_string)) return false;
+    if (!mc777_h_field(c, in, "interpret", mc777_h_c_bool, &interpret) && !mc777_h_recover(c)) return false;
+    if (!mc777_h_field(c, in, "plain", mc777_h_c_bool, &plain) && !mc777_h_recover(c)) return false;
+    if (interpret != NULL && interpret->i != 0 && !mc777_h_put(c, out, "interpret", interpret)) return false;
+    if (plain != NULL && plain->i != 0 && !mc777_h_put(c, out, "plain", plain)) return false;
+    if (interpret != NULL && plain != NULL && interpret->i != 0 && plain->i != 0) {
+        return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    }
+    if (!mc777_h_lenient(c, in, out, "separator", mc777_h_c_component)) return false;
+    return mc777_h_match(c, in, out, "source", names, parts, 3U);
+}
+
+/* ObjectContents.MAP_CODEC */
+static bool mc777_h_contents_object(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    static const char *const names[] = { "atlas", "player" };
+    static const Mc777HMapPart parts[] = { mc777_h_obj_atlas, mc777_h_obj_player };
+    return mc777_h_match(c, in, out, "object", names, parts, 2U)
+        && mc777_h_opt(c, in, out, "fallback", mc777_h_c_component);
+}
+
+/* ComponentSerialization.createCodec decode: a string, a non-empty list, or the full map */
+static Mc777HComp *mc777_h_d_component(Mc777HCtx *c, const Mc777HVal *in)
+{
+    static const char *const names[] = {
+        "text", "translatable", "keybind", "score", "selector", "nbt", "object"
+    };
+    static const Mc777HMapPart parts[] = {
+        mc777_h_contents_text, mc777_h_contents_translatable, mc777_h_contents_keybind,
+        mc777_h_contents_score, mc777_h_contents_selector, mc777_h_contents_nbt,
+        mc777_h_contents_object
+    };
+    Mc777HComp *comp = NULL;
+    if (c->failed) return NULL;
+    if (in == NULL) return mc777_h_bad(c);
+    if (c->depth > MC777_H_MAX_DEPTH) return mc777_h_failp(c, MC_ERROR_NBT_DEPTH);
+    comp = mc777_h_new_comp(c);
+    if (comp == NULL) return NULL;
+    if (in->kind == MC777_HV_STRING) {
+        comp->literal = true;
+        comp->text = in;
+        return comp;
+    }
+    c->depth++;
+    if (in->kind == MC777_HV_LIST || in->kind == MC777_HV_BYTES
+        || in->kind == MC777_HV_INTS || in->kind == MC777_HV_LONGS) {
+        /* ComponentSerialization.createFromList: the first element copied, the rest appended */
+        const Mc777HVal *list = mc777_h_d_list(c, in);
+        bool first = true;
+        if (list == NULL) {
+            c->depth--;
+            return NULL;
+        }
+        if (list->count == 0U) {
+            c->depth--;
+            return mc777_h_bad(c);
+        }
+        for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+            if (first) {
+                Mc777HComp *head = mc777_h_d_component(c, entry->val);
+                if (head == NULL) break;
+                comp = head;
+                first = false;
+            } else if (!mc777_h_add(c, comp->siblings, mc777_h_c_component(c, entry->val))) {
+                break;
+            }
+        }
+        c->depth--;
+        return c->failed ? NULL : comp;
+    }
+    if (in->kind != MC777_HV_MAP) {
+        c->depth--;
+        return mc777_h_bad(c);
+    }
+    {
+        const Mc777HVal *extra = NULL;
+        Mc777HVal *fields = mc777_h_map(c);
+        if (fields != NULL && mc777_h_match(c, in, fields, "type", names, parts, 7U)
+            && mc777_h_field(c, in, "extra", mc777_h_c_component_list, &extra)
+            && mc777_h_d_style(c, in, comp->style)) {
+            if (extra != NULL) {
+                for (const Mc777HEntry *entry = extra->first; entry != NULL; entry = entry->next) {
+                    if (!mc777_h_add(c, comp->siblings, entry->val)) break;
+                }
+            }
+            /* PlainTextContents: the literal form collapses when nothing else is set */
+            if (fields->count == 1U && mc777_h_is(fields->first->key, "text")) {
+                comp->literal = true;
+                comp->text = fields->first->val;
+            } else {
+                comp->fields = fields;
+            }
+        }
+    }
+    c->depth--;
+    return c->failed ? NULL : comp;
+}
+
+/* ComponentSerialization.CODEC: decode, then encode */
+static const Mc777HVal *mc777_h_c_component(Mc777HCtx *c, const Mc777HVal *in)
+{
+    if (c->failed) return NULL;
+    if (in != NULL && (in->flags & MC777_HF_DONE) != 0U) return in;
+    return mc777_h_e_component(c, mc777_h_d_component(c, in));
+}
+
+/* ComponentSerialization.STREAM_CODEC: an NBT tag decoded by the Codec */
+static const Mc777HVal *mc777_h_r_component(Mc777HCtx *c, McReader *reader)
+{
+    const Mc777HVal *tag = mc777_h_rtag(c, reader);
+    const Mc777HVal *value = tag == NULL ? NULL : mc777_h_c_component(c, tag);
+    Mc777HVal *done = NULL;
+    if (value == NULL) return NULL;
+    done = mc777_h_new(c, value->kind);
+    if (done == NULL) return NULL;
+    *done = *value;
+    done->flags = (uint8_t)(done->flags | MC777_HF_DONE);
+    return done;
+}
+
+/* ---- registries and enums of 26.3 ---- */
+
+#define MC777_R_ITEM "minecraft:item"
+#define MC777_R_BLOCK "minecraft:block"
+#define MC777_R_ENTITY_TYPE "minecraft:entity_type"
+/* the id of minecraft:pig, the default of BuiltInRegistries.ENTITY_TYPE (26.3) */
+#define MC777_H_ENTITY_PIG 101
+#define MC777_R_SOUND_EVENT "minecraft:sound_event"
+#define MC777_R_MOB_EFFECT "minecraft:mob_effect"
+#define MC777_R_POTION "minecraft:potion"
+#define MC777_R_ATTRIBUTE "minecraft:attribute"
+#define MC777_R_ENCHANTMENT "minecraft:enchantment"
+#define MC777_R_DAMAGE_TYPE "minecraft:damage_type"
+#define MC777_R_BANNER_PATTERN "minecraft:banner_pattern"
+#define MC777_R_TRIM_MATERIAL "minecraft:trim_material"
+#define MC777_R_TRIM_PATTERN "minecraft:trim_pattern"
+#define MC777_R_JUKEBOX_SONG "minecraft:jukebox_song"
+#define MC777_R_INSTRUMENT "minecraft:instrument"
+#define MC777_R_PAINTING_VARIANT "minecraft:painting_variant"
+#define MC777_R_BLOCK_ENTITY_TYPE "minecraft:block_entity_type"
+#define MC777_R_DATA_COMPONENT_TYPE "minecraft:data_component_type"
+
+static const char *const mc777_h_component_names[MC777_DC_TYPE_COUNT] = {
+    "custom_data", "max_stack_size", "max_damage", "damage", "unbreakable",
+    "use_effects", "custom_name", "minimum_attack_charge", "damage_type",
+    "item_name", "item_model", "lore", "rarity", "enchantments",
+    "can_place_on", "can_break", "attribute_modifiers", "custom_model_data",
+    "tooltip_display", "repair_cost", "creative_slot_lock",
+    "enchantment_glint_override", "intangible_projectile", "food",
+    "consumable", "use_remainder", "use_cooldown", "damage_resistant", "tool",
+    "weapon", "attack_range", "enchantable", "equippable", "repairable",
+    "glider", "tooltip_style", "death_protection", "blocks_attacks",
+    "piercing_weapon", "kinetic_weapon", "attack_animation",
+    "interact_animation", "additional_trade_cost", "block_transformer",
+    "villager_food", "stored_enchantments", "dye", "dyed_color", "map_id",
+    "map_decorations", "map_post_processing", "charged_projectiles",
+    "bundle_contents", "potion_contents", "potion_duration_scale",
+    "suspicious_stew_effects", "writable_book_content", "written_book_content",
+    "trim", "debug_stick_state", "entity_data", "bucket_entity_data",
+    "block_entity_data", "instrument", "provides_trim_material",
+    "ominous_bottle_amplifier", "jukebox_playable", "provides_banner_patterns",
+    "recipes", "lodestone_tracker", "firework_explosion", "fireworks",
+    "profile", "note_block_sound", "banner_patterns", "base_color",
+    "pot_decorations", "container", "block_state", "bees",
+    "sulfur_cube_content", "lock", "container_loot", "break_sound",
+    "compostable", "cooking_fuel", "brewing_fuel", "mob_visibility",
+    "villager/variant", "wolf/variant", "wolf/sound_variant", "wolf/collar",
+    "fox/variant", "salmon/size", "parrot/variant", "tropical_fish/pattern",
+    "tropical_fish/base_color", "tropical_fish/pattern_color",
+    "mooshroom/variant", "rabbit/variant", "pig/variant", "pig/sound_variant",
+    "cow/variant", "cow/sound_variant", "chicken/variant",
+    "chicken/sound_variant", "zombie_nautilus/variant", "frog/variant",
+    "horse/variant", "painting/variant", "llama/variant", "axolotl/variant",
+    "cat/variant", "cat/sound_variant", "cat/collar", "sheep/color",
+    "shulker/color", "provides_pottery_pattern", "sign_text_front",
+    "sign_text_back", "waxed", "cushion/color"
+};
+
+/* BuiltInRegistries.DATA_COMPONENT_TYPE key ("minecraft:custom_data"), NULL out of range */
+static const Mc777HVal *mc777_h_type_key(Mc777HCtx *c, int32_t type, bool removed)
+{
+    char buffer[80];
+    const char *key = NULL;
+    if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_bad(c);
+    key = mc777_component_type_key(type);
+    if (key != NULL) {
+        (void)snprintf(buffer, sizeof(buffer), "%s%s", removed ? "!" : "", key);
+    } else {
+        (void)snprintf(buffer, sizeof(buffer), "%sminecraft:%s", removed ? "!" : "",
+            mc777_h_component_names[type]);
+    }
+    return mc777_h_ascii(c, buffer);
+}
+
+/* DataComponentType.isTransient */
+static bool mc777_h_transient(int32_t type)
+{
+    return type == MC777_DC_CREATIVE_SLOT_LOCK || type == MC777_DC_ADDITIONAL_TRADE_COST
+        || type == MC777_DC_MAP_POST_PROCESSING;
+}
+
+/* the type id of a "minecraft:..." component key, -1 when unknown */
+static int32_t mc777_h_type_by_key(const Mc777HVal *key)
+{
+    for (int32_t type = 0; type < MC777_DC_TYPE_COUNT; ++type) {
+        char buffer[80];
+        (void)snprintf(buffer, sizeof(buffer), "minecraft:%s", mc777_h_component_names[type]);
+        if (mc777_h_is(key, buffer)) return type;
+    }
+    return -1;
+}
+
+static const char *const mc777_h_dye_names[] = {
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"
+};
+static const char *const mc777_h_rarity_names[] = { "common", "uncommon", "rare", "epic" };
+static const char *const mc777_h_use_anim_names[] = {
+    "none", "eat", "drink", "block", "bow", "trident", "crossbow", "spyglass",
+    "toot_horn", "brush", "bundle", "spear"
+};
+/* EquipmentSlot names by EquipmentSlot.id (the BY_ID order) */
+static const char *const mc777_h_slot_names[] = {
+    "mainhand", "feet", "legs", "chest", "head", "offhand", "body", "saddle"
+};
+static const char *const mc777_h_slot_group_names[] = {
+    "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head",
+    "armor", "body", "saddle"
+};
+static const char *const mc777_h_operation_names[] = {
+    "add_value", "add_multiplied_base", "add_multiplied_total"
+};
+static const char *const mc777_h_display_names[] = { "default", "hidden", "override" };
+static const char *const mc777_h_swing_names[] = { "none", "whack", "stab" };
+static const char *const mc777_h_shape_names[] = {
+    "small_ball", "large_ball", "star", "creeper", "burst"
+};
+static const char *const mc777_h_fox_names[] = { "red", "snow" };
+static const char *const mc777_h_salmon_names[] = { "small", "medium", "large" };
+static const char *const mc777_h_parrot_names[] = {
+    "red_blue", "blue", "green", "yellow_blue", "gray"
+};
+static const char *const mc777_h_fish_names[] = {
+    "kob", "sunstreak", "snooper", "dasher", "brinely", "spotty",
+    "flopper", "stripey", "glitter", "blockfish", "betty", "clayfish"
+};
+static const char *const mc777_h_mooshroom_names[] = { "red", "brown" };
+static const char *const mc777_h_rabbit_names[] = {
+    "brown", "white", "black", "white_splotched", "gold", "salt", "evil"
+};
+static const char *const mc777_h_horse_names[] = {
+    "white", "creamy", "chestnut", "brown", "black", "gray", "dark_brown"
+};
+static const char *const mc777_h_llama_names[] = { "creamy", "white", "brown", "gray" };
+static const char *const mc777_h_axolotl_names[] = { "lucy", "wild", "gold", "cyan", "blue" };
+static const char *const mc777_h_model_names[] = { "slim", "wide" };
+
+#define MC777_H_COUNT(names) ((int32_t)(sizeof(names) / sizeof((names)[0])))
+#define MC777_H_ZERO 0
+#define MC777_H_CLAMP 1
+
+/* DyeColor.CODEC */
+static const Mc777HVal *mc777_h_c_dye(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_dye_names, (size_t)MC777_H_COUNT(mc777_h_dye_names));
+}
+
+/* DyeColor.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_dye(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_renum(c, reader, mc777_h_dye_names, MC777_H_COUNT(mc777_h_dye_names), MC777_H_ZERO);
+}
+
+/* AttributeModifier.Operation.CODEC */
+static const Mc777HVal *mc777_h_c_operation(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_operation_names, 3U);
+}
+
+/* EquipmentSlotGroup.CODEC */
+static const Mc777HVal *mc777_h_c_slot_group(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_slot_group_names,
+        (size_t)MC777_H_COUNT(mc777_h_slot_group_names));
+}
+
+/* MapDecorationType.CODEC: MAP_DECORATION_TYPE.holderByNameCodec() */
+static const Mc777HVal *mc777_h_c_map_decoration_type(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, "minecraft:map_decoration_type");
+}
+
+/* ---- holders of 26.3 registries ---- */
+
+/* Item.CODEC (air rejected) */
+static const Mc777HVal *mc777_h_c_item(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *key = mc777_h_c_holder(c, in, MC777_R_ITEM);
+    /* Item.CODEC: "Item must not be minecraft:air" */
+    if (key != NULL && mc777_h_is(key, "minecraft:air")) return mc777_h_bad(c);
+    return key;
+}
+
+/* BuiltInRegistries.BLOCK.holderByNameCodec */
+static const Mc777HVal *mc777_h_c_block_holder(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, MC777_R_BLOCK);
+}
+
+/* MobEffect.CODEC */
+static const Mc777HVal *mc777_h_c_mob_effect(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, MC777_R_MOB_EFFECT);
+}
+
+/* Potion.CODEC */
+static const Mc777HVal *mc777_h_c_potion(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, MC777_R_POTION);
+}
+
+/* Attribute.CODEC */
+static const Mc777HVal *mc777_h_c_attribute(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, MC777_R_ATTRIBUTE);
+}
+
+/* Enchantment.CODEC */
+static const Mc777HVal *mc777_h_c_enchantment(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, MC777_R_ENCHANTMENT);
+}
+
+
+/* RegistryCodecs.homogeneousList(Registries.BLOCK) */
+static const Mc777HVal *mc777_h_c_block_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_BLOCK);
+}
+
+/* RegistryCodecs.homogeneousList(Registries.DAMAGE_TYPE) */
+static const Mc777HVal *mc777_h_c_damage_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_DAMAGE_TYPE);
+}
+
+/* RegistryCodecs.homogeneousList(Registries.ENTITY_TYPE) */
+static const Mc777HVal *mc777_h_c_entity_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_ENTITY_TYPE);
+}
+
+/* RegistryCodecs.homogeneousList(Registries.ITEM) */
+static const Mc777HVal *mc777_h_c_item_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_ITEM);
+}
+
+/* RegistryCodecs.homogeneousList(Registries.MOB_EFFECT) */
+static const Mc777HVal *mc777_h_c_effect_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_MOB_EFFECT);
+}
+
+/* SoundEvent.DIRECT_CODEC */
+static const Mc777HVal *mc777_h_c_sound_direct(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, map, out, "sound_id", mc777_h_c_identifier)) return NULL;
+    if (!mc777_h_lenient(c, map, out, "range", mc777_h_c_float)) return NULL;
+    return out;
+}
+
+/* SoundEvent.CODEC: RegistryCodecs.holder(SOUND_EVENT, DIRECT_CODEC) */
+static const Mc777HVal *mc777_h_c_sound(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_inline(c, in, MC777_R_SOUND_EVENT, mc777_h_c_sound_direct);
+}
+
+/* SoundEvent.DIRECT_STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_sound_direct(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "sound_id", mc777_h_ridentifier(c, reader))) return NULL;
+    if (!mc777_h_set_opt(c, reader, map, "range", mc777_h_rfloat)) return NULL;
+    return map;
+}
+
+/* SoundEvent.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_sound(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_inline(c, reader, MC777_R_SOUND_EVENT, mc777_h_r_sound_direct);
+}
+
+
+/* ByteBufCodecs.holderSet(Registries.BLOCK) */
+static const Mc777HVal *mc777_h_r_block_set(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_set(c, reader, MC777_R_BLOCK);
+}
+
+/* ByteBufCodecs.holderSet(Registries.DAMAGE_TYPE) */
+static const Mc777HVal *mc777_h_r_damage_set(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_set(c, reader, MC777_R_DAMAGE_TYPE);
+}
+
+/* ByteBufCodecs.holderSet(Registries.ENTITY_TYPE) */
+static const Mc777HVal *mc777_h_r_entity_set(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_set(c, reader, MC777_R_ENTITY_TYPE);
+}
+
+/* ByteBufCodecs.STRING_UTF8 */
+static const Mc777HVal *mc777_h_r_string(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rstring(c, reader, 32767);
+}
+
+/* ---- data component patches, item stack templates ---- */
+
+static const Mc777HVal *mc777_h_encode_value(Mc777HCtx *c, int32_t type,
+    const Mc777HVal *in);
+static const Mc777HVal *mc777_h_read_value(Mc777HCtx *c, int32_t type,
+    McReader *reader);
+
+/* HashMap iteration slot of a String key among count keys put into a new HashMap() (a
+ * CompoundTag read from NBT): the bucket of HashMap.hash(String.hashCode) in the table that
+ * resize() grows at 0.75 load. A bin crowded enough for treeifyBin is not modelled. */
+static uint32_t mc777_h_java_bucket(const Mc777HVal *key, size_t count)
+{
+    uint32_t hash = 0U;
+    uint32_t capacity = 16U;
+    for (size_t index = 0U; index < key->count; ++index) hash = hash * 31U + key->s[index];
+    while (count > (size_t)(capacity / 4U * 3U) && capacity < 0x40000000U) capacity *= 2U;
+    return (hash ^ (hash >> 16)) & (capacity - 1U);
+}
+
+/* DataComponentPatch.CODEC: Codec.dispatchedMap of PatchKey to the type codec, then one value
+ * per type (the xmap puts entries in the CompoundTag's HashMap order, a later one replacing) */
+static const Mc777HVal *mc777_h_c_patch(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    /* per type: the PatchKeys read (bit 0 plain, bit 1 removed) and the entry kept */
+    struct { Mc777HEntry *slot; const Mc777HVal *raw; size_t position; unsigned seen; } *types = NULL;
+    size_t at = 0U;
+    if (map == NULL || out == NULL) return NULL;
+    if (map->count == 0U) return out;
+    types = mc777_h_alloc(c, (size_t)MC777_DC_TYPE_COUNT * sizeof(*types));
+    if (types == NULL) return NULL;
+    memset(types, 0, (size_t)MC777_DC_TYPE_COUNT * sizeof(*types));
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next, ++at) {
+        const Mc777HVal *key = mc777_h_d_string(c, entry->key);
+        bool removed = false;
+        int32_t type = -1;
+        const Mc777HVal *id = NULL;
+        const Mc777HVal *value = NULL;
+        if (key == NULL) return NULL;
+        removed = key->count > 0U && key->s[0] == '!';
+        /* PatchKey.CODEC: Identifier.tryParse, then DATA_COMPONENT_TYPE.getValue */
+        id = mc777_h_str(c, removed ? key->s + 1U : key->s, removed ? key->count - 1U : key->count);
+        id = id == NULL ? NULL : mc777_h_identifier(c, id);
+        if (id == NULL) return NULL;
+        type = mc777_h_type_by_key(id);
+        if (type < 0) return mc777_h_bad(c);
+        if (mc777_h_transient(type)) {
+            /* a stream patch keeps transient types; DataComponentPatch.CODEC skips them */
+            if ((map->flags & MC777_HF_NET) != 0U) continue;
+            return mc777_h_bad(c);
+        }
+        value = removed ? mc777_h_c_unit(c, entry->val) : mc777_h_encode_value(c, type, entry->val);
+        if (value == NULL) return NULL;
+        /* DispatchedMapCodec.decode: a PatchKey read twice is a duplicate entry */
+        if ((types[type].seen & (removed ? 2U : 1U)) != 0U) return mc777_h_bad(c);
+        if (types[type].seen != 0U) {
+            /* "x" and "!x": the one later in HashMap order replaces the other */
+            const uint32_t mine = mc777_h_java_bucket(key, map->count);
+            const uint32_t theirs = mc777_h_java_bucket(types[type].raw, map->count);
+            types[type].seen |= removed ? 2U : 1U;
+            if (mine > theirs || (mine == theirs && at > types[type].position)) {
+                const Mc777HVal *name = mc777_h_type_key(c, type, removed);
+                if (name == NULL) return NULL;
+                types[type].slot->key = name;
+                types[type].slot->val = value;
+                types[type].raw = key;
+                types[type].position = at;
+            }
+            continue;
+        }
+        if (!mc777_h_append(c, out, mc777_h_type_key(c, type, removed), value)) return NULL;
+        types[type].seen = removed ? 2U : 1U;
+        types[type].slot = out->last;
+        types[type].raw = key;
+        types[type].position = at;
+    }
+    return out;
+}
+
+/* DataComponentPatch.STREAM_CODEC.decode as a PatchKey map (later duplicates replace, removals win) */
+static const Mc777HVal *mc777_h_r_patch(Mc777HCtx *c, McReader *reader)
+{
+    int32_t added = 0;
+    int32_t removed = 0;
+    Mc777HVal *map = NULL;
+    int32_t *types = NULL;
+    const Mc777HVal **values = NULL;
+    bool *gone = NULL;
+    int32_t used = 0;
+    if (!mc777_h_rvarint(c, reader, &added) || !mc777_h_rvarint(c, reader, &removed)) return NULL;
+    map = mc777_h_map(c);
+    if (map == NULL) return NULL;
+    map->flags = MC777_HF_NET;
+    if (added == 0 && removed == 0) return map;
+    /* new Reference2ObjectArrayMap(Math.min(positiveCount + negativeCount, 65536)) */
+    {
+        const int64_t total = (int64_t)added + (int64_t)removed;
+        const int32_t wrapped = mc777_h_as_int((uint32_t)((uint64_t)total & 0xffffffffU));
+        if (wrapped < 0) return mc777_h_bad(c);
+    }
+    {
+        const size_t slots = (size_t)(added > 0 ? added : 0) + (size_t)(removed > 0 ? removed : 0);
+        if (slots > mc_reader_remaining(reader)) return mc777_h_bad(c);
+        types = mc777_h_alloc(c, (slots + 1U) * sizeof(int32_t));
+        values = mc777_h_alloc(c, (slots + 1U) * sizeof(*values));
+        gone = mc777_h_alloc(c, slots + 1U);
+        if (types == NULL || values == NULL || gone == NULL) return NULL;
+    }
+    for (int32_t index = 0; index < added; ++index) {
+        int32_t type = 0;
+        const Mc777HVal *value = NULL;
+        int32_t at = 0;
+        if (!mc777_h_rvarint(c, reader, &type)) return NULL;
+        if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_bad(c);
+        value = mc777_h_read_value(c, type, reader);
+        if (value == NULL) return NULL;
+        while (at < used && types[at] != type) ++at;
+        if (at == used) types[used++] = type;
+        values[at] = value;
+        gone[at] = false;
+    }
+    for (int32_t index = 0; index < removed; ++index) {
+        int32_t type = 0;
+        int32_t at = 0;
+        if (!mc777_h_rvarint(c, reader, &type)) return NULL;
+        if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_bad(c);
+        while (at < used && types[at] != type) ++at;
+        if (at == used) types[used++] = type;
+        values[at] = NULL;
+        gone[at] = true;
+    }
+    for (int32_t index = 0; index < used; ++index) {
+        const Mc777HVal *value = gone[index] ? mc777_h_map(c) : values[index];
+        if (!mc777_h_append(c, map, mc777_h_type_key(c, types[index], gone[index]), value)) return NULL;
+    }
+    return map;
+}
+
+/* ExtraCodecs.intRange(1, 99) of ItemStackTemplate.count */
+static const Mc777HVal *mc777_h_c_count(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_int(c, in, 1, 99);
+}
+
+/* ItemStackTemplate.MAP_CODEC fields (id, count 1..99 default 1, components default EMPTY) */
+static bool mc777_h_template_fields(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    const Mc777HVal *components = NULL;
+    if (!mc777_h_req(c, in, out, "id", mc777_h_c_item)) return false;
+    if (!mc777_h_def(c, in, out, "count", mc777_h_c_count, mc777_h_int(c, 1))) return false;
+    if (!mc777_h_field(c, in, "components", mc777_h_c_patch, &components)) return false;
+    return components == NULL || components->count == 0U
+        || mc777_h_put(c, out, "components", components);
+}
+
+/* ItemStackTemplate.CODEC: withAlternative(MAP_CODEC, Item.CODEC), encoded by MAP_CODEC */
+static const Mc777HVal *mc777_h_c_template(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (out == NULL || c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_MAP) {
+        return mc777_h_template_fields(c, in, out) ? out : NULL;
+    }
+    if (!mc777_h_put(c, out, "id", mc777_h_c_item(c, in))) return NULL;
+    return out;
+}
+
+/* ItemStackTemplate.STREAM_CODEC (the constructor rejects air and a zero count) */
+static const Mc777HVal *mc777_h_r_template(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    int32_t item = 0;
+    int32_t count = 0;
+    if (!mc777_h_rvarint(c, reader, &item) || !mc777_h_rvarint(c, reader, &count)) return NULL;
+    if (item < 0) return mc777_h_bad(c);
+    if (item == 0 || count == 0) return mc777_h_bad(c);
+    if (!mc777_h_set(c, map, "id", mc777_h_ref(c, MC777_R_ITEM, item))) return NULL;
+    if (!mc777_h_set(c, map, "count", mc777_h_int(c, count))) return NULL;
+    if (!mc777_h_set(c, map, "components", mc777_h_r_patch(c, reader))) return NULL;
+    return map;
+}
+/* ExtraCodecs.UNSIGNED_BYTE.optionalFieldOf(name, 0): the Java int is compared with the default */
+static bool mc777_h_def_ubyte(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name)
+{
+    const Mc777HVal *value = mc777_h_get(in, name);
+    int32_t decoded = 0;
+    if (c->failed) return false;
+    if (value == NULL) return true;
+    if (value->kind == MC777_HV_INT && (value->flags & MC777_HF_DONE) != 0U) {
+        decoded = (int32_t)value->i;
+    } else {
+        if (!mc777_h_d_byte(c, value, &decoded)) return false;
+        decoded &= 0xff;
+    }
+    if (decoded == 0) return true;
+    return mc777_h_put(c, out, name, mc777_h_c_ubyte(c, value));
+}
+
+
+/* ---- CompoundTag.toString (StringTagVisitor), used by NbtPredicate.CODEC ---- */
+
+typedef struct {
+    Mc777HCtx *c;
+    uint16_t *units;
+    size_t count;
+    size_t capacity;
+} Mc777HText;
+
+static bool mc777_h_text_unit(Mc777HText *text, uint16_t unit)
+{
+    if (text->count == text->capacity) {
+        const size_t capacity = text->capacity == 0U ? 64U : text->capacity * 2U;
+        uint16_t *units = mc777_h_alloc(text->c, capacity * sizeof(uint16_t));
+        if (units == NULL) return false;
+        if (text->count > 0U) memcpy(units, text->units, text->count * sizeof(uint16_t));
+        text->units = units;
+        text->capacity = capacity;
+    }
+    text->units[text->count++] = unit;
+    return true;
+}
+
+static bool mc777_h_text_ascii(Mc777HText *text, const char *ascii)
+{
+    for (; *ascii != '\0'; ++ascii) {
+        if (!mc777_h_text_unit(text, (uint16_t)(unsigned char)*ascii)) return false;
+    }
+    return true;
+}
+
+/* Double.toString / Float.toString: the shortest decimal (two digits at least) that rounds back */
+static void mc777_h_java_fp(char *out, size_t size, double value, bool single)
+{
+    char buffer[48];
+    char digits[24];
+    size_t ndigits = 0U;
+    int exponent = 0;
+    bool negative = false;
+    const char *cursor = NULL;
+    uint64_t bits = 0U;
+    memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) {
+        if ((bits & 0x000fffffffffffffULL) != 0U) (void)snprintf(out, size, "NaN");
+        else (void)snprintf(out, size, "%sInfinity", (bits >> 63) != 0U ? "-" : "");
+        return;
+    }
+    if ((bits & 0x7fffffffffffffffULL) == 0U) {
+        (void)snprintf(out, size, "%s0.0", (bits >> 63) != 0U ? "-" : "");
+        return;
+    }
+    for (int precision = 2; precision <= 17; ++precision) {
+        double nearest = 0.0;
+        (void)snprintf(buffer, sizeof(buffer), "%.*e", precision - 1, value);
+        nearest = single ? (double)strtof(buffer, NULL) : strtod(buffer, NULL);
+        if (nearest == value) break;
+        {
+            /* at a power of two the rounding interval is wider above than below: the decimal
+               next to the rounded one, on the value's side, may round back when the rounded
+               one does not, and Double.toString gives that one */
+            char other[48];
+            char mantissa_text[32];
+            uint64_t mantissa = 0U;
+            int shift = 0;
+            const char *at = buffer[0] == '-' ? buffer + 1 : buffer;
+            for (; *at != '\0' && *at != 'e'; ++at) {
+                if (*at >= '0' && *at <= '9') mantissa = mantissa * 10U + (uint64_t)(*at - '0');
+            }
+            shift = *at == 'e' ? (int)strtol(at + 1, NULL, 10) - (precision - 1) : 0;
+            mantissa = (nearest < value) == (value > 0.0) ? mantissa + 1U : mantissa - 1U;
+            (void)snprintf(other, sizeof(other), "%s%llue%d", value < 0.0 ? "-" : "",
+                (unsigned long long)mantissa, shift);
+            if ((single ? (double)strtof(other, NULL) : strtod(other, NULL)) == value) {
+                (void)snprintf(mantissa_text, sizeof(mantissa_text), "%llu", (unsigned long long)mantissa);
+                (void)snprintf(buffer, sizeof(buffer), "%s%c.%se%d", value < 0.0 ? "-" : "",
+                    mantissa_text[0], mantissa_text[1] != '\0' ? mantissa_text + 1 : "0",
+                    shift + (int)strlen(mantissa_text) - 1);
+                break;
+            }
+        }
+    }
+    cursor = buffer;
+    if (*cursor == '-') {
+        negative = true;
+        ++cursor;
+    }
+    for (; *cursor != '\0' && *cursor != 'e'; ++cursor) {
+        if (*cursor >= '0' && *cursor <= '9' && ndigits < sizeof(digits) - 1U) digits[ndigits++] = *cursor;
+    }
+    if (*cursor == 'e') exponent = (int)strtol(cursor + 1, NULL, 10);
+    while (ndigits > 1U && digits[ndigits - 1U] == '0') --ndigits;
+    digits[ndigits] = '\0';
+    {
+        size_t at = 0U;
+        char *end = out + size - 1U;
+        char *write = out;
+#define MC777_H_PUT(ch) do { if (write < end) *write++ = (ch); } while (0)
+        if (negative) MC777_H_PUT('-');
+        if (exponent >= -3 && exponent < 7) {
+            if (exponent < 0) {
+                MC777_H_PUT('0');
+                MC777_H_PUT('.');
+                for (int zero = -1; zero > exponent; --zero) MC777_H_PUT('0');
+                for (at = 0U; at < ndigits; ++at) MC777_H_PUT(digits[at]);
+            } else {
+                for (int place = 0; place <= exponent; ++place) {
+                    MC777_H_PUT((size_t)place < ndigits ? digits[place] : '0');
+                }
+                MC777_H_PUT('.');
+                if ((size_t)exponent + 1U >= ndigits) {
+                    MC777_H_PUT('0');
+                } else {
+                    for (at = (size_t)exponent + 1U; at < ndigits; ++at) MC777_H_PUT(digits[at]);
+                }
+            }
+        } else {
+            MC777_H_PUT(digits[0]);
+            MC777_H_PUT('.');
+            if (ndigits == 1U) MC777_H_PUT('0');
+            for (at = 1U; at < ndigits; ++at) MC777_H_PUT(digits[at]);
+            MC777_H_PUT('E');
+            {
+                char exp_text[16];
+                (void)snprintf(exp_text, sizeof(exp_text), "%d", exponent);
+                for (const char *e = exp_text; *e != '\0'; ++e) MC777_H_PUT(*e);
+            }
+        }
+#undef MC777_H_PUT
+        *write = '\0';
+    }
+}
+
+/* StringTag.quoteAndEscape */
+static bool mc777_h_snbt_quote(Mc777HText *text, const uint16_t *units, size_t count)
+{
+    uint16_t quote = 0U;
+    const size_t mark = text->count;
+    if (!mc777_h_text_unit(text, ' ')) return false;
+    for (size_t index = 0U; index < count; ++index) {
+        const uint16_t unit = units[index];
+        bool ok = true;
+        if (unit == '\\') {
+            ok = mc777_h_text_ascii(text, "\\\\");
+        } else if (unit != '"' && unit != '\'') {
+            /* SnbtGrammar.escapeControlCharacters */
+            const char *escape = NULL;
+            char hex[8];
+            switch (unit) {
+            case '\b': escape = "\\b"; break;
+            case '\t': escape = "\\t"; break;
+            case '\n': escape = "\\n"; break;
+            case '\f': escape = "\\f"; break;
+            case '\r': escape = "\\r"; break;
+            default:
+                if (unit < 0x20U) {
+                    (void)snprintf(hex, sizeof(hex), "\\x%02X", (unsigned)unit);
+                    escape = hex;
+                }
+                break;
+            }
+            ok = escape != NULL ? mc777_h_text_ascii(text, escape) : mc777_h_text_unit(text, unit);
+        } else {
+            if (quote == 0U) quote = unit == '"' ? (uint16_t)'\'' : (uint16_t)'"';
+            if (quote == unit) ok = mc777_h_text_unit(text, '\\');
+            ok = ok && mc777_h_text_unit(text, unit);
+        }
+        if (!ok) return false;
+    }
+    if (quote == 0U) quote = '"';
+    text->units[mark] = quote;
+    return mc777_h_text_unit(text, quote);
+}
+
+/* StringTagVisitor.handleKeyEscape: [A-Za-z._]+[A-Za-z0-9._+-]* unquoted unless true/false */
+static bool mc777_h_snbt_key(Mc777HText *text, const Mc777HVal *key)
+{
+    bool plain = key->count > 0U;
+    size_t lead = 0U;
+    while (lead < key->count) {
+        const uint16_t unit = key->s[lead];
+        if (!((unit >= 'A' && unit <= 'Z') || (unit >= 'a' && unit <= 'z') || unit == '.' || unit == '_')) break;
+        ++lead;
+    }
+    if (lead == 0U) plain = false;
+    for (size_t index = lead; plain && index < key->count; ++index) {
+        const uint16_t unit = key->s[index];
+        if (!((unit >= 'A' && unit <= 'Z') || (unit >= 'a' && unit <= 'z') || (unit >= '0' && unit <= '9')
+            || unit == '.' || unit == '_' || unit == '+' || unit == '-')) {
+            plain = false;
+        }
+    }
+    if (plain && (key->count == 4U || key->count == 5U)) {
+        char lower[6] = { 0 };
+        for (size_t index = 0U; index < key->count; ++index) {
+            uint16_t unit = key->s[index];
+            if (unit >= 'A' && unit <= 'Z') unit = (uint16_t)(unit + 32U);
+            lower[index] = (char)unit;
+        }
+        if (strcmp(lower, "true") == 0 || strcmp(lower, "false") == 0) plain = false;
+    }
+    if (!plain) return mc777_h_snbt_quote(text, key->s, key->count);
+    for (size_t index = 0U; index < key->count; ++index) {
+        if (!mc777_h_text_unit(text, key->s[index])) return false;
+    }
+    return true;
+}
+
+/* String.compareTo over UTF-16 units */
+static int mc777_h_utf16_compare(const Mc777HVal *a, const Mc777HVal *b)
+{
+    const size_t shared = a->count < b->count ? a->count : b->count;
+    for (size_t index = 0U; index < shared; ++index) {
+        if (a->s[index] != b->s[index]) return (int)a->s[index] - (int)b->s[index];
+    }
+    return a->count < b->count ? -1 : (a->count > b->count ? 1 : 0);
+}
+
+/* qsort comparator: String.compareTo of two compound entries' keys */
+static int mc777_h_entry_key_compare(const void *a, const void *b)
+{
+    const Mc777HEntry *const *left = a;
+    const Mc777HEntry *const *right = b;
+    return mc777_h_utf16_compare((*left)->key, (*right)->key);
+}
+
+/* the entries of a map in key order (entries.sort(Entry.comparingByKey())) */
+static const Mc777HEntry **mc777_h_sorted_entries(Mc777HCtx *c, const Mc777HVal *map, size_t *count)
+{
+    const Mc777HEntry **sorted = mc777_h_alloc(c, (map->count + 1U) * sizeof(*sorted));
+    size_t used = 0U;
+    if (sorted == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) sorted[used++] = entry;
+    if (used > 1U) qsort((void *)sorted, used, sizeof(*sorted), mc777_h_entry_key_compare);
+    *count = used;
+    return sorted;
+}
+
+/* StringTagVisitor.visit* of one tag */
+static bool mc777_h_snbt(Mc777HText *text, const Mc777HVal *tag)
+{
+    char number[64];
+    Mc777HCtx *c = text->c;
+    if (c->depth > MC777_H_MAX_DEPTH) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
+    switch (tag->kind) {
+    case MC777_HV_STRING:
+        return mc777_h_snbt_quote(text, tag->s, tag->count);
+    case MC777_HV_BYTE:
+        (void)snprintf(number, sizeof(number), "%lldb", (long long)tag->i);
+        return mc777_h_text_ascii(text, number);
+    case MC777_HV_SHORT:
+        (void)snprintf(number, sizeof(number), "%llds", (long long)tag->i);
+        return mc777_h_text_ascii(text, number);
+    case MC777_HV_INT:
+        (void)snprintf(number, sizeof(number), "%lld", (long long)tag->i);
+        return mc777_h_text_ascii(text, number);
+    case MC777_HV_LONG:
+        (void)snprintf(number, sizeof(number), "%lldL", (long long)tag->i);
+        return mc777_h_text_ascii(text, number);
+    case MC777_HV_FLOAT: {
+        const uint32_t bits = (uint32_t)tag->bits;
+        float value = 0.0f;
+        memcpy(&value, &bits, sizeof(value));
+        mc777_h_java_fp(number, sizeof(number) - 1U, (double)value, true);
+        return mc777_h_text_ascii(text, number) && mc777_h_text_unit(text, 'f');
+    }
+    case MC777_HV_DOUBLE: {
+        double value = 0.0;
+        memcpy(&value, &tag->bits, sizeof(value));
+        mc777_h_java_fp(number, sizeof(number) - 1U, value, false);
+        return mc777_h_text_ascii(text, number) && mc777_h_text_unit(text, 'd');
+    }
+    case MC777_HV_BYTES:
+    case MC777_HV_INTS:
+    case MC777_HV_LONGS: {
+        const char *head = tag->kind == MC777_HV_BYTES ? "[B;" : (tag->kind == MC777_HV_INTS ? "[I;" : "[L;");
+        if (!mc777_h_text_ascii(text, head)) return false;
+        for (size_t index = 0U; index < tag->count; ++index) {
+            if (index != 0U && !mc777_h_text_unit(text, ',')) return false;
+            if (tag->kind == MC777_HV_BYTES) {
+                (void)snprintf(number, sizeof(number), "%dB", (int)(int8_t)tag->bytes[index]);
+            } else if (tag->kind == MC777_HV_INTS) {
+                (void)snprintf(number, sizeof(number), "%d", (int)tag->ints[index]);
+            } else {
+                (void)snprintf(number, sizeof(number), "%lldL", (long long)tag->longs[index]);
+            }
+            if (!mc777_h_text_ascii(text, number)) return false;
+        }
+        return mc777_h_text_unit(text, ']');
+    }
+    case MC777_HV_LIST: {
+        bool first = true;
+        if (!mc777_h_text_unit(text, '[')) return false;
+        c->depth++;
+        for (const Mc777HEntry *entry = tag->first; entry != NULL; entry = entry->next) {
+            if ((!first && !mc777_h_text_unit(text, ',')) || !mc777_h_snbt(text, entry->val)) {
+                c->depth--;
+                return false;
+            }
+            first = false;
+        }
+        c->depth--;
+        return mc777_h_text_unit(text, ']');
+    }
+    case MC777_HV_MAP: {
+        const Mc777HEntry **sorted = NULL;
+        size_t count = 0U;
+        if (!mc777_h_text_unit(text, '{')) return false;
+        sorted = mc777_h_sorted_entries(c, tag, &count);
+        if (sorted == NULL) return false;
+        c->depth++;
+        for (size_t index = 0U; index < count; ++index) {
+            if ((index != 0U && !mc777_h_text_unit(text, ','))
+                || !mc777_h_snbt_key(text, sorted[index]->key)
+                || !mc777_h_text_unit(text, ':')
+                || !mc777_h_snbt(text, sorted[index]->val)) {
+                c->depth--;
+                return false;
+            }
+        }
+        c->depth--;
+        return mc777_h_text_unit(text, '}');
+    }
+    default:
+        return mc777_h_fail(c, MC_ERROR_INVALID_STATE);
+    }
+}
+
+/* ---- canonical SNBT: the text StringTagVisitor prints, read back ----
+ * TagParser (SnbtGrammar) is not ported. A string that is exactly the
+ * CompoundTag.toString of some tag is read here (quoted strings with the
+ * quoteAndEscape escapes, suffixed numbers, typed arrays, lists, compounds
+ * without spaces) and accepted only when printing the result gives the same
+ * text back: TagParser reads such a text to that same tag, and toString of it
+ * is the text. Any other text is left undecided. */
+
+typedef struct Mc777HSnbtWord {
+    struct Mc777HSnbtWord *next;
+    Mc777HVal *node;        /* a NaN or Infinity number, an unquoted word to TagParser */
+} Mc777HSnbtWord;
+
+typedef struct {
+    Mc777HCtx *c;
+    const uint16_t *s;
+    size_t count;
+    size_t at;
+    unsigned depth;
+    bool off;               /* not canonical SNBT: undecided */
+    bool fatal;             /* text TagParser rejects */
+    Mc777HSnbtWord *words;
+} Mc777HSnbtIn;
+
+static const Mc777HVal *mc777_h_snbt_value(Mc777HSnbtIn *in);
+
+static void *mc777_h_snbt_off(Mc777HSnbtIn *in)
+{
+    in->off = true;
+    return NULL;
+}
+
+static bool mc777_h_snbt_eat(Mc777HSnbtIn *in, uint16_t unit)
+{
+    if (in->at < in->count && in->s[in->at] == unit) {
+        in->at++;
+        return true;
+    }
+    return false;
+}
+
+/* the input continues with the ASCII text word */
+static bool mc777_h_snbt_has(const Mc777HSnbtIn *in, const char *word)
+{
+    size_t index = 0U;
+    for (; word[index] != '\0'; ++index) {
+        if (in->at + index >= in->count || in->s[in->at + index] != (uint16_t)(unsigned char)word[index]) return false;
+    }
+    return true;
+}
+
+static bool mc777_h_snbt_digit(const Mc777HSnbtIn *in)
+{
+    return in->at < in->count && in->s[in->at] >= '0' && in->s[in->at] <= '9';
+}
+
+/* StringTag.quoteAndEscape, read back: \\, the quotes, \b \t \n \f \r and \xHH */
+static const Mc777HVal *mc777_h_snbt_quoted(Mc777HSnbtIn *in)
+{
+    uint16_t quote = 0U;
+    uint16_t *units = NULL;
+    size_t used = 0U;
+    if (in->at >= in->count || (in->s[in->at] != '"' && in->s[in->at] != '\'')) return mc777_h_snbt_off(in);
+    quote = in->s[in->at++];
+    units = mc777_h_alloc(in->c, (in->count - in->at + 1U) * sizeof(uint16_t));
+    if (units == NULL) return NULL;
+    while (in->at < in->count) {
+        uint16_t unit = in->s[in->at++];
+        if (unit == quote) return mc777_h_str(in->c, units, used);
+        if (unit == '\\') {
+            if (in->at >= in->count) return mc777_h_snbt_off(in);
+            unit = in->s[in->at++];
+            switch (unit) {
+            case '\\': case '"': case '\'': break;
+            case 'b': unit = 8U; break;
+            case 't': unit = 9U; break;
+            case 'n': unit = 10U; break;
+            case 'f': unit = 12U; break;
+            case 'r': unit = 13U; break;
+            case 'x': {
+                unsigned value = 0U;
+                for (int digit = 0; digit < 2; ++digit) {
+                    const uint16_t hex = in->at < in->count ? in->s[in->at++] : 0U;
+                    if (hex >= '0' && hex <= '9') value = value * 16U + (unsigned)(hex - '0');
+                    else if (hex >= 'A' && hex <= 'F') value = value * 16U + (unsigned)(hex - 'A' + 10);
+                    else if (hex >= 'a' && hex <= 'f') value = value * 16U + (unsigned)(hex - 'a' + 10);
+                    else return mc777_h_snbt_off(in);
+                }
+                unit = (uint16_t)value;
+                break;
+            }
+            default:
+                return mc777_h_snbt_off(in);
+            }
+        }
+        units[used++] = unit;
+    }
+    return mc777_h_snbt_off(in);
+}
+
+/* a number as StringTagVisitor prints it: an integer with b, s, L or no suffix (B, L in
+ * arrays), or a Float/Double.toString text with f or d */
+static const Mc777HVal *mc777_h_snbt_number(Mc777HSnbtIn *in, uint16_t array)
+{
+    char text[64];
+    size_t used = 0U;
+    size_t fraction = 0U;
+    long exponent = 0;
+    bool negative = false;
+    bool decimal = false;
+    uint64_t magnitude = 0U;
+    uint16_t suffix = 0U;
+    if (mc777_h_snbt_eat(in, '-')) negative = true;
+    if (!mc777_h_snbt_digit(in)) return mc777_h_snbt_off(in);
+    while (mc777_h_snbt_digit(in)) {
+        const unsigned digit = (unsigned)(in->s[in->at++] - '0');
+        if (used >= 40U) return mc777_h_snbt_off(in);
+        text[used++] = (char)('0' + digit);
+        if (magnitude > (UINT64_MAX - digit) / 10U) magnitude = UINT64_MAX;
+        else magnitude = magnitude * 10U + digit;
+    }
+    if (array == 0U && mc777_h_snbt_eat(in, '.')) {
+        decimal = true;
+        if (!mc777_h_snbt_digit(in)) return mc777_h_snbt_off(in);
+        while (mc777_h_snbt_digit(in)) {
+            if (used >= 40U) return mc777_h_snbt_off(in);
+            text[used++] = (char)in->s[in->at++];
+            ++fraction;
+        }
+        if (mc777_h_snbt_eat(in, 'E')) {
+            bool minus = mc777_h_snbt_eat(in, '-');
+            if (!mc777_h_snbt_digit(in)) return mc777_h_snbt_off(in);
+            while (mc777_h_snbt_digit(in)) {
+                exponent = exponent * 10 + (long)(in->s[in->at++] - '0');
+                if (exponent > 1000) return mc777_h_snbt_off(in);
+            }
+            if (minus) exponent = -exponent;
+        }
+    }
+    if (in->at < in->count) suffix = in->s[in->at];
+    if (decimal) {
+        /* no decimal point in the C text: strtod and strtof stay out of LC_NUMERIC */
+        Mc777HVal *result = NULL;
+        if (suffix != 'f' && suffix != 'd') return mc777_h_snbt_off(in);
+        in->at++;
+        (void)snprintf(text + used, sizeof(text) - used, "e%ld", exponent - (long)fraction);
+        result = mc777_h_new(in->c, suffix == 'f' ? MC777_HV_FLOAT : MC777_HV_DOUBLE);
+        if (result == NULL) return NULL;
+        if (suffix == 'f') {
+            float value = strtof(text, NULL);
+            uint32_t bits = 0U;
+            if (negative) value = -value;
+            memcpy(&bits, &value, sizeof(bits));
+            result->bits = bits;
+        } else {
+            double value = strtod(text, NULL);
+            if (negative) value = -value;
+            memcpy(&result->bits, &value, sizeof(value));
+        }
+        return result;
+    }
+    {
+        uint8_t kind = MC777_HV_INT;
+        uint64_t limit = 0x7fffffffULL;
+        if (array == 'B' || (array == 0U && suffix == 'b')) {
+            if (array == 'B' && suffix != 'B') return mc777_h_snbt_off(in);
+            kind = MC777_HV_BYTE;
+            limit = 0x7fULL;
+            in->at++;
+        } else if (array == 0U && suffix == 's') {
+            kind = MC777_HV_SHORT;
+            limit = 0x7fffULL;
+            in->at++;
+        } else if (suffix == 'L' && array != 'I') {
+            kind = MC777_HV_LONG;
+            limit = 0x7fffffffffffffffULL;
+            in->at++;
+        } else if (array == 'L') {
+            return mc777_h_snbt_off(in);
+        }
+        if (magnitude > limit + (negative ? 1U : 0U)) return mc777_h_snbt_off(in);
+        if (negative) {
+            /* -magnitude without signed overflow at the type's minimum */
+            int64_t value = magnitude == 0U ? 0 : -(int64_t)(magnitude - 1U) - 1;
+            return mc777_h_num(in->c, kind, value);
+        }
+        return mc777_h_num(in->c, kind, (int64_t)magnitude);
+    }
+}
+
+/* "[B;...]", "[I;...]", "[L;...]" after the "[" */
+static const Mc777HVal *mc777_h_snbt_array(Mc777HSnbtIn *in, uint16_t type)
+{
+    Mc777HVal *result = mc777_h_new(in->c, type == 'B' ? MC777_HV_BYTES
+        : (type == 'I' ? MC777_HV_INTS : MC777_HV_LONGS));
+    size_t capacity = (in->count - in->at) / 2U + 1U;
+    unsigned char *bytes = NULL;
+    int32_t *ints = NULL;
+    int64_t *longs = NULL;
+    size_t used = 0U;
+    if (result == NULL) return NULL;
+    if (type == 'B') bytes = mc777_h_alloc(in->c, capacity);
+    else if (type == 'I') ints = mc777_h_alloc(in->c, capacity * sizeof(int32_t));
+    else longs = mc777_h_alloc(in->c, capacity * sizeof(int64_t));
+    if (bytes == NULL && ints == NULL && longs == NULL) return NULL;
+    if (!mc777_h_snbt_eat(in, ']')) {
+        do {
+            const Mc777HVal *number = mc777_h_snbt_number(in, type);
+            if (number == NULL) return NULL;
+            if (used >= capacity) return mc777_h_snbt_off(in);
+            if (bytes != NULL) bytes[used] = (unsigned char)(uint8_t)(int8_t)number->i;
+            else if (ints != NULL) ints[used] = (int32_t)number->i;
+            else longs[used] = number->i;
+            ++used;
+        } while (mc777_h_snbt_eat(in, ','));
+        if (!mc777_h_snbt_eat(in, ']')) return mc777_h_snbt_off(in);
+    }
+    result->count = used;
+    result->bytes = bytes;
+    result->ints = ints;
+    result->longs = longs;
+    return result;
+}
+
+/* a compound key: unquoted [A-Za-z0-9._+-]+ or quoted */
+static const Mc777HVal *mc777_h_snbt_key_in(Mc777HSnbtIn *in)
+{
+    const size_t start = in->at;
+    if (in->at < in->count && (in->s[in->at] == '"' || in->s[in->at] == '\'')) {
+        const Mc777HVal *key = mc777_h_snbt_quoted(in);
+        /* SnbtGrammar map_entry: an empty key is an error */
+        if (key != NULL && key->count == 0U) {
+            in->fatal = true;
+            return mc777_h_snbt_off(in);
+        }
+        return key;
+    }
+    while (in->at < in->count) {
+        const uint16_t unit = in->s[in->at];
+        if (!((unit >= 'A' && unit <= 'Z') || (unit >= 'a' && unit <= 'z') || (unit >= '0' && unit <= '9')
+            || unit == '.' || unit == '_' || unit == '+' || unit == '-')) {
+            break;
+        }
+        in->at++;
+    }
+    if (in->at == start) return mc777_h_snbt_off(in);
+    return mc777_h_str(in->c, in->s + start, in->at - start);
+}
+
+static const Mc777HVal *mc777_h_snbt_value(Mc777HSnbtIn *in)
+{
+    Mc777HVal *result = NULL;
+    const Mc777HVal *value = NULL;
+    if (in->c->failed || in->off) return NULL;
+    if (in->at >= in->count) return mc777_h_snbt_off(in);
+    /* deeper than an NBT tag may nest: left undecided */
+    if (in->depth >= 512U) return mc777_h_snbt_off(in);
+    switch (in->s[in->at]) {
+    case '"':
+    case '\'':
+        return mc777_h_snbt_quoted(in);
+    case '{': {
+        const Mc777HEntry **sorted = NULL;
+        size_t count = 0U;
+        in->at++;
+        result = mc777_h_map(in->c);
+        if (result == NULL) return NULL;
+        in->depth++;
+        if (!mc777_h_snbt_eat(in, '}')) {
+            do {
+                const Mc777HVal *key = mc777_h_snbt_key_in(in);
+                if (key == NULL || !mc777_h_snbt_eat(in, ':')) return mc777_h_snbt_off(in);
+                value = mc777_h_snbt_value(in);
+                if (value == NULL || !mc777_h_append(in->c, result, key, value)) return NULL;
+            } while (mc777_h_snbt_eat(in, ','));
+            if (!mc777_h_snbt_eat(in, '}')) return mc777_h_snbt_off(in);
+        }
+        in->depth--;
+        /* a key given twice is not something toString prints */
+        sorted = mc777_h_sorted_entries(in->c, result, &count);
+        if (sorted == NULL) return NULL;
+        for (size_t index = 1U; index < count; ++index) {
+            if (mc777_h_utf16_compare(sorted[index - 1U]->key, sorted[index]->key) == 0) return mc777_h_snbt_off(in);
+        }
+        return result;
+    }
+    case '[': {
+        in->at++;
+        if (in->at + 1U < in->count && in->s[in->at + 1U] == ';'
+            && (in->s[in->at] == 'B' || in->s[in->at] == 'I' || in->s[in->at] == 'L')) {
+            const uint16_t type = in->s[in->at];
+            in->at += 2U;
+            return mc777_h_snbt_array(in, type);
+        }
+        result = mc777_h_list(in->c);
+        if (result == NULL) return NULL;
+        in->depth++;
+        if (!mc777_h_snbt_eat(in, ']')) {
+            do {
+                value = mc777_h_snbt_value(in);
+                if (value == NULL || !mc777_h_add(in->c, result, value)) return NULL;
+            } while (mc777_h_snbt_eat(in, ','));
+            if (!mc777_h_snbt_eat(in, ']')) return mc777_h_snbt_off(in);
+        }
+        in->depth--;
+        return result;
+    }
+    default:
+        break;
+    }
+    /* Float/Double.toString of NaN and the infinities: TagParser reads "NaNd" and
+       "Infinityf" as unquoted strings and cannot start one with '-' */
+    if (mc777_h_snbt_has(in, "-Infinity")) {
+        in->fatal = true;
+        return mc777_h_snbt_off(in);
+    }
+    if (mc777_h_snbt_has(in, "NaN") || mc777_h_snbt_has(in, "Infinity")) {
+        const bool nan = in->s[in->at] == 'N';
+        const size_t length = nan ? 3U : 8U;
+        Mc777HSnbtWord *word = NULL;
+        uint16_t suffix = in->at + length < in->count ? in->s[in->at + length] : 0U;
+        if (suffix != 'f' && suffix != 'd') return mc777_h_snbt_off(in);
+        result = mc777_h_new(in->c, suffix == 'f' ? MC777_HV_FLOAT : MC777_HV_DOUBLE);
+        word = mc777_h_alloc(in->c, sizeof(*word));
+        if (result == NULL || word == NULL) return NULL;
+        result->bits = suffix == 'f' ? (nan ? 0x7fc00000ULL : 0x7f800000ULL)
+                                     : (nan ? 0x7ff8000000000000ULL : 0x7ff0000000000000ULL);
+        word->node = result;
+        word->next = in->words;
+        in->words = word;
+        in->at += length + 1U;
+        return result;
+    }
+    return mc777_h_snbt_number(in, 0U);
+}
+
+/* NbtPredicate's TagParser.FLATTENED_CODEC on a text that toString printed: 1 a compound,
+ * *out the CompoundTag.toString of it; 0 a text TagParser rejects or no compound (a decode
+ * error); -1 undecided */
+static int mc777_h_snbt_read(Mc777HCtx *c, const Mc777HVal *text, const Mc777HVal **out)
+{
+    Mc777HSnbtIn in = { c, text->s, text->count, 0U, 0U, false, false, NULL };
+    Mc777HText printed = { c, NULL, 0U, 0U };
+    const Mc777HVal *tag = mc777_h_snbt_value(&in);
+    *out = NULL;
+    if (c->failed) return -1;
+    if (in.fatal) return 0;
+    if (tag == NULL || in.off || in.at != in.count) return -1;
+    if (!mc777_h_snbt(&printed, tag)) return -1;
+    if (printed.count != text->count
+        || (text->count > 0U && memcmp(printed.units, text->s, text->count * sizeof(uint16_t)) != 0)) {
+        return -1;
+    }
+    if (tag->kind != MC777_HV_MAP) return 0;
+    if (in.words == NULL) {
+        *out = text;
+        return 1;
+    }
+    /* the NaN and Infinity words are strings to TagParser: toString then quotes them */
+    for (Mc777HSnbtWord *word = in.words; word != NULL; word = word->next) {
+        static const uint16_t nan_f[] = { 'N', 'a', 'N', 'f' };
+        static const uint16_t nan_d[] = { 'N', 'a', 'N', 'd' };
+        static const uint16_t inf_f[] = { 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y', 'f' };
+        static const uint16_t inf_d[] = { 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y', 'd' };
+        const bool single = word->node->kind == MC777_HV_FLOAT;
+        const bool nan = single ? word->node->bits != 0x7f800000ULL : word->node->bits != 0x7ff0000000000000ULL;
+        word->node->kind = MC777_HV_STRING;
+        word->node->s = nan ? (single ? nan_f : nan_d) : (single ? inf_f : inf_d);
+        word->node->count = nan ? 4U : 9U;
+        word->node->bits = 0U;
+    }
+    printed.count = 0U;
+    if (!mc777_h_snbt(&printed, tag)) return -1;
+    *out = mc777_h_str(c, printed.units, printed.count);
+    return *out == NULL ? -1 : 1;
+}
+
+/* NbtPredicate.CODEC: TagParser.LENIENT_CODEC, encoded by FLATTENED_CODEC (CompoundTag.toString) */
+static const Mc777HVal *mc777_h_c_nbt_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HText text = { c, NULL, 0U, 0U };
+    if (c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_STRING) {
+        /* FLATTENED_CODEC: TagParser, then CompoundTag.toString; read only when the text is
+           already that toString (it is then its own encoding) */
+        const Mc777HVal *encoded = NULL;
+        const int read = mc777_h_snbt_read(c, in, &encoded);
+        if (c->failed) return NULL;
+        if (read == 0) return mc777_h_bad(c);
+        if (read > 0) return encoded;
+        /* other SNBT text: a stream decode cannot judge it, a hash cannot be computed */
+        if (c->mode != MC777_HM_HASH) return in;
+        return mc777_h_failp(c, MC_ERROR_INVALID_STATE);
+    }
+    if (mc777_h_d_map(c, in) == NULL) return NULL;
+    if (c->mode != MC777_HM_HASH) return in;
+    if (!mc777_h_snbt(&text, in)) return NULL;
+    return mc777_h_str(c, text.units, text.count);
+}
+
+/* ---- component value codecs (persistent Codec) and stream codecs ---- */
+
+/* a stream codec read with a trusted (unlimited) NBT accounter */
+static const Mc777HVal *mc777_h_r_component_trusted(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HAccounter accounter = { 0, INT64_MAX, 0 };
+    uint8_t type = 0U;
+    const Mc777HVal *tag = NULL;
+    const Mc777HVal *value = NULL;
+    Mc777HVal *done = NULL;
+    if (!mc_reader_u8(reader, &type)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    if (type == 0U) return mc777_h_bad(c);
+    tag = mc777_h_nbt_load(c, reader, &accounter, type);
+    value = tag == NULL ? NULL : mc777_h_c_component(c, tag);
+    if (value == NULL) return NULL;
+    done = mc777_h_new(c, value->kind);
+    if (done == NULL) return NULL;
+    *done = *value;
+    done->flags = (uint8_t)(done->flags | MC777_HF_DONE);
+    return done;
+}
+
+/* UseEffects.CODEC */
+static const Mc777HVal *mc777_h_c_use_effects(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_def(c, in, out, "can_sprint", mc777_h_c_bool, mc777_h_bool(c, false))
+        || !mc777_h_def(c, in, out, "interact_vibrations", mc777_h_c_bool, mc777_h_bool(c, true))) {
+        return NULL;
+    }
+    {
+        const Mc777HVal *speed = NULL;
+        if (!mc777_h_field(c, in, "speed_multiplier", mc777_h_c_bool, &speed) && !mc777_h_recover(c)) return NULL;
+        speed = mc777_h_get(in, "speed_multiplier");
+        if (speed != NULL) {
+            speed = mc777_h_c_float_range(c, speed, MC777_H_F0, false, MC777_H_F1);
+            if (speed == NULL) return NULL;
+            if (!mc777_h_equal(speed, mc777_h_fdef(c, 0x3e4ccccdU))
+                && !mc777_h_put(c, out, "speed_multiplier", speed)) {
+                return NULL;
+            }
+        }
+    }
+    return out;
+}
+
+/* UseEffects.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_use_effects(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "can_sprint", mc777_h_rbool_v(c, reader))
+        || !mc777_h_set(c, map, "interact_vibrations", mc777_h_rbool_v(c, reader))
+        || !mc777_h_set(c, map, "speed_multiplier", mc777_h_rfloat(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ItemLore.CODEC: ComponentSerialization.CODEC.sizeLimitedListOf(256) */
+static const Mc777HVal *mc777_h_c_lore(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_component, 0U, 256U);
+}
+
+/* ItemLore.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_lore(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rlist(c, reader, 256, mc777_h_r_component);
+}
+
+/* ItemEnchantments.CODEC: unboundedMap(Enchantment.CODEC, intRange(1, 255)) */
+static const Mc777HVal *mc777_h_c_enchantments(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        const Mc777HVal *key = mc777_h_c_enchantment(c, entry->key);
+        const Mc777HVal *level = mc777_h_c_int(c, entry->val, 1, 255);
+        if (key == NULL || level == NULL) return NULL;
+        /* BaseMapCodec.decode: a holder read twice is a duplicate entry */
+        if (mc777_h_index_find(&keys, out, key) != NULL) return mc777_h_bad(c);
+        if (!mc777_h_append(c, out, key, level) || !mc777_h_index_note(c, &keys, out)) return NULL;
+    }
+    return out;
+}
+
+/* ItemEnchantments.STREAM_CODEC (Object2IntOpenHashMap: a later key replaces; levels 0..255) */
+static const Mc777HVal *mc777_h_r_enchantments(Mc777HCtx *c, McReader *reader)
+{
+    int32_t count = 0;
+    Mc777HVal *map = NULL;
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
+    if (!mc777_h_rcount(c, reader, INT32_MAX, &count)) return NULL;
+    map = mc777_h_map(c);
+    for (int32_t index = 0; index < count && map != NULL; ++index) {
+        const Mc777HVal *key = mc777_h_rholder(c, reader, MC777_R_ENCHANTMENT);
+        int32_t level = 0;
+        Mc777HEntry *existing = NULL;
+        if (key == NULL || !mc777_h_rvarint(c, reader, &level)) return NULL;
+        existing = mc777_h_index_find(&keys, map, key);
+        if (existing != NULL) {
+            existing->val = mc777_h_int(c, level);
+        } else if (!mc777_h_append(c, map, key, mc777_h_int(c, level)) || !mc777_h_index_note(c, &keys, map)) {
+            return NULL;
+        }
+    }
+    /* the ItemEnchantments constructor checks the levels of the finished map */
+    for (const Mc777HEntry *entry = map != NULL ? map->first : NULL; entry != NULL; entry = entry->next) {
+        if (entry->val == NULL || entry->val->i < 0 || entry->val->i > 255) return mc777_h_bad(c);
+    }
+    return map;
+}
+
+/* ---- AdventureModePredicate ---- */
+
+/* StatePropertiesPredicate.ValueMatcher.CODEC */
+static const Mc777HVal *mc777_h_c_state_matcher(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = NULL;
+    if (in != NULL && in->kind == MC777_HV_STRING) return in;
+    out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "min", mc777_h_c_any_string)
+        || !mc777_h_opt(c, in, out, "max", mc777_h_c_any_string)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* StatePropertiesPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_state_props(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    Mc777HIndex names;
+    mc777_h_index_init(&names);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        /* Collectors.toMap throws on a duplicate property name */
+        if (mc777_h_index_find(&names, out, entry->key) != NULL) return mc777_h_bad(c);
+        if (!mc777_h_append(c, out, mc777_h_d_string(c, entry->key),
+                mc777_h_c_state_matcher(c, entry->val)) || !mc777_h_index_note(c, &names, out)) {
+            return NULL;
+        }
+    }
+    return out;
+}
+
+/* StatePropertiesPredicate.STREAM_CODEC as its codec map */
+static const Mc777HVal *mc777_h_r_state_props(Mc777HCtx *c, McReader *reader)
+{
+    int32_t count = 0;
+    Mc777HVal *map = NULL;
+    if (!mc777_h_rcount(c, reader, INT32_MAX, &count)) return NULL;
+    map = mc777_h_map(c);
+    for (int32_t index = 0; index < count && map != NULL; ++index) {
+        const Mc777HVal *name = mc777_h_r_string(c, reader);
+        bool exact = false;
+        const Mc777HVal *matcher = NULL;
+        if (name == NULL || !mc777_h_rbool(c, reader, &exact)) return NULL;
+        if (exact) {
+            matcher = mc777_h_r_string(c, reader);
+        } else {
+            Mc777HVal *range = mc777_h_map(c);
+            if (!mc777_h_set_opt(c, reader, range, "min", mc777_h_r_string)
+                || !mc777_h_set_opt(c, reader, range, "max", mc777_h_r_string)) {
+                return NULL;
+            }
+            matcher = range;
+        }
+        if (!mc777_h_append(c, map, name, matcher)) return NULL;
+    }
+    return map;
+}
+
+/* DataComponentExactPredicate.CODEC: DataComponentType.VALUE_MAP_CODEC */
+static const Mc777HVal *mc777_h_c_exact(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        const Mc777HVal *id = mc777_h_c_identifier(c, entry->key);
+        int32_t type = id == NULL ? -1 : mc777_h_type_by_key(id);
+        if (id == NULL) return NULL;
+        if (type < 0) return mc777_h_bad(c);
+        if (mc777_h_transient(type)) {
+            if ((map->flags & MC777_HF_NET) != 0U) continue;
+            return mc777_h_bad(c);
+        }
+        for (const Mc777HEntry *seen = out->first; seen != NULL; seen = seen->next) {
+            /* DispatchedMapCodec.decode: a type read twice is a duplicate entry */
+            if (mc777_h_equal(seen->key, id)) return mc777_h_bad(c);
+        }
+        if (!mc777_h_append(c, out, id, mc777_h_encode_value(c, type, entry->val))) return NULL;
+    }
+    return out;
+}
+
+/* DataComponentExactPredicate.STREAM_CODEC: a list of TypedDataComponent */
+static const Mc777HVal *mc777_h_r_exact(Mc777HCtx *c, McReader *reader)
+{
+    int32_t count = 0;
+    Mc777HVal *map = NULL;
+    if (!mc777_h_rcount(c, reader, INT32_MAX, &count)) return NULL;
+    map = mc777_h_map(c);
+    if (map == NULL) return NULL;
+    map->flags = MC777_HF_NET;
+    for (int32_t index = 0; index < count; ++index) {
+        int32_t type = 0;
+        if (!mc777_h_rvarint(c, reader, &type)) return NULL;
+        if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_bad(c);
+        if (!mc777_h_append(c, map, mc777_h_type_key(c, type, false),
+                mc777_h_read_value(c, type, reader))) {
+            return NULL;
+        }
+    }
+    return map;
+}
+
+/* DataComponentPredicate.CODEC and STREAM_CODEC: defined after ItemPredicate.CODEC, which they nest */
+static const Mc777HVal *mc777_h_c_partial(Mc777HCtx *c, const Mc777HVal *in);
+static const Mc777HVal *mc777_h_r_partial(Mc777HCtx *c, McReader *reader);
+
+/* BlockPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_block_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *exact = NULL;
+    const Mc777HVal *partial = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "blocks", mc777_h_c_block_set)
+        || !mc777_h_opt(c, in, out, "state", mc777_h_c_state_props)
+        || !mc777_h_opt(c, in, out, "nbt", mc777_h_c_nbt_predicate)
+        || !mc777_h_field(c, in, "components", mc777_h_c_exact, &exact)
+        || !mc777_h_field(c, in, "predicates", mc777_h_c_partial, &partial)) {
+        return NULL;
+    }
+    if (exact != NULL && exact->count > 0U && !mc777_h_put(c, out, "components", exact)) return NULL;
+    if (partial != NULL && partial->count > 0U && !mc777_h_put(c, out, "predicates", partial)) return NULL;
+    return out;
+}
+
+/* BlockPredicate.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_block_predicate(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set_opt(c, reader, map, "blocks", mc777_h_r_block_set)
+        || !mc777_h_set_opt(c, reader, map, "state", mc777_h_r_state_props)
+        || !mc777_h_set_opt(c, reader, map, "nbt", mc777_h_rcompound)
+        || !mc777_h_set(c, map, "components", mc777_h_r_exact(c, reader))
+        || !mc777_h_set(c, map, "predicates", mc777_h_r_partial(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* AdventureModePredicate.CODEC: compactListCodec(BlockPredicate, nonEmptyList) */
+static const Mc777HVal *mc777_h_c_adventure(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *list = NULL;
+    if (c->failed) return NULL;
+    if (in != NULL && (in->kind == MC777_HV_LIST || in->kind == MC777_HV_BYTES
+        || in->kind == MC777_HV_INTS || in->kind == MC777_HV_LONGS)) {
+        list = mc777_h_c_list(c, in, mc777_h_c_block_predicate, 1U, SIZE_MAX);
+    } else {
+        Mc777HVal *single = mc777_h_list(c);
+        if (!mc777_h_add(c, single, mc777_h_c_block_predicate(c, in))) return NULL;
+        list = single;
+    }
+    if (list == NULL) return NULL;
+    if (list->count == 1U) return list->first->val;
+    return list;
+}
+
+/* AdventureModePredicate.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_adventure(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_block_predicate);
+}
+
+/* ---- attribute modifiers ---- */
+
+/* ItemAttributeModifiers.Display.CODEC */
+static const Mc777HVal *mc777_h_c_attribute_display(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    const Mc777HVal *type = NULL;
+    Mc777HVal *out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    type = mc777_h_c_enum(c, mc777_h_get(map, "type"), mc777_h_display_names, 3U);
+    if (!mc777_h_put(c, out, "type", type)) return NULL;
+    if (mc777_h_is(type, "override") && !mc777_h_req(c, map, out, "value", mc777_h_c_component)) return NULL;
+    return out;
+}
+
+/* ItemAttributeModifiers.Entry.CODEC */
+static const Mc777HVal *mc777_h_c_attribute_entry(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    Mc777HVal *display = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_put(c, display, "type", mc777_h_ascii(c, "default"))) return NULL;
+    if (!mc777_h_req(c, in, out, "type", mc777_h_c_attribute)
+        || !mc777_h_req(c, in, out, "id", mc777_h_c_identifier)
+        || !mc777_h_req(c, in, out, "amount", mc777_h_c_double)
+        || !mc777_h_req(c, in, out, "operation", mc777_h_c_operation)
+        || !mc777_h_def(c, in, out, "slot", mc777_h_c_slot_group, mc777_h_ascii(c, "any"))
+        || !mc777_h_def(c, in, out, "display", mc777_h_c_attribute_display, display)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* ItemAttributeModifiers.CODEC */
+static const Mc777HVal *mc777_h_c_attribute_modifiers(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_attribute_entry, 0U, SIZE_MAX);
+}
+
+/* ItemAttributeModifiers.Entry.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_attribute_entry(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    Mc777HVal *display = mc777_h_map(c);
+    const Mc777HVal *type = NULL;
+    if (!mc777_h_set(c, map, "type", mc777_h_rholder(c, reader, MC777_R_ATTRIBUTE))
+        || !mc777_h_set(c, map, "id", mc777_h_ridentifier(c, reader))
+        || !mc777_h_set(c, map, "amount", mc777_h_rdouble(c, reader))
+        || !mc777_h_set(c, map, "operation", mc777_h_renum(c, reader, mc777_h_operation_names,
+            MC777_H_COUNT(mc777_h_operation_names), MC777_H_ZERO))
+        || !mc777_h_set(c, map, "slot", mc777_h_renum(c, reader, mc777_h_slot_group_names,
+            MC777_H_COUNT(mc777_h_slot_group_names), MC777_H_ZERO))) {
+        return NULL;
+    }
+    type = mc777_h_renum(c, reader, mc777_h_display_names, 3, MC777_H_ZERO);
+    if (!mc777_h_set(c, display, "type", type)) return NULL;
+    if (mc777_h_is(type, "override") && !mc777_h_set(c, display, "value", mc777_h_r_component(c, reader))) {
+        return NULL;
+    }
+    return mc777_h_set(c, map, "display", display) ? map : NULL;
+}
+
+/* ItemAttributeModifiers.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_attribute_modifiers(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_attribute_entry);
+}
+
+/* ---- custom model data, tooltip display ---- */
+
+/* Codec.FLOAT.listOf (CustomModelData.floats) */
+static const Mc777HVal *mc777_h_c_float_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_float, 0U, SIZE_MAX);
+}
+
+/* Codec.BOOL.listOf (CustomModelData.flags) */
+static const Mc777HVal *mc777_h_c_bool_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_bool, 0U, SIZE_MAX);
+}
+
+/* Codec.STRING.listOf (CustomModelData.strings) */
+static const Mc777HVal *mc777_h_c_string_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_any_string, 0U, SIZE_MAX);
+}
+
+/* ExtraCodecs.RGB_COLOR_CODEC.listOf (CustomModelData.colors) */
+static const Mc777HVal *mc777_h_c_rgb_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_rgb, 0U, SIZE_MAX);
+}
+
+/* Codec.INT.listOf */
+static const Mc777HVal *mc777_h_c_int_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_any_int, 0U, SIZE_MAX);
+}
+
+/* optionalFieldOf(name, List.of()) */
+static bool mc777_h_list_field(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name, Mc777HCodec codec)
+{
+    const Mc777HVal *value = NULL;
+    if (!mc777_h_field(c, in, name, codec, &value)) return false;
+    return value == NULL || value->count == 0U || mc777_h_put(c, out, name, value);
+}
+
+/* CustomModelData.CODEC */
+static const Mc777HVal *mc777_h_c_custom_model_data(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_list_field(c, in, out, "floats", mc777_h_c_float_list)
+        || !mc777_h_list_field(c, in, out, "flags", mc777_h_c_bool_list)
+        || !mc777_h_list_field(c, in, out, "strings", mc777_h_c_string_list)
+        || !mc777_h_list_field(c, in, out, "colors", mc777_h_c_rgb_list)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CustomModelData.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_custom_model_data(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "floats", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_rfloat))
+        || !mc777_h_set(c, map, "flags", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_rbool_v))
+        || !mc777_h_set(c, map, "strings", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_string))
+        || !mc777_h_set(c, map, "colors", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_rint))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* DataComponentType.CODEC */
+static const Mc777HVal *mc777_h_c_component_type(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *id = mc777_h_c_identifier(c, in);
+    if (id != NULL && mc777_h_type_by_key(id) < 0) return mc777_h_bad(c);
+    return id;
+}
+
+/* TooltipDisplay.CODEC (hidden_components: a SequencedSet) */
+static const Mc777HVal *mc777_h_c_tooltip_display(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *hidden = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_def(c, in, out, "hide_tooltip", mc777_h_c_bool, mc777_h_bool(c, false))) return NULL;
+    if (!mc777_h_field(c, in, "hidden_components", mc777_h_c_string_list, &hidden)) return NULL;
+    if (hidden != NULL && hidden->count > 0U) {
+        Mc777HVal *set = mc777_h_list(c);
+        if (set == NULL) return NULL;
+        set->flags = MC777_HF_SET;
+        for (const Mc777HEntry *entry = hidden->first; entry != NULL; entry = entry->next) {
+            const Mc777HVal *id = mc777_h_c_component_type(c, entry->val);
+            bool seen = false;
+            if (id == NULL) return NULL;
+            for (const Mc777HEntry *have = set->first; have != NULL; have = have->next) {
+                if (mc777_h_equal(have->val, id)) seen = true;
+            }
+            if (!seen && !mc777_h_add(c, set, id)) return NULL;
+        }
+        if (!mc777_h_put(c, out, "hidden_components", set)) return NULL;
+    }
+    return out;
+}
+
+/* TooltipDisplay.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_tooltip_display(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    Mc777HVal *hidden = mc777_h_list(c);
+    int32_t count = 0;
+    if (!mc777_h_set(c, map, "hide_tooltip", mc777_h_rbool_v(c, reader))) return NULL;
+    if (!mc777_h_rcount(c, reader, INT32_MAX, &count)) return NULL;
+    for (int32_t index = 0; index < count && hidden != NULL; ++index) {
+        int32_t type = 0;
+        if (!mc777_h_rvarint(c, reader, &type)) return NULL;
+        if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_bad(c);
+        {
+            /* ReferenceLinkedOpenHashSet: a repeated type is added once */
+            const Mc777HVal *key = mc777_h_type_key(c, type, false);
+            bool seen = false;
+            if (key == NULL) return NULL;
+            for (const Mc777HEntry *have = hidden->first; have != NULL; have = have->next) {
+                if (mc777_h_equal(have->val, key)) seen = true;
+            }
+            if (!seen && !mc777_h_add(c, hidden, key)) return NULL;
+        }
+    }
+    if (hidden != NULL) hidden->flags = MC777_HF_SET;
+    return mc777_h_set(c, map, "hidden_components", hidden) ? map : NULL;
+}
+
+/* ---- food, consumables, effects ---- */
+
+/* FoodProperties.DIRECT_CODEC */
+static const Mc777HVal *mc777_h_c_food(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "nutrition", mc777_h_c_nonneg_int)
+        || !mc777_h_req(c, in, out, "saturation", mc777_h_c_float)
+        || !mc777_h_def(c, in, out, "can_always_eat", mc777_h_c_bool, mc777_h_bool(c, false))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* FoodProperties.DIRECT_STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_food(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "nutrition", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "saturation", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "can_always_eat", mc777_h_rbool_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* MobEffectInstance.Details.MAP_CODEC fields */
+static bool mc777_h_effect_details(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    const Mc777HVal *particles = NULL;
+    const Mc777HVal *icon = NULL;
+    const Mc777HVal *hidden = NULL;
+    if (!mc777_h_def_ubyte(c, in, out, "amplifier")
+        || !mc777_h_def(c, in, out, "duration", mc777_h_c_any_int, mc777_h_int(c, 0))
+        || !mc777_h_def(c, in, out, "ambient", mc777_h_c_bool, mc777_h_bool(c, false))
+        || !mc777_h_field(c, in, "show_particles", mc777_h_c_bool, &particles)
+        || !mc777_h_field(c, in, "show_icon", mc777_h_c_bool, &icon)) {
+        return false;
+    }
+    if (particles == NULL) particles = mc777_h_bool(c, true);
+    if (particles != NULL && particles->i == 0 && !mc777_h_put(c, out, "show_particles", particles)) return false;
+    if (!mc777_h_put(c, out, "show_icon", icon != NULL ? icon : particles)) return false;
+    hidden = mc777_h_get(in, "hidden_effect");
+    if (hidden != NULL) {
+        Mc777HVal *nested = mc777_h_map(c);
+        if (mc777_h_d_map(c, hidden) == NULL || nested == NULL) return false;
+        if (c->depth > MC777_H_MAX_DEPTH) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
+        c->depth++;
+        if (!mc777_h_effect_details(c, hidden, nested)) {
+            c->depth--;
+            return false;
+        }
+        c->depth--;
+        if (!mc777_h_put(c, out, "hidden_effect", nested)) return false;
+    }
+    return true;
+}
+
+/* MobEffectInstance.CODEC */
+static const Mc777HVal *mc777_h_c_effect_instance(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "id", mc777_h_c_mob_effect) || !mc777_h_effect_details(c, in, out)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* MobEffectInstance.Details.STREAM_CODEC (the constructor clamps the amplifier to 0..255) */
+static bool mc777_h_r_effect_details(Mc777HCtx *c, McReader *reader, Mc777HVal *map)
+{
+    int32_t amplifier = 0;
+    bool present = false;
+    if (!mc777_h_rvarint(c, reader, &amplifier)) return false;
+    amplifier = amplifier < 0 ? 0 : (amplifier > 255 ? 255 : amplifier);
+    if (!mc777_h_set(c, map, "amplifier", mc777_h_ubyte_value(c, amplifier))
+        || !mc777_h_set(c, map, "duration", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "ambient", mc777_h_rbool_v(c, reader))
+        || !mc777_h_set(c, map, "show_particles", mc777_h_rbool_v(c, reader))
+        || !mc777_h_set(c, map, "show_icon", mc777_h_rbool_v(c, reader))
+        || !mc777_h_ropt(c, reader, &present)) {
+        return false;
+    }
+    if (present) {
+        Mc777HVal *hidden = mc777_h_map(c);
+        if (c->depth > MC777_H_MAX_DEPTH) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
+        c->depth++;
+        if (!mc777_h_r_effect_details(c, reader, hidden)) {
+            c->depth--;
+            return false;
+        }
+        c->depth--;
+        /* MobEffectInstance.equals does not compare the hidden effect */
+        if (hidden != NULL) hidden->flags = (uint8_t)(hidden->flags | MC777_HF_NOEQ);
+        return mc777_h_set(c, map, "hidden_effect", hidden);
+    }
+    return true;
+}
+
+/* MobEffectInstance.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_effect_instance(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "id", mc777_h_rholder(c, reader, MC777_R_MOB_EFFECT))) return NULL;
+    return mc777_h_r_effect_details(c, reader, map) ? map : NULL;
+}
+
+/* MobEffectInstance.CODEC.listOf */
+static const Mc777HVal *mc777_h_c_effect_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_effect_instance, 0U, SIZE_MAX);
+}
+
+/* MobEffectInstance.CODEC of a PotionContents custom effect: the codec reads the hidden
+   effect, but PotionContents.customEffects() hands the encoder MobEffectInstance copies
+   (MobEffectInstance.setDetailsFrom), which have no hidden effect */
+static const Mc777HVal *mc777_h_c_potion_effect(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *effect = mc777_h_c_effect_instance(c, in);
+    Mc777HVal *out = NULL;
+    if (effect == NULL || mc777_h_get(effect, "hidden_effect") == NULL) return effect;
+    out = mc777_h_map(c);
+    if (out == NULL) return NULL;
+    for (const Mc777HEntry *entry = effect->first; entry != NULL; entry = entry->next) {
+        if (mc777_h_is(entry->key, "hidden_effect")) continue;
+        if (!mc777_h_append(c, out, entry->key, entry->val)) return NULL;
+    }
+    return out;
+}
+
+/* MobEffectInstance.CODEC.listOf over PotionContents.customEffects() */
+static const Mc777HVal *mc777_h_c_potion_effects(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_potion_effect, 0U, SIZE_MAX);
+}
+
+/* ConsumeEffect.CODEC: CONSUME_EFFECT_TYPE.byNameCodec().dispatch(...) */
+static const Mc777HVal *mc777_h_c_consume_effect(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    const Mc777HVal *type = NULL;
+    Mc777HVal *out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    type = mc777_h_c_identifier(c, mc777_h_get(map, "type"));
+    if (type == NULL || !mc777_h_put(c, out, "type", type)) return NULL;
+    if (mc777_h_is(type, "minecraft:apply_effects")) {
+        if (!mc777_h_req(c, map, out, "effects", mc777_h_c_effect_list)) return NULL;
+        {
+            const Mc777HVal *probability = mc777_h_get(map, "probability");
+            if (probability != NULL) {
+                probability = mc777_h_c_float_range(c, probability, MC777_H_F0, false, MC777_H_F1);
+                if (probability == NULL) return NULL;
+                if (!mc777_h_equal(probability, mc777_h_fdef(c, MC777_H_F1))
+                    && !mc777_h_put(c, out, "probability", probability)) {
+                    return NULL;
+                }
+            }
+        }
+    } else if (mc777_h_is(type, "minecraft:remove_effects")) {
+        if (!mc777_h_req(c, map, out, "effects", mc777_h_c_effect_set)) return NULL;
+    } else if (mc777_h_is(type, "minecraft:clear_all_effects")) {
+        /* MapCodec.unit */
+    } else if (mc777_h_is(type, "minecraft:teleport_randomly")) {
+        const Mc777HVal *diameter = mc777_h_get(map, "diameter");
+        if (diameter != NULL) {
+            diameter = mc777_h_c_pos_float(c, diameter);
+            if (diameter == NULL) return NULL;
+            if (!mc777_h_equal(diameter, mc777_h_fdef(c, 0x41800000U))
+                && !mc777_h_put(c, out, "diameter", diameter)) {
+                return NULL;
+            }
+        }
+        if (!mc777_h_def(c, map, out, "directional_particles", mc777_h_c_bool, mc777_h_bool(c, true))) return NULL;
+    } else if (mc777_h_is(type, "minecraft:play_sound")) {
+        if (!mc777_h_req(c, map, out, "sound", mc777_h_c_sound)) return NULL;
+    } else {
+        return mc777_h_bad(c);
+    }
+    return out;
+}
+
+/* ConsumeEffect.STREAM_CODEC: registry(CONSUME_EFFECT_TYPE).dispatch(...) */
+static const Mc777HVal *mc777_h_r_consume_effect(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    int32_t type = 0;
+    if (!mc777_h_rvarint(c, reader, &type)) return NULL;
+    switch (type) {
+    case 0:
+        if (!mc777_h_set(c, map, "type", mc777_h_ascii(c, "minecraft:apply_effects"))
+            || !mc777_h_set(c, map, "effects", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_effect_instance))
+            || !mc777_h_set(c, map, "probability", mc777_h_rfloat(c, reader))) {
+            return NULL;
+        }
+        break;
+    case 1:
+        if (!mc777_h_set(c, map, "type", mc777_h_ascii(c, "minecraft:remove_effects"))
+            || !mc777_h_set(c, map, "effects", mc777_h_rholder_set(c, reader, MC777_R_MOB_EFFECT))) {
+            return NULL;
+        }
+        break;
+    case 2:
+        if (!mc777_h_set(c, map, "type", mc777_h_ascii(c, "minecraft:clear_all_effects"))) return NULL;
+        break;
+    case 3:
+        if (!mc777_h_set(c, map, "type", mc777_h_ascii(c, "minecraft:teleport_randomly"))
+            || !mc777_h_set(c, map, "diameter", mc777_h_rfloat(c, reader))
+            || !mc777_h_set(c, map, "directional_particles", mc777_h_rbool_v(c, reader))) {
+            return NULL;
+        }
+        break;
+    case 4:
+        if (!mc777_h_set(c, map, "type", mc777_h_ascii(c, "minecraft:play_sound"))
+            || !mc777_h_set(c, map, "sound", mc777_h_r_sound(c, reader))) {
+            return NULL;
+        }
+        break;
+    default:
+        return mc777_h_bad(c);
+    }
+    return map;
+}
+
+/* ConsumeEffect.CODEC.listOf */
+static const Mc777HVal *mc777_h_c_consume_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_consume_effect, 0U, SIZE_MAX);
+}
+
+/* ItemUseAnimation.CODEC */
+static const Mc777HVal *mc777_h_c_use_anim(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_use_anim_names, (size_t)MC777_H_COUNT(mc777_h_use_anim_names));
+}
+
+/* Consumable.CODEC */
+static const Mc777HVal *mc777_h_c_consumable(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *seconds = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_field(c, in, "consume_seconds", mc777_h_c_nonneg_float, &seconds)) return NULL;
+    if (seconds != NULL && !mc777_h_equal(seconds, mc777_h_fdef(c, 0x3fccccccU + 1U))
+        && !mc777_h_put(c, out, "consume_seconds", seconds)) {
+        return NULL;
+    }
+    if (!mc777_h_def(c, in, out, "animation", mc777_h_c_use_anim, mc777_h_ascii(c, "eat"))
+        || !mc777_h_def(c, in, out, "sound", mc777_h_c_sound, mc777_h_ascii(c, "minecraft:entity.generic.eat"))
+        || !mc777_h_def(c, in, out, "has_consume_particles", mc777_h_c_bool, mc777_h_bool(c, true))
+        || !mc777_h_list_field(c, in, out, "on_consume_effects", mc777_h_c_consume_list)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* Consumable.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_consumable(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "consume_seconds", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "animation", mc777_h_renum(c, reader, mc777_h_use_anim_names,
+            MC777_H_COUNT(mc777_h_use_anim_names), MC777_H_ZERO))
+        || !mc777_h_set(c, map, "sound", mc777_h_r_sound(c, reader))
+        || !mc777_h_set(c, map, "has_consume_particles", mc777_h_rbool_v(c, reader))
+        || !mc777_h_set(c, map, "on_consume_effects", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_consume_effect))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* UseCooldown.CODEC */
+static const Mc777HVal *mc777_h_c_use_cooldown(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "seconds", mc777_h_c_pos_float)
+        || !mc777_h_opt(c, in, out, "cooldown_group", mc777_h_c_identifier)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* UseCooldown.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_use_cooldown(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "seconds", mc777_h_rfloat(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "cooldown_group", mc777_h_ridentifier)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* DamageResistant.CODEC */
+static const Mc777HVal *mc777_h_c_damage_resistant(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    return mc777_h_req(c, in, out, "types", mc777_h_c_damage_set) ? out : NULL;
+}
+
+/* DamageResistant.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_damage_resistant(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    return mc777_h_set(c, map, "types", mc777_h_r_damage_set(c, reader)) ? map : NULL;
+}
+
+/* Tool.Rule.CODEC */
+static const Mc777HVal *mc777_h_c_tool_rule(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "blocks", mc777_h_c_block_set)
+        || !mc777_h_opt(c, in, out, "speed", mc777_h_c_pos_float)
+        || !mc777_h_opt(c, in, out, "correct_for_drops", mc777_h_c_bool)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* Tool.Rule.CODEC.listOf */
+static const Mc777HVal *mc777_h_c_tool_rules(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_tool_rule, 0U, SIZE_MAX);
+}
+
+/* Tool.CODEC */
+static const Mc777HVal *mc777_h_c_tool(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "rules", mc777_h_c_tool_rules)
+        || !mc777_h_def(c, in, out, "default_mining_speed", mc777_h_c_float, mc777_h_fdef(c, MC777_H_F1))
+        || !mc777_h_def(c, in, out, "damage_per_block", mc777_h_c_nonneg_int, mc777_h_int(c, 1))
+        || !mc777_h_def(c, in, out, "can_destroy_blocks_in_creative", mc777_h_c_bool, mc777_h_bool(c, true))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* Tool.Rule.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_tool_rule(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "blocks", mc777_h_r_block_set(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "speed", mc777_h_rfloat)
+        || !mc777_h_set_opt(c, reader, map, "correct_for_drops", mc777_h_rbool_v)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* Tool.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_tool(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "rules", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_tool_rule))
+        || !mc777_h_set(c, map, "default_mining_speed", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "damage_per_block", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "can_destroy_blocks_in_creative", mc777_h_rbool_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* Weapon.CODEC */
+static const Mc777HVal *mc777_h_c_weapon(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_def(c, in, out, "item_damage_per_attack", mc777_h_c_nonneg_int, mc777_h_int(c, 1))
+        || !mc777_h_def(c, in, out, "disable_blocking_for_seconds", mc777_h_c_nonneg_float, mc777_h_fdef(c, MC777_H_F0))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* Weapon.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_weapon(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "item_damage_per_attack", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "disable_blocking_for_seconds", mc777_h_rfloat(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* an optionalFieldOf(name, default) over a float range */
+static bool mc777_h_def_frange(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name, uint32_t min, uint32_t max, uint32_t fallback)
+{
+    const Mc777HVal *value = mc777_h_get(in, name);
+    if (c->failed) return false;
+    if (value == NULL) return true;
+    value = mc777_h_c_float_range(c, value, min, false, max);
+    if (value == NULL) return false;
+    if (mc777_h_equal(value, mc777_h_fdef(c, fallback))) return true;
+    return mc777_h_put(c, out, name, value);
+}
+
+/* AttackRange.CODEC */
+static const Mc777HVal *mc777_h_c_attack_range(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_def_frange(c, in, out, "min_reach", MC777_H_F0, 0x42800000U, MC777_H_F0)
+        || !mc777_h_def_frange(c, in, out, "max_reach", MC777_H_F0, 0x42800000U, 0x40400000U)
+        || !mc777_h_def_frange(c, in, out, "min_creative_reach", MC777_H_F0, 0x42800000U, MC777_H_F0)
+        || !mc777_h_def_frange(c, in, out, "max_creative_reach", MC777_H_F0, 0x42800000U, 0x40a00000U)
+        || !mc777_h_def_frange(c, in, out, "hitbox_margin", MC777_H_F0, MC777_H_F1, 0x3e99999aU)
+        || !mc777_h_def_frange(c, in, out, "mob_factor", MC777_H_F0, 0x40000000U, MC777_H_F1)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* AttackRange.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_attack_range(Mc777HCtx *c, McReader *reader)
+{
+    static const char *const names[] = {
+        "min_reach", "max_reach", "min_creative_reach", "max_creative_reach",
+        "hitbox_margin", "mob_factor"
+    };
+    Mc777HVal *map = mc777_h_map(c);
+    for (size_t index = 0U; index < 6U; ++index) {
+        if (!mc777_h_set(c, map, names[index], mc777_h_rfloat(c, reader))) return NULL;
+    }
+    return map;
+}
+
+/* Enchantable.CODEC */
+static const Mc777HVal *mc777_h_c_enchantable(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    return mc777_h_req(c, in, out, "value", mc777_h_c_pos_int) ? out : NULL;
+}
+
+/* StreamCodec.composite(ByteBufCodecs.VAR_INT, ...) of a one-field record */
+static const Mc777HVal *mc777_h_r_value_varint(Mc777HCtx *c, McReader *reader, const char *name)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    return mc777_h_set(c, map, name, mc777_h_rvarint_v(c, reader)) ? map : NULL;
+}
+
+/* Enchantable.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_enchantable(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_r_value_varint(c, reader, "value");
+}
+
+/* EquipmentSlot.CODEC */
+static const Mc777HVal *mc777_h_c_slot(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_slot_names, (size_t)MC777_H_COUNT(mc777_h_slot_names));
+}
+
+/* Equippable.CODEC */
+static const Mc777HVal *mc777_h_c_equippable(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "slot", mc777_h_c_slot)
+        || !mc777_h_def(c, in, out, "equip_sound", mc777_h_c_sound, mc777_h_ascii(c, "minecraft:item.armor.equip_generic"))
+        || !mc777_h_opt(c, in, out, "asset_id", mc777_h_c_identifier)
+        || !mc777_h_opt(c, in, out, "camera_overlay", mc777_h_c_identifier)
+        || !mc777_h_opt(c, in, out, "allowed_entities", mc777_h_c_entity_set)
+        || !mc777_h_def(c, in, out, "dispensable", mc777_h_c_bool, mc777_h_bool(c, true))
+        || !mc777_h_def(c, in, out, "swappable", mc777_h_c_bool, mc777_h_bool(c, true))
+        || !mc777_h_def(c, in, out, "damage_on_hurt", mc777_h_c_bool, mc777_h_bool(c, true))
+        || !mc777_h_def(c, in, out, "equip_on_interact", mc777_h_c_bool, mc777_h_bool(c, false))
+        || !mc777_h_def(c, in, out, "can_be_sheared", mc777_h_c_bool, mc777_h_bool(c, false))
+        || !mc777_h_def(c, in, out, "shearing_sound", mc777_h_c_sound, mc777_h_ascii(c, "minecraft:item.shears.snip"))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* Equippable.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_equippable(Mc777HCtx *c, McReader *reader)
+{
+    static const char *const flags[] = {
+        "dispensable", "swappable", "damage_on_hurt", "equip_on_interact", "can_be_sheared"
+    };
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "slot", mc777_h_renum(c, reader, mc777_h_slot_names,
+            MC777_H_COUNT(mc777_h_slot_names), MC777_H_ZERO))
+        || !mc777_h_set(c, map, "equip_sound", mc777_h_r_sound(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "asset_id", mc777_h_ridentifier)
+        || !mc777_h_set_opt(c, reader, map, "camera_overlay", mc777_h_ridentifier)
+        || !mc777_h_set_opt(c, reader, map, "allowed_entities", mc777_h_r_entity_set)) {
+        return NULL;
+    }
+    for (size_t index = 0U; index < 5U; ++index) {
+        if (!mc777_h_set(c, map, flags[index], mc777_h_rbool_v(c, reader))) return NULL;
+    }
+    return mc777_h_set(c, map, "shearing_sound", mc777_h_r_sound(c, reader)) ? map : NULL;
+}
+
+/* Repairable.CODEC */
+static const Mc777HVal *mc777_h_c_repairable(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    return mc777_h_req(c, in, out, "items", mc777_h_c_item_set) ? out : NULL;
+}
+
+/* Repairable.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_repairable(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    return mc777_h_set(c, map, "items", mc777_h_rholder_set(c, reader, MC777_R_ITEM)) ? map : NULL;
+}
+
+/* DeathProtection.CODEC */
+static const Mc777HVal *mc777_h_c_death_protection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    return mc777_h_list_field(c, in, out, "death_effects", mc777_h_c_consume_list) ? out : NULL;
+}
+
+/* DeathProtection.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_death_protection(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    return mc777_h_set(c, map, "death_effects",
+        mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_consume_effect)) ? map : NULL;
+}
+
+/* BlocksAttacks.DamageReduction.CODEC */
+static const Mc777HVal *mc777_h_c_damage_reduction(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *angle = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    angle = mc777_h_get(in, "horizontal_blocking_angle");
+    if (angle != NULL) {
+        angle = mc777_h_c_pos_float(c, angle);
+        if (angle == NULL) return NULL;
+        if (!mc777_h_equal(angle, mc777_h_fdef(c, 0x42b40000U))
+            && !mc777_h_put(c, out, "horizontal_blocking_angle", angle)) {
+            return NULL;
+        }
+    }
+    if (!mc777_h_opt(c, in, out, "type", mc777_h_c_damage_set)
+        || !mc777_h_req(c, in, out, "base", mc777_h_c_float)
+        || !mc777_h_req(c, in, out, "factor", mc777_h_c_float)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* BlocksAttacks.DamageReduction.CODEC.listOf */
+static const Mc777HVal *mc777_h_c_damage_reductions(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_damage_reduction, 0U, SIZE_MAX);
+}
+
+/* BlocksAttacks.ItemDamageFunction.CODEC */
+static const Mc777HVal *mc777_h_c_item_damage(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "threshold", mc777_h_c_nonneg_float)
+        || !mc777_h_req(c, in, out, "base", mc777_h_c_float)
+        || !mc777_h_req(c, in, out, "factor", mc777_h_c_float)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* BlocksAttacks.CODEC */
+static const Mc777HVal *mc777_h_c_blocks_attacks(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    Mc777HVal *reductions = mc777_h_list(c);
+    Mc777HVal *reduction = mc777_h_map(c);
+    Mc777HVal *damage = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_put(c, reduction, "base", mc777_h_fdef(c, MC777_H_F0))
+        || !mc777_h_put(c, reduction, "factor", mc777_h_fdef(c, MC777_H_F1))
+        || !mc777_h_add(c, reductions, reduction)
+        || !mc777_h_put(c, damage, "threshold", mc777_h_fdef(c, MC777_H_F1))
+        || !mc777_h_put(c, damage, "base", mc777_h_fdef(c, MC777_H_F0))
+        || !mc777_h_put(c, damage, "factor", mc777_h_fdef(c, MC777_H_F1))) {
+        return NULL;
+    }
+    if (!mc777_h_def(c, in, out, "block_delay_seconds", mc777_h_c_nonneg_float, mc777_h_fdef(c, MC777_H_F0))
+        || !mc777_h_def(c, in, out, "disable_cooldown_scale", mc777_h_c_nonneg_float, mc777_h_fdef(c, MC777_H_F1))
+        || !mc777_h_def(c, in, out, "damage_reductions", mc777_h_c_damage_reductions, reductions)
+        || !mc777_h_def(c, in, out, "item_damage", mc777_h_c_item_damage, damage)
+        || !mc777_h_opt(c, in, out, "bypassed_by", mc777_h_c_damage_set)
+        || !mc777_h_opt(c, in, out, "block_sound", mc777_h_c_sound)
+        || !mc777_h_opt(c, in, out, "disabled_sound", mc777_h_c_sound)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* BlocksAttacks.DamageReduction.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_damage_reduction(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "horizontal_blocking_angle", mc777_h_rfloat(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "type", mc777_h_r_damage_set)
+        || !mc777_h_set(c, map, "base", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "factor", mc777_h_rfloat(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* BlocksAttacks.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_blocks_attacks(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    Mc777HVal *damage = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "block_delay_seconds", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "disable_cooldown_scale", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "damage_reductions", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_damage_reduction))
+        || !mc777_h_set(c, damage, "threshold", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, damage, "base", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, damage, "factor", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "item_damage", damage)
+        || !mc777_h_set_opt(c, reader, map, "bypassed_by", mc777_h_r_damage_set)
+        || !mc777_h_set_opt(c, reader, map, "block_sound", mc777_h_r_sound)
+        || !mc777_h_set_opt(c, reader, map, "disabled_sound", mc777_h_r_sound)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* PiercingWeapon.CODEC */
+static const Mc777HVal *mc777_h_c_piercing(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_def(c, in, out, "deals_knockback", mc777_h_c_bool, mc777_h_bool(c, true))
+        || !mc777_h_def(c, in, out, "dismounts", mc777_h_c_bool, mc777_h_bool(c, false))
+        || !mc777_h_opt(c, in, out, "sound", mc777_h_c_sound)
+        || !mc777_h_opt(c, in, out, "hit_sound", mc777_h_c_sound)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* PiercingWeapon.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_piercing(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "deals_knockback", mc777_h_rbool_v(c, reader))
+        || !mc777_h_set(c, map, "dismounts", mc777_h_rbool_v(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "sound", mc777_h_r_sound)
+        || !mc777_h_set_opt(c, reader, map, "hit_sound", mc777_h_r_sound)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* KineticWeapon.Condition.CODEC */
+static const Mc777HVal *mc777_h_c_kinetic_condition(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "max_duration_ticks", mc777_h_c_nonneg_int)
+        || !mc777_h_def(c, in, out, "min_speed", mc777_h_c_float, mc777_h_fdef(c, MC777_H_F0))
+        || !mc777_h_def(c, in, out, "min_relative_speed", mc777_h_c_float, mc777_h_fdef(c, MC777_H_F0))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* KineticWeapon.CODEC */
+static const Mc777HVal *mc777_h_c_kinetic(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_def(c, in, out, "contact_cooldown_ticks", mc777_h_c_nonneg_int, mc777_h_int(c, 10))
+        || !mc777_h_def(c, in, out, "delay_ticks", mc777_h_c_nonneg_int, mc777_h_int(c, 0))
+        || !mc777_h_opt(c, in, out, "dismount_conditions", mc777_h_c_kinetic_condition)
+        || !mc777_h_opt(c, in, out, "knockback_conditions", mc777_h_c_kinetic_condition)
+        || !mc777_h_opt(c, in, out, "damage_conditions", mc777_h_c_kinetic_condition)
+        || !mc777_h_def(c, in, out, "forward_movement", mc777_h_c_float, mc777_h_fdef(c, MC777_H_F0))
+        || !mc777_h_def(c, in, out, "damage_multiplier", mc777_h_c_float, mc777_h_fdef(c, MC777_H_F1))
+        || !mc777_h_opt(c, in, out, "sound", mc777_h_c_sound)
+        || !mc777_h_opt(c, in, out, "hit_sound", mc777_h_c_sound)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* KineticWeapon.Condition.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_kinetic_condition(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "max_duration_ticks", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "min_speed", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "min_relative_speed", mc777_h_rfloat(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* KineticWeapon.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_kinetic(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "contact_cooldown_ticks", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "delay_ticks", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "dismount_conditions", mc777_h_r_kinetic_condition)
+        || !mc777_h_set_opt(c, reader, map, "knockback_conditions", mc777_h_r_kinetic_condition)
+        || !mc777_h_set_opt(c, reader, map, "damage_conditions", mc777_h_r_kinetic_condition)
+        || !mc777_h_set(c, map, "forward_movement", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "damage_multiplier", mc777_h_rfloat(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "sound", mc777_h_r_sound)
+        || !mc777_h_set_opt(c, reader, map, "hit_sound", mc777_h_r_sound)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* SwingAnimationType.CODEC */
+static const Mc777HVal *mc777_h_c_swing_type(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_swing_names, 3U);
+}
+
+/* SwingAnimation.CODEC (DEFAULT is whack, 6) */
+static const Mc777HVal *mc777_h_c_swing(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_def(c, in, out, "type", mc777_h_c_swing_type, mc777_h_ascii(c, "whack"))
+        || !mc777_h_def(c, in, out, "duration", mc777_h_c_nonneg_int, mc777_h_int(c, 6))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* SwingAnimation.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_swing(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "type", mc777_h_renum(c, reader, mc777_h_swing_names, 3, MC777_H_ZERO))
+        || !mc777_h_set(c, map, "duration", mc777_h_rvarint_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* VillagerFood.CODEC */
+static const Mc777HVal *mc777_h_c_villager_food(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    return mc777_h_req(c, in, out, "nutrition", mc777_h_c_pos_int) ? out : NULL;
+}
+
+/* VillagerFood.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_villager_food(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_r_value_varint(c, reader, "nutrition");
+}
+
+/* ---- maps, projectiles, bundles, potions ---- */
+
+/* MapDecorations.Entry.CODEC */
+static const Mc777HVal *mc777_h_c_map_decoration(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "type", mc777_h_c_map_decoration_type)
+        || !mc777_h_req(c, in, out, "x", mc777_h_c_double)
+        || !mc777_h_req(c, in, out, "z", mc777_h_c_double)
+        || !mc777_h_req(c, in, out, "rotation", mc777_h_c_float)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* MapDecorations.CODEC: unboundedMap(STRING, Entry) */
+static const Mc777HVal *mc777_h_c_map_decorations(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        if (!mc777_h_append(c, out, mc777_h_d_string(c, entry->key),
+                mc777_h_c_map_decoration(c, entry->val))) {
+            return NULL;
+        }
+    }
+    return out;
+}
+
+/* ItemStackTemplate.CODEC.listOf */
+static const Mc777HVal *mc777_h_c_template_list(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_template, 0U, SIZE_MAX);
+}
+
+/* ChargedProjectiles.CODEC */
+static const Mc777HVal *mc777_h_c_charged(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_template, 0U, 1024U);
+}
+
+/* ChargedProjectiles.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_charged(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rlist(c, reader, 1024, mc777_h_r_template);
+}
+
+/* ItemStackTemplate.STREAM_CODEC.apply(ByteBufCodecs.list()) */
+static const Mc777HVal *mc777_h_r_template_list(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_template);
+}
+
+/* PotionContents.CODEC (withAlternative(FULL_CODEC, Potion.CODEC), encoded by FULL_CODEC) */
+static const Mc777HVal *mc777_h_c_potion_contents(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (out == NULL || c->failed) return NULL;
+    if (in == NULL || in->kind != MC777_HV_MAP) {
+        return mc777_h_put(c, out, "potion", mc777_h_c_potion(c, in)) ? out : NULL;
+    }
+    if (!mc777_h_opt(c, in, out, "potion", mc777_h_c_potion)
+        || !mc777_h_opt(c, in, out, "custom_color", mc777_h_c_any_int)
+        || !mc777_h_list_field(c, in, out, "custom_effects", mc777_h_c_potion_effects)
+        || !mc777_h_opt(c, in, out, "custom_name", mc777_h_c_any_string)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* Potion.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_potion(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder(c, reader, MC777_R_POTION);
+}
+
+/* PotionContents.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_potion_contents(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set_opt(c, reader, map, "potion", mc777_h_r_potion)
+        || !mc777_h_set_opt(c, reader, map, "custom_color", mc777_h_rint)
+        || !mc777_h_set(c, map, "custom_effects", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_effect_instance))
+        || !mc777_h_set_opt(c, reader, map, "custom_name", mc777_h_r_string)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* SuspiciousStewEffects.Entry.CODEC */
+static const Mc777HVal *mc777_h_c_stew_entry(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "id", mc777_h_c_mob_effect)
+        || !mc777_h_def_lenient(c, in, out, "duration", mc777_h_c_any_int, mc777_h_int(c, 160))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* SuspiciousStewEffects.CODEC */
+static const Mc777HVal *mc777_h_c_stew(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_stew_entry, 0U, SIZE_MAX);
+}
+
+/* SuspiciousStewEffects.Entry.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_stew_entry(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "id", mc777_h_rholder(c, reader, MC777_R_MOB_EFFECT))
+        || !mc777_h_set(c, map, "duration", mc777_h_rvarint_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* SuspiciousStewEffects.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_stew(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_stew_entry);
+}
+
+/* ---- books ---- */
+
+/* Filterable.codec(value): withAlternative(full, simple), encoded full */
+static const Mc777HVal *mc777_h_c_filterable(Mc777HCtx *c, const Mc777HVal *in, Mc777HCodec value)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (out == NULL || c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_MAP && (in->flags & MC777_HF_DONE) == 0U) {
+        const Mc777HVal *raw = NULL;
+        if (mc777_h_field(c, in, "raw", value, &raw) && raw != NULL
+            && mc777_h_opt(c, in, out, "filtered", value)) {
+            return mc777_h_put(c, out, "raw", raw) ? out : NULL;
+        }
+        if (!mc777_h_recover(c)) return NULL;
+        out = mc777_h_map(c);
+    }
+    return mc777_h_put(c, out, "raw", value(c, in)) ? out : NULL;
+}
+
+/* Codec.string(0, WritableBookContent.PAGE_EDIT_LENGTH) */
+static const Mc777HVal *mc777_h_c_page_string(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_string(c, in, 1024U);
+}
+
+/* WritableBookContent.PAGE_CODEC */
+static const Mc777HVal *mc777_h_c_writable_page(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_filterable(c, in, mc777_h_c_page_string);
+}
+
+/* WritableBookContent.PAGES_CODEC */
+static const Mc777HVal *mc777_h_c_writable_pages(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_writable_page, 0U, 100U);
+}
+
+/* WritableBookContent.CODEC */
+static const Mc777HVal *mc777_h_c_writable_book(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    return mc777_h_list_field(c, in, out, "pages", mc777_h_c_writable_pages) ? out : NULL;
+}
+
+/* Filterable.streamCodec(value) as the full codec map */
+static const Mc777HVal *mc777_h_r_filterable(Mc777HCtx *c, McReader *reader, Mc777HReader value)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "raw", value(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "filtered", value)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ByteBufCodecs.stringUtf8(WritableBookContent.PAGE_EDIT_LENGTH) */
+static const Mc777HVal *mc777_h_r_page_string(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rstring(c, reader, 1024);
+}
+
+/* Filterable.streamCodec (WritableBookContent page) */
+static const Mc777HVal *mc777_h_r_writable_page(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_r_filterable(c, reader, mc777_h_r_page_string);
+}
+
+/* WritableBookContent.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_writable_book(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    return mc777_h_set(c, map, "pages", mc777_h_rlist(c, reader, 100, mc777_h_r_writable_page)) ? map : NULL;
+}
+
+/* Codec.string(0, WrittenBookContent.TITLE_MAX_LENGTH) */
+static const Mc777HVal *mc777_h_c_title_string(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_string(c, in, 32U);
+}
+
+/* Filterable.codec (WrittenBookContent title) */
+static const Mc777HVal *mc777_h_c_book_title(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_filterable(c, in, mc777_h_c_title_string);
+}
+
+/* Filterable.codec(ComponentSerialization.CODEC) */
+static const Mc777HVal *mc777_h_c_written_page(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_filterable(c, in, mc777_h_c_component);
+}
+
+/* WrittenBookContent.pagesCodec */
+static const Mc777HVal *mc777_h_c_written_pages(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_written_page, 0U, SIZE_MAX);
+}
+
+/* ExtraCodecs.intRange(0, WrittenBookContent.MAX_GENERATION) */
+static const Mc777HVal *mc777_h_c_generation(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_int(c, in, 0, 3);
+}
+
+/* WrittenBookContent.CODEC */
+static const Mc777HVal *mc777_h_c_written_book(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "title", mc777_h_c_book_title)
+        || !mc777_h_req(c, in, out, "author", mc777_h_c_any_string)
+        || !mc777_h_def(c, in, out, "generation", mc777_h_c_generation, mc777_h_int(c, 0))
+        || !mc777_h_list_field(c, in, out, "pages", mc777_h_c_written_pages)
+        || !mc777_h_def(c, in, out, "resolved", mc777_h_c_bool, mc777_h_bool(c, false))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* ByteBufCodecs.stringUtf8(WrittenBookContent.TITLE_MAX_LENGTH) */
+static const Mc777HVal *mc777_h_r_title_string(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rstring(c, reader, 32);
+}
+
+/* Filterable.streamCodec(ComponentSerialization.STREAM_CODEC) */
+static const Mc777HVal *mc777_h_r_written_page(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_r_filterable(c, reader, mc777_h_r_component);
+}
+
+/* WrittenBookContent.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_written_book(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "title", mc777_h_r_filterable(c, reader, mc777_h_r_title_string))
+        || !mc777_h_set(c, map, "author", mc777_h_r_string(c, reader))
+        || !mc777_h_set(c, map, "generation", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "pages", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_written_page))
+        || !mc777_h_set(c, map, "resolved", mc777_h_rbool_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ---- trims, instruments, songs, banners ---- */
+
+/* TrimMaterial.DIRECT_CODEC */
+static const Mc777HVal *mc777_h_c_trim_material_direct(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "palette_id", mc777_h_c_identifier)
+        || !mc777_h_req(c, in, out, "description", mc777_h_c_component)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* TrimMaterial.CODEC */
+static const Mc777HVal *mc777_h_c_trim_material(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_inline(c, in, MC777_R_TRIM_MATERIAL, mc777_h_c_trim_material_direct);
+}
+
+/* TrimPattern.DIRECT_CODEC */
+static const Mc777HVal *mc777_h_c_trim_pattern_direct(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "asset_id", mc777_h_c_identifier)
+        || !mc777_h_req(c, in, out, "description", mc777_h_c_component)
+        || !mc777_h_always(c, in, out, "decal", mc777_h_c_bool, mc777_h_bool(c, false))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* TrimPattern.CODEC */
+static const Mc777HVal *mc777_h_c_trim_pattern(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_inline(c, in, MC777_R_TRIM_PATTERN, mc777_h_c_trim_pattern_direct);
+}
+
+/* ArmorTrim.CODEC */
+static const Mc777HVal *mc777_h_c_trim(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "material", mc777_h_c_trim_material)
+        || !mc777_h_req(c, in, out, "pattern", mc777_h_c_trim_pattern)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* TrimMaterial.DIRECT_STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_trim_material_direct(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "palette_id", mc777_h_ridentifier(c, reader))
+        || !mc777_h_set(c, map, "description", mc777_h_r_component(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* TrimMaterial.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_trim_material(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_inline(c, reader, MC777_R_TRIM_MATERIAL, mc777_h_r_trim_material_direct);
+}
+
+/* TrimPattern.DIRECT_STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_trim_pattern_direct(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "asset_id", mc777_h_ridentifier(c, reader))
+        || !mc777_h_set(c, map, "description", mc777_h_r_component(c, reader))
+        || !mc777_h_set(c, map, "decal", mc777_h_rbool_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ArmorTrim.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_trim(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "material", mc777_h_r_trim_material(c, reader))
+        || !mc777_h_set(c, map, "pattern", mc777_h_rholder_inline(c, reader, MC777_R_TRIM_PATTERN,
+            mc777_h_r_trim_pattern_direct))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* Instrument.DIRECT_CODEC */
+static const Mc777HVal *mc777_h_c_instrument_direct(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "sound_event", mc777_h_c_sound)
+        || !mc777_h_req(c, in, out, "use_duration", mc777_h_c_nonneg_float)
+        || !mc777_h_req(c, in, out, "range", mc777_h_c_pos_float)
+        || !mc777_h_def(c, in, out, "durability_damage", mc777_h_c_nonneg_int, mc777_h_int(c, 0))
+        || !mc777_h_req(c, in, out, "description", mc777_h_c_component)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* InstrumentComponent.CODEC */
+static const Mc777HVal *mc777_h_c_instrument(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_inline(c, in, MC777_R_INSTRUMENT, mc777_h_c_instrument_direct);
+}
+
+/* Instrument.DIRECT_STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_instrument_direct(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "sound_event", mc777_h_r_sound(c, reader))
+        || !mc777_h_set(c, map, "use_duration", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "range", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "durability_damage", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "description", mc777_h_r_component(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* InstrumentComponent.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_instrument(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_inline(c, reader, MC777_R_INSTRUMENT, mc777_h_r_instrument_direct);
+}
+
+/* JukeboxSong.DIRECT_STREAM_CODEC (JukeboxSong.CODEC has no inline form) */
+static const Mc777HVal *mc777_h_r_song_direct(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "sound_event", mc777_h_r_sound(c, reader))
+        || !mc777_h_set(c, map, "description", mc777_h_r_component(c, reader))
+        || !mc777_h_set(c, map, "length_in_seconds", mc777_h_rfloat(c, reader))
+        || !mc777_h_set(c, map, "comparator_output", mc777_h_rvarint_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* JukeboxPlayable.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_jukebox(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_inline(c, reader, MC777_R_JUKEBOX_SONG, mc777_h_r_song_direct);
+}
+
+/* JukeboxPlayable.CODEC */
+static const Mc777HVal *mc777_h_c_jukebox(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, MC777_R_JUKEBOX_SONG);
+}
+
+/* PaintingVariant.DIRECT_STREAM_CODEC (PaintingVariant.CODEC has no inline form) */
+static const Mc777HVal *mc777_h_r_painting_direct(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "width", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "height", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "asset_id", mc777_h_ridentifier(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "title", mc777_h_r_component_trusted)
+        || !mc777_h_set_opt(c, reader, map, "author", mc777_h_r_component_trusted)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* PaintingVariant.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_painting(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_inline(c, reader, MC777_R_PAINTING_VARIANT, mc777_h_r_painting_direct);
+}
+
+/* PaintingVariant.CODEC */
+static const Mc777HVal *mc777_h_c_painting(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, MC777_R_PAINTING_VARIANT);
+}
+
+/* BannerPattern.DIRECT_CODEC */
+static const Mc777HVal *mc777_h_c_banner_pattern_direct(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "asset_id", mc777_h_c_identifier)
+        || !mc777_h_req(c, in, out, "translation_key", mc777_h_c_any_string)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* BannerPattern.CODEC */
+static const Mc777HVal *mc777_h_c_banner_pattern(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_inline(c, in, MC777_R_BANNER_PATTERN, mc777_h_c_banner_pattern_direct);
+}
+
+/* BannerPatternLayers.Layer.CODEC */
+static const Mc777HVal *mc777_h_c_banner_layer(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "pattern", mc777_h_c_banner_pattern)
+        || !mc777_h_req(c, in, out, "color", mc777_h_c_dye)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* BannerPatternLayers.CODEC */
+static const Mc777HVal *mc777_h_c_banner_layers(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_banner_layer, 0U, SIZE_MAX);
+}
+
+/* BannerPattern.DIRECT_STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_banner_pattern_direct(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "asset_id", mc777_h_ridentifier(c, reader))
+        || !mc777_h_set(c, map, "translation_key", mc777_h_r_string(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* BannerPatternLayers.Layer.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_banner_layer(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "pattern", mc777_h_rholder_inline(c, reader, MC777_R_BANNER_PATTERN,
+            mc777_h_r_banner_pattern_direct))
+        || !mc777_h_set(c, map, "color", mc777_h_r_dye(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* BannerPatternLayers.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_banner_layers(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_banner_layer);
+}
+
+/* ---- entity and block entity data ---- */
+
+/* TypedEntityData.codec(typeCodec): the compound with "id" put back */
+static const Mc777HVal *mc777_h_c_typed_data(Mc777HCtx *c, const Mc777HVal *in,
+    Mc777HCodec type_codec)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    const Mc777HVal *type = NULL;
+    Mc777HVal *out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    type = type_codec(c, mc777_h_get(map, "id"));
+    if (type == NULL) {
+        if (mc777_h_get(map, "id") == NULL) return mc777_h_bad(c);
+        return NULL;
+    }
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        if (mc777_h_is(entry->key, "id")) continue;
+        if (!mc777_h_append(c, out, entry->key, entry->val)) return NULL;
+    }
+    return mc777_h_put(c, out, "id", type) ? out : NULL;
+}
+
+/* TypedEntityData.codec(EntityType) */
+static const Mc777HVal *mc777_h_c_entity_data(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_typed_data(c, in, mc777_h_c_entity_type);
+}
+
+/* BuiltInRegistries.BLOCK_ENTITY_TYPE.byNameCodec */
+static const Mc777HVal *mc777_h_c_block_entity_type(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder(c, in, MC777_R_BLOCK_ENTITY_TYPE);
+}
+
+/* TypedEntityData.codec(BuiltInRegistries.BLOCK_ENTITY_TYPE.byNameCodec()) */
+static const Mc777HVal *mc777_h_c_block_entity_data(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_typed_data(c, in, mc777_h_c_block_entity_type);
+}
+
+/* TypedEntityData.streamCodec: the type, then the compound without "id" */
+static const Mc777HVal *mc777_h_r_typed_data(Mc777HCtx *c, McReader *reader, const char *registry)
+{
+    const Mc777HVal *type = NULL;
+    if (strcmp(registry, MC777_R_ENTITY_TYPE) == 0) {
+        /* EntityType.STREAM_CODEC is ByteBufCodecs.registry over the DefaultedRegistry
+           ENTITY_TYPE: DefaultedMappedRegistry.byId gives minecraft:pig for an unknown id */
+        int32_t id = 0;
+        if (!mc777_h_rvarint(c, reader, &id)) return NULL;
+        if (id < 0 || id >= MC777_GEN_ENTITY_TYPE_COUNT) id = MC777_H_ENTITY_PIG;
+        type = mc777_h_ref(c, registry, id);
+    } else {
+        type = mc777_h_rholder(c, reader, registry);
+    }
+    const Mc777HVal *tag = type == NULL ? NULL : mc777_h_rcompound(c, reader);
+    Mc777HVal *map = mc777_h_map(c);
+    if (tag == NULL || map == NULL) return NULL;
+    for (const Mc777HEntry *entry = tag->first; entry != NULL; entry = entry->next) {
+        if (mc777_h_is(entry->key, "id")) continue;
+        if (!mc777_h_append(c, map, entry->key, entry->val)) return NULL;
+    }
+    return mc777_h_set(c, map, "id", type) ? map : NULL;
+}
+
+/* TypedEntityData.streamCodec(EntityType) */
+static const Mc777HVal *mc777_h_r_entity_data(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_r_typed_data(c, reader, MC777_R_ENTITY_TYPE);
+}
+
+/* TypedEntityData.streamCodec(ByteBufCodecs.registry(Registries.BLOCK_ENTITY_TYPE)) */
+static const Mc777HVal *mc777_h_r_block_entity_data(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_r_typed_data(c, reader, MC777_R_BLOCK_ENTITY_TYPE);
+}
+
+/* CustomData.CODEC (a compound; the SNBT string alternative is not ported) */
+static const Mc777HVal *mc777_h_c_custom_data(Mc777HCtx *c, const Mc777HVal *in)
+{
+    if (in != NULL && in->kind == MC777_HV_STRING) return mc777_h_failp(c, MC_ERROR_INVALID_STATE);
+    return mc777_h_c_compound(c, in);
+}
+
+/* BeehiveBlockEntity.Occupant.CODEC */
+static const Mc777HVal *mc777_h_c_occupant(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "entity_data", mc777_h_c_entity_data)
+        || !mc777_h_req(c, in, out, "ticks_in_hive", mc777_h_c_any_int)
+        || !mc777_h_req(c, in, out, "min_ticks_in_hive", mc777_h_c_any_int)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* Bees.CODEC */
+static const Mc777HVal *mc777_h_c_bees(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_occupant, 0U, SIZE_MAX);
+}
+
+/* BeehiveBlockEntity.Occupant.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_occupant(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "entity_data", mc777_h_r_entity_data(c, reader))
+        || !mc777_h_set(c, map, "ticks_in_hive", mc777_h_rvarint_v(c, reader))
+        || !mc777_h_set(c, map, "min_ticks_in_hive", mc777_h_rvarint_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* Bees.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_bees(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rlist(c, reader, INT32_MAX, mc777_h_r_occupant);
+}
+
+/* ---- lodestone, fireworks ---- */
+
+/* BlockPos.CODEC: an int stream of three */
+static const Mc777HVal *mc777_h_c_block_pos(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *list = NULL;
+    Mc777HVal *out = NULL;
+    int32_t *ints = mc777_h_alloc(c, 3U * sizeof(int32_t));
+    size_t index = 0U;
+    if (ints == NULL) return NULL;
+    if (in != NULL && in->kind == MC777_HV_INTS) {
+        if (in->count != 3U) return mc777_h_bad(c);
+        memcpy(ints, in->ints, 3U * sizeof(int32_t));
+    } else {
+        list = mc777_h_d_list(c, in);
+        if (list == NULL) return NULL;
+        if (list->count != 3U) return mc777_h_bad(c);
+        for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+            if (!mc777_h_numeric(entry->val)) return mc777_h_bad(c);
+            ints[index++] = mc777_h_as_i32(entry->val);
+        }
+    }
+    out = mc777_h_new(c, MC777_HV_INTS);
+    if (out == NULL) return NULL;
+    out->ints = ints;
+    out->count = 3U;
+    return out;
+}
+
+/* GlobalPos.CODEC */
+static const Mc777HVal *mc777_h_c_global_pos(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "dimension", mc777_h_c_identifier)
+        || !mc777_h_req(c, in, out, "pos", mc777_h_c_block_pos)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* LodestoneTracker.CODEC */
+static const Mc777HVal *mc777_h_c_lodestone(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "target", mc777_h_c_global_pos)
+        || !mc777_h_def(c, in, out, "tracked", mc777_h_c_bool, mc777_h_bool(c, true))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* GlobalPos.STREAM_CODEC (BlockPos.of(long)) */
+static const Mc777HVal *mc777_h_r_global_pos(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    int64_t packed = 0;
+    Mc777HVal *pos = NULL;
+    int32_t *ints = NULL;
+    if (!mc777_h_set(c, map, "dimension", mc777_h_ridentifier(c, reader))) return NULL;
+    if (!mc_reader_i64(reader, &packed)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    pos = mc777_h_new(c, MC777_HV_INTS);
+    ints = mc777_h_alloc(c, 3U * sizeof(int32_t));
+    if (pos == NULL || ints == NULL) return NULL;
+    {
+        const uint64_t bits = (uint64_t)packed;
+        const uint32_t x = (uint32_t)(bits >> 38) & 0x3ffffffU;
+        const uint32_t y = (uint32_t)bits & 0xfffU;
+        const uint32_t z = (uint32_t)(bits >> 12) & 0x3ffffffU;
+        ints[0] = (x & 0x2000000U) != 0U ? (int32_t)x - 0x4000000 : (int32_t)x;
+        ints[1] = (y & 0x800U) != 0U ? (int32_t)y - 0x1000 : (int32_t)y;
+        ints[2] = (z & 0x2000000U) != 0U ? (int32_t)z - 0x4000000 : (int32_t)z;
+    }
+    pos->ints = ints;
+    pos->count = 3U;
+    return mc777_h_set(c, map, "pos", pos) ? map : NULL;
+}
+
+/* LodestoneTracker.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_lodestone(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set_opt(c, reader, map, "target", mc777_h_r_global_pos)
+        || !mc777_h_set(c, map, "tracked", mc777_h_rbool_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* FireworkExplosion.Shape.CODEC */
+static const Mc777HVal *mc777_h_c_shape(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_shape_names, 5U);
+}
+
+/* FireworkExplosion.CODEC */
+static const Mc777HVal *mc777_h_c_explosion(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "shape", mc777_h_c_shape)
+        || !mc777_h_list_field(c, in, out, "colors", mc777_h_c_int_list)
+        || !mc777_h_list_field(c, in, out, "fade_colors", mc777_h_c_int_list)
+        || !mc777_h_def(c, in, out, "has_trail", mc777_h_c_bool, mc777_h_bool(c, false))
+        || !mc777_h_def(c, in, out, "has_twinkle", mc777_h_c_bool, mc777_h_bool(c, false))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* FireworkExplosion.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_explosion(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "shape", mc777_h_renum(c, reader, mc777_h_shape_names, 5, MC777_H_ZERO))
+        || !mc777_h_set(c, map, "colors", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_rint))
+        || !mc777_h_set(c, map, "fade_colors", mc777_h_rlist(c, reader, INT32_MAX, mc777_h_rint))
+        || !mc777_h_set(c, map, "has_trail", mc777_h_rbool_v(c, reader))
+        || !mc777_h_set(c, map, "has_twinkle", mc777_h_rbool_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* FireworkExplosion.CODEC.listOf */
+static const Mc777HVal *mc777_h_c_explosions(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_explosion, 0U, 256U);
+}
+
+/* Fireworks.CODEC */
+static const Mc777HVal *mc777_h_c_fireworks(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_def_ubyte(c, in, out, "flight_duration")
+        || !mc777_h_list_field(c, in, out, "explosions", mc777_h_c_explosions)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* Fireworks.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_fireworks(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    int32_t duration = 0;
+    if (!mc777_h_rvarint(c, reader, &duration)) return NULL;
+    if (!mc777_h_set(c, map, "flight_duration", mc777_h_ubyte_value(c, duration))
+        || !mc777_h_set(c, map, "explosions", mc777_h_rlist(c, reader, 256, mc777_h_r_explosion))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ---- profiles ---- */
+
+/* ExtraCodecs.PLAYER_NAME */
+static const Mc777HVal *mc777_h_c_player_name(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *name = mc777_h_c_string(c, in, 16U);
+    if (name == NULL) return NULL;
+    for (size_t index = 0U; index < name->count; ++index) {
+        if (name->s[index] <= 32U || name->s[index] >= 127U) return mc777_h_bad(c);
+    }
+    return name;
+}
+
+/* Codec.string(0, 64) */
+static const Mc777HVal *mc777_h_c_string64(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_string(c, in, 64U);
+}
+
+/* Codec.string(0, 32767) */
+static const Mc777HVal *mc777_h_c_string32767(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_string(c, in, 32767U);
+}
+
+/* Codec.string(0, 1024) */
+static const Mc777HVal *mc777_h_c_string1024(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_string(c, in, 1024U);
+}
+
+/* ExtraCodecs.PROPERTY decode */
+static const Mc777HVal *mc777_h_c_property(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "name", mc777_h_c_string64)
+        || !mc777_h_req(c, in, out, "value", mc777_h_c_string32767)
+        || !mc777_h_opt(c, in, out, "signature", mc777_h_c_string1024)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* ExtraCodecs.PROPERTY_MAP: either(map name -> values, list of properties), encoded as the list in multimap order */
+static const Mc777HVal *mc777_h_c_property_map(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *flat = mc777_h_list(c);
+    Mc777HVal *out = mc777_h_list(c);
+    if (flat == NULL || out == NULL || c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_MAP) {
+        if (in->count > 16U) return mc777_h_bad(c);
+        for (const Mc777HEntry *entry = in->first; entry != NULL; entry = entry->next) {
+            const Mc777HVal *name = mc777_h_d_string(c, entry->key);
+            const Mc777HVal *values = mc777_h_c_string_list(c, entry->val);
+            if (name == NULL || values == NULL) return NULL;
+            for (const Mc777HEntry *value = values->first; value != NULL; value = value->next) {
+                Mc777HVal *property = mc777_h_map(c);
+                if (!mc777_h_put(c, property, "name", name)
+                    || !mc777_h_put(c, property, "value", value->val)
+                    || !mc777_h_add(c, flat, property)) {
+                    return NULL;
+                }
+            }
+        }
+    } else {
+        const Mc777HVal *list = mc777_h_c_list(c, in, mc777_h_c_property, 0U, 16U);
+        if (list == NULL) return NULL;
+        for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+            if (!mc777_h_add(c, flat, entry->val)) return NULL;
+        }
+    }
+    /* ImmutableMultimap.builder: grouped by first appearance of each name */
+    for (const Mc777HEntry *entry = flat->first; entry != NULL; entry = entry->next) {
+        const Mc777HVal *name = mc777_h_get(entry->val, "name");
+        bool earlier = false;
+        for (const Mc777HEntry *seen = flat->first; seen != entry; seen = seen->next) {
+            if (mc777_h_equal(mc777_h_get(seen->val, "name"), name)) earlier = true;
+        }
+        if (earlier) continue;
+        for (const Mc777HEntry *same = entry; same != NULL; same = same->next) {
+            if (mc777_h_equal(mc777_h_get(same->val, "name"), name) && !mc777_h_add(c, out, same->val)) {
+                return NULL;
+            }
+        }
+    }
+    out->flags = MC777_HF_SET;
+    return out;
+}
+
+/* PlayerModelType.CODEC */
+static const Mc777HVal *mc777_h_c_skin_model(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_model_names, 2U);
+}
+
+/* PlayerSkin.Patch.MAP_CODEC fields */
+static bool mc777_h_skin_patch(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out)
+{
+    return mc777_h_opt(c, in, out, "texture", mc777_h_c_identifier)
+        && mc777_h_opt(c, in, out, "cape", mc777_h_c_identifier)
+        && mc777_h_opt(c, in, out, "elytra", mc777_h_c_identifier)
+        && mc777_h_opt(c, in, out, "model", mc777_h_c_skin_model);
+}
+
+/* ResolvableProfile.CODEC */
+static const Mc777HVal *mc777_h_c_profile(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *properties = NULL;
+    const Mc777HVal *id = NULL;
+    const Mc777HVal *name = NULL;
+    bool full = false;
+    if (out == NULL || c->failed) return NULL;
+    if (in == NULL || in->kind != MC777_HV_MAP) {
+        /* ResolvableProfile.createUnresolved(name): encoded as a Partial with the name */
+        if (!mc777_h_put(c, out, "name", mc777_h_c_player_name(c, in))) return NULL;
+        return out;
+    }
+    /* Codec.mapEither(STORED_GAME_PROFILE, Partial.MAP_CODEC) */
+    {
+        Mc777HVal *attempt = mc777_h_map(c);
+        if (mc777_h_req(c, in, attempt, "id", mc777_h_c_uuid)
+            && mc777_h_req(c, in, attempt, "name", mc777_h_c_player_name)
+            && mc777_h_field(c, in, "properties", mc777_h_c_property_map, &properties)) {
+            full = true;
+            id = mc777_h_get(attempt, "id");
+            name = mc777_h_get(attempt, "name");
+        } else if (!mc777_h_recover(c)) {
+            return NULL;
+        }
+    }
+    if (!full) {
+        if (!mc777_h_field(c, in, "name", mc777_h_c_player_name, &name)
+            || !mc777_h_field(c, in, "id", mc777_h_c_uuid, &id)
+            || !mc777_h_field(c, in, "properties", mc777_h_c_property_map, &properties)) {
+            return NULL;
+        }
+    }
+    if (name != NULL && !mc777_h_put(c, out, "name", name)) return NULL;
+    if (id != NULL && !mc777_h_put(c, out, "id", id)) return NULL;
+    if (properties != NULL && properties->count > 0U && !mc777_h_put(c, out, "properties", properties)) {
+        return NULL;
+    }
+    return mc777_h_skin_patch(c, in, out) ? out : NULL;
+}
+
+/* UUIDUtil.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_uuid(Mc777HCtx *c, McReader *reader)
+{
+    int64_t msb = 0;
+    int64_t lsb = 0;
+    int32_t ints[4];
+    if (!mc_reader_i64(reader, &msb) || !mc_reader_i64(reader, &lsb)) {
+        (void)mc777_h_rfail(c, reader);
+        return NULL;
+    }
+    ints[0] = mc777_h_as_int((uint32_t)((uint64_t)msb >> 32));
+    ints[1] = mc777_h_as_int((uint32_t)((uint64_t)msb & 0xffffffffU));
+    ints[2] = mc777_h_as_int((uint32_t)((uint64_t)lsb >> 32));
+    ints[3] = mc777_h_as_int((uint32_t)((uint64_t)lsb & 0xffffffffU));
+    return mc777_h_uuid_value(c, ints);
+}
+
+/* ByteBufCodecs.PLAYER_NAME */
+static const Mc777HVal *mc777_h_r_player_name(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rstring(c, reader, 16);
+}
+
+/* ByteBufCodecs.GAME_PROFILE_PROPERTIES as the property list */
+static const Mc777HVal *mc777_h_r_properties(Mc777HCtx *c, McReader *reader)
+{
+    int32_t count = 0;
+    Mc777HVal *list = NULL;
+    if (!mc777_h_rcount(c, reader, 16, &count)) return NULL;
+    list = mc777_h_list(c);
+    for (int32_t index = 0; index < count && list != NULL; ++index) {
+        Mc777HVal *property = mc777_h_map(c);
+        bool signed_value = false;
+        if (!mc777_h_set(c, property, "name", mc777_h_rstring(c, reader, 64))
+            || !mc777_h_set(c, property, "value", mc777_h_rstring(c, reader, 32767))
+            || !mc777_h_ropt(c, reader, &signed_value)) {
+            return NULL;
+        }
+        if (signed_value && !mc777_h_set(c, property, "signature", mc777_h_rstring(c, reader, 1024))) return NULL;
+        if (!mc777_h_add(c, list, property)) return NULL;
+    }
+    return list;
+}
+
+/* PlayerModelType.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_skin_model(Mc777HCtx *c, McReader *reader)
+{
+    bool slim = false;
+    if (!mc777_h_rbool(c, reader, &slim)) return NULL;
+    return mc777_h_ascii(c, slim ? "slim" : "wide");
+}
+
+/* ResolvableProfile.STREAM_CODEC as the codec map */
+static const Mc777HVal *mc777_h_r_profile(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    bool full = false;
+    if (!mc777_h_rbool(c, reader, &full)) return NULL;
+    if (full) {
+        if (!mc777_h_set(c, map, "id", mc777_h_r_uuid(c, reader))
+            || !mc777_h_set(c, map, "name", mc777_h_r_player_name(c, reader))
+            || !mc777_h_set(c, map, "properties", mc777_h_r_properties(c, reader))) {
+            return NULL;
+        }
+    } else {
+        if (!mc777_h_set_opt(c, reader, map, "name", mc777_h_r_player_name)
+            || !mc777_h_set_opt(c, reader, map, "id", mc777_h_r_uuid)
+            || !mc777_h_set(c, map, "properties", mc777_h_r_properties(c, reader))) {
+            return NULL;
+        }
+    }
+    if (!mc777_h_set_opt(c, reader, map, "texture", mc777_h_ridentifier)
+        || !mc777_h_set_opt(c, reader, map, "cape", mc777_h_ridentifier)
+        || !mc777_h_set_opt(c, reader, map, "elytra", mc777_h_ridentifier)
+        || !mc777_h_set_opt(c, reader, map, "model", mc777_h_r_skin_model)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ---- pots, containers, block state, signs ---- */
+
+/* PotDecorations.CODEC */
+static const Mc777HVal *mc777_h_c_pot_decorations(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "back", mc777_h_c_template)
+        || !mc777_h_opt(c, in, out, "left", mc777_h_c_template)
+        || !mc777_h_opt(c, in, out, "right", mc777_h_c_template)
+        || !mc777_h_opt(c, in, out, "front", mc777_h_c_template)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* PotDecorations.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_pot_decorations(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set_opt(c, reader, map, "back", mc777_h_r_template)
+        || !mc777_h_set_opt(c, reader, map, "left", mc777_h_r_template)
+        || !mc777_h_set_opt(c, reader, map, "right", mc777_h_r_template)
+        || !mc777_h_set_opt(c, reader, map, "front", mc777_h_r_template)) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ExtraCodecs.intRange(0, 255) (ItemContainerContents.Slot index) */
+static const Mc777HVal *mc777_h_c_slot_index(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_int(c, in, 0, 255);
+}
+
+/* ItemContainerContents.Slot.CODEC */
+static const Mc777HVal *mc777_h_c_container_slot(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "slot", mc777_h_c_slot_index)
+        || !mc777_h_req(c, in, out, "item", mc777_h_c_template)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* ItemContainerContents.CODEC: the slots decode into a list (later slots win), encoded by asSlots */
+static const Mc777HVal *mc777_h_c_container(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *slots = mc777_h_c_list(c, in, mc777_h_c_container_slot, 0U, 256U);
+    const Mc777HVal *by_index[256];
+    Mc777HVal *out = mc777_h_list(c);
+    if (slots == NULL || out == NULL) return NULL;
+    memset((void *)by_index, 0, sizeof(by_index));
+    for (const Mc777HEntry *entry = slots->first; entry != NULL; entry = entry->next) {
+        const int64_t index = mc777_h_get(entry->val, "slot")->i;
+        by_index[index] = entry->val;
+    }
+    for (size_t index = 0U; index < 256U; ++index) {
+        if (by_index[index] != NULL && !mc777_h_add(c, out, by_index[index])) return NULL;
+    }
+    return out;
+}
+
+/* ItemContainerContents.STREAM_CODEC as the slot list */
+static const Mc777HVal *mc777_h_r_container(Mc777HCtx *c, McReader *reader)
+{
+    int32_t count = 0;
+    Mc777HVal *list = NULL;
+    if (!mc777_h_rcount(c, reader, 256, &count)) return NULL;
+    list = mc777_h_list(c);
+    for (int32_t index = 0; index < count && list != NULL; ++index) {
+        bool present = false;
+        Mc777HVal *slot = NULL;
+        if (!mc777_h_ropt(c, reader, &present)) return NULL;
+        if (!present) continue;
+        slot = mc777_h_map(c);
+        if (!mc777_h_set(c, slot, "slot", mc777_h_int(c, index))
+            || !mc777_h_set(c, slot, "item", mc777_h_r_template(c, reader))
+            || !mc777_h_add(c, list, slot)) {
+            return NULL;
+        }
+    }
+    return list;
+}
+
+/* BlockItemStateProperties.CODEC: unboundedMap(STRING, STRING) */
+static const Mc777HVal *mc777_h_c_block_state(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        if (!mc777_h_append(c, out, mc777_h_d_string(c, entry->key), mc777_h_d_string(c, entry->val))) {
+            return NULL;
+        }
+    }
+    return out;
+}
+
+/* BlockItemStateProperties.STREAM_CODEC: a map (a later key replaces) */
+static const Mc777HVal *mc777_h_r_block_state(Mc777HCtx *c, McReader *reader)
+{
+    int32_t count = 0;
+    Mc777HVal *map = NULL;
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
+    if (!mc777_h_rcount(c, reader, INT32_MAX, &count)) return NULL;
+    map = mc777_h_map(c);
+    for (int32_t index = 0; index < count && map != NULL; ++index) {
+        const Mc777HVal *key = mc777_h_r_string(c, reader);
+        const Mc777HVal *value = key == NULL ? NULL : mc777_h_r_string(c, reader);
+        Mc777HEntry *existing = NULL;
+        if (value == NULL) return NULL;
+        existing = mc777_h_index_find(&keys, map, key);
+        if (existing != NULL) {
+            existing->val = value;
+        } else if (!mc777_h_append(c, map, key, value) || !mc777_h_index_note(c, &keys, map)) {
+            return NULL;
+        }
+    }
+    return map;
+}
+
+/* ComponentSerialization.CODEC.listOf(4, 4), the SignText.CODEC messages */
+static const Mc777HVal *mc777_h_c_sign_lines(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_component, 4U, 4U);
+}
+
+/* SignText.CODEC */
+static const Mc777HVal *mc777_h_c_sign_text(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *messages = NULL;
+    const Mc777HVal *filtered = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_field(c, in, "messages", mc777_h_c_sign_lines, &messages)) return NULL;
+    if (messages == NULL) return mc777_h_bad(c);
+    if (!mc777_h_field(c, in, "filtered_messages", mc777_h_c_sign_lines, &filtered) && !mc777_h_recover(c)) {
+        return NULL;
+    }
+    if (!mc777_h_put(c, out, "messages", messages)) return NULL;
+    /* SignText.filteredMessagesForSerialization: omitted when equal to the messages */
+    if (filtered != NULL && !mc777_h_equal(filtered, messages)
+        && !mc777_h_put(c, out, "filtered_messages", filtered)) {
+        return NULL;
+    }
+    if (!mc777_h_always(c, in, out, "color", mc777_h_c_dye, mc777_h_ascii(c, "black"))
+        || !mc777_h_always(c, in, out, "has_glowing_text", mc777_h_c_bool, mc777_h_bool(c, false))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* ComponentSerialization.STREAM_CODEC, four lines of SignText */
+static const Mc777HVal *mc777_h_r_sign_lines(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *list = mc777_h_list(c);
+    for (int index = 0; index < 4 && list != NULL; ++index) {
+        if (!mc777_h_add(c, list, mc777_h_r_component(c, reader))) return NULL;
+    }
+    return list;
+}
+
+/* SignText.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_sign_text(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "messages", mc777_h_r_sign_lines(c, reader))
+        || !mc777_h_set_opt(c, reader, map, "filtered_messages", mc777_h_r_sign_lines)
+        || !mc777_h_set(c, map, "color", mc777_h_r_dye(c, reader))
+        || !mc777_h_set(c, map, "has_glowing_text", mc777_h_rbool_v(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ---- fuels, compost, visibility ---- */
+
+/* ResolvableInt.CODEC / ResolvableFloat.CODEC: either(constant, ResourceKey) */
+static const Mc777HVal *mc777_h_c_resolvable_int(Mc777HCtx *c, const Mc777HVal *in)
+{
+    if (mc777_h_numeric(in)) return mc777_h_c_any_int(c, in);
+    return mc777_h_c_identifier(c, in);
+}
+
+/* ResolvableFloat.CODEC */
+static const Mc777HVal *mc777_h_c_resolvable_float(Mc777HCtx *c, const Mc777HVal *in)
+{
+    if (mc777_h_numeric(in)) return mc777_h_c_float(c, in);
+    return mc777_h_c_identifier(c, in);
+}
+
+/* ResolvableInt.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_resolvable_int(Mc777HCtx *c, McReader *reader)
+{
+    bool constant = false;
+    if (!mc777_h_rbool(c, reader, &constant)) return NULL;
+    return constant ? mc777_h_rint(c, reader) : mc777_h_ridentifier(c, reader);
+}
+
+/* ResolvableFloat.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_resolvable_float(Mc777HCtx *c, McReader *reader)
+{
+    bool constant = false;
+    if (!mc777_h_rbool(c, reader, &constant)) return NULL;
+    return constant ? mc777_h_rfloat(c, reader) : mc777_h_ridentifier(c, reader);
+}
+
+/* Compostable.CODEC */
+static const Mc777HVal *mc777_h_c_compostable(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    return mc777_h_req(c, in, out, "layers", mc777_h_c_resolvable_int) ? out : NULL;
+}
+
+/* Compostable.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_compostable(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    return mc777_h_set(c, map, "layers", mc777_h_r_resolvable_int(c, reader)) ? map : NULL;
+}
+
+/* CookingFuel.CODEC / BrewingFuel.CODEC shape */
+static const Mc777HVal *mc777_h_c_fuel(Mc777HCtx *c, const Mc777HVal *in, const char *amount)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, amount, mc777_h_c_resolvable_int)
+        || !mc777_h_req(c, in, out, "speed_multiplier", mc777_h_c_resolvable_float)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CookingFuel.CODEC */
+static const Mc777HVal *mc777_h_c_cooking_fuel(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_fuel(c, in, "burn_time");
+}
+
+/* BrewingFuel.CODEC */
+static const Mc777HVal *mc777_h_c_brewing_fuel(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_fuel(c, in, "uses");
+}
+
+/* CookingFuel.STREAM_CODEC / BrewingFuel.STREAM_CODEC shape */
+static const Mc777HVal *mc777_h_r_fuel(Mc777HCtx *c, McReader *reader, const char *amount)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, amount, mc777_h_r_resolvable_int(c, reader))
+        || !mc777_h_set(c, map, "speed_multiplier", mc777_h_r_resolvable_float(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* CookingFuel.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_cooking_fuel(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_r_fuel(c, reader, "burn_time");
+}
+
+/* BrewingFuel.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_brewing_fuel(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_r_fuel(c, reader, "uses");
+}
+
+/* MobVisibility.CODEC */
+static const Mc777HVal *mc777_h_c_mob_visibility(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *visibility = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "targeting_entity_types", mc777_h_c_entity_set)) return NULL;
+    visibility = mc777_h_get(in, "visibility");
+    if (visibility == NULL) return mc777_h_bad(c);
+    visibility = mc777_h_c_float_range(c, visibility, MC777_H_F0, false, 0x41200000U);
+    return mc777_h_put(c, out, "visibility", visibility) ? out : NULL;
+}
+
+/* MobVisibility.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_mob_visibility(Mc777HCtx *c, McReader *reader)
+{
+    Mc777HVal *map = mc777_h_map(c);
+    if (!mc777_h_set(c, map, "targeting_entity_types", mc777_h_r_entity_set(c, reader))
+        || !mc777_h_set(c, map, "visibility", mc777_h_rfloat(c, reader))) {
+        return NULL;
+    }
+    return map;
+}
+
+/* ---- NBT-only components ---- */
+
+/* DebugStickState.CODEC */
+static const Mc777HVal *mc777_h_c_debug_stick(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        const Mc777HVal *key = mc777_h_c_block_holder(c, entry->key);
+        const Mc777HVal *value = mc777_h_d_string(c, entry->val);
+        if (key == NULL || value == NULL) return NULL;
+        /* DispatchedMapCodec.decode: a holder read twice is a duplicate entry */
+        if (mc777_h_index_find(&keys, out, key) != NULL) return mc777_h_bad(c);
+        if (!mc777_h_append(c, out, key, value) || !mc777_h_index_note(c, &keys, out)) return NULL;
+    }
+    return out;
+}
+
+/* Recipe.KEY_CODEC.listOf */
+static const Mc777HVal *mc777_h_c_recipes(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_identifier, 0U, SIZE_MAX);
+}
+
+/* SeededContainerLoot.CODEC */
+static const Mc777HVal *mc777_h_c_container_loot(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_req(c, in, out, "loot_table", mc777_h_c_identifier)
+        || !mc777_h_def(c, in, out, "seed", mc777_h_c_long, mc777_h_long(c, 0))) {
+        return NULL;
+    }
+    return out;
+}
+
+/* MinMaxBounds.Ints.CODEC: either({min, max}, an int), a point encoded as the int */
+static const Mc777HVal *mc777_h_c_int_bounds(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *min = NULL;
+    const Mc777HVal *max = NULL;
+    Mc777HVal *out = NULL;
+    if (c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_MAP) {
+        if (!mc777_h_field(c, in, "min", mc777_h_c_any_int, &min)
+            || !mc777_h_field(c, in, "max", mc777_h_c_any_int, &max)) {
+            return NULL;
+        }
+    } else {
+        min = mc777_h_c_any_int(c, in);
+        max = min;
+        if (min == NULL) return NULL;
+    }
+    /* MinMaxBounds.Bounds.validateSwappedBoundsInCodec */
+    if (min != NULL && max != NULL && min->i > max->i) return mc777_h_bad(c);
+    if (min != NULL && max != NULL && min->i == max->i) return min;
+    out = mc777_h_map(c);
+    if (out == NULL) return NULL;
+    if (min != NULL && !mc777_h_put(c, out, "min", min)) return NULL;
+    if (max != NULL && !mc777_h_put(c, out, "max", max)) return NULL;
+    return out;
+}
+
+/* ItemPredicate.CODEC: items, count and the DataComponentMatchers fields */
+static const Mc777HVal *mc777_h_c_item_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *count = NULL;
+    const Mc777HVal *exact = NULL;
+    const Mc777HVal *partial = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "items", mc777_h_c_item_set)
+        || !mc777_h_field(c, in, "count", mc777_h_c_int_bounds, &count)
+        || !mc777_h_field(c, in, "components", mc777_h_c_exact, &exact)
+        || !mc777_h_field(c, in, "predicates", mc777_h_c_partial, &partial)) {
+        return NULL;
+    }
+    /* optionalFieldOf("count", MinMaxBounds.Ints.ANY) */
+    if (count != NULL && !(count->kind == MC777_HV_MAP && count->count == 0U)
+        && !mc777_h_put(c, out, "count", count)) {
+        return NULL;
+    }
+    if (exact != NULL && exact->count > 0U && !mc777_h_put(c, out, "components", exact)) return NULL;
+    if (partial != NULL && partial->count > 0U && !mc777_h_put(c, out, "predicates", partial)) return NULL;
+    return out;
+}
+
+/* LockCode.CODEC: ItemPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_lock(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_item_predicate(c, in);
+}
+
+/* ---- DataComponentPredicates: the partial "predicates" of DataComponentMatchers ---- */
+
+/* DataComponentPredicates: registration order, the DATA_COMPONENT_PREDICATE_TYPE ids */
+static const char *const mc777_h_predicate_names[] = {
+    "damage", "enchantments", "stored_enchantments", "potion_contents", "custom_data",
+    "container", "bundle_contents", "firework_explosion", "fireworks", "writable_book_content",
+    "written_book_content", "attribute_modifiers", "trim", "jukebox_playable", "villager/variant"
+};
+#define MC777_H_PREDICATE_TYPES 15
+
+/* BuiltInRegistries.DATA_COMPONENT_PREDICATE_TYPE.byNameCodec: the id of a key, -1 when absent */
+static int32_t mc777_h_predicate_by_key(const Mc777HVal *key)
+{
+    for (int32_t index = 0; index < MC777_H_PREDICATE_TYPES; ++index) {
+        char buffer[48];
+        (void)snprintf(buffer, sizeof(buffer), "minecraft:%s", mc777_h_predicate_names[index]);
+        if (mc777_h_is(key, buffer)) return index;
+    }
+    return -1;
+}
+
+/* Double.doubleToLongBits as the signed long Double.compare orders */
+static int64_t mc777_h_double_long_bits(uint64_t bits)
+{
+    const uint64_t key = mc777_h_double_key(bits);
+    int64_t result = 0;
+    memcpy(&result, &key, sizeof(result));
+    return result;
+}
+
+/* Double.compare */
+static int mc777_h_double_compare(uint64_t a, uint64_t b)
+{
+    double x = 0.0;
+    double y = 0.0;
+    int64_t long_a = mc777_h_double_long_bits(a);
+    int64_t long_b = mc777_h_double_long_bits(b);
+    memcpy(&x, &a, sizeof(x));
+    memcpy(&y, &b, sizeof(y));
+    if (x < y) return -1;
+    if (x > y) return 1;
+    return long_a == long_b ? 0 : (long_a < long_b ? -1 : 1);
+}
+
+/* MinMaxBounds.Doubles.CODEC: either({min, max}, a double), a point encoded as the double */
+static const Mc777HVal *mc777_h_c_double_bounds(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *min = NULL;
+    const Mc777HVal *max = NULL;
+    Mc777HVal *out = NULL;
+    if (c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_MAP) {
+        if (!mc777_h_field(c, in, "min", mc777_h_c_double, &min)
+            || !mc777_h_field(c, in, "max", mc777_h_c_double, &max)) {
+            return NULL;
+        }
+    } else {
+        min = mc777_h_c_double(c, in);
+        max = min;
+        if (min == NULL) return NULL;
+    }
+    /* MinMaxBounds.Bounds.validateSwappedBoundsInCodec: Double.compareTo */
+    if (min != NULL && max != NULL && mc777_h_double_compare(min->bits, max->bits) > 0) return mc777_h_bad(c);
+    /* MinMaxBounds.Bounds.asPoint: Optional<Double>.equals */
+    if (min != NULL && max != NULL
+        && mc777_h_double_long_bits(min->bits) == mc777_h_double_long_bits(max->bits)) {
+        return min;
+    }
+    out = mc777_h_map(c);
+    if (out == NULL) return NULL;
+    if (min != NULL && !mc777_h_put(c, out, "min", min)) return NULL;
+    if (max != NULL && !mc777_h_put(c, out, "max", max)) return NULL;
+    return out;
+}
+
+/* optionalFieldOf(name, MinMaxBounds.Ints.ANY): an absent or unbounded range is left out */
+static bool mc777_h_int_bounds_field(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name)
+{
+    return mc777_h_def(c, in, out, name, mc777_h_c_int_bounds, mc777_h_map(c));
+}
+
+/* CollectionPredicate.codec: contains, count and size over an element predicate */
+static const Mc777HVal *mc777_h_collection(Mc777HCtx *c, const Mc777HVal *in,
+    Mc777HCodec element)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *raw = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    /* CollectionContentsPredicate.codec: elementCodec.listOf() */
+    raw = mc777_h_get(in, "contains");
+    if (raw != NULL && !mc777_h_put(c, out, "contains", mc777_h_c_list(c, raw, element, 0U, SIZE_MAX))) {
+        return NULL;
+    }
+    /* CollectionCountsPredicate.codec: Entry.codec(elementCodec).listOf() */
+    raw = mc777_h_get(in, "count");
+    if (raw != NULL) {
+        const Mc777HVal *list = mc777_h_d_list(c, raw);
+        Mc777HVal *counts = mc777_h_list(c);
+        if (list == NULL || counts == NULL) return NULL;
+        for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+            /* CollectionCountsPredicate.Entry.codec: test and count, both required */
+            Mc777HVal *pair = mc777_h_map(c);
+            const Mc777HVal *test = NULL;
+            const Mc777HVal *count = NULL;
+            if (mc777_h_d_map(c, entry->val) == NULL || pair == NULL) return NULL;
+            test = mc777_h_get(entry->val, "test");
+            count = mc777_h_get(entry->val, "count");
+            if (test == NULL || count == NULL) return mc777_h_bad(c);
+            if (!mc777_h_put(c, pair, "test", element(c, test))
+                || !mc777_h_put(c, pair, "count", mc777_h_c_int_bounds(c, count))
+                || !mc777_h_add(c, counts, pair)) {
+                return NULL;
+            }
+        }
+        if (!mc777_h_put(c, out, "count", counts)) return NULL;
+    }
+    if (!mc777_h_opt(c, in, out, "size", mc777_h_c_int_bounds)) return NULL;
+    return out;
+}
+
+/* RegistryCodecs.holderSet(Registries.ENCHANTMENT) */
+static const Mc777HVal *mc777_h_c_enchantment_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_ENCHANTMENT);
+}
+
+/* RegistryCodecs.holderSet(Registries.POTION) */
+static const Mc777HVal *mc777_h_c_potion_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_POTION);
+}
+
+/* RegistryCodecs.holderSet(Registries.ATTRIBUTE) */
+static const Mc777HVal *mc777_h_c_attribute_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_ATTRIBUTE);
+}
+
+/* RegistryCodecs.holderSet(Registries.TRIM_MATERIAL) */
+static const Mc777HVal *mc777_h_c_trim_material_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_TRIM_MATERIAL);
+}
+
+/* RegistryCodecs.holderSet(Registries.TRIM_PATTERN) */
+static const Mc777HVal *mc777_h_c_trim_pattern_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_TRIM_PATTERN);
+}
+
+/* RegistryCodecs.holderSet(Registries.JUKEBOX_SONG) */
+static const Mc777HVal *mc777_h_c_jukebox_song_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_JUKEBOX_SONG);
+}
+
+/* DamagePredicate.CODEC */
+static const Mc777HVal *mc777_h_c_damage_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_int_bounds_field(c, in, out, "durability")
+        || !mc777_h_int_bounds_field(c, in, out, "damage")) {
+        return NULL;
+    }
+    return out;
+}
+
+/* EnchantmentPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_enchantment_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "enchantments", mc777_h_c_enchantment_set)
+        || !mc777_h_int_bounds_field(c, in, out, "levels")) {
+        return NULL;
+    }
+    return out;
+}
+
+/* EnchantmentsPredicate.codec: EnchantmentPredicate.CODEC.listOf() */
+static const Mc777HVal *mc777_h_c_enchantments_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_enchantment_predicate, 0U, SIZE_MAX);
+}
+
+/* MobEffectsPredicate.MobEffectInstancePredicate.CODEC */
+static const Mc777HVal *mc777_h_c_effect_instance_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_int_bounds_field(c, in, out, "amplifier")
+        || !mc777_h_int_bounds_field(c, in, out, "duration")
+        || !mc777_h_opt(c, in, out, "ambient", mc777_h_c_bool)
+        || !mc777_h_opt(c, in, out, "visible", mc777_h_c_bool)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* MobEffectsPredicate.CODEC: Codec.unboundedMap(MobEffect.CODEC, MobEffectInstancePredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_mob_effects_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        const Mc777HVal *key = mc777_h_c_mob_effect(c, entry->key);
+        const Mc777HVal *value = mc777_h_c_effect_instance_predicate(c, entry->val);
+        if (key == NULL || value == NULL) return NULL;
+        /* BaseMapCodec.decode: a holder read twice is a duplicate entry */
+        if (mc777_h_index_find(&keys, out, key) != NULL) return mc777_h_bad(c);
+        if (!mc777_h_append(c, out, key, value) || !mc777_h_index_note(c, &keys, out)) return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(MobEffectsPredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_effects_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_mob_effects_predicate);
+}
+
+/* PotionsPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_potions_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "potions", mc777_h_c_potion_set)
+        || !mc777_h_opt(c, in, out, "effects", mc777_h_c_effects_collection)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(ItemPredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_items_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_item_predicate);
+}
+
+/* ContainerPredicate.CODEC and BundlePredicate.CODEC */
+static const Mc777HVal *mc777_h_c_items_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "items", mc777_h_c_items_collection)) return NULL;
+    return out;
+}
+
+/* FireworkExplosionPredicate.FireworkPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_firework_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "shape", mc777_h_c_shape)
+        || !mc777_h_opt(c, in, out, "has_twinkle", mc777_h_c_bool)
+        || !mc777_h_opt(c, in, out, "has_trail", mc777_h_c_bool)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(FireworkExplosionPredicate.FireworkPredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_fireworks_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_firework_predicate);
+}
+
+/* FireworksPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_fireworks_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "explosions", mc777_h_c_fireworks_collection)
+        || !mc777_h_int_bounds_field(c, in, out, "flight_duration")) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(WritableBookPredicate.PagePredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_writable_pages_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_any_string);
+}
+
+/* WritableBookPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_writable_book_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "pages", mc777_h_c_writable_pages_collection)) return NULL;
+    return out;
+}
+
+/* CollectionPredicate.codec(WrittenBookPredicate.PagePredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_written_pages_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_component);
+}
+
+/* WrittenBookPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_written_book_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "pages", mc777_h_c_written_pages_collection)
+        || !mc777_h_opt(c, in, out, "author", mc777_h_c_any_string)
+        || !mc777_h_opt(c, in, out, "title", mc777_h_c_any_string)
+        || !mc777_h_int_bounds_field(c, in, out, "generation")
+        || !mc777_h_opt(c, in, out, "resolved", mc777_h_c_bool)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* AttributeModifiersPredicate.EntryPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_modifier_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "attribute", mc777_h_c_attribute_set)
+        || !mc777_h_opt(c, in, out, "id", mc777_h_c_identifier)
+        || !mc777_h_def(c, in, out, "amount", mc777_h_c_double_bounds, mc777_h_map(c))
+        || !mc777_h_opt(c, in, out, "operation", mc777_h_c_operation)
+        || !mc777_h_opt(c, in, out, "slot", mc777_h_c_slot_group)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(AttributeModifiersPredicate.EntryPredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_modifiers_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_modifier_predicate);
+}
+
+/* AttributeModifiersPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_modifiers_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "modifiers", mc777_h_c_modifiers_collection)) return NULL;
+    return out;
+}
+
+/* TrimPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_trim_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "material", mc777_h_c_trim_material_set)
+        || !mc777_h_opt(c, in, out, "pattern", mc777_h_c_trim_pattern_set)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* JukeboxPlayablePredicate.CODEC */
+static const Mc777HVal *mc777_h_c_jukebox_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "song", mc777_h_c_jukebox_song_set)) return NULL;
+    return out;
+}
+
+/* VillagerTypePredicate.CODEC: RegistryCodecs.holderSet(Registries.VILLAGER_TYPE) */
+static const Mc777HVal *mc777_h_c_villager_type_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, "minecraft:villager_type");
+}
+
+/* DataComponentPredicate.Type.codec of each DataComponentPredicates entry, by id */
+static const Mc777HCodec mc777_h_predicate_codecs[MC777_H_PREDICATE_TYPES] = {
+    mc777_h_c_damage_predicate, mc777_h_c_enchantments_predicate,
+    mc777_h_c_enchantments_predicate, mc777_h_c_potions_predicate, mc777_h_c_nbt_predicate,
+    mc777_h_c_items_predicate, mc777_h_c_items_predicate, mc777_h_c_firework_predicate,
+    mc777_h_c_fireworks_predicate, mc777_h_c_writable_book_predicate,
+    mc777_h_c_written_book_predicate, mc777_h_c_modifiers_predicate, mc777_h_c_trim_predicate,
+    mc777_h_c_jukebox_predicate, mc777_h_c_villager_type_predicate
+};
+
+/* DataComponentPredicate.Type.codec: one entry of the partial map, a concrete predicate
+ * (index >= 0) or an AnyValueType of a component type */
+static bool mc777_h_partial_entry(Mc777HCtx *c, Mc777HVal *out, int32_t index, int32_t type,
+    const Mc777HVal *value, bool *seen)
+{
+    const Mc777HVal *converted = NULL;
+    if (c->failed) return false;
+    if (index >= 0) {
+        char key[48];
+        /* concrete types are registry singletons: a second one is a duplicate key
+           (DispatchedMapCodec.decode, Collectors.toMap) */
+        if (seen[index]) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+        seen[index] = true;
+        (void)snprintf(key, sizeof(key), "minecraft:%s", mc777_h_predicate_names[index]);
+        if (c->depth > MC777_H_MAX_DEPTH) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
+        c->depth++;
+        converted = mc777_h_predicate_codecs[index](c, value);
+        c->depth--;
+        return mc777_h_append(c, out, mc777_h_ascii(c, key), converted);
+    }
+    /* DataComponentPredicate.AnyValueType: MapCodec.unitCodec, a map in, an empty map out;
+       each AnyValueType is a new instance, so a repeated component stays */
+    if (mc777_h_d_map(c, value) == NULL) return false;
+    return mc777_h_append(c, out, mc777_h_type_key(c, type, false), mc777_h_map(c));
+}
+
+/* DataComponentPredicate.CODEC: Codec.dispatchedMap(Type.CODEC, Type::codec) */
+static const Mc777HVal *mc777_h_c_partial(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = NULL;
+    Mc777HVal *out = NULL;
+    bool seen[MC777_H_PREDICATE_TYPES] = { false };
+    if (c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_MAP && (in->flags & MC777_HF_DONE) != 0U) return in;
+    map = mc777_h_d_map(c, in);
+    out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        /* DataComponentPredicate.Type.CODEC: either(predicate type by name, component type by name) */
+        const Mc777HVal *id = mc777_h_c_identifier(c, entry->key);
+        int32_t index = id == NULL ? -1 : mc777_h_predicate_by_key(id);
+        int32_t type = -1;
+        if (id == NULL) return NULL;
+        if (index < 0) {
+            type = mc777_h_type_by_key(id);
+            if (type < 0) return mc777_h_bad(c);
+        }
+        if (!mc777_h_partial_entry(c, out, index, type, entry->val, seen)) return NULL;
+    }
+    return out;
+}
+
+/* DataComponentPredicate.STREAM_CODEC: list(64) of Single, each a type then its value as an
+ * NBT tag parsed by the type's codec (TypeBase.singleStreamCodec) */
+static const Mc777HVal *mc777_h_r_partial(Mc777HCtx *c, McReader *reader)
+{
+    int32_t count = 0;
+    Mc777HVal *map = NULL;
+    bool seen[MC777_H_PREDICATE_TYPES] = { false };
+    if (!mc777_h_rcount(c, reader, 64, &count)) return NULL;
+    map = mc777_h_map(c);
+    if (map == NULL) return NULL;
+    map->flags = MC777_HF_DONE;
+    for (int32_t index = 0; index < count; ++index) {
+        bool concrete = false;
+        int32_t id = 0;
+        const Mc777HVal *tag = NULL;
+        /* DataComponentPredicate.Type.STREAM_CODEC: ByteBufCodecs.either of two registry ids */
+        if (!mc777_h_rbool(c, reader, &concrete) || !mc777_h_rvarint(c, reader, &id)) return NULL;
+        if (id < 0 || id >= (concrete ? MC777_H_PREDICATE_TYPES : MC777_DC_TYPE_COUNT)) return mc777_h_bad(c);
+        tag = mc777_h_rtag(c, reader);
+        if (tag == NULL) return NULL;
+        if (!mc777_h_partial_entry(c, map, concrete ? id : -1, concrete ? -1 : id, tag, seen)) return NULL;
+    }
+    return map;
+}
+
+/* ---- remaining enums, holders and scalars ---- */
+
+#define MC777_H_WRAP 2
+
+/* Unit.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_unit(Mc777HCtx *c, McReader *reader)
+{
+    (void)reader;
+    return mc777_h_map(c);
+}
+
+/* ByteBufCodecs.VAR_INT */
+static const Mc777HVal *mc777_h_r_varint(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rvarint_v(c, reader);
+}
+
+/* ExtraCodecs.intRange(1, 99) (max_stack_size) */
+static const Mc777HVal *mc777_h_c_stack_size(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_int(c, in, 1, 99);
+}
+
+/* ExtraCodecs.floatRange(0.0F, 1.0F) */
+static const Mc777HVal *mc777_h_c_unit_float(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_float_range(c, in, MC777_H_F0, false, MC777_H_F1);
+}
+
+/* OminousBottleAmplifier.CODEC */
+static const Mc777HVal *mc777_h_c_ominous(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_int(c, in, 0, 4);
+}
+
+/* Rarity.CODEC */
+static const Mc777HVal *mc777_h_c_rarity(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_rarity_names, 4U);
+}
+
+/* Rarity.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_rarity(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_renum(c, reader, mc777_h_rarity_names, 4, MC777_H_ZERO);
+}
+
+static const char *const mc777_h_post_names[] = { "lock", "scale" };
+
+/* MapPostProcessing.STREAM_CODEC (transient: no Codec) */
+static const Mc777HVal *mc777_h_r_post_processing(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_renum(c, reader, mc777_h_post_names, 2, MC777_H_ZERO);
+}
+
+/* a component whose value is an enum with a StringRepresentable codec and an id stream codec */
+#define MC777_H_ENUM(name, names, strategy) \
+    static const Mc777HVal *mc777_h_c_##name(Mc777HCtx *c, const Mc777HVal *in) \
+    { \
+        return mc777_h_c_enum(c, in, names, (size_t)MC777_H_COUNT(names)); \
+    } \
+    static const Mc777HVal *mc777_h_r_##name(Mc777HCtx *c, McReader *reader) \
+    { \
+        return mc777_h_renum(c, reader, names, MC777_H_COUNT(names), strategy); \
+    }
+
+/* Fox.Variant.CODEC / STREAM_CODEC */
+MC777_H_ENUM(fox, mc777_h_fox_names, MC777_H_ZERO)
+/* Salmon.Variant.CODEC / STREAM_CODEC */
+MC777_H_ENUM(salmon, mc777_h_salmon_names, MC777_H_CLAMP)
+/* Parrot.Variant.CODEC / STREAM_CODEC */
+MC777_H_ENUM(parrot, mc777_h_parrot_names, MC777_H_CLAMP)
+/* MushroomCow.Variant.CODEC / STREAM_CODEC */
+MC777_H_ENUM(mooshroom, mc777_h_mooshroom_names, MC777_H_CLAMP)
+/* Variant.CODEC / STREAM_CODEC (horses) */
+MC777_H_ENUM(horse, mc777_h_horse_names, MC777_H_WRAP)
+/* Llama.Variant.CODEC / STREAM_CODEC */
+MC777_H_ENUM(llama, mc777_h_llama_names, MC777_H_CLAMP)
+/* Axolotl.Variant.CODEC / STREAM_CODEC */
+MC777_H_ENUM(axolotl, mc777_h_axolotl_names, MC777_H_ZERO)
+
+/* Rabbit.Variant.CODEC */
+static const Mc777HVal *mc777_h_c_rabbit(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_rabbit_names, (size_t)MC777_H_COUNT(mc777_h_rabbit_names));
+}
+
+/* Rabbit.Variant.STREAM_CODEC: ByIdMap.sparse (ids 0..5 and 99, else BROWN) */
+static const Mc777HVal *mc777_h_r_rabbit(Mc777HCtx *c, McReader *reader)
+{
+    int32_t id = 0;
+    if (!mc777_h_rvarint(c, reader, &id)) return NULL;
+    if (id == 99) return mc777_h_ascii(c, "evil");
+    if (id < 0 || id > 5) id = 0;
+    return mc777_h_ascii(c, mc777_h_rabbit_names[id]);
+}
+
+/* TropicalFish.Pattern.CODEC */
+static const Mc777HVal *mc777_h_c_fish(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_enum(c, in, mc777_h_fish_names, (size_t)MC777_H_COUNT(mc777_h_fish_names));
+}
+
+/* TropicalFish.Pattern.STREAM_CODEC: ByIdMap.sparse over base | index << 8, else KOB */
+static const Mc777HVal *mc777_h_r_fish(Mc777HCtx *c, McReader *reader)
+{
+    int32_t id = 0;
+    int32_t index = 0;
+    if (!mc777_h_rvarint(c, reader, &id)) return NULL;
+    if (id >= 0 && (id & 0xff) <= 1 && (id >> 8) <= 5) {
+        index = (id & 0xff) * 6 + (id >> 8);
+    }
+    return mc777_h_ascii(c, mc777_h_fish_names[index]);
+}
+
+/* a component whose value is a registry holder (RegistryCodecs.holder, ByteBufCodecs.holderRegistry) */
+#define MC777_H_HOLDER(name, registry) \
+    static const Mc777HVal *mc777_h_c_##name(Mc777HCtx *c, const Mc777HVal *in) \
+    { \
+        return mc777_h_c_holder(c, in, registry); \
+    } \
+    static const Mc777HVal *mc777_h_r_##name(Mc777HCtx *c, McReader *reader) \
+    { \
+        return mc777_h_rholder(c, reader, registry); \
+    }
+
+/* DamageType.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(damage_type_holder, MC777_R_DAMAGE_TYPE)
+/* BlockTransformer.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(block_transformer, "minecraft:block_transformer")
+/* VillagerType.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(villager_type, "minecraft:villager_type")
+/* WolfVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(wolf_variant, "minecraft:wolf_variant")
+/* WolfSoundVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(wolf_sound, "minecraft:wolf_sound_variant")
+/* PigVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(pig_variant, "minecraft:pig_variant")
+/* PigSoundVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(pig_sound, "minecraft:pig_sound_variant")
+/* CowVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(cow_variant, "minecraft:cow_variant")
+/* CowSoundVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(cow_sound, "minecraft:cow_sound_variant")
+/* ChickenVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(chicken_variant, "minecraft:chicken_variant")
+/* ChickenSoundVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(chicken_sound, "minecraft:chicken_sound_variant")
+/* ZombieNautilusVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(nautilus_variant, "minecraft:zombie_nautilus_variant")
+/* FrogVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(frog_variant, "minecraft:frog_variant")
+/* CatVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(cat_variant, "minecraft:cat_variant")
+/* CatSoundVariant.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(cat_sound, "minecraft:cat_sound_variant")
+/* DecoratedPotPatterns.CODEC / STREAM_CODEC */
+MC777_H_HOLDER(pot_pattern, "minecraft:decorated_pot_pattern")
+
+/* RegistryCodecs.holderSet(Registries.BANNER_PATTERN) */
+static const Mc777HVal *mc777_h_c_banner_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_BANNER_PATTERN);
+}
+
+/* ByteBufCodecs.holderSet(Registries.BANNER_PATTERN) */
+static const Mc777HVal *mc777_h_r_banner_set(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rholder_set(c, reader, MC777_R_BANNER_PATTERN);
+}
+
+/* CustomData.STREAM_CODEC */
+static const Mc777HVal *mc777_h_r_bucket_data(Mc777HCtx *c, McReader *reader)
+{
+    return mc777_h_rcompound(c, reader);
+}
+
+/* ---- the codec table of BuiltInRegistries.DATA_COMPONENT_TYPE ---- */
+
+typedef struct {
+    Mc777HCodec codec;    /* DataComponentType.codec, NULL for a transient type */
+    Mc777HReader reader;  /* DataComponentType.streamCodec, NULL for fromCodecWithRegistries(codec) */
+} Mc777HType;
+
+static const Mc777HType mc777_h_types[MC777_DC_TYPE_COUNT] = {
+    { mc777_h_c_custom_data, NULL },
+    { mc777_h_c_stack_size, mc777_h_r_varint },
+    { mc777_h_c_pos_int, mc777_h_r_varint },
+    { mc777_h_c_nonneg_int, mc777_h_r_varint },
+    { mc777_h_c_unit, mc777_h_r_unit },
+    { mc777_h_c_use_effects, mc777_h_r_use_effects },
+    { mc777_h_c_component, mc777_h_r_component },
+    { mc777_h_c_unit_float, mc777_h_rfloat },
+    { mc777_h_c_damage_type_holder, mc777_h_r_damage_type_holder },
+    { mc777_h_c_component, mc777_h_r_component },
+    { mc777_h_c_identifier, mc777_h_ridentifier },
+    { mc777_h_c_lore, mc777_h_r_lore },
+    { mc777_h_c_rarity, mc777_h_r_rarity },
+    { mc777_h_c_enchantments, mc777_h_r_enchantments },
+    { mc777_h_c_adventure, mc777_h_r_adventure },
+    { mc777_h_c_adventure, mc777_h_r_adventure },
+    { mc777_h_c_attribute_modifiers, mc777_h_r_attribute_modifiers },
+    { mc777_h_c_custom_model_data, mc777_h_r_custom_model_data },
+    { mc777_h_c_tooltip_display, mc777_h_r_tooltip_display },
+    { mc777_h_c_nonneg_int, mc777_h_r_varint },
+    { NULL, mc777_h_r_unit },
+    { mc777_h_c_bool, mc777_h_rbool_v },
+    { mc777_h_c_unit, NULL },
+    { mc777_h_c_food, mc777_h_r_food },
+    { mc777_h_c_consumable, mc777_h_r_consumable },
+    { mc777_h_c_template, mc777_h_r_template },
+    { mc777_h_c_use_cooldown, mc777_h_r_use_cooldown },
+    { mc777_h_c_damage_resistant, mc777_h_r_damage_resistant },
+    { mc777_h_c_tool, mc777_h_r_tool },
+    { mc777_h_c_weapon, mc777_h_r_weapon },
+    { mc777_h_c_attack_range, mc777_h_r_attack_range },
+    { mc777_h_c_enchantable, mc777_h_r_enchantable },
+    { mc777_h_c_equippable, mc777_h_r_equippable },
+    { mc777_h_c_repairable, mc777_h_r_repairable },
+    { mc777_h_c_unit, mc777_h_r_unit },
+    { mc777_h_c_identifier, mc777_h_ridentifier },
+    { mc777_h_c_death_protection, mc777_h_r_death_protection },
+    { mc777_h_c_blocks_attacks, mc777_h_r_blocks_attacks },
+    { mc777_h_c_piercing, mc777_h_r_piercing },
+    { mc777_h_c_kinetic, mc777_h_r_kinetic },
+    { mc777_h_c_swing, mc777_h_r_swing },
+    { mc777_h_c_swing, mc777_h_r_swing },
+    { NULL, mc777_h_r_varint },
+    { mc777_h_c_block_transformer, mc777_h_r_block_transformer },
+    { mc777_h_c_villager_food, mc777_h_r_villager_food },
+    { mc777_h_c_enchantments, mc777_h_r_enchantments },
+    { mc777_h_c_dye, mc777_h_r_dye },
+    { mc777_h_c_rgb, mc777_h_rint },
+    { mc777_h_c_any_int, mc777_h_r_varint },
+    { mc777_h_c_map_decorations, NULL },
+    { NULL, mc777_h_r_post_processing },
+    { mc777_h_c_charged, mc777_h_r_charged },
+    { mc777_h_c_template_list, mc777_h_r_template_list },
+    { mc777_h_c_potion_contents, mc777_h_r_potion_contents },
+    { mc777_h_c_nonneg_float, mc777_h_rfloat },
+    { mc777_h_c_stew, mc777_h_r_stew },
+    { mc777_h_c_writable_book, mc777_h_r_writable_book },
+    { mc777_h_c_written_book, mc777_h_r_written_book },
+    { mc777_h_c_trim, mc777_h_r_trim },
+    { mc777_h_c_debug_stick, NULL },
+    { mc777_h_c_entity_data, mc777_h_r_entity_data },
+    { mc777_h_c_custom_data, mc777_h_r_bucket_data },
+    { mc777_h_c_block_entity_data, mc777_h_r_block_entity_data },
+    { mc777_h_c_instrument, mc777_h_r_instrument },
+    { mc777_h_c_trim_material, mc777_h_r_trim_material },
+    { mc777_h_c_ominous, mc777_h_r_varint },
+    { mc777_h_c_jukebox, mc777_h_r_jukebox },
+    { mc777_h_c_banner_set, mc777_h_r_banner_set },
+    { mc777_h_c_recipes, NULL },
+    { mc777_h_c_lodestone, mc777_h_r_lodestone },
+    { mc777_h_c_explosion, mc777_h_r_explosion },
+    { mc777_h_c_fireworks, mc777_h_r_fireworks },
+    { mc777_h_c_profile, mc777_h_r_profile },
+    { mc777_h_c_identifier, mc777_h_ridentifier },
+    { mc777_h_c_banner_layers, mc777_h_r_banner_layers },
+    { mc777_h_c_dye, mc777_h_r_dye },
+    { mc777_h_c_pot_decorations, mc777_h_r_pot_decorations },
+    { mc777_h_c_container, mc777_h_r_container },
+    { mc777_h_c_block_state, mc777_h_r_block_state },
+    { mc777_h_c_bees, mc777_h_r_bees },
+    { mc777_h_c_template, mc777_h_r_template },
+    { mc777_h_c_lock, NULL },
+    { mc777_h_c_container_loot, NULL },
+    { mc777_h_c_sound, mc777_h_r_sound },
+    { mc777_h_c_compostable, mc777_h_r_compostable },
+    { mc777_h_c_cooking_fuel, mc777_h_r_cooking_fuel },
+    { mc777_h_c_brewing_fuel, mc777_h_r_brewing_fuel },
+    { mc777_h_c_mob_visibility, mc777_h_r_mob_visibility },
+    { mc777_h_c_villager_type, mc777_h_r_villager_type },
+    { mc777_h_c_wolf_variant, mc777_h_r_wolf_variant },
+    { mc777_h_c_wolf_sound, mc777_h_r_wolf_sound },
+    { mc777_h_c_dye, mc777_h_r_dye },
+    { mc777_h_c_fox, mc777_h_r_fox },
+    { mc777_h_c_salmon, mc777_h_r_salmon },
+    { mc777_h_c_parrot, mc777_h_r_parrot },
+    { mc777_h_c_fish, mc777_h_r_fish },
+    { mc777_h_c_dye, mc777_h_r_dye },
+    { mc777_h_c_dye, mc777_h_r_dye },
+    { mc777_h_c_mooshroom, mc777_h_r_mooshroom },
+    { mc777_h_c_rabbit, mc777_h_r_rabbit },
+    { mc777_h_c_pig_variant, mc777_h_r_pig_variant },
+    { mc777_h_c_pig_sound, mc777_h_r_pig_sound },
+    { mc777_h_c_cow_variant, mc777_h_r_cow_variant },
+    { mc777_h_c_cow_sound, mc777_h_r_cow_sound },
+    { mc777_h_c_chicken_variant, mc777_h_r_chicken_variant },
+    { mc777_h_c_chicken_sound, mc777_h_r_chicken_sound },
+    { mc777_h_c_nautilus_variant, mc777_h_r_nautilus_variant },
+    { mc777_h_c_frog_variant, mc777_h_r_frog_variant },
+    { mc777_h_c_horse, mc777_h_r_horse },
+    { mc777_h_c_painting, mc777_h_r_painting },
+    { mc777_h_c_llama, mc777_h_r_llama },
+    { mc777_h_c_axolotl, mc777_h_r_axolotl },
+    { mc777_h_c_cat_variant, mc777_h_r_cat_variant },
+    { mc777_h_c_cat_sound, mc777_h_r_cat_sound },
+    { mc777_h_c_dye, mc777_h_r_dye },
+    { mc777_h_c_dye, mc777_h_r_dye },
+    { mc777_h_c_dye, mc777_h_r_dye },
+    { mc777_h_c_pot_pattern, mc777_h_r_pot_pattern },
+    { mc777_h_c_sign_text, mc777_h_r_sign_text },
+    { mc777_h_c_sign_text, mc777_h_r_sign_text },
+    { mc777_h_c_unit, mc777_h_r_unit },
+    { mc777_h_c_dye, mc777_h_r_dye }
+};
+
+/* DataComponentType.codec().encodeStart of a decoded value; NULL with c->code set on failure */
+static const Mc777HVal *mc777_h_encode_value(Mc777HCtx *c, int32_t type,
+    const Mc777HVal *in)
+{
+    if (c->failed) return NULL;
+    if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_bad(c);
+    if (mc777_h_types[type].codec == NULL) return mc777_h_failp(c, MC_ERROR_INVALID_ARGUMENT);
+    if (in != NULL && (in->flags & MC777_HF_DONE) != 0U && in->kind != MC777_HV_INT) return in;
+    return mc777_h_types[type].codec(c, in);
+}
+
+/* DataComponentType.streamCodec().decode (fromCodecWithRegistries for a type without one) */
+static const Mc777HVal *mc777_h_read_value(Mc777HCtx *c, int32_t type,
+    McReader *reader)
+{
+    const Mc777HVal *tag = NULL;
+    const Mc777HVal *value = NULL;
+    Mc777HVal *done = NULL;
+    if (c->failed) return NULL;
+    if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_bad(c);
+    if (c->depth > MC777_H_MAX_DEPTH) return mc777_h_failp(c, MC_ERROR_NBT_DEPTH);
+    if (mc777_h_types[type].reader != NULL) {
+        c->depth++;
+        value = mc777_h_types[type].reader(c, reader);
+        c->depth--;
+        return c->failed ? NULL : value;
+    }
+    /* ByteBufCodecs.fromCodecWithRegistries: an NBT tag parsed by the Codec */
+    tag = mc777_h_rtag(c, reader);
+    if (tag == NULL) return NULL;
+    c->depth++;
+    value = mc777_h_types[type].codec(c, tag);
+    c->depth--;
+    if (value == NULL) return NULL;
+    done = mc777_h_new(c, value->kind);
+    if (done == NULL) return NULL;
+    *done = *value;
+    done->flags = (uint8_t)(done->flags | MC777_HF_DONE);
+    return done;
+}
+
+/* ---- DataComponentPatch over the stack's stream bytes ---- */
+
+typedef struct {
+    int32_t type;
+    bool removed;
+    McBytes value;                         /* the value's stream bytes, added entries only */
+} Mc777HPatchEntry;
+
+typedef struct {
+    Mc777HPatchEntry entries[MC777_DC_TYPE_COUNT];
+    size_t count;                          /* Reference2ObjectArrayMap order */
+} Mc777HPatch;
+
+/* the index of type in a patch map, count when absent */
+static size_t mc777_h_patch_index(const Mc777HPatch *patch, int32_t type)
+{
+    size_t index = 0U;
+    while (index < patch->count && patch->entries[index].type != type) ++index;
+    return index;
+}
+
+/* Reference2ObjectArrayMap.put: replaces in place, else appends */
+static void mc777_h_patch_put(Mc777HPatch *patch, int32_t type, bool removed, McBytes value)
+{
+    const size_t index = mc777_h_patch_index(patch, type);
+    if (index == patch->count) patch->count++;
+    patch->entries[index].type = type;
+    patch->entries[index].removed = removed;
+    patch->entries[index].value = value;
+}
+
+/* Reference2ObjectArrayMap.remove: later entries keep their order */
+static void mc777_h_patch_drop(Mc777HPatch *patch, int32_t type)
+{
+    const size_t index = mc777_h_patch_index(patch, type);
+    if (index == patch->count) return;
+    memmove(&patch->entries[index], &patch->entries[index + 1U],
+        (patch->count - index - 1U) * sizeof(patch->entries[0]));
+    patch->count--;
+}
+
+/* DataComponentPatch.STREAM_CODEC.decode into the map, values kept as their bytes */
+static bool mc777_h_patch_parse(Mc777HCtx *c, const unsigned char *data, size_t size,
+    Mc777HPatch *patch)
+{
+    McReader reader;
+    int32_t added = 0;
+    int32_t removed = 0;
+    patch->count = 0U;
+    if (data == NULL || size == 0U) return true;
+    mc_reader_init(&reader, data, size);
+    if (!mc777_h_rvarint(c, &reader, &added) || !mc777_h_rvarint(c, &reader, &removed)) return false;
+    if (added != 0 || removed != 0) {
+        const int64_t total = (int64_t)added + (int64_t)removed;
+        /* new Reference2ObjectArrayMap(Math.min(positiveCount + negativeCount, 65536)) */
+        if ((int32_t)(uint32_t)((uint64_t)total & 0xffffffffU) < 0) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    }
+    for (int32_t index = 0; index < added; ++index) {
+        int32_t type = 0;
+        size_t start = 0U;
+        if (!mc777_h_rvarint(c, &reader, &type)) return false;
+        if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+        start = reader.offset;
+        if (mc777_h_read_value(c, type, &reader) == NULL) return false;
+        {
+            const McBytes value = { data + start, reader.offset - start };
+            mc777_h_patch_put(patch, type, false, value);
+        }
+        /* the value tree is not kept: release it before the next value */
+        mc777_h_release(c);
+    }
+    for (int32_t index = 0; index < removed; ++index) {
+        int32_t type = 0;
+        const McBytes none = { NULL, 0U };
+        if (!mc777_h_rvarint(c, &reader, &type)) return false;
+        if (type < 0 || type >= MC777_DC_TYPE_COUNT) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+        mc777_h_patch_put(patch, type, true, none);
+    }
+    if (mc_reader_remaining(&reader) != 0U) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+    return true;
+}
+
+/* DataComponentPatch.STREAM_CODEC.encode of a patch map */
+static bool mc777_h_patch_write(const Mc777HPatch *patch, unsigned char **data, size_t *size)
+{
+    McPacket packet;
+    unsigned char *storage = NULL;
+    size_t capacity = 10U;
+    int32_t added = 0;
+    int32_t removed = 0;
+    *data = NULL;
+    *size = 0U;
+    if (patch->count == 0U) return true;
+    for (size_t index = 0U; index < patch->count; ++index) {
+        if (patch->entries[index].removed) ++removed;
+        else ++added;
+        capacity += 5U + patch->entries[index].value.size;
+    }
+    storage = malloc(capacity);
+    if (storage == NULL) return false;
+    mc_packet_init(&packet, storage, capacity);
+    (void)mc_packet_varint(&packet, added);
+    (void)mc_packet_varint(&packet, removed);
+    for (size_t index = 0U; index < patch->count; ++index) {
+        if (patch->entries[index].removed) continue;
+        (void)mc_packet_varint(&packet, patch->entries[index].type);
+        if (patch->entries[index].value.size > 0U) {
+            (void)mc_packet_bytes(&packet, patch->entries[index].value.data, patch->entries[index].value.size);
+        }
+    }
+    for (size_t index = 0U; index < patch->count; ++index) {
+        if (patch->entries[index].removed) (void)mc_packet_varint(&packet, patch->entries[index].type);
+    }
+    if (packet.failed) {
+        free(storage);
+        return false;
+    }
+    *data = storage;
+    *size = packet.length;
+    return true;
+}
+
+/* replaces the stack's patch bytes with the encoding of patch */
+static bool mc777_h_patch_store(McItemStack *stack, const Mc777HPatch *patch, McError *error)
+{
+    unsigned char *data = NULL;
+    size_t size = 0U;
+    if (!mc777_h_patch_write(patch, &data, &size)) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    free(stack->components);
+    stack->components = data;
+    stack->components_size = size;
+    return true;
+}
+
+/* the McErrorCode of a failed context */
+static bool mc777_h_finish(Mc777HCtx *c, bool ok, McError *error)
+{
+    if (!ok || c->failed) {
+        mc777_set_error(error, c->failed ? c->code : MC_ERROR_INTERNAL);
+        mc777_h_release(c);
+        return false;
+    }
+    mc777_h_release(c);
+    return true;
+}
 
 /* DataComponentPatch.get: the patch entry of type; *removed for a removed entry; false when absent */
 static bool mc777_patch_find(const McItemStack *stack, int32_t type,
     McBytes *value, bool *removed)
 {
-    (void)stack;
-    (void)type;
-    (void)value;
-    (void)removed;
-    return false;
+    Mc777HCtx c;
+    Mc777HPatch patch;
+    size_t index = 0U;
+    bool ok = false;
+    if (stack == NULL) return false;
+    mc777_h_init(&c, NULL, MC777_HM_VALIDATE);
+    ok = mc777_h_patch_parse(&c, stack->components, stack->components_size, &patch);
+    mc777_h_release(&c);
+    if (!ok) return false;
+    index = mc777_h_patch_index(&patch, type);
+    if (index == patch.count) return false;
+    if (removed != NULL) *removed = patch.entries[index].removed;
+    if (value != NULL) *value = patch.entries[index].value;
+    return true;
 }
 
-/* DataComponentHolder.get on an ItemStack (patch, then Item prototype); false when absent */
+/* PatchedDataComponentMap.get: the patch entry, else the Item prototype; false when absent */
 static bool mc777_stack_component(const McItemStack *stack, int32_t type,
     McBytes *value)
 {
-    (void)stack;
-    (void)type;
-    (void)value;
-    return false;
+    bool removed = false;
+    McBytes found = { NULL, 0U };
+    if (stack == NULL || type < 0 || type >= MC777_DC_TYPE_COUNT) return false;
+    if (mc777_patch_find(stack, type, &found, &removed)) {
+        if (removed) return false;
+        if (value != NULL) *value = found;
+        return true;
+    }
+    return mc777_item_prototype(stack->item_id, type, value);
 }
 
 /* DataComponentPatch.STREAM_CODEC.decode bounds: validates a whole patch for the item */
 static bool mc777_patch_validate(int32_t item_id, const unsigned char *patch,
     size_t size, McError *error)
 {
+    Mc777HCtx c;
+    Mc777HPatch parsed;
     (void)item_id;
-    (void)patch;
-    (void)size;
-    (void)error;
-    return false;
+    if (patch == NULL && size != 0U) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_h_init(&c, NULL, MC777_HM_VALIDATE);
+    return mc777_h_finish(&c, mc777_h_patch_parse(&c, patch, size, &parsed), error);
 }
 
-/* TypedDataComponent value codec: consumes exactly one value of type from reader */
+/* DataComponentType.streamCodec().decode: consumes exactly one value of type from reader */
 static bool mc777_component_skip(int32_t type, McReader *reader)
 {
-    (void)type;
-    (void)reader;
-    return false;
+    Mc777HCtx c;
+    bool ok = false;
+    if (reader == NULL || reader->failed) return false;
+    mc777_h_init(&c, NULL, MC777_HM_VALIDATE);
+    ok = mc777_h_read_value(&c, type, reader) != NULL && !c.failed;
+    if (!ok) (void)reader_fail(reader, c.failed ? c.code : MC_ERROR_INVALID_PACKET_BODY, reader->offset);
+    mc777_h_release(&c);
+    return ok;
+}
+
+/* one component value decoded by its stream codec; NULL when the bytes do not hold exactly one */
+static const Mc777HVal *mc777_h_decode_bytes(Mc777HCtx *c, int32_t type, McBytes bytes)
+{
+    McReader reader;
+    const Mc777HVal *value = NULL;
+    if (bytes.data == NULL && bytes.size != 0U) return mc777_h_failp(c, MC_ERROR_INVALID_ARGUMENT);
+    mc_reader_init(&reader, bytes.data, bytes.size);
+    value = mc777_h_read_value(c, type, &reader);
+    if (value != NULL && mc_reader_remaining(&reader) != 0U) return mc777_h_bad(c);
+    return value;
 }
 
 /* Objects.equals of two values of the same component type */
 static bool mc777_component_equals(int32_t type, McBytes a,
     McBytes b)
 {
-    (void)type;
-    (void)a;
-    (void)b;
-    return false;
+    Mc777HCtx c;
+    const Mc777HVal *left = NULL;
+    const Mc777HVal *right = NULL;
+    bool equal = false;
+    mc777_h_init(&c, NULL, MC777_HM_EQUAL);
+    left = mc777_h_decode_bytes(&c, type, a);
+    right = left == NULL ? NULL : mc777_h_decode_bytes(&c, type, b);
+    if (left != NULL && right != NULL && !c.failed) {
+        equal = mc777_h_equal(left, right);
+    } else {
+        /* undecodable values: equal only as the same bytes */
+        equal = a.size == b.size && (a.size == 0U || memcmp(a.data, b.data, a.size) == 0);
+    }
+    mc777_h_release(&c);
+    return equal;
 }
 
-/* DataComponentPatch.equals (same entries in any order, values by mc777_component_equals) */
+/* DataComponentPatch.equals (Reference2ObjectArrayMap.equals over Optional values) */
 static bool mc777_patch_equals(const McItemStack *a,
     const McItemStack *b)
 {
-    (void)a;
-    (void)b;
-    return false;
+    Mc777HCtx c;
+    Mc777HPatch left;
+    Mc777HPatch right;
+    bool ok = false;
+    if (a == NULL || b == NULL) return a == b;
+    mc777_h_init(&c, NULL, MC777_HM_VALIDATE);
+    ok = mc777_h_patch_parse(&c, a->components, a->components_size, &left)
+        && mc777_h_patch_parse(&c, b->components, b->components_size, &right);
+    mc777_h_release(&c);
+    if (!ok) {
+        return a->components_size == b->components_size
+            && (a->components_size == 0U || memcmp(a->components, b->components, a->components_size) == 0);
+    }
+    if (left.count != right.count) return false;
+    for (size_t index = 0U; index < left.count; ++index) {
+        const Mc777HPatchEntry *entry = &left.entries[index];
+        const size_t other = mc777_h_patch_index(&right, entry->type);
+        if (other == right.count || right.entries[other].removed != entry->removed) return false;
+        if (!entry->removed && !mc777_component_equals(entry->type, entry->value, right.entries[other].value)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* PatchedDataComponentMap.set on the stack's patch (drops a value equal to the prototype) */
 static bool mc777_patch_set(McItemStack *stack, int32_t type, McBytes value,
     McError *error)
 {
-    (void)stack;
-    (void)type;
-    (void)value;
-    (void)error;
-    return false;
+    Mc777HCtx c;
+    Mc777HPatch patch;
+    McBytes prototype = { NULL, 0U };
+    unsigned char *copy = NULL;
+    bool ok = false;
+    if (stack == NULL || type < 0 || type >= MC777_DC_TYPE_COUNT || (value.data == NULL && value.size != 0U)) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_h_init(&c, NULL, MC777_HM_VALIDATE);
+    ok = mc777_h_decode_bytes(&c, type, value) != NULL
+        && mc777_h_patch_parse(&c, stack->components, stack->components_size, &patch);
+    if (!mc777_h_finish(&c, ok, error)) return false;
+    if (mc777_item_prototype(stack->item_id, type, &prototype)
+        && mc777_component_equals(type, value, prototype)) {
+        mc777_h_patch_drop(&patch, type);
+        return mc777_h_patch_store(stack, &patch, error);
+    }
+    /* the value may point into the patch being replaced */
+    copy = malloc(value.size + 1U);
+    if (copy == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    if (value.size > 0U) memcpy(copy, value.data, value.size);
+    {
+        const McBytes owned = { copy, value.size };
+        mc777_h_patch_put(&patch, type, false, owned);
+    }
+    ok = mc777_h_patch_store(stack, &patch, error);
+    free(copy);
+    return ok;
 }
 
 /* PatchedDataComponentMap.remove on the stack's patch */
 static bool mc777_patch_remove(McItemStack *stack, int32_t type,
     McError *error)
 {
-    (void)stack;
-    (void)type;
-    (void)error;
-    return false;
+    Mc777HCtx c;
+    Mc777HPatch patch;
+    McBytes prototype = { NULL, 0U };
+    if (stack == NULL || type < 0 || type >= MC777_DC_TYPE_COUNT) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_h_init(&c, NULL, MC777_HM_VALIDATE);
+    if (!mc777_h_finish(&c, mc777_h_patch_parse(&c, stack->components, stack->components_size, &patch), error)) {
+        return false;
+    }
+    if (mc777_item_prototype(stack->item_id, type, &prototype)) {
+        const McBytes none = { NULL, 0U };
+        mc777_h_patch_put(&patch, type, true, none);
+    } else {
+        mc777_h_patch_drop(&patch, type);
+    }
+    return mc777_h_patch_store(stack, &patch, error);
 }
 
 /* TypedDataComponent.encodeValue(RegistryOps(HashOps.CRC32C_INSTANCE)).asInt() */
 static bool mc777_component_hash(const McInventory *inventory, int32_t type,
     McBytes value, int32_t *hash, McError *error)
 {
-    (void)inventory;
-    (void)type;
-    (void)value;
-    (void)hash;
-    (void)error;
-    return false;
+    Mc777HCtx c;
+    const Mc777HVal *decoded = NULL;
+    const Mc777HVal *encoded = NULL;
+    uint32_t crc = 0U;
+    if (hash == NULL || type < 0 || type >= MC777_DC_TYPE_COUNT) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (mc777_h_types[type].codec == NULL) {
+        /* DataComponentType.codecOrThrow: a transient type has no Codec */
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_h_init(&c, inventory, MC777_HM_HASH);
+    decoded = mc777_h_decode_bytes(&c, type, value);
+    encoded = decoded == NULL ? NULL : mc777_h_encode_value(&c, type, decoded);
+    if (encoded == NULL || !mc777_h_hash(&c, encoded, &crc)) return mc777_h_finish(&c, false, error);
+    *hash = mc777_h_as_int(crc);
+    return mc777_h_finish(&c, true, error);
 }
 
 /* HashedStack.create + HashedStack.STREAM_CODEC.encode (HashedPatchMap in ascending type id) */
 static bool mc777_hashed_stack_write(const McInventory *inventory,
     const McItemStack *stack, McPacket *packet, McError *error)
 {
-    (void)inventory;
-    (void)stack;
-    (void)packet;
-    (void)error;
-    return false;
+    Mc777HCtx c;
+    Mc777HPatch patch;
+    int32_t hashes[MC777_DC_TYPE_COUNT];
+    bool present[MC777_DC_TYPE_COUNT];
+    bool gone[MC777_DC_TYPE_COUNT];
+    int32_t added = 0;
+    int32_t removed = 0;
+    if (packet == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (stack == NULL || stack->item_id == 0 || stack->count <= 0) {
+        /* ItemStack.isEmpty: HashedStack.EMPTY */
+        if (!mc_packet_bool(packet, false)) {
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        return true;
+    }
+    mc777_h_init(&c, inventory, MC777_HM_VALIDATE);
+    if (!mc777_h_finish(&c, mc777_h_patch_parse(&c, stack->components, stack->components_size, &patch), error)) {
+        return false;
+    }
+    memset(present, 0, sizeof(present));
+    memset(gone, 0, sizeof(gone));
+    /* HashedPatchMap.create: DataComponentPatch.split, each added value hashed */
+    for (size_t index = 0U; index < patch.count; ++index) {
+        const Mc777HPatchEntry *entry = &patch.entries[index];
+        if (entry->removed) {
+            gone[entry->type] = true;
+            ++removed;
+            continue;
+        }
+        if (!mc777_component_hash(inventory, entry->type, entry->value, &hashes[entry->type], error)) return false;
+        present[entry->type] = true;
+        ++added;
+    }
+    if (added > MC777_HASHED_PATCH_MAX || removed > MC777_HASHED_PATCH_MAX) {
+        mc777_set_error(error, MC_ERROR_INVALID_STATE);
+        return false;
+    }
+    (void)mc_packet_bool(packet, true);
+    (void)mc_packet_varint(packet, stack->item_id);
+    (void)mc_packet_varint(packet, stack->count);
+    (void)mc_packet_varint(packet, added);
+    for (int32_t type = 0; type < MC777_DC_TYPE_COUNT; ++type) {
+        if (!present[type]) continue;
+        (void)mc_packet_varint(packet, type);
+        (void)mc_packet_i32(packet, hashes[type]);
+    }
+    (void)mc_packet_varint(packet, removed);
+    for (int32_t type = 0; type < MC777_DC_TYPE_COUNT; ++type) {
+        if (gone[type]) (void)mc_packet_varint(packet, type);
+    }
+    if (packet->failed) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    return true;
 }
 
 /* ===== MEDIUM HASH END ===== */
