@@ -90,6 +90,7 @@ generate:
 		$(COMPONENT_SCHEMA_ARGS) \
 		--embed --api-header api.h --api-source api.c \
 		--embedded-report "$(EMBEDDED_REPORT)"
+	$(PYTHON) tools/inventory_gen.py --api-source api.c
 
 generate-check:
 	$(PYTHON) tools/schema_compiler.py \
@@ -98,6 +99,7 @@ generate-check:
 		--api-header api.h --api-source api.c \
 		--embedded-report "$(EMBEDDED_REPORT)" \
 		--verify-embedded
+	$(PYTHON) tools/inventory_gen.py --api-source api.c --check
 	@if [ -f "$(SCHEMA_PROTOCOL_JSON)" ]; then \
 		$(PYTHON) tools/schema_compiler.py \
 			--protocol-json "$(SCHEMA_PROTOCOL_JSON)" \
