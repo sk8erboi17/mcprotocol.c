@@ -7,8 +7,12 @@ mc_attribute_iterator_next
 mc_backend_name
 mc_block_change_iterator_next
 mc_canonical_header_init
+mc_chunk_bulk_iterator_init
+mc_chunk_bulk_iterator_next
+mc_chunk_legacy_scratch_size
 mc_chunk_section_block_state
 mc_chunk_section_iterator_init
+mc_chunk_section_iterator_init_legacy
 mc_chunk_section_iterator_next
 mc_client_attack_entity
 mc_client_backend
@@ -161,6 +165,7 @@ mc_reader_init
 mc_reader_init_mode
 mc_reader_inventory_slot_update
 mc_reader_item_stack
+mc_reader_map_chunk_bulk
 mc_reader_nbt
 mc_reader_nbt_name
 mc_reader_nbt_value
