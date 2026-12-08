@@ -51584,194 +51584,1494 @@ static bool mc777_menus_b_set_item_name(McInventory *inventory,
 
 /* handleContainerInput and the container_click packet, button clicks,
  * close, tick, hotbar, swap offhand, drop, use and release, pick, creative
- * slots, the screen actions and the prediction sequence. */
+ * slots, the screen actions and the prediction sequence.
+ *
+ * Every packet is built by an mc777_gm_write_* encoder (the packet's
+ * STREAM_CODEC, tested byte for byte against Mojang's) and leaves through
+ * mc777_inv_send. Hand keys run as Minecraft.handleKeybinds, which only
+ * runs with no screen open: with a container menu open they fail with
+ * MC_ERROR_INVALID_STATE before anything changes, and so do the screen
+ * actions when the containerMenu is not their menu type.
+ *
+ * Use (Minecraft.startUseItem, MultiPlayerGameMode.useItem, ItemStack.use)
+ * is modelled for Item.use (consumables that take time, swappable
+ * equippables of one item, blocks_attacks, kinetic_weapon, PASS otherwise)
+ * and for BowItem, CrossbowItem, TridentItem, SpyglassItem and the filled
+ * BucketItems (their own ray sees the same MISS: PASS). Refused with
+ * MC_ERROR_INVALID_STATE before any packet leaves (the hand iteration is
+ * planned first, then run): the other Item.use overrides of 26.3 (spawn
+ * eggs, boats and rafts, bundles, the empty bucket, BottleItem, EggItem,
+ * EmptyMapItem, EnderEyeItem, EnderpearlItem, ExperienceBottleItem,
+ * FireworkRocketItem, FishingRodItem, FoodOnAStickItem, InstrumentItem,
+ * KnowledgeBookItem, LingeringPotionItem, PlaceOnWaterBlockItem,
+ * SnowballItem, SplashPotionItem, WindChargeItem, WritableBookItem,
+ * WrittenBookItem), instant consumables (consume_seconds 0), equippables of
+ * more than one item (Inventory.add), use_remainder/use_cooldown side
+ * effects of an instant use (ItemCooldowns.addCooldown), a riptide trident
+ * out of water (isInRain) and a block target outside spectator mode
+ * (BlockState.useItemOn / ItemStack.useOn, sub-project 4). */
 
-/* MultiPlayerGameMode.handleContainerInput */
-static bool mc777_gm_handle_container_input(McInventory *inventory,
-    int32_t container_id, int32_t slot, int32_t button, int32_t input,
-    McError *error)
+#define MC777_GM_MAP_DEFAULT_SIZE 16       /* Hash.DEFAULT_INITIAL_SIZE */
+#define MC777_GM_MAP_TABLE_MAX 256         /* table of MC777_CLICK_MAX_CHANGED_SLOTS keys */
+#define MC777_GM_INT_PHI 0x9E3779B9U       /* HashCommon.INT_PHI */
+#define MC777_GM_HASHED_STACK_FIXED 21U    /* HashedStack: flag, item, count, both HashedPatchMap counts */
+#define MC777_GM_HASHED_ENTRY_MAX 5U       /* one HashedPatchMap entry: type id and int hash */
+#define MC777_GM_CLICK_HEADER_MAX 32U      /* container id, state id, slot, button, input, map size */
+#define MC777_GM_USE_DURATION_HELD 72000   /* Bow/Crossbow/TridentItem.getUseDuration, Item.getUseDuration of blocks_attacks/kinetic_weapon */
+#define MC777_GM_USE_DURATION_SPYGLASS 1200 /* SpyglassItem.getUseDuration */
+#define MC777_GM_DIRECTION_DOWN 0          /* Direction.DOWN.get3DDataValue() */
+#define MC777_GM_ENTITY_TYPE_PLAYER 159    /* BuiltInRegistries.ENTITY_TYPE id of EntityTypes.PLAYER in 26.3 */
+#define MC777_GM_SB_USE_ITEM_ON 66         /* ServerboundUseItemOnPacket id (not in INV-PROTOTYPES) */
+#define MC777_GM_NAME_MAX 512              /* longest tag name compared (identifiers are far shorter) */
+
+typedef enum {                     /* the Item.use that runs for an item */
+    MC777_GM_USE_ITEM = 0,           /* Item.use */
+    MC777_GM_USE_BOW,                /* BowItem.use */
+    MC777_GM_USE_CROSSBOW,           /* CrossbowItem.use */
+    MC777_GM_USE_TRIDENT,            /* TridentItem.use */
+    MC777_GM_USE_SPYGLASS,           /* SpyglassItem.use */
+    MC777_GM_USE_FILLED_BUCKET,      /* BucketItem.use of a bucket holding a fluid */
+    MC777_GM_USE_UNMODELLED          /* another Item.use override of 26.3 */
+} Mc777GmUseClass;
+
+typedef enum {                     /* what ItemStack.use does for one hand */
+    MC777_GM_PLAN_PASS = 0,          /* InteractionResult.PASS, nothing changes */
+    MC777_GM_PLAN_FAIL,              /* InteractionResult.FAIL, nothing changes */
+    MC777_GM_PLAN_START_USING,       /* LocalPlayer.startUsingItem, CONSUME */
+    MC777_GM_PLAN_CONSUME,           /* CONSUME with no client-side change (charged crossbow) */
+    MC777_GM_PLAN_EQUIP_SWAP,        /* Equippable.swapWithEquipmentSlot, SUCCESS */
+    MC777_GM_PLAN_UNMODELLED
+} Mc777GmPlanKind;
+
+typedef struct {
+    Mc777GmPlanKind kind;
+    int32_t duration;                /* use duration of START_USING */
+    int32_t equipment_slot;          /* Inventory slot of EQUIP_SWAP */
+} Mc777GmPlan;
+
+typedef enum {                     /* HitResult.Type of the caller's target */
+    MC777_GM_HIT_MISS = 0,
+    MC777_GM_HIT_BLOCK
+} Mc777GmHitType;
+
+typedef struct {                   /* BlockHitResult */
+    Mc777GmHitType type;
+    Mc777BlockPos pos;               /* getBlockPos */
+    int32_t direction;               /* getDirection().get3DDataValue() */
+    double x, y, z;                  /* getLocation */
+    bool inside;                     /* isInside */
+    bool world_border_hit;           /* isWorldBorderHit */
+} Mc777GmHit;
+
+/* HashedStack.STREAM_CODEC writer (mc777_hashed_stack_write; tests pass their own) */
+typedef bool (*Mc777GmHashedWriter)(const McInventory *inventory,
+    const McItemStack *stack, McPacket *packet, McError *error);
+
+/* ---- fastutil Int2ObjectOpenHashMap ---- */
+
+/* HashCommon.mix(int) */
+static uint32_t mc777_gm_hash_mix(int32_t key)
 {
-    (void)inventory;
-    (void)container_id;
-    (void)slot;
-    (void)button;
-    (void)input;
-    (void)error;
-    return false;
+    const uint32_t h = (uint32_t)key * MC777_GM_INT_PHI;
+    return h ^ (h >> 16);
+}
+
+/* HashCommon.arraySize(int, 0.75F): nextPowerOfTwo(ceil(expected / 0.75F)), at least 2 */
+static size_t mc777_gm_map_array_size(size_t expected)
+{
+    /* expected / 0.75F is k + 1/3 or k + 2/3 unless exact, so the float
+     * quotient rounds up to the same integer as ceil(4 * expected / 3) */
+    const size_t needed = (4U * expected + 2U) / 3U;
+    size_t size = 2U;
+    while (size < needed) size <<= 1;
+    return size;
+}
+
+/* HashCommon.maxFill(int, 0.75F) for a power of two n >= 2 */
+static size_t mc777_gm_map_max_fill(size_t n)
+{
+    const size_t fill = n - n / 4U;  /* ceil(n * 0.75F) */
+    return fill < n - 1U ? fill : n - 1U;
+}
+
+/* Int2ObjectOpenHashMap.rehash(int) */
+static void mc777_gm_map_rehash(int32_t *table, size_t *n, size_t real_size,
+    size_t new_n)
+{
+    int32_t moved[MC777_GM_MAP_TABLE_MAX];
+    memset(moved, 0, sizeof(moved));
+    const size_t mask = new_n - 1U;
+    size_t i = *n;
+    for (size_t j = real_size; j-- != 0U;) {
+        while (table[--i] == 0) {
+        }
+        size_t pos = (size_t)mc777_gm_hash_mix(table[i]) & mask;
+        while (moved[pos] != 0) pos = (pos + 1U) & mask;
+        moved[pos] = table[i];
+    }
+    memcpy(table, moved, new_n * sizeof(table[0]));
+    *n = new_n;
 }
 
 /* Int2ObjectOpenHashMap iteration order of changed slot ids (ordered gets the same ids) */
 static void mc777_gm_changed_slot_order(const int32_t *slots, size_t count,
     int32_t *ordered)
 {
-    (void)slots;
-    (void)count;
-    (void)ordered;
+    if (count == 0U) return;
+    if (count > MC777_CLICK_MAX_CHANGED_SLOTS) {
+        /* the packet refuses more entries (ByteBufCodecs.map limit); never asked */
+        memmove(ordered, slots, count * sizeof(slots[0]));
+        return;
+    }
+    /* new Int2ObjectOpenHashMap(): put in the given order, keys distinct */
+    int32_t table[MC777_GM_MAP_TABLE_MAX];
+    memset(table, 0, sizeof(table));
+    size_t n = mc777_gm_map_array_size(MC777_GM_MAP_DEFAULT_SIZE);
+    size_t max_fill = mc777_gm_map_max_fill(n);
+    size_t size = 0U;
+    bool contains_null_key = false;
+    for (size_t i = 0U; i < count; i++) {
+        const int32_t key = slots[i];
+        if (key == 0) {
+            if (contains_null_key) continue;
+            contains_null_key = true;  /* the null key lives at index n */
+        } else {
+            size_t pos = (size_t)mc777_gm_hash_mix(key) & (n - 1U);
+            bool present = false;
+            while (table[pos] != 0) {
+                if (table[pos] == key) {
+                    present = true;
+                    break;
+                }
+                pos = (pos + 1U) & (n - 1U);
+            }
+            if (present) continue;
+            table[pos] = key;
+        }
+        /* Int2ObjectOpenHashMap.insert: if (size++ >= maxFill) rehash(arraySize(size + 1, f)) */
+        if (size++ >= max_fill) {
+            const size_t real_size = contains_null_key ? size - 1U : size;
+            mc777_gm_map_rehash(table, &n, real_size,
+                mc777_gm_map_array_size(size + 1U));
+            max_fill = mc777_gm_map_max_fill(n);
+        }
+    }
+    /* MapIterator: the null key first, then the table from n - 1 down to 0 */
+    size_t out = 0U;
+    if (contains_null_key) ordered[out++] = 0;
+    for (size_t pos = n; pos-- != 0U;) {
+        if (table[pos] != 0) ordered[out++] = table[pos];
+    }
+}
+
+/* ---- packet encoders ---- */
+
+/* bytes HashedStack.STREAM_CODEC can take for a stack (each patch entry is at least one byte) */
+static size_t mc777_gm_hashed_stack_bound(const McItemStack *stack)
+{
+    if (mc777_stack_is_empty(stack)) return 1U;
+    size_t entries = stack->components_size;
+    if (entries > 2U * (size_t)MC777_HASHED_PATCH_MAX) {
+        entries = 2U * (size_t)MC777_HASHED_PATCH_MAX;
+    }
+    return MC777_GM_HASHED_STACK_FIXED + MC777_GM_HASHED_ENTRY_MAX * entries;
+}
+
+/* ServerboundContainerClickPacket.STREAM_CODEC (slots already in Int2ObjectOpenHashMap order) */
+static bool mc777_gm_write_container_click(const McInventory *inventory,
+    McPacket *packet, int32_t container_id, int32_t state_id, int32_t slot,
+    int32_t button, int32_t input, const int32_t *slots,
+    const McItemStack *const *stacks, size_t count, const McItemStack *carried,
+    Mc777GmHashedWriter write_hashed, McError *error)
+{
+    /* Shorts.checkedCast / SignedBytes.checkedCast, ByteBufCodecs.map max 128 */
+    if (slot < INT16_MIN || slot > INT16_MAX || button < INT8_MIN
+        || button > INT8_MAX || count > MC777_CLICK_MAX_CHANGED_SLOTS) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    (void)mc_packet_varint(packet, container_id);
+    (void)mc_packet_varint(packet, state_id);
+    (void)mc_packet_i16(packet, (int16_t)slot);
+    (void)mc_packet_i8(packet, (int8_t)button);
+    (void)mc_packet_varint(packet, input);
+    (void)mc_packet_varint(packet, (int32_t)count);
+    for (size_t i = 0U; i < count; i++) {
+        /* ByteBufCodecs.SHORT.map(Short::intValue, Integer::shortValue) */
+        (void)mc_packet_u16(packet, (uint16_t)((uint32_t)slots[i] & 0xFFFFU));
+        if (!write_hashed(inventory, stacks[i], packet, error)) return false;
+    }
+    if (!write_hashed(inventory, carried, packet, error)) return false;
+    if (packet->failed) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    return true;
+}
+
+/* ServerboundContainerButtonClickPacket.STREAM_CODEC */
+static bool mc777_gm_write_button_click(McPacket *packet, int32_t container_id,
+    int32_t button)
+{
+    (void)mc_packet_varint(packet, container_id);
+    return mc_packet_varint(packet, button);
+}
+
+/* ServerboundContainerClosePacket.STREAM_CODEC */
+static bool mc777_gm_write_container_close(McPacket *packet,
+    int32_t container_id)
+{
+    return mc_packet_varint(packet, container_id);
+}
+
+/* ServerboundContainerSlotStateChangedPacket.write */
+static bool mc777_gm_write_slot_state_changed(McPacket *packet, int32_t slot,
+    int32_t container_id, bool enabled)
+{
+    (void)mc_packet_varint(packet, slot);
+    (void)mc_packet_varint(packet, container_id);
+    return mc_packet_bool(packet, enabled);
+}
+
+/* ServerboundPickItemFromBlockPacket.STREAM_CODEC (pos is BlockPos.asLong) */
+static bool mc777_gm_write_pick_block(McPacket *packet, int64_t pos,
+    bool include_data)
+{
+    (void)mc_packet_i64(packet, pos);
+    return mc_packet_bool(packet, include_data);
+}
+
+/* ServerboundPickItemFromEntityPacket.STREAM_CODEC */
+static bool mc777_gm_write_pick_entity(McPacket *packet, int32_t entity_id,
+    bool include_data)
+{
+    (void)mc_packet_varint(packet, entity_id);
+    return mc_packet_bool(packet, include_data);
+}
+
+/* ServerboundPlayerActionPacket.write with BlockPos.ZERO, Direction.DOWN and sequence 0 */
+static bool mc777_gm_write_player_action(McPacket *packet, int32_t action)
+{
+    (void)mc_packet_varint(packet, action);
+    (void)mc_packet_i64(packet, 0);
+    (void)mc_packet_u8(packet, (uint8_t)MC777_GM_DIRECTION_DOWN);
+    return mc_packet_varint(packet, 0);
+}
+
+/* ServerboundSetCarriedItemPacket.write */
+static bool mc777_gm_write_set_carried_item(McPacket *packet, int32_t slot)
+{
+    return mc_packet_i16(packet, (int16_t)slot);
+}
+
+/* ServerboundUseItemPacket.write */
+static bool mc777_gm_write_use_item(McPacket *packet, int32_t hand,
+    int32_t sequence, float y_rot, float x_rot)
+{
+    (void)mc_packet_varint(packet, hand);
+    (void)mc_packet_varint(packet, sequence);
+    (void)mc_packet_float(packet, y_rot);
+    return mc_packet_float(packet, x_rot);
+}
+
+/* ServerboundUseItemOnPacket.write (FriendlyByteBuf.writeBlockHitResult; pos is BlockPos.asLong) */
+static bool mc777_gm_write_use_item_on(McPacket *packet, int32_t hand,
+    const Mc777GmHit *hit, int64_t pos, int32_t sequence)
+{
+    (void)mc_packet_varint(packet, hand);
+    (void)mc_packet_i64(packet, pos);
+    (void)mc_packet_varint(packet, hit->direction);
+    (void)mc_packet_float(packet, (float)(hit->x - (double)hit->pos.x));
+    (void)mc_packet_float(packet, (float)(hit->y - (double)hit->pos.y));
+    (void)mc_packet_float(packet, (float)(hit->z - (double)hit->pos.z));
+    (void)mc_packet_bool(packet, hit->inside);
+    (void)mc_packet_bool(packet, hit->world_border_hit);
+    return mc_packet_varint(packet, sequence);
+}
+
+/* ServerboundRenameItemPacket.write (FriendlyByteBuf.writeUtf) */
+static bool mc777_gm_write_rename_item(McPacket *packet, const char *name)
+{
+    return mc_packet_string(packet, name);
+}
+
+/* ServerboundSelectTradePacket.write */
+static bool mc777_gm_write_select_trade(McPacket *packet, int32_t index)
+{
+    return mc_packet_varint(packet, index);
+}
+
+/* ServerboundSetBeaconPacket.STREAM_CODEC (Optional<Holder<MobEffect>>, -1 = empty) */
+static bool mc777_gm_write_set_beacon(McPacket *packet, int32_t primary,
+    int32_t secondary)
+{
+    (void)mc_packet_bool(packet, primary >= 0);
+    if (primary >= 0) (void)mc_packet_varint(packet, primary);
+    (void)mc_packet_bool(packet, secondary >= 0);
+    if (secondary >= 0) (void)mc_packet_varint(packet, secondary);
+    return !packet->failed;
+}
+
+/* ServerboundSetCreativeModeSlotPacket.STREAM_CODEC */
+static bool mc777_gm_write_creative_slot(McPacket *packet, int32_t slot,
+    const McItemStack *stack)
+{
+    (void)mc_packet_i16(packet, (int16_t)slot);
+    return mc777_stack_write_untrusted(stack, packet);
+}
+
+/* Connection.send of an encoded packet (an encoder failure is MC_ERROR_INTERNAL) */
+static bool mc777_gm_send(McInventory *inventory, int32_t packet_id,
+    const McPacket *packet, McError *error)
+{
+    if (packet->failed) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    mc777_inv_send(inventory, packet_id, packet);
+    return true;
+}
+
+/* ---- MultiPlayerGameMode ---- */
+
+/* MultiPlayerGameMode.ensureHasSentCarriedItem */
+static bool mc777_gm_ensure_has_sent_carried_item(McInventory *inventory,
+    McError *error)
+{
+    const int32_t index = inventory->selected;
+    if (index == inventory->carried_index) return true;
+    inventory->carried_index = index;
+    unsigned char storage[2];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_set_carried_item(&packet, index);
+    return mc777_gm_send(inventory, MC777_INV_SB_SET_CARRIED_ITEM, &packet,
+        error);
+}
+
+/* MultiPlayerGameMode.handleContainerInput */
+static bool mc777_gm_handle_container_input(McInventory *inventory,
+    int32_t container_id, int32_t slot, int32_t button, int32_t input,
+    McError *error)
+{
+    Mc777Menu *menu = mc777_inv_container_menu(inventory);
+    if (menu == NULL || menu->slot_count < 0
+        || menu->slot_count > MC777_MENU_MAX_SLOTS) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    /* LOGGER.warn("Ignoring click in mismatching container ...") */
+    if (container_id != menu->container_id) return true;
+    const int32_t slot_count = menu->slot_count;
+    McItemStack before[MC777_MENU_MAX_SLOTS];
+    memset(before, 0, sizeof(before));
+    bool ok = true;
+    for (int32_t i = 0; ok && i < slot_count; i++) {
+        const McItemStack *item = mc777_menu_slot_stack(inventory, menu, i);
+        if (item == NULL) {
+            mc777_set_error(error, MC_ERROR_INTERNAL);
+            ok = false;
+        } else {
+            ok = mc777_stack_copy(&before[i], item, error);
+        }
+    }
+    if (ok) ok = mc777_menu_clicked(inventory, menu, slot, button, input, error);
+    int32_t changed[MC777_MENU_MAX_SLOTS];
+    size_t changed_count = 0U;
+    for (int32_t i = 0; ok && i < slot_count; i++) {
+        const McItemStack *after = mc777_menu_slot_stack(inventory, menu, i);
+        if (after == NULL) {
+            mc777_set_error(error, MC_ERROR_INTERNAL);
+            ok = false;
+        } else if (!mc777_stack_matches(&before[i], after)) {
+            changed[changed_count++] = i;
+        }
+    }
+    for (int32_t i = 0; i < slot_count; i++) mc777_stack_clear(&before[i]);
+    if (!ok) return false;
+
+    int32_t ordered[MC777_MENU_MAX_SLOTS];
+    const McItemStack *stacks[MC777_MENU_MAX_SLOTS];
+    mc777_gm_changed_slot_order(changed, changed_count, ordered);
+    size_t capacity = MC777_GM_CLICK_HEADER_MAX
+        + mc777_gm_hashed_stack_bound(&menu->carried);
+    for (size_t i = 0U; i < changed_count; i++) {
+        stacks[i] = mc777_menu_slot_stack(inventory, menu, ordered[i]);
+        capacity += 2U + mc777_gm_hashed_stack_bound(stacks[i]);
+    }
+    unsigned char *storage = malloc(capacity);
+    if (storage == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    McPacket packet;
+    mc_packet_init(&packet, storage, capacity);
+    ok = mc777_gm_write_container_click(inventory, &packet, container_id,
+        menu->state_id, slot, button, input, ordered, stacks, changed_count,
+        &menu->carried, mc777_hashed_stack_write, error)
+        && mc777_gm_send(inventory, MC777_INV_SB_CONTAINER_CLICK, &packet,
+            error);
+    free(storage);
+    return ok;
+}
+
+/* MultiPlayerGameMode.handleInventoryButtonClick */
+static bool mc777_gm_send_button_click(McInventory *inventory,
+    int32_t container_id, int32_t button, McError *error)
+{
+    unsigned char storage[10];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_button_click(&packet, container_id, button);
+    return mc777_gm_send(inventory, MC777_INV_SB_CONTAINER_BUTTON_CLICK,
+        &packet, error);
 }
 
 /* screen button path: clickMenuButton, then MultiPlayerGameMode.handleInventoryButtonClick */
 static bool mc777_gm_click_button(McInventory *inventory, int32_t container_id,
     int32_t button, McError *error)
 {
-    (void)inventory;
-    (void)container_id;
-    (void)button;
-    (void)error;
-    return false;
+    Mc777Menu *menu = mc777_inv_container_menu(inventory);
+    if (menu == NULL) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    if (container_id != menu->container_id) return true;
+    /* LecternScreen.sendButtonClick sends without a local clickMenuButton;
+     * Enchantment/Loom/StonecutterScreen send only what the menu accepted */
+    if (menu->menu_type != MC_MENU_LECTERN) {
+        bool accepted = false;
+        if (!mc777_menu_click_menu_button(inventory, menu, button, &accepted,
+                error)) {
+            return false;
+        }
+        if (!accepted) return true;
+    }
+    return mc777_gm_send_button_click(inventory, menu->container_id, button,
+        error);
+}
+
+/* LocalPlayer.clientSideCloseContainer: Player.closeContainer, then Screen.removed of the closed screen's menu */
+static bool mc777_gm_close_screen(McInventory *inventory, bool inventory_screen,
+    McError *error)
+{
+    if (inventory->menu_open) {
+        inventory->menu_open = false;
+        const bool ok = mc777_menu_removed(inventory, &inventory->open_menu,
+            error);
+        mc777_menu_free(&inventory->open_menu);
+        return ok;
+    }
+    if (!inventory_screen) return true;
+    return mc777_menu_removed(inventory, &inventory->inventory_menu, error);
 }
 
 /* LocalPlayer.closeContainer */
 static bool mc777_gm_close_container(McInventory *inventory,
     McError *error)
 {
-    (void)inventory;
-    (void)error;
-    return false;
+    const Mc777Menu *menu = mc777_inv_container_menu(inventory);
+    if (menu == NULL) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    unsigned char storage[5];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_container_close(&packet, menu->container_id);
+    if (!mc777_gm_send(inventory, MC777_INV_SB_CONTAINER_CLOSE, &packet,
+            error)) {
+        return false;
+    }
+    /* the action closes the screen the caller has open: the container's,
+     * or the player inventory screen when no container is open */
+    return mc777_gm_close_screen(inventory, true, error);
 }
 
 /* LocalPlayer.clientSideCloseContainer (container_close from the server) */
 static bool mc777_gm_client_side_close(McInventory *inventory,
     McError *error)
 {
-    (void)inventory;
-    (void)error;
-    return false;
+    /* no InventoryScreen is modelled outside the close action, so a server
+     * close without a container menu removes nothing */
+    return mc777_gm_close_screen(inventory, false, error);
 }
 
 /* MultiPlayerGameMode.tick (ensureHasSentCarriedItem) */
 static bool mc777_gm_tick(McInventory *inventory, McError *error)
 {
-    (void)inventory;
-    (void)error;
-    return false;
+    return mc777_gm_ensure_has_sent_carried_item(inventory, error);
 }
 
 /* new MultiPlayerGameMode at login (carriedIndex 0, prediction handler reset) */
 static void mc777_gm_on_login(McInventory *inventory)
 {
-    (void)inventory;
+    inventory->carried_index = 0;
+    inventory->prediction_sequence = 0;
+}
+
+/* Minecraft.handleKeybinds runs only with no screen open */
+static bool mc777_gm_keys_available(const McInventory *inventory,
+    McError *error)
+{
+    if (inventory->menu_open) {
+        mc777_set_error(error, MC_ERROR_INVALID_STATE);
+        return false;
+    }
+    return true;
+}
+
+/* Player.isSpectator of the local player (MultiPlayerGameMode.localPlayerMode) */
+static bool mc777_gm_is_spectator(const McInventory *inventory)
+{
+    return inventory->player->player.game_mode == MC_GAME_MODE_SPECTATOR;
+}
+
+/* Player.isCreative of the local player */
+static bool mc777_gm_is_creative(const McInventory *inventory)
+{
+    return inventory->player->player.game_mode == MC_GAME_MODE_CREATIVE;
 }
 
 /* Minecraft.handleKeybinds hotbar key */
 static bool mc777_gm_select_hotbar(McInventory *inventory, int32_t slot,
     McError *error)
 {
-    (void)inventory;
-    (void)slot;
-    (void)error;
-    return false;
+    if (!mc777_gm_keys_available(inventory, error)) return false;
+    /* a spectator's hotbar key drives the spectator menu, not the inventory */
+    if (mc777_gm_is_spectator(inventory)) return true;
+    mc777_inv_set_selected(inventory, slot);
+    return true;
+}
+
+/* ServerboundPlayerActionPacket of a hand key */
+static bool mc777_gm_send_player_action(McInventory *inventory, int32_t action,
+    McError *error)
+{
+    unsigned char storage[16];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_player_action(&packet, action);
+    return mc777_gm_send(inventory, MC777_INV_SB_PLAYER_ACTION, &packet, error);
 }
 
 /* Minecraft.handleKeybinds keySwapOffhand */
 static bool mc777_gm_swap_offhand(McInventory *inventory,
     McError *error)
 {
-    (void)inventory;
-    (void)error;
-    return false;
+    if (!mc777_gm_keys_available(inventory, error)) return false;
+    if (mc777_gm_is_spectator(inventory)) return true;
+    /* sent straight through the connection (no ensureHasSentCarriedItem);
+     * the client does not predict the swap, the server's slot updates do it */
+    return mc777_gm_send_player_action(inventory,
+        MC777_PLAYER_ACTION_SWAP_ITEM_WITH_OFFHAND, error);
 }
 
 /* MultiPlayerGameMode.dropItem */
 static bool mc777_gm_drop_item(McInventory *inventory, bool all,
     McError *error)
 {
-    (void)inventory;
-    (void)all;
-    (void)error;
+    if (!mc777_gm_keys_available(inventory, error)) return false;
+    if (mc777_gm_is_spectator(inventory)) return true;
+    McItemStack prediction;
+    memset(&prediction, 0, sizeof(prediction));
+    const bool removed = mc777_inv_remove_from_selected(inventory, all,
+        &prediction, error);
+    mc777_stack_clear(&prediction);
+    if (!removed) return false;
+    if (!mc777_gm_ensure_has_sent_carried_item(inventory, error)) return false;
+    return mc777_gm_send_player_action(inventory, all
+        ? MC777_PLAYER_ACTION_DROP_ALL_ITEMS : MC777_PLAYER_ACTION_DROP_ITEM,
+        error);
+}
+
+/* ---- ItemStack.use ---- */
+
+/* Item key comparison for the Item subclass checks */
+static bool mc777_gm_key_ends_with(const char *key, const char *suffix)
+{
+    const size_t key_length = strlen(key);
+    const size_t suffix_length = strlen(suffix);
+    return key_length >= suffix_length
+        && strcmp(key + key_length - suffix_length, suffix) == 0;
+}
+
+/* the 26.3 Item subclass whose use(Level, Player, InteractionHand) runs for an item key */
+static Mc777GmUseClass mc777_gm_use_class(const char *key)
+{
+    static const char *const unmodelled[] = {
+        "minecraft:bucket", "minecraft:glass_bottle", "minecraft:egg",
+        "minecraft:blue_egg", "minecraft:brown_egg", "minecraft:map",
+        "minecraft:ender_eye", "minecraft:ender_pearl",
+        "minecraft:experience_bottle", "minecraft:firework_rocket",
+        "minecraft:fishing_rod", "minecraft:carrot_on_a_stick",
+        "minecraft:warped_fungus_on_a_stick", "minecraft:goat_horn",
+        "minecraft:knowledge_book", "minecraft:lingering_potion",
+        "minecraft:lily_pad", "minecraft:frogspawn", "minecraft:snowball",
+        "minecraft:splash_potion", "minecraft:wind_charge",
+        "minecraft:writable_book", "minecraft:written_book"
+    };
+    static const char *const filled_buckets[] = {
+        "minecraft:water_bucket", "minecraft:lava_bucket",
+        "minecraft:pufferfish_bucket", "minecraft:salmon_bucket",
+        "minecraft:cod_bucket", "minecraft:tropical_fish_bucket",
+        "minecraft:axolotl_bucket", "minecraft:sulfur_cube_bucket",
+        "minecraft:tadpole_bucket"
+    };
+    if (key == NULL) return MC777_GM_USE_UNMODELLED;
+    if (strcmp(key, "minecraft:bow") == 0) return MC777_GM_USE_BOW;
+    if (strcmp(key, "minecraft:crossbow") == 0) return MC777_GM_USE_CROSSBOW;
+    if (strcmp(key, "minecraft:trident") == 0) return MC777_GM_USE_TRIDENT;
+    if (strcmp(key, "minecraft:spyglass") == 0) return MC777_GM_USE_SPYGLASS;
+    for (size_t i = 0U; i < sizeof(filled_buckets) / sizeof(filled_buckets[0]); i++) {
+        if (strcmp(key, filled_buckets[i]) == 0) return MC777_GM_USE_FILLED_BUCKET;
+    }
+    for (size_t i = 0U; i < sizeof(unmodelled) / sizeof(unmodelled[0]); i++) {
+        if (strcmp(key, unmodelled[i]) == 0) return MC777_GM_USE_UNMODELLED;
+    }
+    /* SpawnEggItem, BoatItem (boats, chest boats, rafts), BundleItem */
+    if (mc777_gm_key_ends_with(key, "_spawn_egg")
+        || mc777_gm_key_ends_with(key, "_boat")
+        || mc777_gm_key_ends_with(key, "_raft")
+        || strcmp(key, "minecraft:bundle") == 0
+        || mc777_gm_key_ends_with(key, "_bundle")) {
+        return MC777_GM_USE_UNMODELLED;
+    }
+    return MC777_GM_USE_ITEM;
+}
+
+/* ItemStack.is(Item) by registry key */
+static bool mc777_gm_stack_is(const McItemStack *stack, const char *key)
+{
+    if (mc777_stack_is_empty(stack)) return false;
+    const char *item_key = mc777_item_key(stack->item_id);
+    return item_key != NULL && strcmp(item_key, key) == 0;
+}
+
+/* LivingEntity.getItemInHand: the selected hotbar slot or the offhand slot */
+static int32_t mc777_gm_hand_slot(const McInventory *inventory, int32_t hand)
+{
+    return hand == MC777_HAND_MAIN ? inventory->selected
+                                   : MC777_INV_SLOT_OFFHAND;
+}
+
+/* LivingEntity.getItemInHand */
+static McItemStack *mc777_gm_item_in_hand(McInventory *inventory, int32_t hand)
+{
+    return mc777_inv_item(inventory, mc777_gm_hand_slot(inventory, hand));
+}
+
+/* DataComponentHolder.has */
+static bool mc777_gm_has(const McItemStack *stack, int32_t type)
+{
+    McBytes value;
+    return mc777_stack_component(stack, type, &value);
+}
+
+/* DataComponentHolder.getOrDefault of a VarInt component (DAMAGE, MAX_DAMAGE) */
+static int32_t mc777_gm_varint_component(const McItemStack *stack,
+    int32_t type, int32_t fallback)
+{
+    McBytes value;
+    if (!mc777_stack_component(stack, type, &value)) return fallback;
+    McReader reader;
+    mc_reader_init(&reader, value.data, value.size);
+    int32_t result = 0;
+    return mc_reader_varint(&reader, &result) ? result : fallback;
+}
+
+/* ItemStack.nextDamageWillBreak */
+static bool mc777_gm_next_damage_will_break(const McItemStack *stack)
+{
+    /* isDamageableItem: MAX_DAMAGE and DAMAGE without UNBREAKABLE */
+    if (!mc777_gm_has(stack, MC777_DC_MAX_DAMAGE)
+        || mc777_gm_has(stack, MC777_DC_UNBREAKABLE)
+        || !mc777_gm_has(stack, MC777_DC_DAMAGE)) {
+        return false;
+    }
+    const int32_t max_damage = mc777_gm_varint_component(stack,
+        MC777_DC_MAX_DAMAGE, 0);
+    int32_t damage = mc777_gm_varint_component(stack, MC777_DC_DAMAGE, 0);
+    /* getDamageValue: Mth.clamp(damage, 0, getMaxDamage()) */
+    if (damage < 0) damage = 0;
+    if (damage > max_damage) damage = max_damage;
+    return damage >= (int32_t)((uint32_t)max_damage - 1U);
+}
+
+/* ProjectileWeaponItem.ARROW_ONLY */
+static bool mc777_gm_is_arrow(const McInventory *inventory,
+    const McItemStack *stack)
+{
+    return !mc777_stack_is_empty(stack) && mc777_inv_tag_contains(inventory,
+        "minecraft:item", "minecraft:arrows", stack->item_id);
+}
+
+/* !Player.getProjectile(weapon).isEmpty() for a bow (ARROW_ONLY held) or crossbow (ARROW_OR_FIREWORK held) */
+static bool mc777_gm_has_projectile(McInventory *inventory, bool crossbow)
+{
+    /* ProjectileWeaponItem.getHeldProjectile: offhand, then main hand */
+    for (int32_t hand = MC777_HAND_OFF; hand >= MC777_HAND_MAIN; hand--) {
+        const McItemStack *held = mc777_gm_item_in_hand(inventory, hand);
+        if (held == NULL) continue;
+        if (mc777_gm_is_arrow(inventory, held)
+            || (crossbow && mc777_gm_stack_is(held, "minecraft:firework_rocket"))) {
+            return true;
+        }
+    }
+    for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) {
+        const McItemStack *item = mc777_inv_item(inventory, slot);
+        if (item != NULL && mc777_gm_is_arrow(inventory, item)) return true;
+    }
+    /* hasInfiniteMaterials: new ItemStack(Items.ARROW) */
+    return inventory->player->player.abilities.instabuild;
+}
+
+/* EnchantmentHelper.has(stack, PREVENT_ARMOR_CHANGE) with the vanilla enchantments (binding_curse) */
+static bool mc777_gm_prevents_armor_change(const McInventory *inventory,
+    const McItemStack *stack)
+{
+    McBytes value;
+    if (mc777_stack_is_empty(stack)
+        || !mc777_stack_component(stack, MC777_DC_ENCHANTMENTS, &value)) {
+        return false;
+    }
+    McReader reader;
+    mc_reader_init(&reader, value.data, value.size);
+    int32_t count = 0;
+    if (!mc_reader_varint(&reader, &count)) return false;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0, level = 0;
+        if (!mc_reader_varint(&reader, &id) || !mc_reader_varint(&reader, &level)) {
+            return false;
+        }
+        const char *key = mc777_inv_registry_key(inventory,
+            "minecraft:enchantment", id);
+        if (key != NULL && strcmp(key, "minecraft:binding_curse") == 0) {
+            return true;
+        }
+    }
     return false;
+}
+
+/* consumes one Holder<SoundEvent> (ByteBufCodecs.holder: id + 1, or 0 and a direct SoundEvent) */
+static bool mc777_gm_skip_sound(McReader *reader)
+{
+    int32_t id = 0;
+    if (!mc_reader_varint(reader, &id)) return false;
+    if (id != 0) return true;
+    McBytes location;
+    bool has_range = false;
+    float range = 0.0F;
+    if (!mc_reader_string_bounded(reader, 32767U, &location)
+        || !mc_reader_bool(reader, &has_range)) {
+        return false;
+    }
+    return !has_range || mc_reader_float(reader, &range);
+}
+
+/* consumes an Optional<Identifier> / Optional<ResourceKey> */
+static bool mc777_gm_skip_optional_identifier(McReader *reader)
+{
+    bool present = false;
+    McBytes identifier;
+    if (!mc_reader_bool(reader, &present)) return false;
+    return !present || mc_reader_string_bounded(reader, 32767U, &identifier);
+}
+
+/* Equippable.STREAM_CODEC fields swapWithEquipmentSlot reads, and canBeEquippedBy(EntityTypes.PLAYER) */
+static bool mc777_gm_read_equippable(const McInventory *inventory,
+    McBytes value, int32_t *slot_id, bool *swappable, bool *player_allowed)
+{
+    McReader reader;
+    mc_reader_init(&reader, value.data, value.size);
+    bool has_allowed = false;
+    if (!mc_reader_varint(&reader, slot_id) || !mc777_gm_skip_sound(&reader)
+        || !mc777_gm_skip_optional_identifier(&reader)
+        || !mc777_gm_skip_optional_identifier(&reader)
+        || !mc_reader_bool(&reader, &has_allowed)) {
+        return false;
+    }
+    *player_allowed = !has_allowed;
+    if (has_allowed) {
+        /* ByteBufCodecs.holderSet: size + 1 of direct ids, or 0 and a tag */
+        int32_t size = 0;
+        if (!mc_reader_varint(&reader, &size)) return false;
+        if (size == 0) {
+            McBytes tag;
+            if (!mc_reader_string_bounded(&reader, 32767U, &tag)) return false;
+            char name[MC777_GM_NAME_MAX];
+            if (tag.size < sizeof(name)) {
+                if (tag.size != 0U) memcpy(name, tag.data, tag.size);
+                name[tag.size] = '\0';
+                *player_allowed = mc777_inv_tag_contains(inventory,
+                    "minecraft:entity_type", name, MC777_GM_ENTITY_TYPE_PLAYER);
+            }
+        } else {
+            for (int32_t i = 0; i < size - 1; i++) {
+                int32_t id = 0;
+                if (!mc_reader_varint(&reader, &id)) return false;
+                if (id == MC777_GM_ENTITY_TYPE_PLAYER) *player_allowed = true;
+            }
+        }
+    }
+    bool dispensable = false;
+    if (!mc_reader_bool(&reader, &dispensable)) return false;
+    return mc_reader_bool(&reader, swappable);
+}
+
+/* Player equipment slot of an EquipmentSlot stream id (MAINHAND for an unknown id, ByIdMap ZERO) */
+static int32_t mc777_gm_equipment_inventory_slot(const McInventory *inventory,
+    int32_t slot_id)
+{
+    switch (slot_id) {
+    case 1: return MC777_INV_SLOT_FEET;
+    case 2: return MC777_INV_SLOT_LEGS;
+    case 3: return MC777_INV_SLOT_CHEST;
+    case 4: return MC777_INV_SLOT_HEAD;
+    case 5: return MC777_INV_SLOT_OFFHAND;
+    case 6: return MC777_INV_SLOT_BODY;
+    case 7: return MC777_INV_SLOT_SADDLE;
+    default: return inventory->selected;
+    }
+}
+
+/* Item.getUseDuration of a Consumable: Consumable.consumeTicks */
+static bool mc777_gm_consume_ticks(McBytes consumable, int32_t *ticks)
+{
+    McReader reader;
+    mc_reader_init(&reader, consumable.data, consumable.size);
+    float seconds = 0.0F;
+    if (!mc_reader_float(&reader, &seconds)) return false;
+    *ticks = mc777_java_f2i(seconds * 20.0F);
+    return true;
+}
+
+/* Item.use (and Consumable.startConsuming, Equippable.swapWithEquipmentSlot) as a plan */
+static void mc777_gm_plan_item_use(McInventory *inventory,
+    const McItemStack *stack, Mc777GmPlan *plan)
+{
+    McBytes value;
+    if (mc777_stack_component(stack, MC777_DC_CONSUMABLE, &value)) {
+        int32_t ticks = 0;
+        if (!mc777_gm_consume_ticks(value, &ticks)) return;
+        /* Consumable.canConsume: Player.canEat(food.canAlwaysEat) */
+        McBytes food;
+        if (mc777_stack_component(stack, MC777_DC_FOOD, &food)) {
+            McReader reader;
+            mc_reader_init(&reader, food.data, food.size);
+            int32_t nutrition = 0;
+            float saturation = 0.0F;
+            bool can_always_eat = false;
+            if (!mc_reader_varint(&reader, &nutrition)
+                || !mc_reader_float(&reader, &saturation)
+                || !mc_reader_bool(&reader, &can_always_eat)) {
+                return;
+            }
+            const McLocalPlayer *player = inventory->player;
+            if (!player->player.abilities.invulnerable && !can_always_eat
+                && player->player.food_level >= 20) {
+                plan->kind = MC777_GM_PLAN_FAIL;
+                return;
+            }
+        }
+        /* consumeTicks <= 0 runs onConsume on the client: not modelled */
+        if (ticks > 0) {
+            plan->kind = MC777_GM_PLAN_START_USING;
+            plan->duration = ticks;
+        }
+        return;
+    }
+    if (mc777_stack_component(stack, MC777_DC_EQUIPPABLE, &value)) {
+        int32_t slot_id = 0;
+        bool swappable = false, player_allowed = false;
+        if (!mc777_gm_read_equippable(inventory, value, &slot_id, &swappable,
+                &player_allowed)) {
+            return;
+        }
+        if (swappable) {
+            if (!player_allowed) {
+                plan->kind = MC777_GM_PLAN_PASS;
+                return;
+            }
+            const int32_t target = mc777_gm_equipment_inventory_slot(inventory,
+                slot_id);
+            const McItemStack *equipped = mc777_inv_item(inventory, target);
+            if (equipped == NULL) return;
+            if ((mc777_gm_prevents_armor_change(inventory, equipped)
+                    && !mc777_gm_is_creative(inventory))
+                || mc777_stack_same_item_same_components(stack, equipped)) {
+                plan->kind = MC777_GM_PLAN_FAIL;
+                return;
+            }
+            /* more than one item goes through Inventory.add; an instant
+             * success applies use_remainder / use_cooldown */
+            if (stack->count > 1 || mc777_gm_has(stack, MC777_DC_USE_REMAINDER)
+                || mc777_gm_has(stack, MC777_DC_USE_COOLDOWN)) {
+                return;
+            }
+            plan->kind = MC777_GM_PLAN_EQUIP_SWAP;
+            plan->equipment_slot = target;
+            return;
+        }
+    }
+    if (mc777_gm_has(stack, MC777_DC_BLOCKS_ATTACKS)
+        || mc777_gm_has(stack, MC777_DC_KINETIC_WEAPON)) {
+        plan->kind = MC777_GM_PLAN_START_USING;
+        plan->duration = MC777_GM_USE_DURATION_HELD;
+        return;
+    }
+    plan->kind = MC777_GM_PLAN_PASS;
+}
+
+/* ItemStack.use for one hand (the Item subclass's use), as a plan run later */
+static void mc777_gm_plan_use(McInventory *inventory, int32_t hand,
+    Mc777GmPlan *plan)
+{
+    plan->kind = MC777_GM_PLAN_UNMODELLED;
+    plan->duration = 0;
+    plan->equipment_slot = -1;
+    const McItemStack *stack = mc777_gm_item_in_hand(inventory, hand);
+    if (stack == NULL) return;
+    /* MultiPlayerGameMode.useItem: a cooldown sends the packet and passes */
+    if (mc777_inv_on_cooldown(inventory, stack)) {
+        plan->kind = MC777_GM_PLAN_PASS;
+        return;
+    }
+    const McLocalPlayer *player = inventory->player;
+    switch (mc777_gm_use_class(mc777_item_key(stack->item_id))) {
+    case MC777_GM_USE_ITEM:
+        mc777_gm_plan_item_use(inventory, stack, plan);
+        return;
+    case MC777_GM_USE_BOW:
+        /* BowItem.use */
+        if (mc777_gm_has_projectile(inventory, false)) {
+            plan->kind = MC777_GM_PLAN_START_USING;
+            plan->duration = MC777_GM_USE_DURATION_HELD;
+        } else {
+            plan->kind = MC777_GM_PLAN_FAIL;
+        }
+        return;
+    case MC777_GM_USE_CROSSBOW: {
+        /* CrossbowItem.use: shooting a charged crossbow is server side */
+        McBytes charged;
+        if (mc777_stack_component(stack, MC777_DC_CHARGED_PROJECTILES, &charged)) {
+            McReader reader;
+            mc_reader_init(&reader, charged.data, charged.size);
+            int32_t count = 0;
+            if (!mc_reader_varint(&reader, &count)) return;
+            if (count > 0) {
+                plan->kind = MC777_GM_PLAN_CONSUME;
+                return;
+            }
+        }
+        if (mc777_gm_has_projectile(inventory, true)) {
+            plan->kind = MC777_GM_PLAN_START_USING;
+            plan->duration = MC777_GM_USE_DURATION_HELD;
+        } else {
+            plan->kind = MC777_GM_PLAN_FAIL;
+        }
+        return;
+    }
+    case MC777_GM_USE_TRIDENT: {
+        /* TridentItem.use */
+        if (mc777_gm_next_damage_will_break(stack)) {
+            plan->kind = MC777_GM_PLAN_FAIL;
+            return;
+        }
+        Mc777ItemStack projected;
+        mc777_inv_project_stack(stack, &projected);
+        if (projected.spin_attack_strength > 0.0F
+            && !player->entity.was_touching_water) {
+            return;  /* Entity.isInWaterOrRain needs the weather: not modelled */
+        }
+        plan->kind = MC777_GM_PLAN_START_USING;
+        plan->duration = MC777_GM_USE_DURATION_HELD;
+        return;
+    }
+    case MC777_GM_USE_SPYGLASS:
+        /* SpyglassItem.use: ItemUtils.startUsingInstantly */
+        plan->kind = MC777_GM_PLAN_START_USING;
+        plan->duration = MC777_GM_USE_DURATION_SPYGLASS;
+        return;
+    case MC777_GM_USE_FILLED_BUCKET:
+        /* BucketItem.use: the ClipContext.Fluid.NONE ray misses like the target */
+        plan->kind = MC777_GM_PLAN_PASS;
+        return;
+    case MC777_GM_USE_UNMODELLED:
+    default:
+        return;
+    }
+}
+
+/* InteractionResult.Success of a planned use */
+static bool mc777_gm_plan_success(const Mc777GmPlan *plan)
+{
+    return plan->kind == MC777_GM_PLAN_START_USING
+        || plan->kind == MC777_GM_PLAN_CONSUME
+        || plan->kind == MC777_GM_PLAN_EQUIP_SWAP;
+}
+
+/* LocalPlayer.startUsingItem */
+static void mc777_gm_start_using_item(McInventory *inventory, int32_t hand,
+    int32_t duration)
+{
+    McLocalPlayer *player = inventory->player;
+    const McItemStack *stack = mc777_gm_item_in_hand(inventory, hand);
+    if (stack == NULL || mc777_stack_is_empty(stack)
+        || player->local.started_using_item) {
+        return;
+    }
+    /* LivingEntity.startUsingItem (client): useItem, useItemRemaining */
+    mc777_inv_project_stack(stack, &player->living.use_item);
+    player->living.use_item_remaining = duration;
+    player->local.started_using_item = true;
+    player->local.using_item_hand = hand;
+}
+
+/* Equippable.swapWithEquipmentSlot (one item), then MultiPlayerGameMode.useItem's setItemInHand */
+static bool mc777_gm_equip_swap(McInventory *inventory, int32_t hand,
+    int32_t equipment_slot, McError *error)
+{
+    const int32_t hand_slot = mc777_gm_hand_slot(inventory, hand);
+    McItemStack in_hand, in_equipment;
+    memset(&in_hand, 0, sizeof(in_hand));
+    memset(&in_equipment, 0, sizeof(in_equipment));
+    const McItemStack *hand_item = mc777_inv_item(inventory, hand_slot);
+    const McItemStack *equipped = mc777_inv_item(inventory, equipment_slot);
+    bool ok = hand_item != NULL && equipped != NULL;
+    if (!ok) mc777_set_error(error, MC_ERROR_INTERNAL);
+    if (ok) ok = mc777_stack_copy(&in_hand, hand_item, error);
+    if (ok) ok = mc777_stack_copy(&in_equipment, equipped, error);
+    if (ok) {
+        /* swappedToEquipment: inHand.copy() in creative, else inHand.copyAndClear() */
+        ok = mc777_inv_set_item(inventory, equipment_slot, &in_hand, error);
+    }
+    if (ok && (!mc777_gm_is_creative(inventory)
+            || !mc777_stack_is_empty(&in_equipment))) {
+        /* the hand gets the old equipment (empty when there was none and
+         * the hand stack was cleared); creative keeps the hand otherwise */
+        ok = mc777_inv_set_item(inventory, hand_slot, &in_equipment, error);
+    }
+    mc777_stack_clear(&in_hand);
+    mc777_stack_clear(&in_equipment);
+    return ok;
+}
+
+/* runs a planned ItemStack.use and MultiPlayerGameMode.useItem's hand update */
+static bool mc777_gm_apply_use(McInventory *inventory, int32_t hand,
+    const Mc777GmPlan *plan, McError *error)
+{
+    switch (plan->kind) {
+    case MC777_GM_PLAN_START_USING:
+        mc777_gm_start_using_item(inventory, hand, plan->duration);
+        return true;
+    case MC777_GM_PLAN_EQUIP_SWAP:
+        return mc777_gm_equip_swap(inventory, hand, plan->equipment_slot, error);
+    case MC777_GM_PLAN_PASS:
+    case MC777_GM_PLAN_FAIL:
+    case MC777_GM_PLAN_CONSUME:
+        return true;
+    case MC777_GM_PLAN_UNMODELLED:
+    default:
+        mc777_set_error(error, MC_ERROR_INVALID_STATE);
+        return false;
+    }
+}
+
+/* MultiPlayerGameMode.useItem (not spectator): carried item, prediction, use, use_item */
+static bool mc777_gm_use_item(McInventory *inventory, int32_t hand,
+    const Mc777GmPlan *plan, McError *error)
+{
+    if (!mc777_gm_ensure_has_sent_carried_item(inventory, error)) return false;
+    /* BlockStatePredictionHandler.startPredicting */
+    const int32_t sequence = ++inventory->prediction_sequence;
+    const McLocalPlayer *player = inventory->player;
+    unsigned char storage[24];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_use_item(&packet, hand, sequence,
+        player->entity.y_rot, player->entity.x_rot);
+    if (!mc777_gm_apply_use(inventory, hand, plan, error)) return false;
+    return mc777_gm_send(inventory, MC777_INV_SB_USE_ITEM, &packet, error);
+}
+
+/* BlockPos.asLong */
+static int64_t mc777_gm_pack_block_pos(Mc777BlockPos pos)
+{
+    return mc777_block_pos_as_long(pos);
+}
+
+/* MultiPlayerGameMode.useItemOn as far as it is modelled: border, spectator CONSUME */
+static bool mc777_gm_use_item_on(McInventory *inventory, int32_t hand,
+    const Mc777GmHit *hit, bool *success, bool *fail, McError *error)
+{
+    *success = false;
+    *fail = false;
+    if (!mc777_gm_ensure_has_sent_carried_item(inventory, error)) return false;
+    if (!mc777_border_is_within_bounds_xz(inventory->player->world,
+            (double)hit->pos.x, (double)hit->pos.z)) {
+        *fail = true;  /* InteractionResult.FAIL, nothing sent */
+        return true;
+    }
+    const int32_t sequence = ++inventory->prediction_sequence;
+    unsigned char storage[48];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_use_item_on(&packet, hand, hit,
+        mc777_gm_pack_block_pos(hit->pos), sequence);
+    /* performUseItemOn in spectator mode: CONSUME */
+    *success = true;
+    return mc777_gm_send(inventory, MC777_GM_SB_USE_ITEM_ON, &packet, error);
+}
+
+/* Minecraft.startUseItem for a MISS or BLOCK target (hands MAIN_HAND, then OFF_HAND) */
+static bool mc777_gm_start_use_item_at(McInventory *inventory,
+    const Mc777GmHit *hit, McError *error)
+{
+    if (!mc777_gm_keys_available(inventory, error)) return false;
+    McLocalPlayer *player = inventory->player;
+    /* handleKeybinds swallows the use key while an item is in use;
+     * MultiPlayerGameMode.isDestroying is false (no block breaking) */
+    if (player->local.started_using_item || player->local.hands_busy) return true;
+    const bool spectator = mc777_gm_is_spectator(inventory);
+    const bool block = hit != NULL && hit->type == MC777_GM_HIT_BLOCK;
+    /* plan both hands first: an unmodelled step refuses before any packet */
+    Mc777GmPlan plans[2];
+    int32_t last_hand = MC777_HAND_OFF;
+    for (int32_t hand = MC777_HAND_MAIN; hand <= MC777_HAND_OFF; hand++) {
+        const McItemStack *held = mc777_gm_item_in_hand(inventory, hand);
+        if (held == NULL) {
+            mc777_set_error(error, MC_ERROR_INTERNAL);
+            return false;
+        }
+        plans[hand].kind = MC777_GM_PLAN_PASS;
+        plans[hand].duration = 0;
+        plans[hand].equipment_slot = -1;
+        if (!mc777_inv_item_enabled(inventory,
+                mc777_stack_is_empty(held) ? 0 : held->item_id)) {
+            last_hand = hand - 1;  /* heldItem.isItemEnabled: return */
+            break;
+        }
+        if (block && !spectator) {
+            mc777_set_error(error, MC_ERROR_INVALID_STATE);
+            return false;  /* BlockState.useItemOn / ItemStack.useOn */
+        }
+        if (block) {
+            /* spectator useItemOn: CONSUME (or FAIL at the border), both end the loop */
+            last_hand = hand;
+            break;
+        }
+        if (mc777_stack_is_empty(held) || spectator) continue;
+        mc777_gm_plan_use(inventory, hand, &plans[hand]);
+        if (plans[hand].kind == MC777_GM_PLAN_UNMODELLED) {
+            mc777_set_error(error, MC_ERROR_INVALID_STATE);
+            return false;
+        }
+        if (mc777_gm_plan_success(&plans[hand])) {
+            last_hand = hand;
+            break;
+        }
+    }
+    for (int32_t hand = MC777_HAND_MAIN; hand <= last_hand; hand++) {
+        if (block) {
+            bool success = false, fail = false;
+            if (!mc777_gm_use_item_on(inventory, hand, hit, &success, &fail,
+                    error)) {
+                return false;
+            }
+            if (success || fail) return true;
+            continue;
+        }
+        const McItemStack *held = mc777_gm_item_in_hand(inventory, hand);
+        /* !heldItem.isEmpty() && gameMode.useItem(player, hand) is Success;
+         * useItem in spectator mode is PASS and sends nothing */
+        if (held == NULL || mc777_stack_is_empty(held) || spectator) continue;
+        if (!mc777_gm_use_item(inventory, hand, &plans[hand], error)) return false;
+        if (mc777_gm_plan_success(&plans[hand])) return true;
+    }
+    return true;
 }
 
 /* Minecraft.startUseItem with a MISS hit result (MultiPlayerGameMode.useItem per hand) */
 static bool mc777_gm_start_use_item(McInventory *inventory,
     McError *error)
 {
-    (void)inventory;
-    (void)error;
-    return false;
+    return mc777_gm_start_use_item_at(inventory, NULL, error);
+}
+
+/* LivingEntity.stopUsingItem + LocalPlayer.stopUsingItem */
+static void mc777_gm_stop_using_item(McLocalPlayer *player)
+{
+    McItemStack empty;
+    memset(&empty, 0, sizeof(empty));
+    mc777_inv_project_stack(&empty, &player->living.use_item);
+    player->living.use_item_remaining = 0;
+    player->local.started_using_item = false;
+}
+
+/* TridentItem.releaseUsing reaches its riptide branch (timeHeld >= 10, riptide, not about to break) */
+static bool mc777_gm_riptide_release(McInventory *inventory,
+    const McItemStack *in_hand, float *riptide)
+{
+    const McLocalPlayer *player = inventory->player;
+    if (!mc777_gm_stack_is(in_hand, "minecraft:trident")) return false;
+    Mc777ItemStack projected;
+    mc777_inv_project_stack(in_hand, &projected);
+    *riptide = projected.spin_attack_strength;
+    return MC777_GM_USE_DURATION_HELD - player->living.use_item_remaining >= 10
+        && *riptide > 0.0F && !mc777_gm_next_damage_will_break(in_hand);
+}
+
+/* the item in the used hand when LivingEntity.releaseUsingItem calls releaseUsing, else NULL */
+static const McItemStack *mc777_gm_released_item(McInventory *inventory)
+{
+    const McLocalPlayer *player = inventory->player;
+    const McItemStack *in_hand = mc777_gm_item_in_hand(inventory,
+        player->local.using_item_hand);
+    /* !useItem.isEmpty() && ItemStack.isSameItem(itemInUsedHand, useItem) */
+    if (in_hand == NULL || player->living.use_item.item_id == 0
+        || mc777_stack_is_empty(in_hand)
+        || in_hand->item_id != player->living.use_item.item_id) {
+        return NULL;
+    }
+    return in_hand;
+}
+
+/* LivingEntity.releaseUsingItem (client side: only the riptide trident moves the player) */
+static void mc777_gm_player_release_using_item(McInventory *inventory)
+{
+    McLocalPlayer *player = inventory->player;
+    const McItemStack *in_hand = mc777_gm_released_item(inventory);
+    if (in_hand != NULL) {
+        /* useItem = itemInUsedHand; useItem.releaseUsing(level, this, remaining) */
+        mc777_inv_project_stack(in_hand, &player->living.use_item);
+        float riptide = 0.0F;
+        if (mc777_gm_riptide_release(inventory, in_hand, &riptide)) {
+            /* TridentItem.releaseUsing, client branch (in water: checked before sending) */
+            const Mc777ItemStack item = player->living.use_item;
+            mc777_lp_release_using_riptide(player, &item, riptide);
+        }
+        /* Bow and crossbow release only on the server (useAmmo takes no
+         * ammo client side); CrossbowItem.useOnRelease's updatingUsingItem
+         * ticks onUseTick, which does nothing on the client */
+    }
+    mc777_gm_stop_using_item(player);
 }
 
 /* MultiPlayerGameMode.releaseUsingItem */
 static bool mc777_gm_release_using_item(McInventory *inventory,
     McError *error)
 {
-    (void)inventory;
-    (void)error;
-    return false;
+    if (!mc777_gm_keys_available(inventory, error)) return false;
+    McLocalPlayer *player = inventory->player;
+    /* handleKeybinds releases only an item in use */
+    if (!player->local.started_using_item) return true;
+    /* a riptide release out of water depends on isInRain: refused before sending */
+    const McItemStack *released = mc777_gm_released_item(inventory);
+    float riptide = 0.0F;
+    if (released != NULL && mc777_gm_riptide_release(inventory, released, &riptide)
+        && !player->entity.was_touching_water) {
+        mc777_set_error(error, MC_ERROR_INVALID_STATE);
+        return false;
+    }
+    if (!mc777_gm_ensure_has_sent_carried_item(inventory, error)) return false;
+    if (!mc777_gm_send_player_action(inventory,
+            MC777_PLAYER_ACTION_RELEASE_USE_ITEM, error)) {
+        return false;
+    }
+    mc777_gm_player_release_using_item(inventory);
+    return true;
 }
 
 /* MultiPlayerGameMode.handlePickItemFromBlock */
 static bool mc777_gm_pick_block(McInventory *inventory, Mc777BlockPos pos,
     bool include_data, McError *error)
 {
-    (void)inventory;
-    (void)pos;
-    (void)include_data;
-    (void)error;
-    return false;
+    if (!mc777_gm_keys_available(inventory, error)) return false;
+    /* handleKeybinds swallows the pick key while an item is in use */
+    if (inventory->player->local.started_using_item) return true;
+    unsigned char storage[9];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_pick_block(&packet, mc777_gm_pack_block_pos(pos),
+        include_data);
+    return mc777_gm_send(inventory, MC777_INV_SB_PICK_ITEM_FROM_BLOCK, &packet,
+        error);
 }
 
 /* MultiPlayerGameMode.handlePickItemFromEntity */
 static bool mc777_gm_pick_entity(McInventory *inventory, int32_t entity_id,
     bool include_data, McError *error)
 {
-    (void)inventory;
-    (void)entity_id;
-    (void)include_data;
-    (void)error;
-    return false;
+    if (!mc777_gm_keys_available(inventory, error)) return false;
+    if (inventory->player->local.started_using_item) return true;
+    unsigned char storage[6];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_pick_entity(&packet, entity_id, include_data);
+    return mc777_gm_send(inventory, MC777_INV_SB_PICK_ITEM_FROM_ENTITY, &packet,
+        error);
 }
 
 /* MultiPlayerGameMode.handleCreativeModeItemAdd / handleCreativeModeItemDrop (slot -1) */
 static bool mc777_gm_creative_set_slot(McInventory *inventory, int32_t slot,
     const McItemStack *stack, McError *error)
 {
-    (void)inventory;
-    (void)slot;
-    (void)stack;
-    (void)error;
-    return false;
+    /* CreativeModeInventoryScreen: creative mode, no container menu open */
+    if (!mc777_gm_is_creative(inventory) || inventory->menu_open) {
+        mc777_set_error(error, MC_ERROR_INVALID_STATE);
+        return false;
+    }
+    if (slot >= MC777_INV_MENU_SIZE) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    const bool infinite = inventory->player->player.abilities.instabuild;
+    /* ClientPacketListener.isFeatureEnabled(clicked.getItem().requiredFeatures()) */
+    const int32_t item = mc777_stack_is_empty(stack) ? 0 : stack->item_id;
+    const bool enabled = (mc777_item_required_features(item)
+        & ~inventory->enabled_features) == 0U;
+    if (slot < 0) {
+        /* handleCreativeModeItemDrop: the dropped stack never was in a slot */
+        if (!infinite || mc777_stack_is_empty(stack) || !enabled) return true;
+    } else {
+        /* the screen sets the InventoryMenu slot, CreativeInventoryListener sends it */
+        if (!mc777_menu_slot_set(inventory, &inventory->inventory_menu, slot,
+                stack, error)) {
+            return false;
+        }
+        if (!infinite || !enabled) return true;
+    }
+    /* slot, count, item, the delimited patch (a length per value) */
+    const size_t capacity = 32U + 6U * stack->components_size;
+    unsigned char *storage = malloc(capacity);
+    if (storage == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    McPacket packet;
+    mc_packet_init(&packet, storage, capacity);
+    (void)mc777_gm_write_creative_slot(&packet, slot, stack);
+    const bool ok = mc777_gm_send(inventory, MC777_INV_SB_SET_CREATIVE_MODE_SLOT,
+        &packet, error);
+    free(storage);
+    return ok;
+}
+
+/* the open menu when it has the screen's menu type, else MC_ERROR_INVALID_STATE */
+static Mc777Menu *mc777_gm_screen_menu(McInventory *inventory,
+    int32_t menu_type, McError *error)
+{
+    if (!inventory->menu_open || inventory->open_menu.menu_type != menu_type) {
+        mc777_set_error(error, MC_ERROR_INVALID_STATE);
+        return NULL;
+    }
+    return &inventory->open_menu;
 }
 
 /* MerchantScreen.postButtonClick */
 static bool mc777_gm_select_trade(McInventory *inventory, int32_t index,
     McError *error)
 {
-    (void)inventory;
-    (void)index;
-    (void)error;
-    return false;
+    Mc777Menu *menu = mc777_gm_screen_menu(inventory, MC_MENU_MERCHANT, error);
+    if (menu == NULL) return false;
+    /* MerchantScreen has a button for each offer */
+    if (index < 0 || (size_t)index >= menu->offer_count) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    /* menu.setSelectionHint + menu.tryMoveItems, then the packet */
+    if (!mc777_menus_b_select_trade(inventory, menu, index, error)) return false;
+    unsigned char storage[5];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_select_trade(&packet, index);
+    return mc777_gm_send(inventory, MC777_INV_SB_SELECT_TRADE, &packet, error);
 }
 
 /* AnvilScreen.onNameChanged */
 static bool mc777_gm_rename_item(McInventory *inventory, const char *name,
     McError *error)
 {
-    (void)inventory;
-    (void)name;
-    (void)error;
-    return false;
+    Mc777Menu *menu = mc777_gm_screen_menu(inventory, MC_MENU_ANVIL, error);
+    if (menu == NULL) return false;
+    /* only with an item in the first slot (Slot.hasItem); the default
+     * hover name maps to "" in the caller, who knows the client language */
+    const McItemStack *first = mc777_menu_slot_stack(inventory, menu, 0);
+    if (first == NULL || mc777_stack_is_empty(first)) return true;
+    bool changed = false;
+    if (!mc777_menus_b_set_item_name(inventory, menu, name, &changed, error)) {
+        return false;
+    }
+    if (!changed) return true;
+    const size_t capacity = 8U + strlen(name);
+    unsigned char *storage = malloc(capacity);
+    if (storage == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    McPacket packet;
+    mc_packet_init(&packet, storage, capacity);
+    (void)mc777_gm_write_rename_item(&packet, name);
+    const bool ok = mc777_gm_send(inventory, MC777_INV_SB_RENAME_ITEM, &packet,
+        error);
+    free(storage);
+    return ok;
 }
 
 /* BeaconScreen confirm button (set_beacon, then LocalPlayer.closeContainer) */
 static bool mc777_gm_set_beacon(McInventory *inventory, int32_t primary_effect,
     int32_t secondary_effect, McError *error)
 {
-    (void)inventory;
-    (void)primary_effect;
-    (void)secondary_effect;
-    (void)error;
-    return false;
+    Mc777Menu *menu = mc777_gm_screen_menu(inventory, MC_MENU_BEACON, error);
+    if (menu == NULL) return false;
+    /* BeaconConfirmButton.updateStatus: active with a payment and a primary */
+    const McItemStack *payment = mc777_menu_slot_stack(inventory, menu, 0);
+    if (payment == NULL || mc777_stack_is_empty(payment) || primary_effect < 0) {
+        return true;
+    }
+    unsigned char storage[12];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_set_beacon(&packet, primary_effect, secondary_effect);
+    if (!mc777_gm_send(inventory, MC777_INV_SB_SET_BEACON, &packet, error)) {
+        return false;
+    }
+    return mc777_gm_close_container(inventory, error);
 }
 
 /* CrafterScreen slot toggle: CrafterMenu.setSlotState + MultiPlayerGameMode.handleSlotStateChanged */
 static bool mc777_gm_slot_state_changed(McInventory *inventory, int32_t slot,
     bool enabled, McError *error)
 {
-    (void)inventory;
-    (void)slot;
-    (void)enabled;
-    (void)error;
-    return false;
+    Mc777Menu *menu = mc777_gm_screen_menu(inventory, MC_MENU_CRAFTER_3X3,
+        error);
+    if (menu == NULL) return false;
+    /* CrafterScreen.slotClicked: a CrafterSlot (menu slots 0-8) */
+    if (slot < 0 || slot >= 9) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    /* ... without an item, not in spectator mode; enabling needs a disabled
+     * slot, disabling an enabled one and an empty carried stack */
+    const McItemStack *item = mc777_menu_slot_stack(inventory, menu, slot);
+    const bool disabled = slot < menu->data_count && menu->data[slot] == 1;
+    if (item == NULL || !mc777_stack_is_empty(item)
+        || mc777_gm_is_spectator(inventory)
+        || (enabled && !disabled)
+        || (!enabled && (disabled || !mc777_stack_is_empty(&menu->carried)))) {
+        return true;
+    }
+    if (!mc777_menu_set_slot_state(inventory, menu, slot, enabled, error)) {
+        return false;
+    }
+    unsigned char storage[11];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    (void)mc777_gm_write_slot_state_changed(&packet, slot, menu->container_id,
+        enabled);
+    return mc777_gm_send(inventory, MC777_INV_SB_CONTAINER_SLOT_STATE_CHANGED,
+        &packet, error);
 }
 
 /* ===== MEDIUM GAMEMODE END ===== */
@@ -51925,6 +53225,66 @@ static bool mc777_inv_action_end(McInventory *inventory, bool ok,
     if (ok && inventory->out_failed) ok = false;
     inventory->out_failed = false;
     return mc777_public_result(ok, error);
+}
+
+/* McSession wiring. INV-INT calls these from the LOCAL-PLAYER session
+ * (physics slot, not edited on this branch): mc777_inv_session_attach after
+ * the session player exists (destroy the inventory before the player),
+ * mc777_inv_session_route from mc777_session_on_packet for every
+ * CONFIGURATION packet and, after mc777_lp_apply, every PLAY packet, and
+ * mc777_inv_session_tick before mc777_local_player_client_tick. */
+static McInventory *mc777_inv_session_attach(McLocalPlayer *player,
+    McPacketOutFn send, void *userdata, McError *error) MC777_UNUSED;
+static bool mc777_inv_session_route(McInventory *inventory, McState state,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error) MC777_UNUSED;
+static bool mc777_inv_session_tick(McInventory *inventory,
+    McError *error) MC777_UNUSED;
+
+/* the session's inventory: mc_inventory_create with the session sender as default sink */
+static McInventory *mc777_inv_session_attach(McLocalPlayer *player,
+    McPacketOutFn send, void *userdata, McError *error)
+{
+    McInventory *inventory = mc_inventory_create(player, error);
+    if (inventory != NULL) mc777_inv_set_default_out(inventory, send, userdata);
+    return inventory;
+}
+
+/* ClientConfigurationPacketListenerImpl / ClientPacketListener dispatch of one session packet to the inventory */
+static bool mc777_inv_session_route(McInventory *inventory, McState state,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error)
+{
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (state == MC_STATE_CONFIGURATION) {
+        if (packet_id != MC777_INV_CFG_REGISTRY_DATA
+            && packet_id != MC777_INV_CFG_UPDATE_ENABLED_FEATURES
+            && packet_id != MC777_INV_CFG_UPDATE_TAGS) {
+            return true;
+        }
+        return mc_inventory_apply_configuration_packet(inventory, packet_id,
+            payload, size, error);
+    }
+    if (state != MC_STATE_PLAY) return true;
+    /* handleLogin: new MultiPlayerGameMode and ClientLevel before the player */
+    if (packet_id == MC777_INV_CB_LOGIN) mc777_gm_on_login(inventory);
+    return mc_inventory_apply_packet(inventory, packet_id, payload, size,
+        error);
+}
+
+/* Minecraft.tick: MultiPlayerGameMode.tick through the session sender */
+static bool mc777_inv_session_tick(McInventory *inventory, McError *error)
+{
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, NULL, NULL, error)) return false;
+    return mc777_inv_action_end(inventory, mc777_gm_tick(inventory, error),
+        error);
 }
 
 void mc_item_stack_init(McItemStack *stack)
