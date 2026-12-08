@@ -789,7 +789,7 @@ static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] =
     {"minecraft:bucket", MC777_GM_USE_UNMODELLED},
     {"minecraft:water_bucket", MC777_GM_USE_FILLED_BUCKET},
     {"minecraft:lava_bucket", MC777_GM_USE_FILLED_BUCKET},
-    {"minecraft:snowball", MC777_GM_USE_UNMODELLED},
+    {"minecraft:snowball", MC777_GM_USE_THROWABLE},
     {"minecraft:pufferfish_bucket", MC777_GM_USE_FILLED_BUCKET},
     {"minecraft:salmon_bucket", MC777_GM_USE_FILLED_BUCKET},
     {"minecraft:cod_bucket", MC777_GM_USE_FILLED_BUCKET},
@@ -797,9 +797,9 @@ static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] =
     {"minecraft:axolotl_bucket", MC777_GM_USE_FILLED_BUCKET},
     {"minecraft:sulfur_cube_bucket", MC777_GM_USE_FILLED_BUCKET},
     {"minecraft:tadpole_bucket", MC777_GM_USE_FILLED_BUCKET},
-    {"minecraft:egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:blue_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:brown_egg", MC777_GM_USE_UNMODELLED},
+    {"minecraft:egg", MC777_GM_USE_THROWABLE},
+    {"minecraft:blue_egg", MC777_GM_USE_THROWABLE},
+    {"minecraft:brown_egg", MC777_GM_USE_THROWABLE},
     {"minecraft:bundle", MC777_GM_USE_UNMODELLED},
     {"minecraft:white_bundle", MC777_GM_USE_UNMODELLED},
     {"minecraft:orange_bundle", MC777_GM_USE_UNMODELLED},
@@ -819,7 +819,7 @@ static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] =
     {"minecraft:black_bundle", MC777_GM_USE_UNMODELLED},
     {"minecraft:fishing_rod", MC777_GM_USE_UNMODELLED},
     {"minecraft:spyglass", MC777_GM_USE_SPYGLASS},
-    {"minecraft:ender_pearl", MC777_GM_USE_UNMODELLED},
+    {"minecraft:ender_pearl", MC777_GM_USE_THROWABLE},
     {"minecraft:glass_bottle", MC777_GM_USE_UNMODELLED},
     {"minecraft:ender_eye", MC777_GM_USE_UNMODELLED},
     {"minecraft:chicken_spawn_egg", MC777_GM_USE_UNMODELLED},
@@ -910,14 +910,14 @@ static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] =
     {"minecraft:enderman_spawn_egg", MC777_GM_USE_UNMODELLED},
     {"minecraft:endermite_spawn_egg", MC777_GM_USE_UNMODELLED},
     {"minecraft:shulker_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:experience_bottle", MC777_GM_USE_UNMODELLED},
-    {"minecraft:wind_charge", MC777_GM_USE_UNMODELLED},
+    {"minecraft:experience_bottle", MC777_GM_USE_THROWABLE},
+    {"minecraft:wind_charge", MC777_GM_USE_THROWABLE},
     {"minecraft:writable_book", MC777_GM_USE_UNMODELLED},
     {"minecraft:written_book", MC777_GM_USE_UNMODELLED},
     {"minecraft:map", MC777_GM_USE_UNMODELLED},
     {"minecraft:firework_rocket", MC777_GM_USE_UNMODELLED},
-    {"minecraft:splash_potion", MC777_GM_USE_UNMODELLED},
-    {"minecraft:lingering_potion", MC777_GM_USE_UNMODELLED},
+    {"minecraft:splash_potion", MC777_GM_USE_THROWABLE},
+    {"minecraft:lingering_potion", MC777_GM_USE_THROWABLE},
     {"minecraft:knowledge_book", MC777_GM_USE_UNMODELLED},
     {"minecraft:trident", MC777_GM_USE_TRIDENT},
     {"minecraft:crossbow", MC777_GM_USE_CROSSBOW},
@@ -1236,15 +1236,15 @@ static void test_use_hands(Fixture *f)
         && sent_count == 0U, "release without an item in use sends nothing");
 
     /* an unmodelled Item.use refuses before any packet */
-    const int32_t snowball = mc777_item_by_key("minecraft:snowball");
-    put(inventory, 0, snowball, 1);
+    const int32_t fishing_rod = mc777_item_by_key("minecraft:fishing_rod");
+    put(inventory, 0, fishing_rod, 1);
     mc_error_clear(&error);
     check(!mc_inventory_use_item(inventory, capture, NULL, &error)
         && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U,
-        "SnowballItem.use is refused before sending");
+        "FishingRodItem.use is refused before sending");
     /* ... unless the main hand already succeeded */
     put(inventory, 0, ITEM_SHIELD, 1);
-    put(inventory, MC777_INV_SLOT_OFFHAND, snowball, 1);
+    put(inventory, MC777_INV_SLOT_OFFHAND, fishing_rod, 1);
     mc_error_clear(&error);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U && player->local.using_item_hand == MC777_HAND_MAIN,
@@ -1258,6 +1258,157 @@ static void test_use_hands(Fixture *f)
         && sent_count == 0U && !player->local.started_using_item,
         "MultiPlayerGameMode.useItem in spectator mode sends nothing");
     player->player.game_mode = MC_GAME_MODE_SURVIVAL;
+}
+
+/* puts a stack with a 777 patch (hex, Mojang DataComponentPatch.STREAM_CODEC bytes) */
+static void put_patch(McInventory *inventory, int32_t slot, int32_t item_id,
+    int32_t count, const char *patch_hex)
+{
+    unsigned char patch[64];
+    const size_t size = hex_decode(patch_hex, patch, sizeof(patch));
+    McItemStack stack;
+    mc_item_stack_init(&stack);
+    McError error;
+    mc_error_clear(&error);
+    check(size != SIZE_MAX && mc_item_stack_set(&stack, item_id, count, patch,
+        size, &error) && mc777_inv_set_item(inventory, slot, &stack, &error),
+        "fixture item with a patch");
+    mc_item_stack_clear(&stack);
+}
+
+/* ticks of ItemCooldowns.tick until the stack is off cooldown (at most 100) */
+static int32_t cooldown_ticks(McInventory *inventory, const McItemStack *stack)
+{
+    int32_t ticks = 0;
+    while (mc777_inv_on_cooldown(inventory, stack) && ticks < 100) {
+        mc777_inv_player_tick(inventory);
+        ticks++;
+    }
+    return ticks;
+}
+
+/* Thrown items, against Mojang ItemStack.use on a client-side player
+ * (MultiPlayerGameMode.useItem's setItemInHand, ItemCooldowns.tick until
+ * isOnCooldown(stackBeforeUse) is false): one item consumed unless
+ * instabuild, use_cooldown only when getUseDuration is 0. The cooldown
+ * lengths need MATH's Java (int) cast (UseCooldown.ticks). */
+static void test_use_throwables(Fixture *f)
+{
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    const bool math = mc777_java_f2i(20.0F) == 20;
+    if (!math) {
+        skip("use_cooldown lengths of thrown items", "MATH slot (mc777_java_f2i) is a stub");
+    }
+    const int32_t snowball = mc777_item_by_key("minecraft:snowball");
+    const int32_t egg = mc777_item_by_key("minecraft:egg");
+    const int32_t ender_pearl = mc777_item_by_key("minecraft:ender_pearl");
+    const int32_t wind_charge = mc777_item_by_key("minecraft:wind_charge");
+    check(snowball == 1132 && egg == 1148 && ender_pearl == 1265
+        && wind_charge == 1370, "thrown item ids (BuiltInRegistries.ITEM)");
+
+    /* egg x16: SUCCESS, x15, no cooldown */
+    put(inventory, 0, egg, 16);
+    put(inventory, MC777_INV_SLOT_OFFHAND, ITEM_SHIELD, 1);
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U, "egg: one use_item, the offhand is not tried");
+    check_sent(0U, MC777_INV_SB_USE_ITEM, "000142b50000c1440000",
+        "egg: use_item main hand, sequence 1");
+    check(mc_inventory_item(inventory, 0)->count == 15
+        && !player->local.started_using_item, "egg: x16 -> x15, nothing in use");
+    check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 0,
+        "egg: no cooldown");
+
+    /* ender_pearl x1: the hand empties, 20 ticks of cooldown */
+    sent_count = 0U;
+    put(inventory, 0, ender_pearl, 1);
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U, "ender pearl: one use_item");
+    check_sent(0U, MC777_INV_SB_USE_ITEM, "000242b50000c1440000",
+        "ender pearl: use_item main hand, sequence 2");
+    check(mc_item_stack_is_empty(mc_inventory_item(inventory, 0)),
+        "ender pearl: x1 -> empty");
+    put(inventory, 0, ender_pearl, 2);
+    if (math) {
+        /* on cooldown: useItem still sends use_item (PASS), then the offhand shield */
+        sent_count = 0U;
+        check(mc_inventory_use_item(inventory, capture, NULL, &error)
+            && sent_count == 2U, "ender pearl on cooldown: PASS, then the offhand");
+        check_sent(0U, MC777_INV_SB_USE_ITEM, "000342b50000c1440000",
+            "ender pearl on cooldown: use_item main hand, sequence 3");
+        check_sent(1U, MC777_INV_SB_USE_ITEM, "010442b50000c1440000",
+            "ender pearl on cooldown: use_item off hand, sequence 4");
+        check(mc_inventory_item(inventory, 0)->count == 2
+            && player->local.started_using_item
+            && player->local.using_item_hand == MC777_HAND_OFF,
+            "ender pearl on cooldown: kept, the shield is raised");
+        check(mc_inventory_release_use_item(inventory, capture, NULL, &error),
+            "release the shield");
+        check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 20,
+            "ender pearl: use_cooldown 1.0 s = 20 ticks");
+    }
+    (void)cooldown_ticks(inventory, mc_inventory_item(inventory, 0));
+
+    /* ender_pearl x2 with instabuild: kept, cooldown all the same */
+    sent_count = 0U;
+    player->player.abilities.instabuild = true;
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 2,
+        "ender pearl with infinite materials: not consumed");
+    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 20,
+        "ender pearl with infinite materials: 20 ticks of cooldown");
+    player->player.abilities.instabuild = false;
+
+    /* wind_charge x5: x4, use_cooldown 0.5 s = 10 ticks */
+    sent_count = 0U;
+    put(inventory, 0, wind_charge, 5);
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 4,
+        "wind charge: x5 -> x4");
+    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 10,
+        "wind charge: 10 ticks of cooldown");
+
+    /* snowball x2 with use_cooldown 0.33 s in group test:snow: 6 ticks on the group */
+    sent_count = 0U;
+    put_patch(inventory, 0, snowball, 2, "01001a3ea8f5c30109746573743a736e6f77");
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 1,
+        "snowball with a cooldown group: x2 -> x1");
+    {
+        const McItemStack plain = plain_stack(snowball, 1);
+        check(!mc777_inv_on_cooldown(inventory, &plain),
+            "a plain snowball is outside group test:snow");
+    }
+    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 6,
+        "snowball: (int)(0.33F * 20.0F) = 6 ticks on test:snow");
+
+    /* ender_pearl x2 with a 1 s consumable: thrown, getUseDuration 20, no cooldown */
+    sent_count = 0U;
+    put_patch(inventory, 0, ender_pearl, 2, "0100183f80000001bf050100");
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 1
+        && !player->local.started_using_item,
+        "ender pearl with a consumable: thrown, nothing in use");
+    check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 0,
+        "ender pearl with a consumable: not used instantly, no cooldown");
+
+    /* snowball x2 with use_remainder stone: Inventory.add is not modelled ... */
+    sent_count = 0U;
+    put_patch(inventory, 0, snowball, 2, "01001901010000");
+    mc_error_clear(&error);
+    check(!mc_inventory_use_item(inventory, capture, NULL, &error)
+        && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
+        && mc_inventory_item(inventory, 0)->count == 2,
+        "snowball with use_remainder: refused before sending");
+    /* ... but with infinite materials convertIntoRemainder keeps the stack */
+    player->player.abilities.instabuild = true;
+    mc_error_clear(&error);
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 2,
+        "snowball with use_remainder and infinite materials: x2 kept");
+    player->player.abilities.instabuild = false;
 }
 
 static void test_click(Fixture *f)
@@ -1429,6 +1580,7 @@ int main(void)
     run_behaviour("hotbar and tick", test_hotbar_and_tick);
     run_behaviour("swap offhand and drop", test_swap_and_drop);
     run_behaviour("use and release (hand order)", test_use_hands);
+    run_behaviour("thrown items", test_use_throwables);
     run_behaviour("container click", test_click);
     run_behaviour("creative slots", test_creative);
     run_behaviour("pick, close and screen actions", test_pick_close_screens);

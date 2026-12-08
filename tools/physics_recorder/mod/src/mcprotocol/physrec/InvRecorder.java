@@ -33,6 +33,7 @@ import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.prediction.BlockStatePredictionHandler;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
@@ -99,8 +100,9 @@ import net.minecraft.world.phys.Vec3;
  * MultiPlayerGameMode.handleContainerInput (click), handleInventoryButtonClick (button),
  * handleSlotStateChanged (slot_state), tick (tick), LocalPlayer.closeContainer (close),
  * MerchantScreen.postButtonClick (trade), AnvilScreen.onNameChanged (rename), the in-world keys
- * handled in Minecraft.handleKeybinds (hotbar, swap_offhand, drop), and serverbound inventory
- * packets sent outside those (set_beacon etc.). Every serverbound packet sent during an action is a
+ * handled in Minecraft.handleKeybinds (hotbar, swap_offhand, drop), BeaconScreen's confirm button
+ * (beacon: set_beacon and the closeContainer it calls), and serverbound inventory packets sent
+ * outside those (set_creative_mode_slot etc.). Every serverbound packet sent during an action is a
  * "send" line with the exact wire bytes; after each non-tick action the whole menu state is written
  * as expect_* lines; clientbound inventory packets are "packet" lines, followed by the changed
  * expectations at the next tick.
@@ -227,6 +229,9 @@ public final class InvRecorder {
 
     private int actionDepth;
     private boolean implicitOpen;
+    /** BeaconScreen.BeaconConfirmButton.onPress is running, and the beacon action it opened. */
+    private boolean beaconConfirm;
+    private boolean beaconActionOpen;
     private boolean clientOp;
     private boolean renameOpen;
     private String pendingKeyAction;
@@ -444,6 +449,24 @@ public final class InvRecorder {
         out("tick");
     }
 
+    /** BeaconScreen.BeaconConfirmButton.onPress HEAD: its set_beacon opens the beacon action. */
+    public void beginBeaconConfirm() {
+        beaconConfirm = phase == Phase.RUNNING && inventory;
+    }
+
+    /**
+     * BeaconConfirmButton.onPress RETURN: the beacon action ends here, so the closeContainer that
+     * onPress calls after set_beacon (container_close, then the client-side close) is part of it, as
+     * one press of the button is one action (mc_inventory_set_beacon).
+     */
+    public void endBeaconConfirm() {
+        beaconConfirm = false;
+        if (beaconActionOpen) {
+            beaconActionOpen = false;
+            endAction(true);
+        }
+    }
+
     public void markRenameOpen() {
         renameOpen = phase == Phase.RUNNING && inventory;
     }
@@ -501,7 +524,12 @@ public final class InvRecorder {
             }
             out(implicit);
             actions++;
-            implicitOpen = true;
+            if (beaconConfirm && !beaconActionOpen && packet instanceof ServerboundSetBeaconPacket) {
+                // a hooked action until onPress returns: its closeContainer is nested
+                beaconActionOpen = true;
+            } else {
+                implicitOpen = true;
+            }
             actionDepth = 1;
             out("send " + send);
             return;
@@ -679,6 +707,8 @@ public final class InvRecorder {
         tailTicks = 0;
         actionDepth = 0;
         implicitOpen = false;
+        beaconConfirm = false;
+        beaconActionOpen = false;
         clientOp = false;
         renameOpen = false;
         pendingKeyAction = null;
@@ -811,6 +841,9 @@ public final class InvRecorder {
         }
         writeSynthetic(t, channel, new ClientboundContainerSetContentPacket(menu.containerId, menu.getStateId(),
             items, menu.getCarried().copy()));
+        BlockStatePredictionHandler prediction = (BlockStatePredictionHandler) Recorder.Reflect.get(level,
+            ClientLevel.class, "blockStatePredictionHandler");
+        t.append("#@ prediction-sequence ").append(prediction.currentSequence()).append('\n');
         t.append("held ").append(player.getInventory().getSelectedSlot()).append('\n');
         for (int[] b : blocks) {
             BlockState state = level.getBlockState(new BlockPos(b[0], b[1], b[2]));
@@ -900,6 +933,8 @@ public final class InvRecorder {
         trace = null;
         actionDepth = 0;
         implicitOpen = false;
+        beaconConfirm = false;
+        beaconActionOpen = false;
         clientOp = false;
         renameOpen = false;
         pendingKeyAction = null;

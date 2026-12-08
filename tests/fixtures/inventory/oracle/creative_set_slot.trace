@@ -11,7 +11,7 @@ gamemode 1
 abilities 0x0d 3d4ccccd 3dcccccd
 inv 0 55 3 -
 begin
-# creative inventory: set_creative_mode_slot with InventoryMenu slot ids, no local change
+# creative inventory screen: the InventoryMenu slot changes locally, then set_creative_mode_slot with its InventoryMenu slot id
 creative 36 1 64 -
 send 57 002440010000
 expect_menu 0 -1 0
@@ -51,7 +51,7 @@ expect_slot 0 32 0 0 -
 expect_slot 0 33 0 0 -
 expect_slot 0 34 0 0 -
 expect_slot 0 35 0 0 -
-expect_slot 0 36 55 3 -
+expect_slot 0 36 1 64 -
 expect_slot 0 37 0 0 -
 expect_slot 0 38 0 0 -
 expect_slot 0 39 0 0 -
@@ -160,7 +160,7 @@ expect_slot 0 36 1 64 -
 expect_slot 0 37 0 0 -
 expect_slot 0 38 0 0 -
 expect_slot 0 39 0 0 -
-expect_slot 0 40 0 0 -
+expect_slot 0 40 1050 1 0200060800064f7261636c650d012105
 expect_slot 0 41 0 0 -
 expect_slot 0 42 0 0 -
 expect_slot 0 43 0 0 -
@@ -178,7 +178,7 @@ expect_slot 0 1 0 0 -
 expect_slot 0 2 0 0 -
 expect_slot 0 3 0 0 -
 expect_slot 0 4 0 0 -
-expect_slot 0 5 0 0 -
+expect_slot 0 5 1084 1 -
 expect_slot 0 6 0 0 -
 expect_slot 0 7 0 0 -
 expect_slot 0 8 0 0 -
@@ -213,7 +213,7 @@ expect_slot 0 36 1 64 -
 expect_slot 0 37 0 0 -
 expect_slot 0 38 0 0 -
 expect_slot 0 39 0 0 -
-expect_slot 0 40 0 0 -
+expect_slot 0 40 1050 1 0200060800064f7261636c650d012105
 expect_slot 0 41 0 0 -
 expect_slot 0 42 0 0 -
 expect_slot 0 43 0 0 -
@@ -231,7 +231,7 @@ expect_slot 0 1 0 0 -
 expect_slot 0 2 0 0 -
 expect_slot 0 3 0 0 -
 expect_slot 0 4 0 0 -
-expect_slot 0 5 0 0 -
+expect_slot 0 5 1084 1 -
 expect_slot 0 6 0 0 -
 expect_slot 0 7 0 0 -
 expect_slot 0 8 0 0 -
@@ -266,12 +266,12 @@ expect_slot 0 36 1 64 -
 expect_slot 0 37 0 0 -
 expect_slot 0 38 0 0 -
 expect_slot 0 39 0 0 -
-expect_slot 0 40 0 0 -
+expect_slot 0 40 1050 1 0200060800064f7261636c650d012105
 expect_slot 0 41 0 0 -
 expect_slot 0 42 0 0 -
 expect_slot 0 43 0 0 -
 expect_slot 0 44 0 0 -
-expect_slot 0 45 0 0 -
+expect_slot 0 45 1446 1 -
 expect_carried 0 0 -
 expect_item 41 0 0 -
 expect_item 42 0 0 -
@@ -284,7 +284,7 @@ expect_slot 0 1 0 0 -
 expect_slot 0 2 0 0 -
 expect_slot 0 3 0 0 -
 expect_slot 0 4 0 0 -
-expect_slot 0 5 0 0 -
+expect_slot 0 5 1084 1 -
 expect_slot 0 6 0 0 -
 expect_slot 0 7 0 0 -
 expect_slot 0 8 0 0 -
@@ -319,12 +319,12 @@ expect_slot 0 36 1 64 -
 expect_slot 0 37 0 0 -
 expect_slot 0 38 0 0 -
 expect_slot 0 39 0 0 -
-expect_slot 0 40 0 0 -
+expect_slot 0 40 1050 1 0200060800064f7261636c650d012105
 expect_slot 0 41 0 0 -
 expect_slot 0 42 0 0 -
 expect_slot 0 43 0 0 -
 expect_slot 0 44 0 0 -
-expect_slot 0 45 0 0 -
+expect_slot 0 45 1446 1 -
 expect_carried 0 0 -
 expect_item 41 0 0 -
 expect_item 42 0 0 -
@@ -338,7 +338,7 @@ expect_slot 0 1 0 0 -
 expect_slot 0 2 0 0 -
 expect_slot 0 3 0 0 -
 expect_slot 0 4 0 0 -
-expect_slot 0 5 0 0 -
+expect_slot 0 5 1084 1 -
 expect_slot 0 6 0 0 -
 expect_slot 0 7 0 0 -
 expect_slot 0 8 0 0 -
@@ -373,12 +373,12 @@ expect_slot 0 36 1 64 -
 expect_slot 0 37 0 0 -
 expect_slot 0 38 0 0 -
 expect_slot 0 39 0 0 -
-expect_slot 0 40 0 0 -
+expect_slot 0 40 1050 1 0200060800064f7261636c650d012105
 expect_slot 0 41 0 0 -
 expect_slot 0 42 0 0 -
 expect_slot 0 43 0 0 -
 expect_slot 0 44 0 0 -
-expect_slot 0 45 0 0 -
+expect_slot 0 45 1446 1 -
 expect_carried 0 0 -
 expect_item 41 0 0 -
 expect_item 42 0 0 -

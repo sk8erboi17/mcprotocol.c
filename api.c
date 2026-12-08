@@ -79382,20 +79382,24 @@ static bool mc777_menus_b_trade(McInventory *inventory, Mc777Menu *menu,
  *
  * Use (Minecraft.startUseItem, MultiPlayerGameMode.useItem, ItemStack.use)
  * is modelled for Item.use (consumables that take time, swappable
- * equippables of one item, blocks_attacks, kinetic_weapon, PASS otherwise)
- * and for BowItem, CrossbowItem, TridentItem, SpyglassItem and the filled
- * BucketItems (their own ray sees the same MISS: PASS). Refused with
- * MC_ERROR_INVALID_STATE before any packet leaves (the hand iteration is
- * planned first, then run): the other Item.use overrides of 26.3 (spawn
- * eggs, boats and rafts, bundles, the empty bucket, BottleItem, EggItem,
- * EmptyMapItem, EnderEyeItem, EnderpearlItem, ExperienceBottleItem,
- * FireworkRocketItem, FishingRodItem, FoodOnAStickItem, InstrumentItem,
- * KnowledgeBookItem, LingeringPotionItem, PlaceOnWaterBlockItem,
- * SnowballItem, SplashPotionItem, WindChargeItem, WritableBookItem,
- * WrittenBookItem), instant consumables (consume_seconds 0), equippables of
- * more than one item (Inventory.add), use_remainder/use_cooldown side
- * effects of an instant use (ItemCooldowns.addCooldown), a riptide trident
- * out of water (isInRain) and a block target outside spectator mode
+ * equippables of one item, blocks_attacks, kinetic_weapon, PASS otherwise),
+ * for BowItem, CrossbowItem, TridentItem, SpyglassItem and the filled
+ * BucketItems (their own ray sees the same MISS: PASS), and for the thrown
+ * items (SnowballItem, EggItem, EnderpearlItem, ExperienceBottleItem,
+ * SplashPotionItem, LingeringPotionItem, WindChargeItem: the projectile is
+ * the server's, the client consumes one item and applies use_cooldown).
+ * Refused with MC_ERROR_INVALID_STATE before any packet leaves (the hand
+ * iteration is planned first, then run): the other Item.use overrides of
+ * 26.3 (spawn eggs, boats and rafts, bundles, the empty bucket, BottleItem,
+ * EmptyMapItem, EnderEyeItem, FireworkRocketItem, FishingRodItem,
+ * FoodOnAStickItem, InstrumentItem, KnowledgeBookItem,
+ * PlaceOnWaterBlockItem, WritableBookItem, WrittenBookItem), instant
+ * consumables (consume_seconds 0), equippables of more than one item
+ * (Inventory.add), use_remainder/use_cooldown side effects of an instant
+ * equip, use_remainder of an instant throw without infinite materials
+ * (UseRemainder.convertIntoRemainder: the remainder in hand, or
+ * Player.handleExtraItemsCreatedOnUse), a riptide trident out of water
+ * (isInRain) and a block target outside spectator mode
  * (BlockState.useItemOn / ItemStack.useOn, sub-project 4). */
 
 #define MC777_GM_MAP_DEFAULT_SIZE 16       /* Hash.DEFAULT_INITIAL_SIZE */
@@ -79418,6 +79422,7 @@ typedef enum {                     /* the Item.use that runs for an item */
     MC777_GM_USE_TRIDENT,            /* TridentItem.use */
     MC777_GM_USE_SPYGLASS,           /* SpyglassItem.use */
     MC777_GM_USE_FILLED_BUCKET,      /* BucketItem.use of a bucket holding a fluid */
+    MC777_GM_USE_THROWABLE,          /* SnowballItem/EggItem/EnderpearlItem/ExperienceBottleItem/ThrowablePotionItem/WindChargeItem.use */
     MC777_GM_USE_UNMODELLED          /* another Item.use override of 26.3 */
 } Mc777GmUseClass;
 
@@ -79427,6 +79432,7 @@ typedef enum {                     /* what ItemStack.use does for one hand */
     MC777_GM_PLAN_START_USING,       /* LocalPlayer.startUsingItem, CONSUME */
     MC777_GM_PLAN_CONSUME,           /* CONSUME with no client-side change (charged crossbow) */
     MC777_GM_PLAN_EQUIP_SWAP,        /* Equippable.swapWithEquipmentSlot, SUCCESS */
+    MC777_GM_PLAN_THROW,             /* ItemStack.consume(1, player), SUCCESS */
     MC777_GM_PLAN_UNMODELLED
 } Mc777GmPlanKind;
 
@@ -79987,16 +79993,19 @@ static bool mc777_gm_key_ends_with(const char *key, const char *suffix)
 static Mc777GmUseClass mc777_gm_use_class(const char *key)
 {
     static const char *const unmodelled[] = {
-        "minecraft:bucket", "minecraft:glass_bottle", "minecraft:egg",
-        "minecraft:blue_egg", "minecraft:brown_egg", "minecraft:map",
-        "minecraft:ender_eye", "minecraft:ender_pearl",
-        "minecraft:experience_bottle", "minecraft:firework_rocket",
+        "minecraft:bucket", "minecraft:glass_bottle", "minecraft:map",
+        "minecraft:ender_eye", "minecraft:firework_rocket",
         "minecraft:fishing_rod", "minecraft:carrot_on_a_stick",
         "minecraft:warped_fungus_on_a_stick", "minecraft:goat_horn",
-        "minecraft:knowledge_book", "minecraft:lingering_potion",
-        "minecraft:lily_pad", "minecraft:frogspawn", "minecraft:snowball",
-        "minecraft:splash_potion", "minecraft:wind_charge",
-        "minecraft:writable_book", "minecraft:written_book"
+        "minecraft:knowledge_book", "minecraft:lily_pad",
+        "minecraft:frogspawn", "minecraft:writable_book",
+        "minecraft:written_book"
+    };
+    static const char *const throwables[] = {
+        "minecraft:snowball", "minecraft:egg", "minecraft:blue_egg",
+        "minecraft:brown_egg", "minecraft:ender_pearl",
+        "minecraft:experience_bottle", "minecraft:splash_potion",
+        "minecraft:lingering_potion", "minecraft:wind_charge"
     };
     static const char *const filled_buckets[] = {
         "minecraft:water_bucket", "minecraft:lava_bucket",
@@ -80012,6 +80021,9 @@ static Mc777GmUseClass mc777_gm_use_class(const char *key)
     if (strcmp(key, "minecraft:spyglass") == 0) return MC777_GM_USE_SPYGLASS;
     for (size_t i = 0U; i < sizeof(filled_buckets) / sizeof(filled_buckets[0]); i++) {
         if (strcmp(key, filled_buckets[i]) == 0) return MC777_GM_USE_FILLED_BUCKET;
+    }
+    for (size_t i = 0U; i < sizeof(throwables) / sizeof(throwables[0]); i++) {
+        if (strcmp(key, throwables[i]) == 0) return MC777_GM_USE_THROWABLE;
     }
     for (size_t i = 0U; i < sizeof(unmodelled) / sizeof(unmodelled[0]); i++) {
         if (strcmp(key, unmodelled[i]) == 0) return MC777_GM_USE_UNMODELLED;
@@ -80233,6 +80245,22 @@ static bool mc777_gm_consume_ticks(McBytes consumable, int32_t *ticks)
     return true;
 }
 
+/* Item.getUseDuration (the base Item's, which the thrown items keep) */
+static bool mc777_gm_item_use_duration(const McItemStack *stack,
+    int32_t *duration)
+{
+    McBytes value;
+    *duration = 0;
+    if (mc777_stack_component(stack, MC777_DC_CONSUMABLE, &value)) {
+        return mc777_gm_consume_ticks(value, duration);
+    }
+    if (mc777_gm_has(stack, MC777_DC_BLOCKS_ATTACKS)
+        || mc777_gm_has(stack, MC777_DC_KINETIC_WEAPON)) {
+        *duration = MC777_GM_USE_DURATION_HELD;
+    }
+    return true;
+}
+
 /* Item.use (and Consumable.startConsuming, Equippable.swapWithEquipmentSlot) as a plan */
 static void mc777_gm_plan_item_use(McInventory *inventory,
     const McItemStack *stack, Mc777GmPlan *plan)
@@ -80384,6 +80412,20 @@ static void mc777_gm_plan_use(McInventory *inventory, int32_t hand,
         /* BucketItem.use: the ClipContext.Fluid.NONE ray misses like the target */
         plan->kind = MC777_GM_PLAN_PASS;
         return;
+    case MC777_GM_USE_THROWABLE: {
+        /* SnowballItem.use and the like: SUCCESS. An instant use then runs
+         * UseRemainder.convertIntoRemainder, which keeps the stack only with
+         * infinite materials (else the remainder replaces an emptied stack
+         * or goes through Player.handleExtraItemsCreatedOnUse): refused */
+        int32_t duration = 0;
+        if (!mc777_gm_item_use_duration(stack, &duration)) return;
+        if (duration <= 0 && mc777_gm_has(stack, MC777_DC_USE_REMAINDER)
+            && !player->player.abilities.instabuild) {
+            return;
+        }
+        plan->kind = MC777_GM_PLAN_THROW;
+        return;
+    }
     case MC777_GM_USE_UNMODELLED:
     default:
         return;
@@ -80395,7 +80437,8 @@ static bool mc777_gm_plan_success(const Mc777GmPlan *plan)
 {
     return plan->kind == MC777_GM_PLAN_START_USING
         || plan->kind == MC777_GM_PLAN_CONSUME
-        || plan->kind == MC777_GM_PLAN_EQUIP_SWAP;
+        || plan->kind == MC777_GM_PLAN_EQUIP_SWAP
+        || plan->kind == MC777_GM_PLAN_THROW;
 }
 
 /* LocalPlayer.startUsingItem */
@@ -80444,6 +80487,61 @@ static bool mc777_gm_equip_swap(McInventory *inventory, int32_t hand,
     return ok;
 }
 
+/* ---- ItemCooldowns of INVENTORY (not in INV-PROTOTYPES; see missing prototypes) ---- */
+
+/* ItemCooldowns.getCooldownGroup: USE_COOLDOWN.cooldownGroup, else the item key */
+static bool mc777_inv_cooldown_group(const McItemStack *stack,
+    Mc777InvId *group);
+/* ItemCooldowns.addCooldown(Identifier, int) */
+static bool mc777_inv_add_cooldown(McInventory *inventory,
+    const Mc777InvId *group, int32_t time, McError *error);
+
+/* UseCooldown.apply: ItemCooldowns.addCooldown(stack, ticks()), ticks() = (int)(seconds * 20.0F) */
+static bool mc777_gm_apply_use_cooldown(McInventory *inventory,
+    const McItemStack *stack, McError *error)
+{
+    McBytes value;
+    if (!mc777_stack_component(stack, MC777_DC_USE_COOLDOWN, &value)) return true;
+    McReader reader;
+    mc_reader_init(&reader, value.data, value.size);
+    float seconds = 0.0F;
+    Mc777InvId group;
+    if (!mc_reader_float(&reader, &seconds)
+        || !mc777_inv_cooldown_group(stack, &group)) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    return mc777_inv_add_cooldown(inventory, &group,
+        mc777_java_f2i(seconds * 20.0F), error);
+}
+
+/* ItemStack.use of a thrown item: SnowballItem.use (consume(1, player)), then applyAfterUseComponentSideEffects */
+static bool mc777_gm_throw(McInventory *inventory, int32_t hand,
+    McError *error)
+{
+    McItemStack *held = mc777_gm_item_in_hand(inventory, hand);
+    int32_t duration = 0;
+    if (held == NULL || mc777_stack_is_empty(held)
+        || !mc777_gm_item_use_duration(held, &duration)) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    /* stackBeforeUse = this.copy(); isInstantlyUsed = getUseDuration(player) <= 0 */
+    McItemStack before;
+    memset(&before, 0, sizeof(before));
+    if (!mc777_stack_copy(&before, held, error)) return false;
+    /* ItemStack.consume: shrink(1) unless Player.hasInfiniteMaterials; the
+     * projectile, sound and stat are the server's or client-only */
+    if (!inventory->player->player.abilities.instabuild) {
+        mc777_stack_set_count(held, (int32_t)((uint32_t)held->count - 1U));
+    }
+    /* the planned use_remainder keeps the stack (infinite materials) */
+    const bool ok = duration > 0
+        || mc777_gm_apply_use_cooldown(inventory, &before, error);
+    mc777_stack_clear(&before);
+    return ok;
+}
+
 /* runs a planned ItemStack.use and MultiPlayerGameMode.useItem's hand update */
 static bool mc777_gm_apply_use(McInventory *inventory, int32_t hand,
     const Mc777GmPlan *plan, McError *error)
@@ -80454,6 +80552,8 @@ static bool mc777_gm_apply_use(McInventory *inventory, int32_t hand,
         return true;
     case MC777_GM_PLAN_EQUIP_SWAP:
         return mc777_gm_equip_swap(inventory, hand, plan->equipment_slot, error);
+    case MC777_GM_PLAN_THROW:
+        return mc777_gm_throw(inventory, hand, error);
     case MC777_GM_PLAN_PASS:
     case MC777_GM_PLAN_FAIL:
     case MC777_GM_PLAN_CONSUME:
@@ -80465,13 +80565,23 @@ static bool mc777_gm_apply_use(McInventory *inventory, int32_t hand,
     }
 }
 
+/* BlockStatePredictionHandler.startPredicting: currentSequenceNr++ (Java int wraps) */
+static int32_t mc777_gm_start_predicting(McInventory *inventory)
+{
+    /* the handler belongs to the ClientLevel: INV-INT points this at the
+     * world's sequence once WORLD keeps one (mc_world_set_prediction_sequence) */
+    inventory->prediction_sequence =
+        (int32_t)((uint32_t)inventory->prediction_sequence + 1U);
+    return inventory->prediction_sequence;
+}
+
 /* MultiPlayerGameMode.useItem (not spectator): carried item, prediction, use, use_item */
 static bool mc777_gm_use_item(McInventory *inventory, int32_t hand,
     const Mc777GmPlan *plan, McError *error)
 {
     if (!mc777_gm_ensure_has_sent_carried_item(inventory, error)) return false;
-    /* BlockStatePredictionHandler.startPredicting */
-    const int32_t sequence = ++inventory->prediction_sequence;
+    /* MultiPlayerGameMode.startPrediction */
+    const int32_t sequence = mc777_gm_start_predicting(inventory);
     const McLocalPlayer *player = inventory->player;
     unsigned char storage[24];
     McPacket packet;
@@ -80500,7 +80610,7 @@ static bool mc777_gm_use_item_on(McInventory *inventory, int32_t hand,
         *fail = true;  /* InteractionResult.FAIL, nothing sent */
         return true;
     }
-    const int32_t sequence = ++inventory->prediction_sequence;
+    const int32_t sequence = mc777_gm_start_predicting(inventory);
     unsigned char storage[48];
     McPacket packet;
     mc_packet_init(&packet, storage, sizeof(storage));

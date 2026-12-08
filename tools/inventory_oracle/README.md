@@ -80,7 +80,7 @@ Actions follow the client code:
 | `use` | `Minecraft.startUseItem` with nothing targeted: `MultiPlayerGameMode.useItem` for MAIN_HAND, then OFF_HAND, the prediction sequence counting from 1 |
 | `release` | the use key released: `releaseUsingItem` while an item is in use, nothing otherwise |
 | `pick_block`, `pick_entity` | the pick key packets (no local prediction) |
-| `creative` | `handleCreativeModeItemAdd` / `handleCreativeModeItemDrop` |
+| `creative` | the creative inventory screen: `inventoryMenu.getSlot(slot).set`, then `handleCreativeModeItemAdd` (every screen path changes the slot locally before sending it); slot -1 `handleCreativeModeItemDrop` |
 
 `respawn_resets_inventory` sends `respawn` packets; the client side follows
 `ClientPacketListener.handleRespawn` in the same dimension: a new player with
