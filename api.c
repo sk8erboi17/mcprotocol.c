@@ -75898,18 +75898,3173 @@ static bool mc777_menu_clicked(McInventory *inventory, Mc777Menu *menu,
 /* ===== MEDIUM MENUS-B BEGIN ===== */
 /* Owner: MENUS-B (workstation menus). */
 
-/* anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone,
- * lectern, loom, merchant, smithing and stonecutter: construction, slot
- * rules, quickMoveStack, client-side results and menu buttons. */
+/* anvil, cartography_table, enchantment, grindstone, lectern, loom,
+ * merchant, smithing and stonecutter: construction, slot rules,
+ * quickMoveStack, client-side results and menu buttons. beacon and
+ * brewing_stand are built, moved and dispatched by MENUS-A
+ * (mc777_menu_open builds them before it asks this slot).
+ *
+ * Every menu is the client constructor MenuType.create runs
+ * (ContainerLevelAccess.NULL, a ClientSideMerchant, a client level whose
+ * recipe access holds only what update_recipes sent), so whatever vanilla
+ * runs through access.execute or behind a ServerLevel check does not run
+ * here either.
+ *
+ * Containers (Mc777Menu.containers, in constructor order):
+ *   anvil, smithing     0 inputSlots, 1 resultSlots (ResultContainer)
+ *   grindstone          0 repairSlots, 1 resultSlots (plain ResultContainer)
+ *   enchantment         0 enchantSlots
+ *   lectern             0 the lectern container
+ *   loom                0 inputContainer, 1 outputContainer
+ *   merchant            0 MerchantContainer (two payments and the result)
+ *   stonecutter         0 container, 1 resultContainer (plain ResultContainer)
+ *   cartography_table   0 container, 1 resultContainer
+ * A ResultContainer slot uses index 0: ResultContainer ignores the index.
+ *
+ * mc777_menus_b_slots_changed is Container.setChanged of a B menu container
+ * (each one's override, which reaches AbstractContainerMenu.slotsChanged
+ * where vanilla does). Slot.set, Slot.remove and Container.setItem follow
+ * the container class: SimpleContainer.setItem calls setChanged itself
+ * (Slot.set therefore notifies twice), ResultContainer never does, and
+ * MerchantContainer runs updateSellItem for the payment slots.
+ *
+ * State Mc777Menu has no named field for (reported to INV-INT):
+ * Mc777Menu.stonecutter_recipes also holds the loom's selectablePatterns
+ * (banner_pattern ids), AnvilMenu.repairItemCountCost and onlyRenaming,
+ * and the MerchantContainer activeOffer (offer index, -1 for null) and
+ * futureXp; Mc777Menu.stonecutter_input also holds AnvilMenu.lastSlots[0],
+ * the slot 0 stack the AnvilScreen listener last saw. merchant_selection is
+ * MerchantContainer.selectionHint and merchant_xp the ClientSideMerchant xp.
+ *
+ * broadcastChanges reaches the screens' slot listeners only; AnvilScreen's
+ * is the one that sends a packet (slot 0 -> onNameChanged -> rename_item),
+ * so it is the one modelled. Hover names read the components: a
+ * translatable name resolves as with an empty Language (its fallback, else
+ * its key), since the client's language files are not available. */
 
-/* client constructors of anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone, lectern, loom, merchant, smithing, stonecutter */
+#define MC777_MB_CONTAINER_MAX_STACK 99    /* Container.DEFAULT_MAX_STACK_SIZE */
+#define MC777_MB_ANVIL_TOO_EXPENSIVE 40    /* AnvilMenu cost limit outside creative */
+#define MC777_MB_LOOM_MAX_LAYERS 6         /* LoomMenu hasMaxPatterns */
+#define MC777_MB_ENCHANT_LEVEL_MAX 255     /* ItemEnchantments.MAX_LEVEL */
+#define MC777_MB_ENCHANT_MAX 256           /* distinct enchantments one value may hold here */
+#define MC777_MB_TAG_NAME_MAX 256          /* longest tag identifier this slot looks up */
+#define MC777_MB_STATE_SIZE 2              /* anvil and merchant ints in stonecutter_recipes */
+#define MC777_MB_ANVIL_REPAIR_COUNT 0      /* AnvilMenu.repairItemCountCost */
+#define MC777_MB_ANVIL_ONLY_RENAMING 1     /* AnvilMenu.onlyRenaming */
+#define MC777_MB_MERCHANT_ACTIVE 0         /* MerchantContainer.activeOffer (index, -1 null) */
+#define MC777_MB_MERCHANT_FUTURE_XP 1      /* MerchantContainer.futureXp */
+#define MC777_MB_LITERAL_MAX (3U + 3U * MC777_ANVIL_NAME_MAX) /* NBT string tag of a valid anvil name */
+#define MC777_MB_STRING_MAX 32767          /* FriendlyByteBuf.writeUtf default maxLength */
+
+typedef enum {                     /* the Container class behind a menu container */
+    MC777_MB_INVENTORY = 0,          /* Inventory */
+    MC777_MB_SIMPLE,                 /* SimpleContainer (and its anonymous subclasses) */
+    MC777_MB_RESULT,                 /* ResultContainer */
+    MC777_MB_MERCHANT                /* MerchantContainer */
+} Mc777MbContainerKind;
+
+typedef struct {                   /* a java.lang.String: UTF-16 code units */
+    uint16_t *units;
+    size_t length;
+    size_t capacity;
+    bool failed;                     /* allocation failed */
+} Mc777MbString;
+
+typedef struct {                   /* ItemEnchantments.Mutable (registry id -> level) */
+    int32_t ids[MC777_MB_ENCHANT_MAX];
+    int32_t levels[MC777_MB_ENCHANT_MAX];
+    size_t count;
+} Mc777MbEnchantments;
+
+static const McItemStack mc777_mb_empty = {0, 0, NULL, 0}; /* ItemStack.EMPTY */
+
+static bool mc777_mb_container_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t container, int32_t index, const McItemStack *stack,
+    McError *error);
+static bool mc777_mb_merchant_update(McInventory *inventory, Mc777Menu *menu,
+    McError *error);
+static bool mc777_mb_anvil_create_result(McInventory *inventory,
+    Mc777Menu *menu, McError *error);
+
+/* ---- Java arithmetic and the player ---- */
+
+/* Java int addition (two's complement wrap) */
+static int32_t mc777_mb_add(int32_t a, int32_t b)
+{
+    return (int32_t)((uint32_t)a + (uint32_t)b);
+}
+
+/* Java int subtraction (two's complement wrap) */
+static int32_t mc777_mb_sub(int32_t a, int32_t b)
+{
+    return (int32_t)((uint32_t)a - (uint32_t)b);
+}
+
+/* Java int multiplication (two's complement wrap) */
+static int32_t mc777_mb_mul(int32_t a, int32_t b)
+{
+    return (int32_t)((uint32_t)a * (uint32_t)b);
+}
+
+/* Mth.clamp(int, int, int) */
+static int32_t mc777_mb_clamp(int32_t value, int32_t low, int32_t high)
+{
+    int32_t raised = value < low ? low : value;
+    return raised < high ? raised : high;
+}
+
+/* Player.hasInfiniteMaterials */
+static bool mc777_mb_infinite_materials(const McInventory *inventory)
+{
+    return inventory->player != NULL
+        && inventory->player->player.abilities.instabuild;
+}
+
+/* Player.mayBuild */
+static bool mc777_mb_may_build(const McInventory *inventory)
+{
+    return inventory->player != NULL
+        && inventory->player->player.abilities.may_build;
+}
+
+/* Player.experienceLevel stand-in: the MEDIUM client does not track
+ * set_experience yet, so the menus assume enough levels (the server
+ * re-checks every take and resyncs the slots). Reported to INV-INT. */
+static int32_t mc777_mb_experience_level(const McInventory *inventory)
+{
+    (void)inventory;
+    return INT32_MAX;
+}
+
+static void mc777_mb_fail(McError *error, McErrorCode code)
+{
+    mc777_set_error(error, code);
+}
+
+/* ---- ItemStack ---- */
+
+/* ItemStack.getCount (0 for an empty stack) */
+static int32_t mc777_mb_count(const McItemStack *stack)
+{
+    return stack == NULL || mc777_stack_is_empty(stack) ? 0 : stack->count;
+}
+
+/* ItemStack.getItem as a registry id (minecraft:air for an empty stack) */
+static int32_t mc777_mb_item_id(const McItemStack *stack)
+{
+    return stack == NULL || mc777_stack_is_empty(stack) ? 0 : stack->item_id;
+}
+
+/* BuiltInRegistries.ITEM id of a vanilla item (-2, never an item, when unknown) */
+static int32_t mc777_mb_item(const char *key)
+{
+    int32_t id = mc777_item_by_key(key);
+    return id < 0 ? -2 : id;
+}
+
+/* ItemStack.is(Item) */
+static bool mc777_mb_is(const McItemStack *stack, const char *key)
+{
+    return mc777_mb_item_id(stack) == mc777_mb_item(key);
+}
+
+/* ItemStack.is(TagKey<Item>) */
+static bool mc777_mb_is_tag(const McInventory *inventory,
+    const McItemStack *stack, const char *tag)
+{
+    return !mc777_stack_is_empty(stack)
+        && mc777_inv_tag_contains(inventory, "minecraft:item", tag,
+            stack->item_id);
+}
+
+/* DataComponentHolder.get (getComponents() is empty for an empty stack) */
+static bool mc777_mb_get(const McItemStack *stack, int32_t type,
+    McBytes *value)
+{
+    return stack != NULL && !mc777_stack_is_empty(stack)
+        && mc777_stack_component(stack, type, value);
+}
+
+/* DataComponentHolder.has */
+static bool mc777_mb_has(const McItemStack *stack, int32_t type)
+{
+    McBytes value;
+    return mc777_mb_get(stack, type, &value);
+}
+
+/* DataComponentHolder.getOrDefault of a VarInt component (DAMAGE, MAX_DAMAGE, REPAIR_COST, DYE) */
+static int32_t mc777_mb_get_int(const McItemStack *stack, int32_t type,
+    int32_t fallback)
+{
+    McBytes value;
+    McReader reader;
+    int32_t decoded = fallback;
+    if (!mc777_mb_get(stack, type, &value)) return fallback;
+    mc_reader_init(&reader, value.data, value.size);
+    return mc_reader_varint(&reader, &decoded) ? decoded : fallback;
+}
+
+/* ItemStack.set of a VarInt component */
+static bool mc777_mb_set_int(McItemStack *stack, int32_t type, int32_t value,
+    McError *error)
+{
+    unsigned char storage[8];
+    McPacket packet;
+    McBytes bytes;
+    mc_packet_init(&packet, storage, sizeof storage);
+    if (!mc_packet_varint(&packet, value)) {
+        mc777_mb_fail(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    bytes.data = packet.data;
+    bytes.size = packet.length;
+    return mc777_patch_set(stack, type, bytes, error);
+}
+
+/* ItemStack.isDamageableItem */
+static bool mc777_mb_damageable(const McItemStack *stack)
+{
+    return mc777_mb_has(stack, MC777_DC_MAX_DAMAGE)
+        && !mc777_mb_has(stack, MC777_DC_UNBREAKABLE)
+        && mc777_mb_has(stack, MC777_DC_DAMAGE);
+}
+
+/* ItemStack.getMaxDamage */
+static int32_t mc777_mb_max_damage(const McItemStack *stack)
+{
+    return mc777_mb_get_int(stack, MC777_DC_MAX_DAMAGE, 0);
+}
+
+/* ItemStack.getDamageValue */
+static int32_t mc777_mb_damage(const McItemStack *stack)
+{
+    return mc777_mb_clamp(mc777_mb_get_int(stack, MC777_DC_DAMAGE, 0), 0,
+        mc777_mb_max_damage(stack));
+}
+
+/* ItemStack.setDamageValue */
+static bool mc777_mb_set_damage(McItemStack *stack, int32_t value,
+    McError *error)
+{
+    return mc777_mb_set_int(stack, MC777_DC_DAMAGE,
+        mc777_mb_clamp(value, 0, mc777_mb_max_damage(stack)), error);
+}
+
+/* ItemStack.limitSize */
+static void mc777_mb_limit_size(McItemStack *stack, int32_t max_stack_size)
+{
+    if (!mc777_stack_is_empty(stack) && stack->count > max_stack_size) {
+        mc777_stack_set_count(stack, max_stack_size);
+    }
+}
+
+/* ItemStack.shrink */
+static void mc777_mb_shrink(McItemStack *stack, int32_t amount)
+{
+    mc777_stack_set_count(stack, mc777_mb_sub(stack->count, amount));
+}
+
+/* Item.onCraftedBy -> onCraftedPostProcess: MapItem drops MAP_POST_PROCESSING (the rest needs a ServerLevel) */
+static bool mc777_mb_on_crafted_by(McItemStack *stack, McError *error)
+{
+    if (!mc777_mb_is(stack, "minecraft:filled_map")) return true;
+    return mc777_patch_remove(stack, MC777_DC_MAP_POST_PROCESSING, error);
+}
+
+/* ItemStack.transmuteCopy(item): the same count and patch on another item */
+static bool mc777_mb_transmute(McItemStack *stack, int32_t item_id,
+    McError *error)
+{
+    McItemStack moved = {0, 0, NULL, 0};
+    McReader reader;
+    int32_t added = 0;
+    int32_t removed = 0;
+    bool ok = true;
+    if (mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_set(&moved, item_id, stack->count, NULL, 0, error)) {
+        return false;
+    }
+    /* new ItemStack(item, count, patch): PatchedDataComponentMap.applyPatch
+     * normalizes every entry against the new item's prototype */
+    mc_reader_init(&reader, stack->components, stack->components_size);
+    if (stack->components_size > 0U
+        && (!mc_reader_varint(&reader, &added)
+            || !mc_reader_varint(&reader, &removed))) {
+        ok = false;
+    }
+    for (int32_t i = 0; ok && i < added; i++) {
+        int32_t type = 0;
+        size_t start;
+        McBytes value;
+        if (!mc_reader_varint(&reader, &type)) {
+            ok = false;
+            break;
+        }
+        start = reader.offset;
+        if (!mc777_component_skip(type, &reader)) {
+            ok = false;
+            break;
+        }
+        value.data = reader.data + start;
+        value.size = reader.offset - start;
+        if (!mc777_patch_set(&moved, type, value, error)) {
+            mc777_stack_clear(&moved);
+            return false;
+        }
+    }
+    for (int32_t i = 0; ok && i < removed; i++) {
+        int32_t type = 0;
+        if (!mc_reader_varint(&reader, &type)) {
+            ok = false;
+            break;
+        }
+        if (!mc777_patch_remove(&moved, type, error)) {
+            mc777_stack_clear(&moved);
+            return false;
+        }
+    }
+    if (!ok) {
+        mc777_stack_clear(&moved);
+        mc777_mb_fail(error, MC_ERROR_INVALID_PACKET_BODY);
+        return false;
+    }
+    ok = mc777_stack_copy(stack, &moved, error);
+    mc777_stack_clear(&moved);
+    return ok;
+}
+
+/* ---- tags and holder sets ---- */
+
+/* copies an identifier into a NUL-terminated buffer, adding the default
+ * namespace and dropping a leading '#' as Identifier.parse / TagKey do */
+static bool mc777_mb_identifier(const char *text, size_t size, char *out,
+    size_t capacity)
+{
+    size_t length = 0;
+    bool has_namespace = false;
+    if (size > 0U && text[0] == '#') {
+        text++;
+        size--;
+    }
+    for (size_t i = 0; i < size; i++) {
+        if (text[i] == ':') has_namespace = true;
+        if (text[i] == '\0') return false;
+    }
+    if (!has_namespace) {
+        static const char prefix[] = "minecraft:";
+        if (sizeof prefix - 1U >= capacity) return false;
+        memcpy(out, prefix, sizeof prefix - 1U);
+        length = sizeof prefix - 1U;
+    }
+    if (size >= capacity - length) return false;
+    memcpy(out + length, text, size);
+    out[length + size] = '\0';
+    return true;
+}
+
+/* Holder.is(TagKey) with a tag named by an enchantment definition */
+static bool mc777_mb_tag_contains(const McInventory *inventory,
+    const char *registry, const char *tag, int32_t id)
+{
+    char name[MC777_MB_TAG_NAME_MAX];
+    if (tag == NULL || !mc777_mb_identifier(tag, strlen(tag), name, sizeof name)) {
+        return false;
+    }
+    return mc777_inv_tag_contains(inventory, registry, name, id);
+}
+
+/* Identifier.equals of two identifier strings ("stone" is "minecraft:stone") */
+static bool mc777_mb_same_identifier(const char *a, const char *b)
+{
+    char left[MC777_MB_TAG_NAME_MAX];
+    char right[MC777_MB_TAG_NAME_MAX];
+    return a != NULL && b != NULL
+        && mc777_mb_identifier(a, strlen(a), left, sizeof left)
+        && mc777_mb_identifier(b, strlen(b), right, sizeof right)
+        && strcmp(left, right) == 0;
+}
+
+/* HolderSet.Named iteration: the ids of a tag in update_tags order (none when absent) */
+static void mc777_mb_tag_ids(const McInventory *inventory, const char *registry,
+    const char *tag, const int32_t **ids, size_t *count)
+{
+    *ids = NULL;
+    *count = 0U;
+    for (size_t r = 0; inventory->registries != NULL && r < inventory->registry_count; r++) {
+        const Mc777Registry *entry = &inventory->registries[r];
+        if (!mc777_mb_same_identifier(entry->registry, registry)) continue;
+        for (size_t t = 0; entry->tags != NULL && t < entry->tag_count; t++) {
+            if (mc777_mb_same_identifier(entry->tags[t].name, tag)) {
+                *ids = entry->tags[t].ids;
+                *count = entry->tags[t].count;
+                return;
+            }
+        }
+    }
+}
+
+/* HolderSet.contains over ByteBufCodecs.holderSet (a tag name or direct registry ids) */
+static bool mc777_mb_holder_set_contains(const McInventory *inventory,
+    const char *registry, McBytes value, int32_t id)
+{
+    McReader reader;
+    int32_t count = 0;
+    mc_reader_init(&reader, value.data, value.size);
+    if (!mc_reader_varint(&reader, &count)) return false;
+    if (count == 0) {
+        McBytes tag;
+        char name[MC777_MB_TAG_NAME_MAX];
+        if (!mc_reader_string(&reader, &tag)
+            || !mc777_mb_identifier((const char *)tag.data, tag.size, name,
+                sizeof name)) {
+            return false;
+        }
+        return mc777_inv_tag_contains(inventory, registry, name, id);
+    }
+    for (int32_t i = 1; i < count; i++) {
+        int32_t entry = 0;
+        if (!mc_reader_varint(&reader, &entry)) return false;
+        if (entry == id) return true;
+    }
+    return false;
+}
+
+/* ItemStack.isValidRepairItem (Repairable.isValidRepairItem over REPAIRABLE) */
+static bool mc777_mb_valid_repair_item(const McInventory *inventory,
+    const McItemStack *stack, const McItemStack *repair_item)
+{
+    McBytes value;
+    if (!mc777_mb_get(stack, MC777_DC_REPAIRABLE, &value)) return false;
+    return mc777_mb_holder_set_contains(inventory, "minecraft:item", value,
+        mc777_mb_item_id(repair_item));
+}
+
+/* ---- String (UTF-16 units, as java.lang.String) ---- */
+
+static void mc777_mb_string_free(Mc777MbString *string)
+{
+    free(string->units);
+    string->units = NULL;
+    string->length = 0U;
+    string->capacity = 0U;
+}
+
+static void mc777_mb_string_push(Mc777MbString *string, uint32_t unit)
+{
+    if (string->failed) return;
+    if (string->length == string->capacity) {
+        size_t capacity = string->capacity == 0U ? 64U : string->capacity * 2U;
+        uint16_t *grown;
+        if (capacity > SIZE_MAX / sizeof(uint16_t)) {
+            string->failed = true;
+            return;
+        }
+        grown = (uint16_t *)realloc(string->units, capacity * sizeof(uint16_t));
+        if (grown == NULL) {
+            string->failed = true;
+            return;
+        }
+        string->units = grown;
+        string->capacity = capacity;
+    }
+    string->units[string->length++] = (uint16_t)unit;
+}
+
+/* appends one code point (a surrogate pair above the BMP) */
+static void mc777_mb_string_push_code_point(Mc777MbString *string,
+    uint32_t code_point)
+{
+    if (code_point >= 0x10000U) {
+        code_point -= 0x10000U;
+        mc777_mb_string_push(string, 0xD800U + (code_point >> 10));
+        mc777_mb_string_push(string, 0xDC00U + (code_point & 0x3FFU));
+    } else {
+        mc777_mb_string_push(string, code_point);
+    }
+}
+
+/* new String(bytes, UTF_8); an encoded surrogate (WTF-8, as anvil_item_name
+ * keeps lone surrogates) decodes to that unit, other malformed bytes to U+FFFD */
+static void mc777_mb_string_append_utf8(Mc777MbString *string,
+    const unsigned char *bytes, size_t size)
+{
+    size_t i = 0;
+    while (i < size) {
+        uint32_t lead = bytes[i];
+        uint32_t code_point;
+        uint32_t minimum;
+        size_t length;
+        bool valid = true;
+        if (lead < 0x80U) {
+            mc777_mb_string_push(string, lead);
+            i++;
+            continue;
+        }
+        if (lead >= 0xC2U && lead <= 0xDFU) {
+            length = 2U;
+            code_point = lead & 0x1FU;
+            minimum = 0x80U;
+        } else if (lead >= 0xE0U && lead <= 0xEFU) {
+            length = 3U;
+            code_point = lead & 0x0FU;
+            minimum = 0x800U;
+        } else if (lead >= 0xF0U && lead <= 0xF4U) {
+            length = 4U;
+            code_point = lead & 0x07U;
+            minimum = 0x10000U;
+        } else {
+            mc777_mb_string_push(string, 0xFFFDU);
+            i++;
+            continue;
+        }
+        if (length > size - i) valid = false;
+        for (size_t k = 1; valid && k < length; k++) {
+            if ((bytes[i + k] & 0xC0U) != 0x80U) valid = false;
+            else code_point = (code_point << 6) | (bytes[i + k] & 0x3FU);
+        }
+        if (!valid || code_point < minimum || code_point > 0x10FFFFU) {
+            mc777_mb_string_push(string, 0xFFFDU);
+            i++;
+            continue;
+        }
+        mc777_mb_string_push_code_point(string, code_point);
+        i += length;
+    }
+}
+
+/* DataInput.readUTF body (modified UTF-8: one to three bytes per UTF-16 unit) */
+static void mc777_mb_string_append_mutf8(Mc777MbString *string,
+    const unsigned char *bytes, size_t size)
+{
+    size_t i = 0;
+    while (i < size) {
+        uint32_t lead = bytes[i];
+        if (lead < 0x80U) {
+            mc777_mb_string_push(string, lead);
+            i++;
+        } else if ((lead & 0xE0U) == 0xC0U && size - i >= 2U
+            && (bytes[i + 1] & 0xC0U) == 0x80U) {
+            mc777_mb_string_push(string,
+                ((lead & 0x1FU) << 6) | (bytes[i + 1] & 0x3FU));
+            i += 2U;
+        } else if ((lead & 0xF0U) == 0xE0U && size - i >= 3U
+            && (bytes[i + 1] & 0xC0U) == 0x80U
+            && (bytes[i + 2] & 0xC0U) == 0x80U) {
+            mc777_mb_string_push(string, ((lead & 0x0FU) << 12)
+                | ((uint32_t)(bytes[i + 1] & 0x3FU) << 6)
+                | (bytes[i + 2] & 0x3FU));
+            i += 3U;
+        } else {
+            mc777_mb_string_push(string, 0xFFFDU);
+            i++;
+        }
+    }
+}
+
+/* String.equals */
+static bool mc777_mb_string_equals(const Mc777MbString *a,
+    const Mc777MbString *b)
+{
+    return a->length == b->length
+        && (a->length == 0U
+            || memcmp(a->units, b->units, a->length * sizeof(uint16_t)) == 0);
+}
+
+/* StringUtil.isWhitespace for one UTF-16 unit (Character.isWhitespace || Character.isSpaceChar) */
+static bool mc777_mb_is_whitespace(uint16_t unit)
+{
+    if ((unit >= 9U && unit <= 13U) || (unit >= 28U && unit <= 32U)) return true;
+    return unit == 0x00A0U || unit == 0x1680U
+        || (unit >= 0x2000U && unit <= 0x200AU)
+        || unit == 0x2028U || unit == 0x2029U || unit == 0x202FU
+        || unit == 0x205FU || unit == 0x3000U;
+}
+
+/* StringUtil.isBlank */
+static bool mc777_mb_string_is_blank(const Mc777MbString *string)
+{
+    for (size_t i = 0; i < string->length; i++) {
+        if (!mc777_mb_is_whitespace(string->units[i])) return false;
+    }
+    return true;
+}
+
+/* StringUtil.filterText(input, false) in place (isAllowedChatCharacter per char) */
+static void mc777_mb_string_filter(Mc777MbString *string)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < string->length; i++) {
+        uint16_t unit = string->units[i];
+        if (unit != 167U && unit >= 32U && unit != 127U) {
+            string->units[kept++] = unit;
+        }
+    }
+    string->length = kept;
+}
+
+/* appends up to four bytes to out (writes at most capacity bytes) */
+static void mc777_mb_put(unsigned char *out, size_t capacity, size_t *length,
+    const unsigned char *bytes, size_t count)
+{
+    for (size_t k = 0; k < count; k++) {
+        if (*length + k < capacity) out[*length + k] = bytes[k];
+    }
+    *length += count;
+}
+
+/* the UTF-8 form of one BMP unit that is not a surrogate */
+static size_t mc777_mb_unit_utf8(uint32_t unit, unsigned char *bytes)
+{
+    if (unit < 0x80U) {
+        bytes[0] = (unsigned char)unit;
+        return 1U;
+    }
+    if (unit < 0x800U) {
+        bytes[0] = (unsigned char)(0xC0U | (unit >> 6));
+        bytes[1] = (unsigned char)(0x80U | (unit & 0x3FU));
+        return 2U;
+    }
+    bytes[0] = (unsigned char)(0xE0U | (unit >> 12));
+    bytes[1] = (unsigned char)(0x80U | ((unit >> 6) & 0x3FU));
+    bytes[2] = (unsigned char)(0x80U | (unit & 0x3FU));
+    return 3U;
+}
+
+/* the four UTF-8 bytes of a surrogate pair */
+static size_t mc777_mb_pair_utf8(uint32_t high, uint32_t low,
+    unsigned char *bytes)
+{
+    uint32_t code_point = 0x10000U + ((high - 0xD800U) << 10) + (low - 0xDC00U);
+    bytes[0] = (unsigned char)(0xF0U | (code_point >> 18));
+    bytes[1] = (unsigned char)(0x80U | ((code_point >> 12) & 0x3FU));
+    bytes[2] = (unsigned char)(0x80U | ((code_point >> 6) & 0x3FU));
+    bytes[3] = (unsigned char)(0x80U | (code_point & 0x3FU));
+    return 4U;
+}
+
+/* ByteBufUtil.writeUtf8 (netty 4.2, what FriendlyByteBuf.writeUtf sends):
+ * a lone surrogate becomes '?', and a high surrogate followed by a unit
+ * that is not a low surrogate becomes '?' followed by that unit's low byte
+ * ('?' again for a high surrogate). Returns the byte length; writes at most
+ * capacity bytes. */
+static size_t mc777_mb_string_netty_utf8(const Mc777MbString *string,
+    unsigned char *out, size_t capacity)
+{
+    size_t length = 0;
+    for (size_t i = 0; i < string->length; i++) {
+        uint32_t unit = string->units[i];
+        unsigned char bytes[4];
+        if (unit < 0xD800U || unit > 0xDFFFU) {
+            mc777_mb_put(out, capacity, &length, bytes, mc777_mb_unit_utf8(unit, bytes));
+            continue;
+        }
+        if (unit > 0xDBFFU) {
+            bytes[0] = (unsigned char)'?';
+            mc777_mb_put(out, capacity, &length, bytes, 1U);
+            continue;
+        }
+        if (++i == string->length) {
+            bytes[0] = (unsigned char)'?';
+            mc777_mb_put(out, capacity, &length, bytes, 1U);
+            break;
+        }
+        if (string->units[i] < 0xDC00U || string->units[i] > 0xDFFFU) {
+            uint32_t next = string->units[i];
+            bytes[0] = (unsigned char)'?';
+            bytes[1] = next >= 0xD800U && next <= 0xDBFFU
+                ? (unsigned char)'?' : (unsigned char)(next & 0xFFU);
+            mc777_mb_put(out, capacity, &length, bytes, 2U);
+            continue;
+        }
+        mc777_mb_put(out, capacity, &length, bytes,
+            mc777_mb_pair_utf8(unit, string->units[i], bytes));
+    }
+    return length;
+}
+
+/* lossless UTF-8 of a String (a lone surrogate in its three-byte form, as
+ * AnvilMenu.itemName is kept in Mc777Menu.anvil_item_name). Returns the byte
+ * length; writes at most capacity bytes. */
+static size_t mc777_mb_string_wtf8(const Mc777MbString *string,
+    unsigned char *out, size_t capacity)
+{
+    size_t length = 0;
+    for (size_t i = 0; i < string->length; i++) {
+        uint32_t unit = string->units[i];
+        unsigned char bytes[4];
+        if (unit >= 0xD800U && unit <= 0xDBFFU && i + 1U < string->length
+            && string->units[i + 1] >= 0xDC00U && string->units[i + 1] <= 0xDFFFU) {
+            mc777_mb_put(out, capacity, &length, bytes,
+                mc777_mb_pair_utf8(unit, string->units[i + 1], bytes));
+            i++;
+        } else {
+            mc777_mb_put(out, capacity, &length, bytes, mc777_mb_unit_utf8(unit, bytes));
+        }
+    }
+    return length;
+}
+
+/* Component.literal(text) as ComponentSerialization sends it (an NBT
+ * string tag, DataOutput.writeUTF body); text holds at most 50 units */
+static size_t mc777_mb_literal(const Mc777MbString *text, unsigned char *out)
+{
+    size_t length = 3U;
+    for (size_t i = 0; i < text->length && i < MC777_ANVIL_NAME_MAX; i++) {
+        uint32_t unit = text->units[i];
+        if (unit >= 1U && unit < 0x80U) {
+            out[length++] = (unsigned char)unit;
+        } else if (unit < 0x800U) {
+            out[length++] = (unsigned char)(0xC0U | (unit >> 6));
+            out[length++] = (unsigned char)(0x80U | (unit & 0x3FU));
+        } else {
+            out[length++] = (unsigned char)(0xE0U | (unit >> 12));
+            out[length++] = (unsigned char)(0x80U | ((unit >> 6) & 0x3FU));
+            out[length++] = (unsigned char)(0x80U | (unit & 0x3FU));
+        }
+    }
+    out[0] = (unsigned char)MC_NBT_STRING;
+    out[1] = (unsigned char)((length - 3U) >> 8);
+    out[2] = (unsigned char)((length - 3U) & 0xFFU);
+    return length;
+}
+
+/* Component.getString of the ComponentSerialization NBT form: text
+ * contents, translatable contents formatted by an empty Language (the
+ * fallback, else the key) and the extra siblings in order; keybind, score,
+ * selector, nbt and object contents add nothing here. */
+static bool mc777_mb_component_append(Mc777MbString *out, McReader *reader,
+    uint8_t type, unsigned int depth)
+{
+    if (depth > MC_MAX_NBT_DEPTH) return false;
+    if (type == (uint8_t)MC_NBT_STRING) {
+        McBytes text;
+        if (!mc_reader_nbt_name(reader, &text)) return false;
+        mc777_mb_string_append_mutf8(out, text.data, text.size);
+        return true;
+    }
+    if (type == (uint8_t)MC_NBT_LIST) {
+        uint8_t element = 0U;
+        int32_t count = 0;
+        if (!mc_reader_u8(reader, &element) || !mc_reader_i32(reader, &count)
+            || count < 0) {
+            return false;
+        }
+        for (int32_t i = 0; i < count; i++) {
+            if (element == (uint8_t)MC_NBT_STRING || element == (uint8_t)MC_NBT_LIST
+                || element == (uint8_t)MC_NBT_COMPOUND) {
+                if (!mc777_mb_component_append(out, reader, element, depth + 1U)) {
+                    return false;
+                }
+            } else if (!mc_reader_nbt_value(reader, (McNbtType)element, NULL)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (type == (uint8_t)MC_NBT_COMPOUND) {
+        McBytes text = {NULL, 0U};
+        McBytes translate = {NULL, 0U};
+        McBytes fallback = {NULL, 0U};
+        bool has_text = false;
+        bool has_translate = false;
+        bool has_fallback = false;
+        bool has_extra = false;
+        size_t extra = 0U;
+        for (;;) {
+            uint8_t child = 0U;
+            McBytes name;
+            if (!mc_reader_u8(reader, &child)) return false;
+            if (child == (uint8_t)MC_NBT_END) break;
+            if (child > (uint8_t)MC_NBT_LONG_ARRAY || !mc_reader_nbt_name(reader, &name)) {
+                return false;
+            }
+            if (child == (uint8_t)MC_NBT_STRING && name.size == 4U
+                && memcmp(name.data, "text", 4U) == 0) {
+                if (!mc_reader_nbt_name(reader, &text)) return false;
+                has_text = true;
+            } else if (child == (uint8_t)MC_NBT_STRING && name.size == 9U
+                && memcmp(name.data, "translate", 9U) == 0) {
+                if (!mc_reader_nbt_name(reader, &translate)) return false;
+                has_translate = true;
+            } else if (child == (uint8_t)MC_NBT_STRING && name.size == 8U
+                && memcmp(name.data, "fallback", 8U) == 0) {
+                if (!mc_reader_nbt_name(reader, &fallback)) return false;
+                has_fallback = true;
+            } else {
+                if (child == (uint8_t)MC_NBT_LIST && name.size == 5U
+                    && memcmp(name.data, "extra", 5U) == 0) {
+                    has_extra = true;
+                    extra = reader->offset;
+                }
+                if (!mc_reader_nbt_value(reader, (McNbtType)child, NULL)) return false;
+            }
+        }
+        if (has_text) {
+            mc777_mb_string_append_mutf8(out, text.data, text.size);
+        } else if (has_translate) {
+            McBytes format = has_fallback ? fallback : translate;
+            mc777_mb_string_append_mutf8(out, format.data, format.size);
+        }
+        if (has_extra) {
+            McReader children;
+            mc_reader_init(&children, reader->data + extra, reader->size - extra);
+            if (!mc777_mb_component_append(out, &children, (uint8_t)MC_NBT_LIST,
+                    depth + 1U)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return mc_reader_nbt_value(reader, (McNbtType)type, NULL);
+}
+
+/* Component.getString of a component value (network NBT, unnamed root) */
+static bool mc777_mb_component_string(McBytes value, Mc777MbString *out,
+    McError *error)
+{
+    McReader reader;
+    uint8_t type = 0U;
+    mc_reader_init(&reader, value.data, value.size);
+    if (!mc_reader_u8(&reader, &type)
+        || !mc777_mb_component_append(out, &reader, type, 0U)) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_PACKET_BODY);
+        return false;
+    }
+    if (out->failed) {
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    return true;
+}
+
+/* ItemStack.getHoverName().getString(): CUSTOM_NAME, else the written book
+ * title (ItemStack.getCustomName), else Item.getName (ITEM_NAME) */
+static bool mc777_mb_hover_name(const McItemStack *stack, Mc777MbString *out,
+    McError *error)
+{
+    McBytes value;
+    out->length = 0U;
+    if (mc777_mb_get(stack, MC777_DC_CUSTOM_NAME, &value)) {
+        return mc777_mb_component_string(value, out, error);
+    }
+    if (mc777_mb_get(stack, MC777_DC_WRITTEN_BOOK_CONTENT, &value)) {
+        McReader reader;
+        McBytes title;
+        mc_reader_init(&reader, value.data, value.size);
+        if (mc_reader_string(&reader, &title)) {
+            mc777_mb_string_append_utf8(out, title.data, title.size);
+            if (out->failed) {
+                mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+                return false;
+            }
+            if (!mc777_mb_string_is_blank(out)) return true;
+            out->length = 0U;
+        }
+    }
+    if (mc777_mb_get(stack, MC777_DC_ITEM_NAME, &value)) {
+        return mc777_mb_component_string(value, out, error);
+    }
+    return true;
+}
+
+/* ---- enchantments ---- */
+
+/* EnchantmentHelper.getComponentType */
+static int32_t mc777_mb_enchantment_type(const McItemStack *stack)
+{
+    return mc777_mb_is(stack, "minecraft:enchanted_book")
+        ? MC777_DC_STORED_ENCHANTMENTS : MC777_DC_ENCHANTMENTS;
+}
+
+/* ItemEnchantments.Mutable.getLevel */
+static int32_t mc777_mb_enchantment_level(const Mc777MbEnchantments *enchantments,
+    int32_t id)
+{
+    for (size_t i = 0; i < enchantments->count; i++) {
+        if (enchantments->ids[i] == id) return enchantments->levels[i];
+    }
+    return 0;
+}
+
+/* Object2IntOpenHashMap.put of an ItemEnchantments map */
+static bool mc777_mb_enchantment_put(Mc777MbEnchantments *enchantments,
+    int32_t id, int32_t level, McError *error)
+{
+    for (size_t i = 0; i < enchantments->count; i++) {
+        if (enchantments->ids[i] == id) {
+            enchantments->levels[i] = level;
+            return true;
+        }
+    }
+    if (enchantments->count == MC777_MB_ENCHANT_MAX) {
+        mc777_mb_fail(error, MC_ERROR_BUFFER_LIMIT);
+        return false;
+    }
+    enchantments->ids[enchantments->count] = id;
+    enchantments->levels[enchantments->count] = level;
+    enchantments->count++;
+    return true;
+}
+
+/* Object2IntOpenHashMap.removeInt */
+static void mc777_mb_enchantment_remove_at(Mc777MbEnchantments *enchantments,
+    size_t position)
+{
+    for (size_t i = position + 1U; i < enchantments->count; i++) {
+        enchantments->ids[i - 1U] = enchantments->ids[i];
+        enchantments->levels[i - 1U] = enchantments->levels[i];
+    }
+    enchantments->count--;
+}
+
+/* ItemEnchantments.Mutable.set */
+static bool mc777_mb_enchantment_set(Mc777MbEnchantments *enchantments,
+    int32_t id, int32_t level, McError *error)
+{
+    if (level <= 0) {
+        for (size_t i = 0; i < enchantments->count; i++) {
+            if (enchantments->ids[i] == id) {
+                mc777_mb_enchantment_remove_at(enchantments, i);
+                break;
+            }
+        }
+        return true;
+    }
+    return mc777_mb_enchantment_put(enchantments, id,
+        level < MC777_MB_ENCHANT_LEVEL_MAX ? level : MC777_MB_ENCHANT_LEVEL_MAX,
+        error);
+}
+
+/* ItemEnchantments.Mutable.upgrade */
+static bool mc777_mb_enchantment_upgrade(Mc777MbEnchantments *enchantments,
+    int32_t id, int32_t level, McError *error)
+{
+    int32_t capped;
+    int32_t current;
+    if (level <= 0) return true;
+    capped = level < MC777_MB_ENCHANT_LEVEL_MAX ? level : MC777_MB_ENCHANT_LEVEL_MAX;
+    for (size_t i = 0; i < enchantments->count; i++) {
+        if (enchantments->ids[i] == id) {
+            current = enchantments->levels[i];
+            enchantments->levels[i] = current > capped ? current : capped;
+            return true;
+        }
+    }
+    return mc777_mb_enchantment_put(enchantments, id, capped, error);
+}
+
+/* DataComponentHolder.getOrDefault(type, ItemEnchantments.EMPTY) as a Mutable; *present tells whether the stack has the component */
+static bool mc777_mb_enchantments_get(const McItemStack *stack, int32_t type,
+    Mc777MbEnchantments *out, bool *present, McError *error)
+{
+    McBytes value;
+    McReader reader;
+    int32_t count = 0;
+    out->count = 0U;
+    *present = mc777_mb_get(stack, type, &value);
+    if (!*present) return true;
+    mc_reader_init(&reader, value.data, value.size);
+    if (!mc_reader_varint(&reader, &count) || count < 0) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_PACKET_BODY);
+        return false;
+    }
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0;
+        int32_t level = 0;
+        if (!mc_reader_varint(&reader, &id) || !mc_reader_varint(&reader, &level)) {
+            mc777_mb_fail(error, MC_ERROR_INVALID_PACKET_BODY);
+            return false;
+        }
+        if (!mc777_mb_enchantment_put(out, id, level, error)) return false;
+    }
+    return true;
+}
+
+/* ItemStack.set(type, ItemEnchantments) (ItemEnchantments.STREAM_CODEC) */
+static bool mc777_mb_enchantments_store(McItemStack *stack, int32_t type,
+    const Mc777MbEnchantments *enchantments, McError *error)
+{
+    unsigned char storage[5U + 10U * MC777_MB_ENCHANT_MAX];
+    McPacket packet;
+    McBytes bytes;
+    mc_packet_init(&packet, storage, sizeof storage);
+    (void)mc_packet_varint(&packet, (int32_t)enchantments->count);
+    for (size_t i = 0; i < enchantments->count; i++) {
+        (void)mc_packet_varint(&packet, enchantments->ids[i]);
+        (void)mc_packet_varint(&packet, enchantments->levels[i]);
+    }
+    if (packet.failed) {
+        mc777_mb_fail(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    bytes.data = packet.data;
+    bytes.size = packet.length;
+    return mc777_patch_set(stack, type, bytes, error);
+}
+
+/* EnchantmentHelper.canStoreEnchantments */
+static bool mc777_mb_can_store_enchantments(const McItemStack *stack)
+{
+    return mc777_mb_has(stack, mc777_mb_enchantment_type(stack));
+}
+
+/* EnchantmentHelper.hasAnyEnchantments */
+static bool mc777_mb_has_any_enchantments(const McItemStack *stack)
+{
+    McBytes value;
+    McReader reader;
+    int32_t count = 0;
+    if (mc777_mb_get(stack, MC777_DC_ENCHANTMENTS, &value)) {
+        mc_reader_init(&reader, value.data, value.size);
+        if (mc_reader_varint(&reader, &count) && count > 0) return true;
+    }
+    if (mc777_mb_get(stack, MC777_DC_STORED_ENCHANTMENTS, &value)) {
+        mc_reader_init(&reader, value.data, value.size);
+        if (mc_reader_varint(&reader, &count) && count > 0) return true;
+    }
+    return false;
+}
+
+/* ItemStack.isEnchantable */
+static bool mc777_mb_enchantable(const McItemStack *stack)
+{
+    McBytes value;
+    McReader reader;
+    int32_t count = 0;
+    if (!mc777_mb_has(stack, MC777_DC_ENCHANTABLE)) return false;
+    if (!mc777_mb_get(stack, MC777_DC_ENCHANTMENTS, &value)) return false;
+    mc_reader_init(&reader, value.data, value.size);
+    return mc_reader_varint(&reader, &count) && count == 0;
+}
+
+/* Holder<Enchantment>.value(): the vanilla known pack definition of a synced id (NULL when the client has none) */
+static const Mc777EnchantmentDef *mc777_mb_enchantment(const McInventory *inventory,
+    int32_t id)
+{
+    const char *key = mc777_inv_registry_key(inventory, "minecraft:enchantment", id);
+    return key == NULL ? NULL : mc777_enchantment_def(key);
+}
+
+/* Enchantment.canEnchant (supportedItems holds the item) */
+static bool mc777_mb_can_enchant(const McInventory *inventory, int32_t id,
+    const McItemStack *stack)
+{
+    const Mc777EnchantmentDef *definition = mc777_mb_enchantment(inventory, id);
+    return definition != NULL && !mc777_stack_is_empty(stack)
+        && mc777_mb_tag_contains(inventory, "minecraft:item",
+            definition->supported_items, stack->item_id);
+}
+
+/* HolderSet.contains of Enchantment.exclusiveSet */
+static bool mc777_mb_exclusive(const McInventory *inventory, int32_t id,
+    int32_t other)
+{
+    const Mc777EnchantmentDef *definition = mc777_mb_enchantment(inventory, id);
+    return definition != NULL && definition->exclusive_set != NULL
+        && mc777_mb_tag_contains(inventory, "minecraft:enchantment",
+            definition->exclusive_set, other);
+}
+
+/* Enchantment.areCompatible */
+static bool mc777_mb_compatible(const McInventory *inventory, int32_t id,
+    int32_t other)
+{
+    return id != other && !mc777_mb_exclusive(inventory, id, other)
+        && !mc777_mb_exclusive(inventory, other, id);
+}
+
+/* Holder.is(EnchantmentTags.CURSE) */
+static bool mc777_mb_is_curse(const McInventory *inventory, int32_t id)
+{
+    return mc777_inv_tag_contains(inventory, "minecraft:enchantment",
+        "minecraft:curse", id);
+}
+
+/* Enchantment.getMaxLevel (1 for a definition the client lacks) */
+static int32_t mc777_mb_max_level(const McInventory *inventory, int32_t id)
+{
+    const Mc777EnchantmentDef *definition = mc777_mb_enchantment(inventory, id);
+    return definition == NULL ? 1 : definition->max_level;
+}
+
+/* Enchantment.getAnvilCost (1 for a definition the client lacks) */
+static int32_t mc777_mb_anvil_cost(const McInventory *inventory, int32_t id)
+{
+    const Mc777EnchantmentDef *definition = mc777_mb_enchantment(inventory, id);
+    return definition == NULL ? 1 : definition->anvil_cost;
+}
+
+/* AnvilMenu.calculateIncreasedRepairCost */
+static int32_t mc777_mb_increased_repair_cost(int32_t base_cost)
+{
+    int64_t increased = (int64_t)base_cost * 2 + 1;
+    /* (int)Math.min(baseCost * 2L + 1L, Integer.MAX_VALUE): the cast keeps the low 32 bits */
+    return increased > INT32_MAX ? INT32_MAX : (int32_t)(uint32_t)(uint64_t)increased;
+}
+
+/* ---- menu storage and the Container classes ---- */
+
+/* the menu types this slot builds */
+static bool mc777_mb_owns(int32_t menu_type)
+{
+    switch (menu_type) {
+    case MC_MENU_ANVIL: case MC_MENU_CARTOGRAPHY_TABLE: case MC_MENU_ENCHANTMENT:
+    case MC_MENU_GRINDSTONE: case MC_MENU_LECTERN: case MC_MENU_LOOM:
+    case MC_MENU_MERCHANT: case MC_MENU_SMITHING: case MC_MENU_STONECUTTER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* the Container class of a menu container */
+static Mc777MbContainerKind mc777_mb_container_kind(const Mc777Menu *menu,
+    int32_t container)
+{
+    if (container == MC777_SLOT_CONTAINER_PLAYER) return MC777_MB_INVENTORY;
+    if (container == MC777_SLOT_CONTAINER_MENU_0
+        && menu->menu_type == MC_MENU_MERCHANT) {
+        return MC777_MB_MERCHANT;
+    }
+    if (container == MC777_SLOT_CONTAINER_MENU_1
+        && (menu->menu_type == MC_MENU_ANVIL || menu->menu_type == MC_MENU_SMITHING
+            || menu->menu_type == MC_MENU_GRINDSTONE
+            || menu->menu_type == MC_MENU_STONECUTTER
+            || menu->menu_type == MC_MENU_CARTOGRAPHY_TABLE)) {
+        return MC777_MB_RESULT;
+    }
+    return MC777_MB_SIMPLE;
+}
+
+/* Container.getMaxStackSize (every B menu container keeps the default 99) */
+static int32_t mc777_mb_container_max(const Mc777Menu *menu, int32_t container)
+{
+    (void)menu;
+    (void)container;
+    return MC777_MB_CONTAINER_MAX_STACK;
+}
+
+/* Container.getItem: the storage of one container entry (NULL out of range) */
+static McItemStack *mc777_mb_container_item(McInventory *inventory,
+    Mc777Menu *menu, int32_t container, int32_t index)
+{
+    Mc777Container *storage;
+    if (container == MC777_SLOT_CONTAINER_PLAYER) {
+        return mc777_inv_item(inventory, index);
+    }
+    if (container < MC777_SLOT_CONTAINER_MENU_0 || container > MC777_SLOT_CONTAINER_MENU_2) {
+        return NULL;
+    }
+    storage = &menu->containers[container - MC777_SLOT_CONTAINER_MENU_0];
+    if (mc777_mb_container_kind(menu, container) == MC777_MB_RESULT) index = 0;
+    if (index < 0 || index >= storage->size || index >= MC777_MENU_CONTAINER_MAX) {
+        return NULL;
+    }
+    return &storage->items[index];
+}
+
+/* the slot descriptor (NULL out of range) */
+static const Mc777MenuSlot *mc777_mb_slot(const Mc777Menu *menu, int32_t slot)
+{
+    if (slot < 0 || slot >= menu->slot_count || slot >= MC777_MENU_MAX_SLOTS) return NULL;
+    return &menu->slots[slot];
+}
+
+/* Slot.getItem (storage; NULL out of range) */
+static McItemStack *mc777_mb_slot_item(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot)
+{
+    const Mc777MenuSlot *descriptor = mc777_mb_slot(menu, slot);
+    if (descriptor == NULL) return NULL;
+    return mc777_mb_container_item(inventory, menu, descriptor->container,
+        descriptor->index);
+}
+
+/* Slot.getItem as a value that is ItemStack.EMPTY when absent */
+static const McItemStack *mc777_mb_slot_get(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot)
+{
+    const McItemStack *stack = mc777_mb_slot_item(inventory, menu, slot);
+    return stack == NULL ? &mc777_mb_empty : stack;
+}
+
+/* Slot.hasItem */
+static bool mc777_mb_slot_has_item(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot)
+{
+    return !mc777_stack_is_empty(mc777_mb_slot_get(inventory, menu, slot));
+}
+
+/* Container.getItem of a menu container entry as a value (EMPTY when absent) */
+static const McItemStack *mc777_mb_get_item(McInventory *inventory,
+    Mc777Menu *menu, int32_t container, int32_t index)
+{
+    const McItemStack *stack = mc777_mb_container_item(inventory, menu, container, index);
+    return stack == NULL ? &mc777_mb_empty : stack;
+}
+
+/* the int state kept in Mc777Menu.stonecutter_recipes (anvil, merchant) */
+static int32_t mc777_mb_state(const Mc777Menu *menu, size_t index, int32_t fallback)
+{
+    if (menu->stonecutter_recipes == NULL || index >= menu->stonecutter_recipe_count) {
+        return fallback;
+    }
+    return menu->stonecutter_recipes[index];
+}
+
+static void mc777_mb_set_state(Mc777Menu *menu, size_t index, int32_t value)
+{
+    if (menu->stonecutter_recipes != NULL && index < menu->stonecutter_recipe_count) {
+        menu->stonecutter_recipes[index] = value;
+    }
+}
+
+/* DataSlot.set of a menu data value */
+static void mc777_mb_set_data(Mc777Menu *menu, int32_t index, int32_t value)
+{
+    if (index >= 0 && index < menu->data_count && index < MC777_MENU_MAX_DATA) {
+        menu->data[index] = value;
+    }
+}
+
+/* DataSlot.get of a menu data value */
+static int32_t mc777_mb_data(const Mc777Menu *menu, int32_t index)
+{
+    if (index >= 0 && index < menu->data_count && index < MC777_MENU_MAX_DATA) {
+        return menu->data[index];
+    }
+    return 0;
+}
+
+/* Container.setItem: Inventory.setItem, SimpleContainer.setItem (limitSize,
+ * then setChanged), ResultContainer.setItem (slot 0, nothing else) or
+ * MerchantContainer.setItem (limitSize, then updateSellItem for a payment) */
+static bool mc777_mb_container_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t container, int32_t index, const McItemStack *stack,
+    McError *error)
+{
+    Mc777MbContainerKind kind = mc777_mb_container_kind(menu, container);
+    McItemStack *target;
+    if (kind == MC777_MB_INVENTORY) {
+        return mc777_inv_set_item(inventory, index, stack, error);
+    }
+    target = mc777_mb_container_item(inventory, menu, container, index);
+    if (target == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_stack_copy(target, stack, error)) return false;
+    if (kind == MC777_MB_RESULT) return true;
+    if (!mc777_stack_is_empty(target)) {
+        int32_t limit = mc777_stack_max_size(target);
+        int32_t container_max = mc777_mb_container_max(menu, container);
+        mc777_mb_limit_size(target, container_max < limit ? container_max : limit);
+    }
+    if (kind == MC777_MB_SIMPLE) {
+        return mc777_menus_b_slots_changed(inventory, menu, container, error);
+    }
+    if (index == 0 || index == 1) return mc777_mb_merchant_update(inventory, menu, error);
+    return true;
+}
+
+/* Container.removeItem: ContainerHelper.removeItem (split) for Inventory and
+ * SimpleContainer (setChanged when something came out), the whole stack for
+ * ResultContainer, MerchantContainer's rules for the trade container */
+static bool mc777_mb_container_remove(McInventory *inventory, Mc777Menu *menu,
+    int32_t container, int32_t index, int32_t amount, McItemStack *out,
+    McError *error)
+{
+    Mc777MbContainerKind kind = mc777_mb_container_kind(menu, container);
+    McItemStack *stack = mc777_mb_container_item(inventory, menu, container, index);
+    mc777_stack_clear(out);
+    if (stack == NULL) return true;
+    if (kind == MC777_MB_RESULT) {
+        /* ContainerHelper.takeItem */
+        if (!mc777_stack_copy(out, stack, error)) return false;
+        mc777_stack_clear(stack);
+        return true;
+    }
+    if (kind == MC777_MB_MERCHANT && index == 2 && !mc777_stack_is_empty(stack)) {
+        return mc777_stack_split(stack, stack->count, out, error);
+    }
+    if (!mc777_stack_is_empty(stack) && amount > 0
+        && !mc777_stack_split(stack, amount, out, error)) {
+        return false;
+    }
+    if (mc777_stack_is_empty(out)) return true;
+    if (kind == MC777_MB_SIMPLE) {
+        return mc777_menus_b_slots_changed(inventory, menu, container, error);
+    }
+    if (kind == MC777_MB_MERCHANT && (index == 0 || index == 1)) {
+        return mc777_mb_merchant_update(inventory, menu, error);
+    }
+    return true;
+}
+
+/* Slot.setChanged (Container.setChanged of the slot's container) */
+static bool mc777_mb_slot_set_changed(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McError *error)
+{
+    const Mc777MenuSlot *descriptor = mc777_mb_slot(menu, slot);
+    if (descriptor == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (descriptor->container == MC777_SLOT_CONTAINER_PLAYER) return true;
+    return mc777_menus_b_slots_changed(inventory, menu, descriptor->container, error);
+}
+
+/* Slot.set (Slot.setByPlayer has no B override): Container.setItem, then Slot.setChanged */
+static bool mc777_mb_slot_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error)
+{
+    const Mc777MenuSlot *descriptor = mc777_mb_slot(menu, slot);
+    if (descriptor == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_mb_container_set(inventory, menu, descriptor->container,
+            descriptor->index, stack, error)) {
+        return false;
+    }
+    return mc777_mb_slot_set_changed(inventory, menu, slot, error);
+}
+
+/* Slot.remove (MerchantResultSlot.remove only counts for statistics) */
+static bool mc777_mb_slot_remove(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t amount, McItemStack *out, McError *error)
+{
+    const Mc777MenuSlot *descriptor = mc777_mb_slot(menu, slot);
+    if (descriptor == NULL) {
+        mc777_stack_clear(out);
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_container_remove(inventory, menu, descriptor->container,
+        descriptor->index, amount, out, error);
+}
+
+/* AbstractContainerMenu.moveItemStackTo over a B menu (MENUS-A) */
+static bool mc777_mb_move(McInventory *inventory, Mc777Menu *menu,
+    McItemStack *stack, int32_t start, int32_t end, bool backwards,
+    bool *moved, McError *error)
+{
+    *moved = false;
+    return mc777_menu_move_item_stack_to(inventory, menu, stack, start, end,
+        backwards, moved, error);
+}
+
+/* ---- AnvilScreen: the slot listener and onNameChanged ---- */
+
+/* sends rename_item (ServerboundRenameItemPacket.write: FriendlyByteBuf.writeUtf) */
+static bool mc777_mb_send_rename(McInventory *inventory,
+    const Mc777MbString *name, McError *error)
+{
+    size_t size;
+    size_t capacity;
+    unsigned char *storage;
+    McPacket packet;
+    if (name->length > (size_t)MC777_MB_STRING_MAX) {
+        /* Utf8String.write throws: the packet cannot be encoded */
+        mc777_mb_fail(error, MC_ERROR_STRING_TOO_LARGE);
+        return false;
+    }
+    size = mc777_mb_string_netty_utf8(name, NULL, 0U);
+    capacity = size + 5U;
+    storage = (unsigned char *)malloc(capacity);
+    if (storage == NULL) {
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    mc_packet_init(&packet, storage, capacity);
+    (void)mc_packet_varint(&packet, (int32_t)size);
+    if (!packet.failed && size <= capacity - packet.length) {
+        (void)mc777_mb_string_netty_utf8(name, storage + packet.length, size);
+        packet.length += size;
+    } else {
+        packet.failed = true;
+    }
+    if (packet.failed) {
+        free(storage);
+        mc777_mb_fail(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    mc777_inv_send(inventory, MC777_INV_SB_RENAME_ITEM, &packet);
+    free(storage);
+    return true;
+}
+
+/* AnvilMenu.itemName as a String (false when null) */
+static bool mc777_mb_anvil_item_name(const Mc777Menu *menu, Mc777MbString *out)
+{
+    out->length = 0U;
+    if (!menu->anvil_has_item_name) return false;
+    mc777_mb_string_append_utf8(out, (const unsigned char *)menu->anvil_item_name,
+        strnlen(menu->anvil_item_name, sizeof menu->anvil_item_name));
+    return true;
+}
+
+/* AnvilMenu.setItemName over a String: *changed when it returned true */
+static bool mc777_mb_anvil_set_item_name(McInventory *inventory, Mc777Menu *menu,
+    const Mc777MbString *name, bool *changed, McError *error)
+{
+    Mc777MbString filtered = {NULL, 0U, 0U, false};
+    Mc777MbString current = {NULL, 0U, 0U, false};
+    McItemStack *result;
+    bool ok = true;
+    *changed = false;
+    /* validateName: StringUtil.filterText, then at most 50 units */
+    for (size_t i = 0; i < name->length; i++) mc777_mb_string_push(&filtered, name->units[i]);
+    mc777_mb_string_filter(&filtered);
+    if (mc777_mb_anvil_item_name(menu, &current) && !filtered.failed && !current.failed
+        && mc777_mb_string_equals(&filtered, &current)) {
+        goto done;
+    }
+    if (filtered.failed || current.failed) {
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        ok = false;
+        goto done;
+    }
+    if (filtered.length > (size_t)MC777_ANVIL_NAME_MAX) goto done;
+    {
+        size_t size = mc777_mb_string_wtf8(&filtered,
+            (unsigned char *)menu->anvil_item_name, sizeof menu->anvil_item_name - 1U);
+        menu->anvil_item_name[size] = '\0';
+        menu->anvil_has_item_name = true;
+    }
+    result = mc777_mb_slot_item(inventory, menu, 2);
+    if (result != NULL && !mc777_stack_is_empty(result)) {
+        if (mc777_mb_string_is_blank(&filtered)) {
+            ok = mc777_patch_remove(result, MC777_DC_CUSTOM_NAME, error);
+        } else {
+            unsigned char literal[MC777_MB_LITERAL_MAX];
+            McBytes value;
+            value.data = literal;
+            value.size = mc777_mb_literal(&filtered, literal);
+            ok = mc777_patch_set(result, MC777_DC_CUSTOM_NAME, value, error);
+        }
+    }
+    if (ok) ok = mc777_mb_anvil_create_result(inventory, menu, error);
+    *changed = true;
+done:
+    mc777_mb_string_free(&filtered);
+    mc777_mb_string_free(&current);
+    return ok;
+}
+
+/* AnvilScreen.onNameChanged: an empty name stands for the item's own hover
+ * name; when AnvilMenu.setItemName accepts it, rename_item goes out */
+static bool mc777_mb_anvil_name_changed(McInventory *inventory, Mc777Menu *menu,
+    const Mc777MbString *name, McError *error)
+{
+    const McItemStack *input = mc777_mb_slot_get(inventory, menu, 0);
+    Mc777MbString hover = {NULL, 0U, 0U, false};
+    const Mc777MbString *new_name = name;
+    Mc777MbString none = {NULL, 0U, 0U, false};
+    bool changed = false;
+    bool ok = true;
+    if (mc777_stack_is_empty(input)) return true;
+    if (!mc777_mb_has(input, MC777_DC_CUSTOM_NAME)) {
+        if (!mc777_mb_hover_name(input, &hover, error)) {
+            mc777_mb_string_free(&hover);
+            return false;
+        }
+        if (mc777_mb_string_equals(name, &hover)) new_name = &none;
+    }
+    ok = mc777_mb_anvil_set_item_name(inventory, menu, new_name, &changed, error);
+    if (ok && changed) ok = mc777_mb_send_rename(inventory, new_name, error);
+    mc777_mb_string_free(&hover);
+    return ok;
+}
+
+/* AbstractContainerMenu.broadcastChanges: on the client only the screens'
+ * slot listeners see it, and AnvilScreen.slotChanged (slot 0: the name box
+ * takes the item's hover name, EditBox.setValue -> onNameChanged) is the one
+ * with an effect */
+static bool mc777_mb_broadcast(McInventory *inventory, Mc777Menu *menu,
+    McError *error)
+{
+    const McItemStack *current;
+    Mc777MbString name = {NULL, 0U, 0U, false};
+    bool ok;
+    if (menu->menu_type != MC_MENU_ANVIL) return true;
+    current = mc777_mb_slot_get(inventory, menu, 0);
+    if (mc777_stack_matches(&menu->stonecutter_input, current)) return true;
+    if (!mc777_stack_copy(&menu->stonecutter_input, current, error)) return false;
+    if (!mc777_stack_is_empty(&menu->stonecutter_input)
+        && !mc777_mb_hover_name(&menu->stonecutter_input, &name, error)) {
+        mc777_mb_string_free(&name);
+        return false;
+    }
+    ok = mc777_mb_anvil_name_changed(inventory, menu, &name, error);
+    mc777_mb_string_free(&name);
+    return ok;
+}
+
+/* ---- AnvilMenu ---- */
+
+/* AnvilMenu.createResult (client: ItemCombinerMenu result through the ResultContainer, broadcastChanges on success) */
+static bool mc777_mb_anvil_create_result(McInventory *inventory,
+    Mc777Menu *menu, McError *error)
+{
+    const McItemStack *input = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    const McItemStack *addition = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+    McItemStack result = {0, 0, NULL, 0};
+    Mc777MbEnchantments *enchantments = NULL;
+    Mc777MbEnchantments *additional = NULL;
+    Mc777MbString item_name = {NULL, 0U, 0U, false};
+    Mc777MbString hover = {NULL, 0U, 0U, false};
+    bool infinite = mc777_mb_infinite_materials(inventory);
+    bool present = false;
+    bool fail_result = false;
+    bool ok = true;
+    int32_t price = 0;
+    int64_t tax = 0;
+    int32_t naming_cost = 0;
+    int32_t final_price;
+    int32_t cost;
+
+    mc777_mb_set_state(menu, MC777_MB_ANVIL_ONLY_RENAMING, 0);
+    mc777_mb_set_data(menu, 0, 1);
+    if (mc777_stack_is_empty(input) || !mc777_mb_can_store_enchantments(input)) {
+        mc777_mb_set_data(menu, 0, 0);
+        return mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_1, 0,
+            &mc777_mb_empty, error);
+    }
+    enchantments = (Mc777MbEnchantments *)malloc(sizeof *enchantments);
+    additional = (Mc777MbEnchantments *)malloc(sizeof *additional);
+    if (enchantments == NULL || additional == NULL) {
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        ok = false;
+        goto done;
+    }
+    if (!mc777_stack_copy(&result, input, error)
+        || !mc777_mb_enchantments_get(&result, mc777_mb_enchantment_type(&result),
+            enchantments, &present, error)) {
+        ok = false;
+        goto done;
+    }
+    tax += (int64_t)mc777_mb_get_int(input, MC777_DC_REPAIR_COST, 0)
+        + (int64_t)mc777_mb_get_int(addition, MC777_DC_REPAIR_COST, 0);
+    mc777_mb_set_state(menu, MC777_MB_ANVIL_REPAIR_COUNT, 0);
+    if (!mc777_stack_is_empty(addition)) {
+        bool using_book = mc777_mb_has(addition, MC777_DC_STORED_ENCHANTMENTS);
+        if (mc777_mb_damageable(&result)
+            && mc777_mb_valid_repair_item(inventory, input, addition)) {
+            int32_t repair_amount = mc777_mb_damage(&result);
+            int32_t count;
+            if (mc777_mb_max_damage(&result) / 4 < repair_amount) {
+                repair_amount = mc777_mb_max_damage(&result) / 4;
+            }
+            if (repair_amount <= 0) {
+                fail_result = true;
+                goto done;
+            }
+            for (count = 0; repair_amount > 0 && count < mc777_mb_count(addition); count++) {
+                int32_t result_damage = mc777_mb_sub(mc777_mb_damage(&result), repair_amount);
+                if (!mc777_mb_set_damage(&result, result_damage, error)) {
+                    ok = false;
+                    goto done;
+                }
+                price = mc777_mb_add(price, 1);
+                repair_amount = mc777_mb_damage(&result);
+                if (mc777_mb_max_damage(&result) / 4 < repair_amount) {
+                    repair_amount = mc777_mb_max_damage(&result) / 4;
+                }
+            }
+            mc777_mb_set_state(menu, MC777_MB_ANVIL_REPAIR_COUNT, count);
+        } else {
+            bool any_compatible = false;
+            bool any_not_compatible = false;
+            if (!using_book && (mc777_mb_item_id(&result) != mc777_mb_item_id(addition)
+                    || !mc777_mb_damageable(&result))) {
+                fail_result = true;
+                goto done;
+            }
+            if (mc777_mb_damageable(&result) && !using_book) {
+                int32_t remaining1 = mc777_mb_sub(mc777_mb_max_damage(input), mc777_mb_damage(input));
+                int32_t remaining2 = mc777_mb_sub(mc777_mb_max_damage(addition), mc777_mb_damage(addition));
+                int32_t bonus = mc777_mb_mul(mc777_mb_max_damage(&result), 12) / 100;
+                int32_t remaining = mc777_mb_add(remaining1, mc777_mb_add(remaining2, bonus));
+                int32_t result_damage = mc777_mb_sub(mc777_mb_max_damage(&result), remaining);
+                if (result_damage < 0) result_damage = 0;
+                if (result_damage < mc777_mb_damage(&result)) {
+                    if (!mc777_mb_set_damage(&result, result_damage, error)) {
+                        ok = false;
+                        goto done;
+                    }
+                    price = mc777_mb_add(price, 2);
+                }
+            }
+            if (!mc777_mb_enchantments_get(addition, mc777_mb_enchantment_type(addition),
+                    additional, &present, error)) {
+                ok = false;
+                goto done;
+            }
+            /* ItemEnchantments iterates an Object2IntOpenHashMap keyed by
+             * identity-hashed holders: vanilla's order is not reproducible,
+             * so the received order is used (it decides only which of two
+             * mutually exclusive book enchantments wins) */
+            for (size_t e = 0; e < additional->count; e++) {
+                int32_t id = additional->ids[e];
+                int32_t current = mc777_mb_enchantment_level(enchantments, id);
+                int32_t level = additional->levels[e];
+                bool compatible;
+                level = current == level ? mc777_mb_add(level, 1)
+                    : (level > current ? level : current);
+                compatible = mc777_mb_can_enchant(inventory, id, input);
+                if (infinite || mc777_mb_is(input, "minecraft:enchanted_book")) compatible = true;
+                for (size_t k = 0; k < enchantments->count; k++) {
+                    int32_t other = enchantments->ids[k];
+                    if (other != id && !mc777_mb_compatible(inventory, id, other)) {
+                        compatible = false;
+                        price = mc777_mb_add(price, 1);
+                    }
+                }
+                if (!compatible) {
+                    any_not_compatible = true;
+                } else {
+                    int32_t fee;
+                    int32_t max_level = mc777_mb_max_level(inventory, id);
+                    any_compatible = true;
+                    if (level > max_level) level = max_level;
+                    if (!mc777_mb_enchantment_set(enchantments, id, level, error)) {
+                        ok = false;
+                        goto done;
+                    }
+                    fee = mc777_mb_anvil_cost(inventory, id);
+                    if (using_book) fee = fee / 2 > 1 ? fee / 2 : 1;
+                    price = mc777_mb_add(price, mc777_mb_mul(fee, level));
+                    if (mc777_mb_count(input) > 1) price = 40;
+                }
+            }
+            if (any_not_compatible && !any_compatible) {
+                fail_result = true;
+                goto done;
+            }
+        }
+    }
+    if (mc777_mb_anvil_item_name(menu, &item_name) && !mc777_mb_string_is_blank(&item_name)) {
+        if (!mc777_mb_hover_name(input, &hover, error)) {
+            ok = false;
+            goto done;
+        }
+        if (item_name.failed || hover.failed) {
+            mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+            ok = false;
+            goto done;
+        }
+        if (!mc777_mb_string_equals(&item_name, &hover)) {
+            unsigned char literal[MC777_MB_LITERAL_MAX];
+            McBytes value;
+            naming_cost = 1;
+            price = mc777_mb_add(price, naming_cost);
+            value.data = literal;
+            value.size = mc777_mb_literal(&item_name, literal);
+            if (!mc777_patch_set(&result, MC777_DC_CUSTOM_NAME, value, error)) {
+                ok = false;
+                goto done;
+            }
+        }
+    } else if (mc777_mb_has(input, MC777_DC_CUSTOM_NAME)) {
+        naming_cost = 1;
+        price = mc777_mb_add(price, naming_cost);
+        if (!mc777_patch_remove(&result, MC777_DC_CUSTOM_NAME, error)) {
+            ok = false;
+            goto done;
+        }
+    }
+    if (price <= 0) {
+        final_price = 0;
+    } else {
+        int64_t total = tax + (int64_t)price;
+        final_price = total < 0 ? 0 : total > INT32_MAX ? INT32_MAX : (int32_t)total;
+    }
+    mc777_mb_set_data(menu, 0, final_price);
+    if (price <= 0) mc777_stack_clear(&result);
+    if (naming_cost == price && naming_cost > 0) {
+        if (mc777_mb_data(menu, 0) >= MC777_MB_ANVIL_TOO_EXPENSIVE) mc777_mb_set_data(menu, 0, 39);
+        mc777_mb_set_state(menu, MC777_MB_ANVIL_ONLY_RENAMING, 1);
+    }
+    cost = mc777_mb_data(menu, 0);
+    if (cost >= MC777_MB_ANVIL_TOO_EXPENSIVE && !infinite) mc777_stack_clear(&result);
+    if (!mc777_stack_is_empty(&result)) {
+        int32_t base_cost = mc777_mb_get_int(&result, MC777_DC_REPAIR_COST, 0);
+        int32_t addition_cost = mc777_mb_get_int(addition, MC777_DC_REPAIR_COST, 0);
+        if (base_cost < addition_cost) base_cost = addition_cost;
+        if (naming_cost != price || naming_cost == 0) {
+            base_cost = mc777_mb_increased_repair_cost(base_cost);
+        }
+        if (!mc777_mb_set_int(&result, MC777_DC_REPAIR_COST, base_cost, error)
+            || !mc777_mb_enchantments_store(&result, mc777_mb_enchantment_type(&result),
+                enchantments, error)) {
+            ok = false;
+            goto done;
+        }
+    }
+    if (!mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_1, 0, &result, error)) {
+        ok = false;
+        goto done;
+    }
+    ok = mc777_mb_broadcast(inventory, menu, error);
+done:
+    if (ok && fail_result) {
+        ok = mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_1, 0,
+            &mc777_mb_empty, error);
+        mc777_mb_set_data(menu, 0, 0);
+    }
+    mc777_stack_clear(&result);
+    mc777_mb_string_free(&item_name);
+    mc777_mb_string_free(&hover);
+    free(enchantments);
+    free(additional);
+    return ok;
+}
+
+/* AnvilMenu.mayPickup (Player.experienceLevel: see mc777_mb_experience_level) */
+static bool mc777_mb_anvil_may_pickup(const McInventory *inventory,
+    const Mc777Menu *menu)
+{
+    int32_t cost = mc777_mb_data(menu, 0);
+    return (mc777_mb_infinite_materials(inventory)
+        || mc777_mb_experience_level(inventory) >= cost) && cost > 0;
+}
+
+/* AnvilMenu.onTake (the experience cost and the anvil damage are not modelled on the client) */
+static bool mc777_mb_anvil_on_take(McInventory *inventory, Mc777Menu *menu,
+    McError *error)
+{
+    int32_t repair_count = mc777_mb_state(menu, MC777_MB_ANVIL_REPAIR_COUNT, 0);
+    if (repair_count > 0) {
+        McItemStack *addition = mc777_mb_container_item(inventory, menu,
+            MC777_SLOT_CONTAINER_MENU_0, 1);
+        if (addition != NULL && !mc777_stack_is_empty(addition)
+            && addition->count > repair_count) {
+            mc777_mb_shrink(addition, repair_count);
+            if (!mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1,
+                    addition, error)) {
+                return false;
+            }
+        } else if (!mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1,
+                       &mc777_mb_empty, error)) {
+            return false;
+        }
+    } else if (mc777_mb_state(menu, MC777_MB_ANVIL_ONLY_RENAMING, 0) == 0
+        && !mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1,
+            &mc777_mb_empty, error)) {
+        return false;
+    }
+    mc777_mb_set_data(menu, 0, 0);
+    return mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0,
+        &mc777_mb_empty, error);
+}
+
+/* ---- GrindstoneMenu ---- */
+
+/* EnchantmentHelper.updateEnchantments with GrindstoneMenu.removeNonCursesFrom's removeIf; *size gets the new size (0 when the component is absent) */
+static bool mc777_mb_remove_non_curses(McInventory *inventory, McItemStack *item,
+    Mc777MbEnchantments *enchantments, size_t *size, McError *error)
+{
+    int32_t type = mc777_mb_enchantment_type(item);
+    bool present = false;
+    *size = 0U;
+    if (!mc777_mb_enchantments_get(item, type, enchantments, &present, error)) return false;
+    if (!present) return true;
+    for (size_t i = enchantments->count; i > 0U; i--) {
+        if (!mc777_mb_is_curse(inventory, enchantments->ids[i - 1U])) {
+            mc777_mb_enchantment_remove_at(enchantments, i - 1U);
+        }
+    }
+    *size = enchantments->count;
+    return mc777_mb_enchantments_store(item, type, enchantments, error);
+}
+
+/* GrindstoneMenu.removeNonCursesFrom (on item in place) */
+static bool mc777_mb_grindstone_strip(McInventory *inventory, McItemStack *item,
+    Mc777MbEnchantments *enchantments, McError *error)
+{
+    size_t size = 0U;
+    int32_t repair_cost = 0;
+    if (!mc777_mb_remove_non_curses(inventory, item, enchantments, &size, error)) return false;
+    if (mc777_mb_is(item, "minecraft:enchanted_book") && size == 0U
+        && !mc777_mb_transmute(item, mc777_mb_item("minecraft:book"), error)) {
+        return false;
+    }
+    for (size_t i = 0; i < size; i++) repair_cost = mc777_mb_increased_repair_cost(repair_cost);
+    return mc777_mb_set_int(item, MC777_DC_REPAIR_COST, repair_cost, error);
+}
+
+/* GrindstoneMenu.mergeEnchantsFrom */
+static bool mc777_mb_grindstone_merge_enchants(McInventory *inventory,
+    McItemStack *target, const McItemStack *source,
+    Mc777MbEnchantments *enchantments, Mc777MbEnchantments *incoming,
+    McError *error)
+{
+    int32_t type = mc777_mb_enchantment_type(target);
+    bool present = false;
+    if (!mc777_mb_enchantments_get(target, type, enchantments, &present, error)) return false;
+    if (!present) return true;
+    if (!mc777_mb_enchantments_get(source, mc777_mb_enchantment_type(source), incoming,
+            &present, error)) {
+        return false;
+    }
+    for (size_t i = 0; i < incoming->count; i++) {
+        int32_t id = incoming->ids[i];
+        if ((!mc777_mb_is_curse(inventory, id)
+                || mc777_mb_enchantment_level(enchantments, id) == 0)
+            && !mc777_mb_enchantment_upgrade(enchantments, id, incoming->levels[i], error)) {
+            return false;
+        }
+    }
+    return mc777_mb_enchantments_store(target, type, enchantments, error);
+}
+
+/* GrindstoneMenu.computeResult (with mergeItems) into out */
+static bool mc777_mb_grindstone_compute(McInventory *inventory,
+    const McItemStack *input, const McItemStack *additional, McItemStack *out,
+    McError *error)
+{
+    Mc777MbEnchantments *enchantments;
+    Mc777MbEnchantments *incoming;
+    bool ok = true;
+    mc777_stack_clear(out);
+    if (mc777_stack_is_empty(input) && mc777_stack_is_empty(additional)) return true;
+    if (mc777_mb_count(input) > 1 || mc777_mb_count(additional) > 1) return true;
+    enchantments = (Mc777MbEnchantments *)malloc(sizeof *enchantments);
+    incoming = (Mc777MbEnchantments *)malloc(sizeof *incoming);
+    if (enchantments == NULL || incoming == NULL) {
+        free(enchantments);
+        free(incoming);
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    if (mc777_stack_is_empty(input) || mc777_stack_is_empty(additional)) {
+        const McItemStack *item = !mc777_stack_is_empty(input) ? input : additional;
+        if (mc777_mb_has_any_enchantments(item)) {
+            ok = mc777_stack_copy(out, item, error)
+                && mc777_mb_grindstone_strip(inventory, out, enchantments, error);
+        }
+    } else if (mc777_mb_item_id(input) == mc777_mb_item_id(additional)) {
+        /* mergeItems */
+        int32_t durability = mc777_mb_max_damage(input) > mc777_mb_max_damage(additional)
+            ? mc777_mb_max_damage(input) : mc777_mb_max_damage(additional);
+        int32_t remaining1 = mc777_mb_sub(mc777_mb_max_damage(input), mc777_mb_damage(input));
+        int32_t remaining2 = mc777_mb_sub(mc777_mb_max_damage(additional), mc777_mb_damage(additional));
+        int32_t remaining = mc777_mb_add(mc777_mb_add(remaining1, remaining2),
+            mc777_mb_mul(durability, 5) / 100);
+        int32_t count = 1;
+        bool merge = true;
+        if (!mc777_mb_damageable(input)) {
+            if (mc777_stack_max_size(input) < 2 || !mc777_stack_matches(input, additional)) {
+                merge = false;
+            }
+            count = 2;
+        }
+        if (merge) {
+            ok = mc777_stack_copy_with_count(out, input, count, error);
+            if (ok && mc777_mb_damageable(out)) {
+                int32_t damage = mc777_mb_sub(durability, remaining);
+                ok = mc777_mb_set_int(out, MC777_DC_MAX_DAMAGE, durability, error)
+                    && mc777_mb_set_damage(out, damage > 0 ? damage : 0, error);
+            }
+            ok = ok && mc777_mb_grindstone_merge_enchants(inventory, out, additional,
+                enchantments, incoming, error)
+                && mc777_mb_grindstone_strip(inventory, out, enchantments, error);
+        }
+    }
+    if (!ok) mc777_stack_clear(out);
+    free(enchantments);
+    free(incoming);
+    return ok;
+}
+
+/* GrindstoneMenu.createResult (the broadcast has no client listener) */
+static bool mc777_mb_grindstone_create_result(McInventory *inventory,
+    Mc777Menu *menu, McError *error)
+{
+    McItemStack result = {0, 0, NULL, 0};
+    bool ok = mc777_mb_grindstone_compute(inventory,
+        mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0),
+        mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1), &result, error)
+        && mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_1, 0, &result, error);
+    mc777_stack_clear(&result);
+    return ok;
+}
+
+/* ---- EnchantmentMenu ---- */
+
+/* EnchantmentMenu.slotsChanged (an enchantable item needs the level: nothing on the client) */
+static void mc777_mb_enchantment_slots_changed(McInventory *inventory,
+    Mc777Menu *menu)
+{
+    const McItemStack *item = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    if (!mc777_stack_is_empty(item) && mc777_mb_enchantable(item)) return;
+    for (int32_t i = 0; i < 3; i++) {
+        mc777_mb_set_data(menu, i, 0);
+        mc777_mb_set_data(menu, 4 + i, -1);
+        mc777_mb_set_data(menu, 7 + i, -1);
+    }
+}
+
+/* EnchantmentMenu.clickMenuButton (the enchanting itself runs on the server) */
+static bool mc777_mb_enchantment_click(McInventory *inventory, Mc777Menu *menu,
+    int32_t button)
+{
+    const McItemStack *item;
+    const McItemStack *currency;
+    bool infinite = mc777_mb_infinite_materials(inventory);
+    int32_t level = mc777_mb_experience_level(inventory);
+    int32_t cost;
+    if (button < 0 || button >= 3) return false;
+    item = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    currency = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+    cost = button + 1;
+    if ((mc777_stack_is_empty(currency) || mc777_mb_count(currency) < cost) && !infinite) {
+        return false;
+    }
+    if (mc777_mb_data(menu, button) <= 0 || mc777_stack_is_empty(item)
+        || ((level < cost || level < mc777_mb_data(menu, button)) && !infinite)) {
+        return false;
+    }
+    return true;
+}
+
+/* ---- LoomMenu ---- */
+
+static const char *const mc777_mb_banner_keys[16] = {
+    "minecraft:white_banner", "minecraft:orange_banner", "minecraft:magenta_banner",
+    "minecraft:light_blue_banner", "minecraft:yellow_banner", "minecraft:lime_banner",
+    "minecraft:pink_banner", "minecraft:gray_banner", "minecraft:light_gray_banner",
+    "minecraft:cyan_banner", "minecraft:purple_banner", "minecraft:blue_banner",
+    "minecraft:brown_banner", "minecraft:green_banner", "minecraft:red_banner",
+    "minecraft:black_banner"
+};
+
+/* stack.getItem() instanceof BannerItem (Items.BANNER, one per DyeColor) */
+static bool mc777_mb_is_banner(const McItemStack *stack)
+{
+    int32_t id = mc777_mb_item_id(stack);
+    for (size_t i = 0; i < 16U; i++) {
+        if (id == mc777_mb_item(mc777_mb_banner_keys[i])) return true;
+    }
+    return false;
+}
+
+/* LoomMenu.isDyeItem */
+static bool mc777_mb_is_loom_dye(const McInventory *inventory, const McItemStack *stack)
+{
+    return mc777_mb_is_tag(inventory, stack, "minecraft:loom_dyes")
+        && mc777_mb_has(stack, MC777_DC_DYE);
+}
+
+/* LoomMenu.isPatternItem */
+static bool mc777_mb_is_loom_pattern(const McInventory *inventory, const McItemStack *stack)
+{
+    return mc777_mb_is_tag(inventory, stack, "minecraft:loom_patterns")
+        && mc777_mb_has(stack, MC777_DC_PROVIDES_BANNER_PATTERNS);
+}
+
+/* BannerPatternLayers.layers().size() of DataComponents.BANNER_PATTERNS (0 when absent) */
+static int32_t mc777_mb_banner_layers(const McItemStack *stack)
+{
+    McBytes value;
+    McReader reader;
+    int32_t count = 0;
+    if (!mc777_mb_get(stack, MC777_DC_BANNER_PATTERNS, &value)) return 0;
+    mc_reader_init(&reader, value.data, value.size);
+    return mc_reader_varint(&reader, &count) ? count : 0;
+}
+
+/* LoomMenu.getSelectablePatterns(patternStack) into a new array (owned by the caller) */
+static bool mc777_mb_loom_patterns(const McInventory *inventory,
+    const McItemStack *pattern_stack, int32_t **out, size_t *count, McError *error)
+{
+    const int32_t *ids = NULL;
+    size_t size = 0U;
+    McBytes value;
+    *out = NULL;
+    *count = 0U;
+    if (mc777_stack_is_empty(pattern_stack)) {
+        mc777_mb_tag_ids(inventory, "minecraft:banner_pattern",
+            "minecraft:no_item_required", &ids, &size);
+    } else if (mc777_mb_get(pattern_stack, MC777_DC_PROVIDES_BANNER_PATTERNS, &value)) {
+        McReader reader;
+        int32_t holders = 0;
+        mc_reader_init(&reader, value.data, value.size);
+        if (!mc_reader_varint(&reader, &holders) || holders < 0) return true;
+        if (holders == 0) {
+            McBytes tag;
+            char name[MC777_MB_TAG_NAME_MAX];
+            if (mc_reader_string(&reader, &tag)
+                && mc777_mb_identifier((const char *)tag.data, tag.size, name, sizeof name)) {
+                mc777_mb_tag_ids(inventory, "minecraft:banner_pattern", name, &ids, &size);
+            }
+        } else {
+            /* every id takes at least one byte: the count cannot pass the value size */
+            size_t limit = (size_t)(holders - 1) < value.size ? (size_t)(holders - 1) : value.size;
+            int32_t *direct = (int32_t *)malloc((limit + 1U) * sizeof(int32_t));
+            if (direct == NULL) {
+                mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+                return false;
+            }
+            for (int32_t i = 1; i < holders && size < limit; i++) {
+                if (!mc_reader_varint(&reader, &direct[size])) break;
+                size++;
+            }
+            *out = direct;
+            *count = size;
+            return true;
+        }
+    }
+    if (size > 0U) {
+        *out = (int32_t *)malloc(size * sizeof(int32_t));
+        if (*out == NULL) {
+            mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        memcpy(*out, ids, size * sizeof(int32_t));
+        *count = size;
+    }
+    return true;
+}
+
+/* LoomMenu.setupResultSlot */
+static bool mc777_mb_loom_setup_result(McInventory *inventory, Mc777Menu *menu,
+    int32_t pattern, McError *error)
+{
+    const McItemStack *banner = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    const McItemStack *dye = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+    McItemStack result = {0, 0, NULL, 0};
+    McBytes color_value;
+    bool ok = true;
+    if (!mc777_stack_is_empty(banner) && !mc777_stack_is_empty(dye)
+        && mc777_mb_get(dye, MC777_DC_DYE, &color_value)) {
+        McReader reader;
+        int32_t color = 0;
+        McBytes layers = {NULL, 0U};
+        int32_t layer_count = 0;
+        unsigned char *storage;
+        size_t capacity;
+        McPacket packet;
+        mc_reader_init(&reader, color_value.data, color_value.size);
+        (void)mc_reader_varint(&reader, &color);
+        if (mc777_mb_get(banner, MC777_DC_BANNER_PATTERNS, &layers)) {
+            McReader layer_reader;
+            mc_reader_init(&layer_reader, layers.data, layers.size);
+            if (!mc_reader_varint(&layer_reader, &layer_count) || layer_count < 0) {
+                mc777_mb_fail(error, MC_ERROR_INVALID_PACKET_BODY);
+                return false;
+            }
+            layers.data += layer_reader.offset;
+            layers.size -= layer_reader.offset;
+        }
+        /* result.update(BANNER_PATTERNS, EMPTY, Builder().addAll(layers).add(pattern, color).build()) */
+        capacity = layers.size + 15U;
+        storage = (unsigned char *)malloc(capacity);
+        if (storage == NULL) {
+            mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        mc_packet_init(&packet, storage, capacity);
+        (void)mc_packet_varint(&packet, mc777_mb_add(layer_count, 1));
+        (void)mc_packet_bytes(&packet, layers.data, layers.size);
+        (void)mc_packet_varint(&packet, mc777_mb_add(pattern, 1));
+        (void)mc_packet_varint(&packet, color);
+        if (packet.failed) {
+            mc777_mb_fail(error, MC_ERROR_INTERNAL);
+            ok = false;
+        } else {
+            McBytes value;
+            value.data = packet.data;
+            value.size = packet.length;
+            ok = mc777_stack_copy_with_count(&result, banner, 1, error)
+                && mc777_patch_set(&result, MC777_DC_BANNER_PATTERNS, value, error);
+        }
+        free(storage);
+    }
+    if (ok && !mc777_stack_matches(&result, mc777_mb_slot_get(inventory, menu, 3))) {
+        ok = mc777_mb_slot_set(inventory, menu, 3, &result, error);
+    }
+    mc777_stack_clear(&result);
+    return ok;
+}
+
+/* LoomMenu.slotsChanged */
+static bool mc777_mb_loom_slots_changed(McInventory *inventory, Mc777Menu *menu,
+    McError *error)
+{
+    const McItemStack *banner = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    const McItemStack *dye = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+    const McItemStack *pattern_stack = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 2);
+    int32_t *previous = menu->stonecutter_recipes;
+    size_t previous_count = menu->stonecutter_recipe_count;
+    int32_t *patterns = NULL;
+    size_t count = 0U;
+    int32_t selected;
+    bool valid;
+    bool display = false;
+    int32_t shown = 0;
+    bool ok = true;
+    if (mc777_stack_is_empty(banner) || mc777_stack_is_empty(dye)) {
+        ok = mc777_mb_slot_set(inventory, menu, 3, &mc777_mb_empty, error);
+        free(menu->stonecutter_recipes);
+        menu->stonecutter_recipes = NULL;
+        menu->stonecutter_recipe_count = 0U;
+        mc777_mb_set_data(menu, 0, -1);
+        return ok;
+    }
+    selected = mc777_mb_data(menu, 0);
+    valid = selected >= 0 && (size_t)selected < previous_count;
+    if (!mc777_mb_loom_patterns(inventory, pattern_stack, &patterns, &count, error)) return false;
+    menu->stonecutter_recipes = patterns;
+    menu->stonecutter_recipe_count = count;
+    if (count == 1U) {
+        mc777_mb_set_data(menu, 0, 0);
+        display = true;
+        shown = patterns[0];
+    } else if (!valid) {
+        mc777_mb_set_data(menu, 0, -1);
+    } else {
+        int32_t value = previous[selected];
+        int32_t index = -1;
+        for (size_t i = 0; i < count; i++) {
+            if (patterns[i] == value) {
+                index = (int32_t)i;
+                break;
+            }
+        }
+        if (index != -1) {
+            display = true;
+            shown = value;
+        }
+        mc777_mb_set_data(menu, 0, index);
+    }
+    free(previous);
+    /* banner and dye are re-read: nothing above changed the input container */
+    if (display) {
+        if (mc777_mb_banner_layers(banner) >= MC777_MB_LOOM_MAX_LAYERS) {
+            mc777_mb_set_data(menu, 0, -1);
+            ok = mc777_mb_slot_set(inventory, menu, 3, &mc777_mb_empty, error);
+        } else {
+            ok = mc777_mb_loom_setup_result(inventory, menu, shown, error);
+        }
+    } else {
+        ok = mc777_mb_slot_set(inventory, menu, 3, &mc777_mb_empty, error);
+    }
+    return ok;
+}
+
+/* LoomMenu.clickMenuButton */
+static bool mc777_mb_loom_click(McInventory *inventory, Mc777Menu *menu,
+    int32_t button, bool *accepted, McError *error)
+{
+    *accepted = false;
+    if (button < 0 || (size_t)button >= menu->stonecutter_recipe_count
+        || menu->stonecutter_recipes == NULL) {
+        return true;
+    }
+    mc777_mb_set_data(menu, 0, button);
+    *accepted = true;
+    return mc777_mb_loom_setup_result(inventory, menu, menu->stonecutter_recipes[button], error);
+}
+
+/* LoomScreen.displayPatterns as LoomScreen.containerChanged leaves it */
+static bool mc777_mb_loom_display(McInventory *inventory, Mc777Menu *menu)
+{
+    const McItemStack *banner = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    const McItemStack *dye = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+    return !mc777_stack_is_empty(banner) && !mc777_stack_is_empty(dye)
+        && mc777_mb_banner_layers(banner) < MC777_MB_LOOM_MAX_LAYERS
+        && menu->stonecutter_recipe_count > 0U;
+}
+
+/* LoomMenu result slot onTake */
+static bool mc777_mb_loom_on_take(McInventory *inventory, Mc777Menu *menu,
+    McError *error)
+{
+    McItemStack removed = {0, 0, NULL, 0};
+    bool ok = mc777_mb_slot_remove(inventory, menu, 0, 1, &removed, error)
+        && mc777_mb_slot_remove(inventory, menu, 1, 1, &removed, error);
+    mc777_stack_clear(&removed);
+    if (!ok) return false;
+    if (!mc777_mb_slot_has_item(inventory, menu, 0) || !mc777_mb_slot_has_item(inventory, menu, 1)) {
+        mc777_mb_set_data(menu, 0, -1);
+    }
+    return mc777_mb_slot_set_changed(inventory, menu, 3, error);
+}
+
+/* ---- MerchantContainer, MerchantMenu ---- */
+
+/* MerchantOffer.isOutOfStock (the packet's isExhausted flag is setToOutOfStock) */
+static bool mc777_mb_offer_out_of_stock(const Mc777MerchantOffer *offer)
+{
+    return offer->out_of_stock || offer->uses >= offer->max_uses;
+}
+
+/* ItemCost.test: the item and every expected component (the cost's added patch entries) */
+static bool mc777_mb_cost_test(const McItemStack *cost, const McItemStack *stack)
+{
+    McReader reader;
+    int32_t added = 0;
+    int32_t removed = 0;
+    if (mc777_mb_item_id(stack) != cost->item_id) return false;
+    if (cost->components == NULL || cost->components_size == 0U) return true;
+    mc_reader_init(&reader, cost->components, cost->components_size);
+    if (!mc_reader_varint(&reader, &added) || !mc_reader_varint(&reader, &removed)) {
+        return false;
+    }
+    for (int32_t i = 0; i < added; i++) {
+        int32_t type = 0;
+        size_t start;
+        McBytes expected;
+        McBytes actual;
+        if (!mc_reader_varint(&reader, &type)) return false;
+        start = reader.offset;
+        if (!mc777_component_skip(type, &reader)) return false;
+        expected.data = reader.data + start;
+        expected.size = reader.offset - start;
+        if (!mc777_mb_get(stack, type, &actual)
+            || !mc777_component_equals(type, expected, actual)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* MerchantOffer.getModifiedCostCount of costA */
+static int32_t mc777_mb_offer_cost_a(const Mc777MerchantOffer *offer)
+{
+    int32_t base_price = offer->cost_a.count;
+    float scaled = (float)mc777_mb_mul(base_price, offer->demand) * offer->price_multiplier;
+    int32_t demand_diff = mc777_mth_floorf(scaled);
+    int32_t max = mc777_stack_max_size(&offer->cost_a);
+    if (demand_diff < 0) demand_diff = 0;
+    return mc777_mb_clamp(mc777_mb_add(mc777_mb_add(base_price, demand_diff),
+        offer->special_price_diff), 1, max);
+}
+
+/* MerchantOffer.satisfiedBy */
+static bool mc777_mb_offer_satisfied(const Mc777MerchantOffer *offer,
+    const McItemStack *buy_a, const McItemStack *buy_b)
+{
+    if (!mc777_mb_cost_test(&offer->cost_a, buy_a)
+        || mc777_mb_count(buy_a) < mc777_mb_offer_cost_a(offer)) {
+        return false;
+    }
+    if (mc777_stack_is_empty(&offer->cost_b)) return mc777_stack_is_empty(buy_b);
+    return mc777_mb_cost_test(&offer->cost_b, buy_b)
+        && mc777_mb_count(buy_b) >= offer->cost_b.count;
+}
+
+/* MerchantOffer.take */
+static bool mc777_mb_offer_take(const Mc777MerchantOffer *offer,
+    McItemStack *buy_a, McItemStack *buy_b)
+{
+    if (!mc777_mb_offer_satisfied(offer, buy_a, buy_b)) return false;
+    mc777_mb_shrink(buy_a, mc777_mb_offer_cost_a(offer));
+    if (!mc777_stack_is_empty(&offer->cost_b)) mc777_mb_shrink(buy_b, offer->cost_b.count);
+    return true;
+}
+
+/* MerchantOffers.getRecipeFor (-1 for null) */
+static int32_t mc777_mb_recipe_for(const Mc777Menu *menu, const McItemStack *buy_a,
+    const McItemStack *buy_b)
+{
+    int32_t hint = menu->merchant_selection;
+    if (menu->offers == NULL) return -1;
+    if (hint > 0 && (size_t)hint < menu->offer_count) {
+        return mc777_mb_offer_satisfied(&menu->offers[hint], buy_a, buy_b) ? hint : -1;
+    }
+    for (size_t i = 0; i < menu->offer_count; i++) {
+        if (mc777_mb_offer_satisfied(&menu->offers[i], buy_a, buy_b)) return (int32_t)i;
+    }
+    return -1;
+}
+
+/* MerchantContainer.getActiveOffer (NULL for null) */
+static Mc777MerchantOffer *mc777_mb_active_offer(Mc777Menu *menu)
+{
+    int32_t active = mc777_mb_state(menu, MC777_MB_MERCHANT_ACTIVE, -1);
+    if (active < 0 || menu->offers == NULL || (size_t)active >= menu->offer_count) return NULL;
+    return &menu->offers[active];
+}
+
+/* MerchantContainer.updateSellItem (ClientSideMerchant.notifyTradeUpdated does nothing) */
+static bool mc777_mb_merchant_update(McInventory *inventory, Mc777Menu *menu,
+    McError *error)
+{
+    const McItemStack *buy_a;
+    const McItemStack *buy_b;
+    int32_t offer;
+    mc777_mb_set_state(menu, MC777_MB_MERCHANT_ACTIVE, -1);
+    if (mc777_stack_is_empty(mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0))) {
+        buy_a = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+        buy_b = &mc777_mb_empty;
+    } else {
+        buy_a = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+        buy_b = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+    }
+    if (mc777_stack_is_empty(buy_a)) {
+        mc777_mb_set_state(menu, MC777_MB_MERCHANT_FUTURE_XP, 0);
+        return mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 2,
+            &mc777_mb_empty, error);
+    }
+    if (menu->offers == NULL || menu->offer_count == 0U) return true;
+    offer = mc777_mb_recipe_for(menu, buy_a, buy_b);
+    if (offer < 0 || mc777_mb_offer_out_of_stock(&menu->offers[offer])) {
+        mc777_mb_set_state(menu, MC777_MB_MERCHANT_ACTIVE, offer);
+        offer = mc777_mb_recipe_for(menu, buy_b, buy_a);
+    }
+    if (offer >= 0 && !mc777_mb_offer_out_of_stock(&menu->offers[offer])) {
+        McItemStack result = {0, 0, NULL, 0};
+        bool ok;
+        mc777_mb_set_state(menu, MC777_MB_MERCHANT_ACTIVE, offer);
+        /* MerchantOffer.assemble: a copy of the result (the container stores the copy) */
+        ok = mc777_stack_copy(&result, &menu->offers[offer].result, error)
+            && mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 2,
+                &result, error);
+        mc777_stack_clear(&result);
+        mc777_mb_set_state(menu, MC777_MB_MERCHANT_FUTURE_XP, menu->offers[offer].xp);
+        return ok;
+    }
+    mc777_mb_set_state(menu, MC777_MB_MERCHANT_FUTURE_XP, 0);
+    return mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 2,
+        &mc777_mb_empty, error);
+}
+
+/* MerchantResultSlot.mayPickup */
+static bool mc777_mb_merchant_may_pickup(McInventory *inventory, Mc777Menu *menu)
+{
+    const Mc777MerchantOffer *offer = mc777_mb_active_offer(menu);
+    const McItemStack *buy_a = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    const McItemStack *buy_b = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+    if (offer == NULL) return false;
+    return mc777_mb_offer_satisfied(offer, buy_a, buy_b)
+        || mc777_mb_offer_satisfied(offer, buy_b, buy_a);
+}
+
+/* MerchantResultSlot.onTake (ClientSideMerchant: notifyTrade counts the use, overrideXp sets the xp) */
+static bool mc777_mb_merchant_on_take(McInventory *inventory, Mc777Menu *menu,
+    McItemStack *carried, McError *error)
+{
+    Mc777MerchantOffer *offer;
+    int32_t xp;
+    if (!mc777_mb_on_crafted_by(carried, error)) return false;
+    offer = mc777_mb_active_offer(menu);
+    if (offer == NULL) return true;
+    xp = offer->xp;
+    {
+        McItemStack *buy_a = mc777_mb_container_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+        McItemStack *buy_b = mc777_mb_container_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+        if (buy_a == NULL || buy_b == NULL) {
+            mc777_mb_fail(error, MC_ERROR_INTERNAL);
+            return false;
+        }
+        if (mc777_mb_offer_take(offer, buy_a, buy_b) || mc777_mb_offer_take(offer, buy_b, buy_a)) {
+            offer->uses = mc777_mb_add(offer->uses, 1);
+            if (!mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0, buy_a, error)
+                || !mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1,
+                    mc777_mb_container_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1),
+                    error)) {
+                return false;
+            }
+        }
+    }
+    menu->merchant_xp = mc777_mb_add(menu->merchant_xp, xp);
+    return true;
+}
+
+/* MerchantMenu.moveFromInventoryToPaymentSlot */
+static bool mc777_mb_merchant_fill_payment(McInventory *inventory, Mc777Menu *menu,
+    int32_t payment, const McItemStack *cost, McError *error)
+{
+    for (int32_t i = 3; i < 39; i++) {
+        McItemStack *item = mc777_mb_slot_item(inventory, menu, i);
+        const McItemStack *current;
+        if (item == NULL || mc777_stack_is_empty(item) || !mc777_mb_cost_test(cost, item)) continue;
+        current = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, payment);
+        if (mc777_stack_is_empty(current) || mc777_stack_same_item_same_components(item, current)) {
+            int32_t max = mc777_stack_max_size(item);
+            int32_t move = mc777_mb_sub(max, mc777_mb_count(current));
+            McItemStack payment_item = {0, 0, NULL, 0};
+            bool ok;
+            if (item->count < move) move = item->count;
+            ok = mc777_stack_copy_with_count(&payment_item, item,
+                mc777_mb_add(mc777_mb_count(current), move), error);
+            if (ok) {
+                mc777_mb_shrink(item, move);
+                ok = mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0,
+                    payment, &payment_item, error);
+            }
+            mc777_stack_clear(&payment_item);
+            if (!ok) return false;
+            /* newPaymentItem is the stored stack: its count after limitSize */
+            if (mc777_mb_count(mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0,
+                    payment)) >= max) {
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+/* MerchantMenu.tryMoveItems */
+static bool mc777_mb_merchant_try_move(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, McError *error)
+{
+    if (index < 0 || menu->offers == NULL || (size_t)index >= menu->offer_count) return true;
+    for (int32_t payment = 0; payment < 2; payment++) {
+        McItemStack *old = mc777_mb_container_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, payment);
+        bool moved = false;
+        if (old == NULL || mc777_stack_is_empty(old)) continue;
+        if (!mc777_mb_move(inventory, menu, old, 3, 39, true, &moved, error)) return false;
+        if (!moved) return true;
+        if (!mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, payment, old, error)) {
+            return false;
+        }
+    }
+    if (mc777_stack_is_empty(mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0))
+        && mc777_stack_is_empty(mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1))) {
+        const Mc777MerchantOffer *offer = &menu->offers[index];
+        if (!mc777_mb_merchant_fill_payment(inventory, menu, 0, &offer->cost_a, error)) return false;
+        if (!mc777_stack_is_empty(&offer->cost_b)
+            && !mc777_mb_merchant_fill_payment(inventory, menu, 1, &offer->cost_b, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ---- StonecutterMenu ---- */
+
+/* SelectableRecipe.SingleInputSet.selectByInput: indices of McInventory.stonecutter accepting item */
+static bool mc777_mb_stonecutter_setup_list(McInventory *inventory, Mc777Menu *menu,
+    const McItemStack *item, McError *error)
+{
+    mc777_mb_set_data(menu, 0, -1);
+    if (!mc777_mb_slot_set(inventory, menu, 1, &mc777_mb_empty, error)) return false;
+    free(menu->stonecutter_recipes);
+    menu->stonecutter_recipes = NULL;
+    menu->stonecutter_recipe_count = 0U;
+    if (mc777_stack_is_empty(item) || inventory->stonecutter == NULL
+        || inventory->stonecutter_count == 0U) {
+        return true;
+    }
+    menu->stonecutter_recipes = (int32_t *)malloc(inventory->stonecutter_count * sizeof(int32_t));
+    if (menu->stonecutter_recipes == NULL) {
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    for (size_t i = 0; i < inventory->stonecutter_count; i++) {
+        if (mc777_inv_ingredient_test(inventory, &inventory->stonecutter[i], item)) {
+            menu->stonecutter_recipes[menu->stonecutter_recipe_count++] = (int32_t)i;
+        }
+    }
+    return true;
+}
+
+/* StonecutterMenu.slotsChanged */
+static bool mc777_mb_stonecutter_slots_changed(McInventory *inventory,
+    Mc777Menu *menu, McError *error)
+{
+    const McItemStack *input = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    if (mc777_mb_item_id(input) == mc777_mb_item_id(&menu->stonecutter_input)) return true;
+    if (!mc777_stack_copy(&menu->stonecutter_input, input, error)) return false;
+    return mc777_mb_stonecutter_setup_list(inventory, menu, &menu->stonecutter_input, error);
+}
+
+/* StonecutterMenu.setupResultSlot: the client's recipe entries carry no recipe, so the result is always empty */
+static bool mc777_mb_stonecutter_setup_result(McInventory *inventory,
+    Mc777Menu *menu, McError *error)
+{
+    return mc777_mb_slot_set(inventory, menu, 1, &mc777_mb_empty, error);
+}
+
+/* SelectableRecipe.SingleInputSet.acceptsInput */
+static bool mc777_mb_stonecutter_accepts(McInventory *inventory, const McItemStack *stack)
+{
+    for (size_t i = 0; inventory->stonecutter != NULL && i < inventory->stonecutter_count; i++) {
+        if (mc777_inv_ingredient_test(inventory, &inventory->stonecutter[i], stack)) return true;
+    }
+    return false;
+}
+
+/* StonecutterMenu.clickMenuButton */
+static bool mc777_mb_stonecutter_click(McInventory *inventory, Mc777Menu *menu,
+    int32_t button, bool *accepted, McError *error)
+{
+    *accepted = false;
+    if (mc777_mb_data(menu, 0) == button) return true;
+    *accepted = true;
+    if (button >= 0 && (size_t)button < menu->stonecutter_recipe_count) {
+        mc777_mb_set_data(menu, 0, button);
+        return mc777_mb_stonecutter_setup_result(inventory, menu, error);
+    }
+    return true;
+}
+
+/* StonecutterMenu result slot onTake */
+static bool mc777_mb_stonecutter_on_take(McInventory *inventory, Mc777Menu *menu,
+    McItemStack *carried, McError *error)
+{
+    McItemStack remaining = {0, 0, NULL, 0};
+    bool ok = mc777_mb_on_crafted_by(carried, error)
+        && mc777_mb_slot_remove(inventory, menu, 0, 1, &remaining, error);
+    if (ok && !mc777_stack_is_empty(&remaining)) {
+        ok = mc777_mb_stonecutter_setup_result(inventory, menu, error);
+    }
+    mc777_stack_clear(&remaining);
+    return ok && mc777_mb_slot_set_changed(inventory, menu, 1, error);
+}
+
+/* ---- CartographyTableMenu ---- */
+
+/* CartographyTableMenu.slotsChanged (setupResultSlot needs the map data: nothing on the client) */
+static void mc777_mb_cartography_slots_changed(McInventory *inventory,
+    Mc777Menu *menu)
+{
+    const McItemStack *map = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0);
+    const McItemStack *additional = mc777_mb_get_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1);
+    McItemStack *result = mc777_mb_container_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_1, 0);
+    if (result == NULL || mc777_stack_is_empty(result)) return;
+    if (!mc777_stack_is_empty(map) && !mc777_stack_is_empty(additional)) return;
+    mc777_stack_clear(result); /* ResultContainer.removeItemNoUpdate */
+}
+
+/* CartographyTableMenu result slot onTake */
+static bool mc777_mb_cartography_on_take(McInventory *inventory, Mc777Menu *menu,
+    McItemStack *carried, McError *error)
+{
+    McItemStack removed = {0, 0, NULL, 0};
+    bool ok = mc777_mb_slot_remove(inventory, menu, 0, 1, &removed, error)
+        && mc777_mb_slot_remove(inventory, menu, 1, 1, &removed, error)
+        && mc777_mb_on_crafted_by(carried, error);
+    mc777_stack_clear(&removed);
+    return ok && mc777_mb_slot_set_changed(inventory, menu, 2, error);
+}
+
+/* ---- SmithingMenu ---- */
+
+/* SmithingMenu input slot mayPlace (RecipePropertySet.test of the update_recipes sets) */
+static bool mc777_mb_smithing_accepts(const McInventory *inventory, int32_t input,
+    const McItemStack *stack)
+{
+    static const Mc777RecipeSet sets[3] = {
+        MC777_RECIPE_SET_SMITHING_TEMPLATE, MC777_RECIPE_SET_SMITHING_BASE,
+        MC777_RECIPE_SET_SMITHING_ADDITION
+    };
+    if (input < 0 || input > 2) return false;
+    return mc777_inv_recipe_set_contains(inventory, sets[input], mc777_mb_item_id(stack));
+}
+
+/* SmithingMenu.canMoveIntoInputSlots */
+static bool mc777_mb_smithing_can_move(McInventory *inventory, Mc777Menu *menu,
+    const McItemStack *stack)
+{
+    if (mc777_mb_smithing_accepts(inventory, 0, stack) && !mc777_mb_slot_has_item(inventory, menu, 0)) {
+        return true;
+    }
+    if (mc777_mb_smithing_accepts(inventory, 1, stack) && !mc777_mb_slot_has_item(inventory, menu, 1)) {
+        return true;
+    }
+    return mc777_mb_smithing_accepts(inventory, 2, stack) && !mc777_mb_slot_has_item(inventory, menu, 2);
+}
+
+/* SmithingMenu.onTake */
+static bool mc777_mb_smithing_on_take(McInventory *inventory, Mc777Menu *menu,
+    McItemStack *carried, McError *error)
+{
+    if (!mc777_mb_on_crafted_by(carried, error)) return false;
+    for (int32_t i = 0; i < 3; i++) {
+        /* shrinkStackInSlot */
+        McItemStack *stack = mc777_mb_container_item(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, i);
+        if (stack == NULL || mc777_stack_is_empty(stack)) continue;
+        mc777_mb_shrink(stack, 1);
+        if (!mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, i, stack, error)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ---- quickMoveStack ---- */
+
+/* the routing part of ItemCombinerMenu.quickMoveStack (*proceed false: return EMPTY) */
+static bool mc777_mb_route_combiner(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *stack, bool *proceed, McError *error)
+{
+    int32_t result = menu->menu_type == MC_MENU_SMITHING ? 3 : 2;
+    int32_t inventory_start = result + 1;
+    int32_t inventory_end = inventory_start + 27;
+    int32_t use_start = inventory_end;
+    int32_t use_end = use_start + 9;
+    bool moved = true;
+    bool ok = true;
+    if (slot == result) {
+        ok = mc777_mb_move(inventory, menu, stack, inventory_start, use_end, true, &moved, error);
+    } else if (slot >= 0 && slot < result) {
+        ok = mc777_mb_move(inventory, menu, stack, inventory_start, use_end, false, &moved, error);
+    } else if ((menu->menu_type != MC_MENU_SMITHING || mc777_mb_smithing_can_move(inventory, menu, stack))
+        && slot >= inventory_start && slot < use_end) {
+        ok = mc777_mb_move(inventory, menu, stack, 0, result, false, &moved, error);
+    } else if (slot >= inventory_start && slot < inventory_end) {
+        ok = mc777_mb_move(inventory, menu, stack, use_start, use_end, false, &moved, error);
+    } else if (slot >= use_start && slot < use_end) {
+        ok = mc777_mb_move(inventory, menu, stack, inventory_start, inventory_end, false, &moved, error);
+    }
+    *proceed = moved;
+    return ok;
+}
+
+/* the routing part of GrindstoneMenu.quickMoveStack */
+static bool mc777_mb_route_grindstone(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *stack, bool *proceed, McError *error)
+{
+    bool moved = true;
+    bool ok = true;
+    if (slot == 2) {
+        ok = mc777_mb_move(inventory, menu, stack, 3, 39, true, &moved, error);
+    } else if (slot != 0 && slot != 1) {
+        if (mc777_mb_slot_has_item(inventory, menu, 0) && mc777_mb_slot_has_item(inventory, menu, 1)) {
+            if (slot >= 3 && slot < 30) {
+                ok = mc777_mb_move(inventory, menu, stack, 30, 39, false, &moved, error);
+            } else if (slot >= 30 && slot < 39) {
+                ok = mc777_mb_move(inventory, menu, stack, 3, 30, false, &moved, error);
+            }
+        } else {
+            ok = mc777_mb_move(inventory, menu, stack, 0, 2, false, &moved, error);
+        }
+    } else {
+        ok = mc777_mb_move(inventory, menu, stack, 3, 39, false, &moved, error);
+    }
+    *proceed = moved;
+    return ok;
+}
+
+/* the routing part of EnchantmentMenu.quickMoveStack */
+static bool mc777_mb_route_enchantment(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *stack, bool *proceed, McError *error)
+{
+    bool moved = true;
+    bool ok = true;
+    if (slot == 0 || slot == 1) {
+        ok = mc777_mb_move(inventory, menu, stack, 2, 38, true, &moved, error);
+    } else if (mc777_mb_is(stack, "minecraft:lapis_lazuli")) {
+        ok = mc777_mb_move(inventory, menu, stack, 1, 2, true, &moved, error);
+    } else if (mc777_mb_slot_has_item(inventory, menu, 0)
+        || !mc777_menus_b_slot_may_place(inventory, menu, 0, stack)) {
+        moved = false;
+    } else {
+        McItemStack single = {0, 0, NULL, 0};
+        ok = mc777_stack_copy_with_count(&single, stack, 1, error);
+        if (ok) {
+            mc777_mb_shrink(stack, 1);
+            ok = mc777_mb_slot_set(inventory, menu, 0, &single, error);
+        }
+        mc777_stack_clear(&single);
+    }
+    *proceed = moved;
+    return ok;
+}
+
+/* the routing part of LoomMenu.quickMoveStack */
+static bool mc777_mb_route_loom(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *stack, bool *proceed, McError *error)
+{
+    bool moved = true;
+    bool ok = true;
+    if (slot == 3) {
+        ok = mc777_mb_move(inventory, menu, stack, 4, 40, true, &moved, error);
+    } else if (slot != 1 && slot != 0 && slot != 2) {
+        if (mc777_mb_is_banner(stack)) {
+            ok = mc777_mb_move(inventory, menu, stack, 0, 1, false, &moved, error);
+        } else if (mc777_mb_is_loom_dye(inventory, stack)) {
+            ok = mc777_mb_move(inventory, menu, stack, 1, 2, false, &moved, error);
+        } else if (mc777_mb_is_loom_pattern(inventory, stack)) {
+            ok = mc777_mb_move(inventory, menu, stack, 2, 3, false, &moved, error);
+        } else if (slot >= 4 && slot < 31) {
+            ok = mc777_mb_move(inventory, menu, stack, 31, 40, false, &moved, error);
+        } else if (slot >= 31 && slot < 40) {
+            ok = mc777_mb_move(inventory, menu, stack, 4, 31, false, &moved, error);
+        }
+    } else {
+        ok = mc777_mb_move(inventory, menu, stack, 4, 40, false, &moved, error);
+    }
+    *proceed = moved;
+    return ok;
+}
+
+/* the routing part of MerchantMenu.quickMoveStack (with MerchantResultSlot.onQuickCraft) */
+static bool mc777_mb_route_merchant(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *stack, McItemStack *clicked, bool *proceed,
+    McError *error)
+{
+    bool moved = true;
+    bool ok = true;
+    if (slot == 2) {
+        ok = mc777_mb_move(inventory, menu, stack, 3, 39, true, &moved, error);
+        /* Slot.onQuickCraft -> MerchantResultSlot.onQuickCraft(clicked, count) -> checkTakeAchievements */
+        if (ok && moved && mc777_mb_sub(mc777_mb_count(clicked), mc777_mb_count(stack)) > 0) {
+            ok = mc777_mb_on_crafted_by(clicked, error);
+        }
+    } else if (slot != 0 && slot != 1) {
+        if (slot >= 3 && slot < 30) {
+            ok = mc777_mb_move(inventory, menu, stack, 30, 39, false, &moved, error);
+        } else if (slot >= 30 && slot < 39) {
+            ok = mc777_mb_move(inventory, menu, stack, 3, 30, false, &moved, error);
+        }
+    } else {
+        ok = mc777_mb_move(inventory, menu, stack, 3, 39, false, &moved, error);
+    }
+    *proceed = moved;
+    return ok;
+}
+
+/* the routing part of StonecutterMenu.quickMoveStack */
+static bool mc777_mb_route_stonecutter(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *stack, bool *proceed, McError *error)
+{
+    bool moved = true;
+    bool ok = true;
+    if (slot == 1) {
+        ok = mc777_mb_on_crafted_by(stack, error)
+            && mc777_mb_move(inventory, menu, stack, 2, 38, true, &moved, error);
+    } else if (slot == 0) {
+        ok = mc777_mb_move(inventory, menu, stack, 2, 38, false, &moved, error);
+    } else if (mc777_mb_stonecutter_accepts(inventory, stack)) {
+        ok = mc777_mb_move(inventory, menu, stack, 0, 1, false, &moved, error);
+    } else if (slot >= 2 && slot < 29) {
+        ok = mc777_mb_move(inventory, menu, stack, 29, 38, false, &moved, error);
+    } else if (slot >= 29 && slot < 38) {
+        ok = mc777_mb_move(inventory, menu, stack, 2, 29, false, &moved, error);
+    }
+    *proceed = moved;
+    return ok;
+}
+
+/* the routing part of CartographyTableMenu.quickMoveStack */
+static bool mc777_mb_route_cartography(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *stack, bool *proceed, McError *error)
+{
+    bool moved = true;
+    bool ok = true;
+    if (slot == 2) {
+        ok = mc777_mb_on_crafted_by(stack, error)
+            && mc777_mb_move(inventory, menu, stack, 3, 39, true, &moved, error);
+    } else if (slot != 1 && slot != 0) {
+        if (mc777_mb_has(stack, MC777_DC_MAP_ID)) {
+            ok = mc777_mb_move(inventory, menu, stack, 0, 1, false, &moved, error);
+        } else if (!mc777_mb_is(stack, "minecraft:paper") && !mc777_mb_is(stack, "minecraft:map")
+            && !mc777_mb_is(stack, "minecraft:glass_pane")) {
+            if (slot >= 3 && slot < 30) {
+                ok = mc777_mb_move(inventory, menu, stack, 30, 39, false, &moved, error);
+            } else if (slot >= 30 && slot < 39) {
+                ok = mc777_mb_move(inventory, menu, stack, 3, 30, false, &moved, error);
+            }
+        } else {
+            ok = mc777_mb_move(inventory, menu, stack, 1, 2, false, &moved, error);
+        }
+    } else {
+        ok = mc777_mb_move(inventory, menu, stack, 3, 39, false, &moved, error);
+    }
+    *proceed = moved;
+    return ok;
+}
+
+/* AbstractContainerMenu.quickMoveStack overrides of the B menus */
+static bool mc777_mb_quick_move(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *out, McError *error)
+{
+    McItemStack *stack;
+    McItemStack clicked = {0, 0, NULL, 0};
+    McItemStack taken = {0, 0, NULL, 0};
+    bool proceed = false;
+    bool always_changed = menu->menu_type == MC_MENU_STONECUTTER
+        || menu->menu_type == MC_MENU_CARTOGRAPHY_TABLE;
+    bool ok;
+    mc777_stack_clear(out);
+    if (mc777_mb_slot(menu, slot) == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (menu->menu_type == MC_MENU_LECTERN) return true; /* LecternMenu.quickMoveStack */
+    stack = mc777_mb_slot_item(inventory, menu, slot);
+    if (stack == NULL || mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_copy(&clicked, stack, error)) return false;
+    switch (menu->menu_type) {
+    case MC_MENU_ANVIL: case MC_MENU_SMITHING:
+        ok = mc777_mb_route_combiner(inventory, menu, slot, stack, &proceed, error);
+        break;
+    case MC_MENU_GRINDSTONE:
+        ok = mc777_mb_route_grindstone(inventory, menu, slot, stack, &proceed, error);
+        break;
+    case MC_MENU_ENCHANTMENT:
+        ok = mc777_mb_route_enchantment(inventory, menu, slot, stack, &proceed, error);
+        break;
+    case MC_MENU_LOOM:
+        ok = mc777_mb_route_loom(inventory, menu, slot, stack, &proceed, error);
+        break;
+    case MC_MENU_MERCHANT:
+        ok = mc777_mb_route_merchant(inventory, menu, slot, stack, &clicked, &proceed, error);
+        break;
+    case MC_MENU_STONECUTTER:
+        ok = mc777_mb_route_stonecutter(inventory, menu, slot, stack, &proceed, error);
+        break;
+    case MC_MENU_CARTOGRAPHY_TABLE:
+        ok = mc777_mb_route_cartography(inventory, menu, slot, stack, &proceed, error);
+        break;
+    default:
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        ok = false;
+        break;
+    }
+    if (!ok || !proceed) goto done;
+    /* the stack object vanilla keeps using after the slot lets it go */
+    stack = mc777_mb_slot_item(inventory, menu, slot);
+    if (stack == NULL || !mc777_stack_copy(&taken, stack, error)) {
+        if (stack == NULL) mc777_mb_fail(error, MC_ERROR_INTERNAL);
+        ok = false;
+        goto done;
+    }
+    if (mc777_stack_is_empty(&taken)) {
+        ok = mc777_mb_slot_set(inventory, menu, slot, &mc777_mb_empty, error)
+            && (!always_changed || mc777_mb_slot_set_changed(inventory, menu, slot, error));
+    } else {
+        ok = mc777_mb_slot_set_changed(inventory, menu, slot, error);
+    }
+    if (!ok || mc777_mb_count(&taken) == mc777_mb_count(&clicked)) goto done;
+    /* onTake gets the slot's own stack while the slot still holds it */
+    stack = mc777_mb_slot_item(inventory, menu, slot);
+    ok = mc777_menus_b_slot_on_take(inventory, menu, slot,
+        stack != NULL && !mc777_stack_is_empty(stack) ? stack : &taken, error);
+    if (ok && always_changed) ok = mc777_mb_broadcast(inventory, menu, error);
+    if (ok) ok = mc777_stack_copy(out, &clicked, error);
+done:
+    mc777_stack_clear(&clicked);
+    mc777_stack_clear(&taken);
+    return ok;
+}
+
+/* ---- Container.setChanged of the B menu containers ---- */
+
+/* Container.setChanged of one B menu container (each override's path to AbstractContainerMenu.slotsChanged) */
+static bool mc777_mb_container_changed(McInventory *inventory, Mc777Menu *menu,
+    int32_t container, McError *error)
+{
+    bool input = container == MC777_SLOT_CONTAINER_MENU_0;
+    bool result = container == MC777_SLOT_CONTAINER_MENU_1;
+    switch (menu->menu_type) {
+    case MC_MENU_ANVIL:
+        /* ItemCombinerMenu.slotsChanged: broadcastChanges, then createResult for inputSlots */
+        if (!input && !result) return true;
+        if (!mc777_mb_broadcast(inventory, menu, error)) return false;
+        return !input || mc777_mb_anvil_create_result(inventory, menu, error);
+    case MC_MENU_SMITHING:
+        /* SmithingMenu.createResult: no recipe on the client */
+        if (!input) return true;
+        return mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_1, 0,
+            &mc777_mb_empty, error);
+    case MC_MENU_GRINDSTONE:
+        return !input || mc777_mb_grindstone_create_result(inventory, menu, error);
+    case MC_MENU_ENCHANTMENT:
+        if (input) mc777_mb_enchantment_slots_changed(inventory, menu);
+        return true;
+    case MC_MENU_LOOM:
+        return !input || mc777_mb_loom_slots_changed(inventory, menu, error);
+    case MC_MENU_MERCHANT:
+        return !input || mc777_mb_merchant_update(inventory, menu, error);
+    case MC_MENU_STONECUTTER:
+        return !input || mc777_mb_stonecutter_slots_changed(inventory, menu, error);
+    case MC_MENU_CARTOGRAPHY_TABLE:
+        if (input || result) mc777_mb_cartography_slots_changed(inventory, menu);
+        return true;
+    default:
+        return true;
+    }
+}
+
+/* ---- Slot rules ---- */
+
+/* Slot.getMaxStackSize() of a B slot */
+static int32_t mc777_mb_slot_max(const Mc777Menu *menu, const Mc777MenuSlot *descriptor)
+{
+    switch (descriptor->kind) {
+    case MC777_SLOT_KIND_ENCHANT_ITEM:
+        return 1;
+    default:
+        if (descriptor->container == MC777_SLOT_CONTAINER_PLAYER) return MC777_MB_CONTAINER_MAX_STACK;
+        return mc777_mb_container_max(menu, descriptor->container);
+    }
+}
+
+/* the Slot.onTake overrides of the B slots (carried is changed in place, as vanilla's onCraftedBy does) */
+static bool mc777_mb_on_take(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *carried, McError *error)
+{
+    const Mc777MenuSlot *descriptor = mc777_mb_slot(menu, slot);
+    if (descriptor == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    switch (descriptor->kind) {
+    case MC777_SLOT_KIND_COMBINER_RESULT:
+        if (menu->menu_type == MC_MENU_ANVIL) return mc777_mb_anvil_on_take(inventory, menu, error);
+        return mc777_mb_smithing_on_take(inventory, menu, carried, error);
+    case MC777_SLOT_KIND_GRINDSTONE_RESULT:
+        return mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 0,
+                &mc777_mb_empty, error)
+            && mc777_mb_container_set(inventory, menu, MC777_SLOT_CONTAINER_MENU_0, 1,
+                &mc777_mb_empty, error);
+    case MC777_SLOT_KIND_LOOM_RESULT:
+        return mc777_mb_loom_on_take(inventory, menu, error);
+    case MC777_SLOT_KIND_MERCHANT_RESULT:
+        return mc777_mb_merchant_on_take(inventory, menu, carried, error);
+    case MC777_SLOT_KIND_STONECUTTER_RESULT:
+        return mc777_mb_stonecutter_on_take(inventory, menu, carried, error);
+    case MC777_SLOT_KIND_CARTOGRAPHY_RESULT:
+        return mc777_mb_cartography_on_take(inventory, menu, carried, error);
+    default:
+        /* Slot.onTake */
+        return mc777_mb_slot_set_changed(inventory, menu, slot, error);
+    }
+}
+
+/* ---- screen actions ---- */
+
+/* StonecutterScreen.mouseClicked gate: displayRecipes and a cell the scroll range reaches */
+static bool mc777_mb_stonecutter_button_reachable(McInventory *inventory,
+    Mc777Menu *menu, int32_t button)
+{
+    int64_t rows = ((int64_t)menu->stonecutter_recipe_count + 3) / 4;
+    int64_t end = rows * 4 > 12 ? rows * 4 : 12;
+    return mc777_mb_slot_has_item(inventory, menu, 0) && menu->stonecutter_recipe_count > 0U
+        && button >= 0 && (int64_t)button < end;
+}
+
+/* LecternScreen: the page buttons always send, take-book only with Player.mayBuild, 100+page only for another page */
+static bool mc777_mb_lectern_accepts(const McInventory *inventory,
+    const Mc777Menu *menu, int32_t button)
+{
+    if (button == 1 || button == 2) return true;
+    if (button == 3) return mc777_mb_may_build(inventory);
+    if (button >= 100) return button - 100 != mc777_mb_data(menu, 0);
+    return false;
+}
+
+/* the screen's click on menu button b: its gate, then clickMenuButton (*accepted: the screen sends container_button_click) */
+static bool mc777_mb_click_button(McInventory *inventory, Mc777Menu *menu,
+    int32_t button, bool *accepted, McError *error)
+{
+    *accepted = false;
+    switch (menu->menu_type) {
+    case MC_MENU_ENCHANTMENT:
+        /* EnchantmentScreen.mouseClicked */
+        *accepted = mc777_mb_enchantment_click(inventory, menu, button);
+        return true;
+    case MC_MENU_STONECUTTER:
+        if (!mc777_mb_stonecutter_button_reachable(inventory, menu, button)) return true;
+        return mc777_mb_stonecutter_click(inventory, menu, button, accepted, error);
+    case MC_MENU_LOOM:
+        /* LoomScreen.mouseClicked */
+        if (!mc777_mb_loom_display(inventory, menu)) return true;
+        return mc777_mb_loom_click(inventory, menu, button, accepted, error);
+    case MC_MENU_LECTERN:
+        /* LecternScreen.sendButtonClick (no local clickMenuButton) */
+        *accepted = mc777_mb_lectern_accepts(inventory, menu, button);
+        return true;
+    default:
+        return true;
+    }
+}
+
+/* MultiPlayerGameMode.handleInventoryButtonClick: container_button_click (container id, button: VarInts) */
+static bool mc777_mb_send_button(McInventory *inventory, int32_t container_id,
+    int32_t button, McError *error)
+{
+    unsigned char storage[10];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof storage);
+    (void)mc_packet_varint(&packet, container_id);
+    (void)mc_packet_varint(&packet, button);
+    if (packet.failed) {
+        mc777_mb_fail(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    mc777_inv_send(inventory, MC777_INV_SB_CONTAINER_BUTTON_CLICK, &packet);
+    return true;
+}
+
+/* ServerboundSelectTradePacket.write (VarInt) */
+static bool mc777_mb_send_select_trade(McInventory *inventory, int32_t index,
+    McError *error)
+{
+    unsigned char storage[5];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof storage);
+    if (!mc_packet_varint(&packet, index)) {
+        mc777_mb_fail(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    mc777_inv_send(inventory, MC777_INV_SB_SELECT_TRADE, &packet);
+    return true;
+}
+
+/* MerchantMenu.setSelectionHint + MerchantMenu.tryMoveItems */
+static bool mc777_mb_select_trade(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, McError *error)
+{
+    menu->merchant_selection = index;
+    return mc777_mb_merchant_update(inventory, menu, error)
+        && mc777_mb_merchant_try_move(inventory, menu, index, error);
+}
+
+/* ---- construction ---- */
+
+static void mc777_mb_add_slot(Mc777Menu *menu, int32_t container, int32_t kind,
+    int32_t index)
+{
+    Mc777MenuSlot *slot;
+    if (menu->slot_count >= MC777_MENU_MAX_SLOTS) return;
+    slot = &menu->slots[menu->slot_count++];
+    slot->container = (uint8_t)container;
+    slot->kind = (uint8_t)kind;
+    slot->equipment_slot = -1;
+    slot->index = (int16_t)index;
+}
+
+/* AbstractContainerMenu.addStandardInventorySlots */
+static void mc777_mb_add_player_slots(Mc777Menu *menu)
+{
+    for (int32_t row = 0; row < 3; row++) {
+        for (int32_t column = 0; column < 9; column++) {
+            mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_PLAYER, MC777_SLOT_KIND_PLAIN,
+                column + (row + 1) * 9);
+        }
+    }
+    for (int32_t column = 0; column < 9; column++) {
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_PLAYER, MC777_SLOT_KIND_PLAIN, column);
+    }
+}
+
+/* the int state in Mc777Menu.stonecutter_recipes (anvil and merchant) */
+static bool mc777_mb_alloc_state(Mc777Menu *menu, int32_t first, int32_t second,
+    McError *error)
+{
+    menu->stonecutter_recipes = (int32_t *)malloc(MC777_MB_STATE_SIZE * sizeof(int32_t));
+    if (menu->stonecutter_recipes == NULL) {
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    menu->stonecutter_recipes[0] = first;
+    menu->stonecutter_recipes[1] = second;
+    menu->stonecutter_recipe_count = MC777_MB_STATE_SIZE;
+    return true;
+}
+
+/* the client constructors (MenuType.create with ContainerLevelAccess.NULL) */
+static bool mc777_mb_build(McInventory *inventory, Mc777Menu *menu, McError *error)
+{
+    (void)inventory;
+    menu->slot_count = 0;
+    menu->data_count = 0;
+    switch (menu->menu_type) {
+    case MC_MENU_ANVIL:
+        /* AnvilMenu: ItemCombinerMenu inputs 0-1, result 2, then cost */
+        menu->containers[0].size = 2;
+        menu->containers[1].size = 1;
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_COMBINER_INPUT, 0);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_COMBINER_INPUT, 1);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1, MC777_SLOT_KIND_COMBINER_RESULT, 0);
+        mc777_mb_add_player_slots(menu);
+        menu->data_count = 1;
+        menu->anvil_has_item_name = false;
+        menu->anvil_item_name[0] = '\0';
+        return mc777_mb_alloc_state(menu, 0, 0, error);
+    case MC_MENU_SMITHING:
+        /* SmithingMenu: template, base, addition, result, then hasRecipeError */
+        menu->containers[0].size = 3;
+        menu->containers[1].size = 1;
+        for (int32_t i = 0; i < 3; i++) {
+            mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_COMBINER_INPUT, i);
+        }
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1, MC777_SLOT_KIND_COMBINER_RESULT, 0);
+        mc777_mb_add_player_slots(menu);
+        menu->data_count = 1;
+        return true;
+    case MC_MENU_GRINDSTONE:
+        menu->containers[0].size = 2;
+        menu->containers[1].size = 1;
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_GRINDSTONE_INPUT, 0);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_GRINDSTONE_INPUT, 1);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1, MC777_SLOT_KIND_GRINDSTONE_RESULT, 0);
+        mc777_mb_add_player_slots(menu);
+        return true;
+    case MC_MENU_ENCHANTMENT:
+        /* costs[3], enchantmentSeed (Player.getEnchantmentSeed: 0 on a client player), enchantClue[3], levelClue[3] */
+        menu->containers[0].size = 2;
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_ENCHANT_ITEM, 0);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_ENCHANT_LAPIS, 1);
+        mc777_mb_add_player_slots(menu);
+        menu->data_count = 10;
+        for (int32_t i = 4; i < 10; i++) menu->data[i] = -1;
+        return true;
+    case MC_MENU_LECTERN:
+        menu->containers[0].size = 1;
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_LECTERN, 0);
+        menu->data_count = 1;
+        return true;
+    case MC_MENU_LOOM:
+        menu->containers[0].size = 3;
+        menu->containers[1].size = 1;
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_LOOM_BANNER, 0);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_LOOM_DYE, 1);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_LOOM_PATTERN, 2);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1, MC777_SLOT_KIND_LOOM_RESULT, 0);
+        mc777_mb_add_player_slots(menu);
+        menu->data_count = 1;
+        return true;
+    case MC_MENU_MERCHANT:
+        menu->containers[0].size = 3;
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_PLAIN, 0);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_PLAIN, 1);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_MERCHANT_RESULT, 2);
+        mc777_mb_add_player_slots(menu);
+        menu->merchant_selection = 0;
+        return mc777_mb_alloc_state(menu, -1, 0, error);
+    case MC_MENU_STONECUTTER:
+        menu->containers[0].size = 1;
+        menu->containers[1].size = 1;
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_PLAIN, 0);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1, MC777_SLOT_KIND_STONECUTTER_RESULT, 0);
+        mc777_mb_add_player_slots(menu);
+        menu->data_count = 1;
+        return true;
+    case MC_MENU_CARTOGRAPHY_TABLE:
+        menu->containers[0].size = 2;
+        menu->containers[1].size = 1;
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_CARTOGRAPHY_MAP, 0);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0, MC777_SLOT_KIND_CARTOGRAPHY_ADDITIONAL, 1);
+        mc777_mb_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1, MC777_SLOT_KIND_CARTOGRAPHY_RESULT, 0);
+        mc777_mb_add_player_slots(menu);
+        return true;
+    default:
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+}
+
+/* ---- the MENUS-B prototypes ---- */
+
+/* client constructors of anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone, lectern, loom, merchant, smithing, stonecutter
+ * (beacon and brewing_stand: MENUS-A builds them, so they are refused here) */
 static bool mc777_menus_b_build(McInventory *inventory, Mc777Menu *menu,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL || !mc777_mb_owns(menu->menu_type)) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_build(inventory, menu, error);
 }
 
 /* quickMoveStack of the B menus */
@@ -75917,67 +79072,108 @@ static bool mc777_menus_b_quick_move_stack(McInventory *inventory,
     Mc777Menu *menu, int32_t slot, McItemStack *out,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)out;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL || out == NULL || !mc777_mb_owns(menu->menu_type)) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_quick_move(inventory, menu, slot, out, error);
 }
 
 /* mayPlace of the B slot kinds */
 static bool mc777_menus_b_slot_may_place(McInventory *inventory,
     Mc777Menu *menu, int32_t slot, const McItemStack *stack)
 {
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)stack;
-    return false;
+    const Mc777MenuSlot *descriptor;
+    if (inventory == NULL || menu == NULL || stack == NULL) return false;
+    descriptor = mc777_mb_slot(menu, slot);
+    if (descriptor == NULL) return false;
+    switch (descriptor->kind) {
+    case MC777_SLOT_KIND_COMBINER_INPUT:
+        /* ItemCombinerMenuSlotDefinition: anvil accepts anything, smithing its RecipePropertySets */
+        return menu->menu_type != MC_MENU_SMITHING
+            || mc777_mb_smithing_accepts(inventory, descriptor->index, stack);
+    case MC777_SLOT_KIND_COMBINER_RESULT:
+    case MC777_SLOT_KIND_GRINDSTONE_RESULT:
+    case MC777_SLOT_KIND_LOOM_RESULT:
+    case MC777_SLOT_KIND_MERCHANT_RESULT:
+    case MC777_SLOT_KIND_STONECUTTER_RESULT:
+    case MC777_SLOT_KIND_CARTOGRAPHY_RESULT:
+        return false;
+    case MC777_SLOT_KIND_GRINDSTONE_INPUT:
+        return mc777_mb_damageable(stack) || mc777_mb_has_any_enchantments(stack);
+    case MC777_SLOT_KIND_ENCHANT_LAPIS:
+        return mc777_mb_is(stack, "minecraft:lapis_lazuli");
+    case MC777_SLOT_KIND_LOOM_BANNER:
+        return mc777_mb_is_banner(stack);
+    case MC777_SLOT_KIND_LOOM_DYE:
+        return mc777_mb_is_loom_dye(inventory, stack);
+    case MC777_SLOT_KIND_LOOM_PATTERN:
+        return mc777_mb_is_loom_pattern(inventory, stack);
+    case MC777_SLOT_KIND_CARTOGRAPHY_MAP:
+        return mc777_mb_has(stack, MC777_DC_MAP_ID);
+    case MC777_SLOT_KIND_CARTOGRAPHY_ADDITIONAL:
+        return mc777_mb_is(stack, "minecraft:paper") || mc777_mb_is(stack, "minecraft:map")
+            || mc777_mb_is(stack, "minecraft:glass_pane");
+    default:
+        return true;
+    }
 }
 
 /* mayPickup of the B slot kinds */
 static bool mc777_menus_b_slot_may_pickup(McInventory *inventory,
     Mc777Menu *menu, int32_t slot)
 {
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    return false;
+    const Mc777MenuSlot *descriptor;
+    if (inventory == NULL || menu == NULL) return false;
+    descriptor = mc777_mb_slot(menu, slot);
+    if (descriptor == NULL) return false;
+    if (descriptor->kind == MC777_SLOT_KIND_COMBINER_RESULT) {
+        return menu->menu_type != MC_MENU_ANVIL || mc777_mb_anvil_may_pickup(inventory, menu);
+    }
+    if (descriptor->kind == MC777_SLOT_KIND_MERCHANT_RESULT) {
+        return mc777_mb_merchant_may_pickup(inventory, menu);
+    }
+    return true;
 }
 
 /* getMaxStackSize(ItemStack) of the B slot kinds */
 static int32_t mc777_menus_b_slot_max_stack_size(McInventory *inventory,
     Mc777Menu *menu, int32_t slot, const McItemStack *stack)
 {
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)stack;
-    return 0;
+    const Mc777MenuSlot *descriptor;
+    int32_t slot_max;
+    int32_t stack_max;
+    if (inventory == NULL || menu == NULL || stack == NULL) return 0;
+    descriptor = mc777_mb_slot(menu, slot);
+    if (descriptor == NULL) return 0;
+    slot_max = mc777_mb_slot_max(menu, descriptor);
+    stack_max = mc777_stack_max_size(stack);
+    return slot_max < stack_max ? slot_max : stack_max;
 }
 
-/* onTake of the B slot kinds (MerchantResultSlot, ItemCombinerMenu result, ...) */
+/* onTake of the B slot kinds (MerchantResultSlot, ItemCombinerMenu result, ...).
+ * stack is the stack the player took (the carried stack or quickMoveStack's
+ * remainder): Item.onCraftedBy changes it in place as in vanilla (a filled
+ * map loses MAP_POST_PROCESSING), so it must point to modifiable storage. */
 static bool mc777_menus_b_slot_on_take(McInventory *inventory, Mc777Menu *menu,
     int32_t slot, const McItemStack *stack, McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)stack;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL || stack == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_on_take(inventory, menu, slot, (McItemStack *)(uintptr_t)stack, error);
 }
 
 /* slotsChanged / createResult of the B menus (anvil, grindstone, loom, cartography, merchant, stonecutter, smithing) */
 static bool mc777_menus_b_slots_changed(McInventory *inventory,
     Mc777Menu *menu, int32_t container, McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)container;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_container_changed(inventory, menu, container, error);
 }
 
 /* clickMenuButton of the B menus (enchantment, stonecutter, loom, lectern) */
@@ -75985,36 +79181,169 @@ static bool mc777_menus_b_click_menu_button(McInventory *inventory,
     Mc777Menu *menu, int32_t button, bool *accepted,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)button;
-    (void)accepted;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL || accepted == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_click_button(inventory, menu, button, accepted, error);
 }
 
 /* MerchantMenu.setSelectionHint + MerchantMenu.tryMoveItems */
 static bool mc777_menus_b_select_trade(McInventory *inventory, Mc777Menu *menu,
     int32_t index, McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)index;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL || menu->menu_type != MC_MENU_MERCHANT) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_select_trade(inventory, menu, index, error);
 }
 
-/* AnvilMenu.setItemName (*changed when the packet must be sent) */
+/* AnvilMenu.setItemName (*changed when the packet must be sent); name is
+ * UTF-8 (a surrogate in its three-byte form is taken as that UTF-16 unit) */
 static bool mc777_menus_b_set_item_name(McInventory *inventory,
     Mc777Menu *menu, const char *name, bool *changed,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)name;
-    (void)changed;
-    (void)error;
-    return false;
+    Mc777MbString units = {NULL, 0U, 0U, false};
+    bool ok;
+    if (changed != NULL) *changed = false;
+    if (inventory == NULL || menu == NULL || name == NULL || changed == NULL
+        || menu->menu_type != MC_MENU_ANVIL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_mb_string_append_utf8(&units, (const unsigned char *)name, strlen(name));
+    if (units.failed) {
+        mc777_mb_string_free(&units);
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    ok = mc777_mb_anvil_set_item_name(inventory, menu, &units, changed, error);
+    mc777_mb_string_free(&units);
+    return ok;
+}
+
+/* ---- hooks for MENUS-A, GAMEMODE and INV-INT (reported; not in INV-PROTOTYPES) ---- */
+
+/* Slot.set on a B menu slot: the container class's setItem, then Slot.setChanged */
+static bool mc777_menus_b_slot_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error) MC777_UNUSED;
+static bool mc777_menus_b_slot_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error)
+{
+    if (inventory == NULL || menu == NULL || stack == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_slot_set(inventory, menu, slot, stack, error);
+}
+
+/* Slot.remove on a B menu slot (the container class's removeItem) */
+static bool mc777_menus_b_slot_remove(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t amount, McItemStack *out, McError *error) MC777_UNUSED;
+static bool mc777_menus_b_slot_remove(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t amount, McItemStack *out, McError *error)
+{
+    if (inventory == NULL || menu == NULL || out == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_mb_slot_remove(inventory, menu, slot, amount, out, error);
+}
+
+/* Slot.safeClone (CartographyTableMenu's result slot runs onCraftedBy on the clone) */
+static bool mc777_menus_b_slot_safe_clone(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *out, McError *error) MC777_UNUSED;
+static bool mc777_menus_b_slot_safe_clone(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *out, McError *error)
+{
+    const Mc777MenuSlot *descriptor;
+    const McItemStack *item;
+    if (inventory == NULL || menu == NULL || out == NULL
+        || (descriptor = mc777_mb_slot(menu, slot)) == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    item = mc777_mb_slot_get(inventory, menu, slot);
+    mc777_stack_clear(out);
+    if (!mc777_stack_is_empty(item)
+        && !mc777_stack_copy_with_count(out, item, mc777_stack_max_size(item), error)) {
+        return false;
+    }
+    if (descriptor->kind == MC777_SLOT_KIND_CARTOGRAPHY_RESULT) {
+        return mc777_mb_on_crafted_by(out, error);
+    }
+    return true;
+}
+
+/* AbstractContainerMenu.canTakeItemForPickAll overrides (merchant never; stonecutter, smithing and cartography not from the result container) */
+static bool mc777_menus_b_can_take_item_for_pick_all(const Mc777Menu *menu,
+    int32_t slot) MC777_UNUSED;
+static bool mc777_menus_b_can_take_item_for_pick_all(const Mc777Menu *menu,
+    int32_t slot)
+{
+    const Mc777MenuSlot *descriptor;
+    if (menu == NULL || (descriptor = mc777_mb_slot(menu, slot)) == NULL) return false;
+    switch (menu->menu_type) {
+    case MC_MENU_MERCHANT:
+        return false;
+    case MC_MENU_STONECUTTER: case MC_MENU_SMITHING: case MC_MENU_CARTOGRAPHY_TABLE:
+        return descriptor->container != MC777_SLOT_CONTAINER_MENU_1;
+    default:
+        return true;
+    }
+}
+
+/* AnvilScreen.onNameChanged: the typed name (UTF-8), AnvilMenu.setItemName, rename_item when it changed */
+static bool mc777_menus_b_rename_item(McInventory *inventory, Mc777Menu *menu,
+    const char *name, McError *error) MC777_UNUSED;
+static bool mc777_menus_b_rename_item(McInventory *inventory, Mc777Menu *menu,
+    const char *name, McError *error)
+{
+    Mc777MbString units = {NULL, 0U, 0U, false};
+    bool ok;
+    if (inventory == NULL || menu == NULL || name == NULL || menu->menu_type != MC_MENU_ANVIL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_mb_string_append_utf8(&units, (const unsigned char *)name, strlen(name));
+    if (units.failed) {
+        mc777_mb_string_free(&units);
+        mc777_mb_fail(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    ok = mc777_mb_anvil_name_changed(inventory, menu, &units, error);
+    mc777_mb_string_free(&units);
+    return ok;
+}
+
+/* the screens' menu button click: gate and clickMenuButton, then MultiPlayerGameMode.handleInventoryButtonClick (*sent: container_button_click went out) */
+static bool mc777_menus_b_button(McInventory *inventory, Mc777Menu *menu,
+    int32_t button, bool *sent, McError *error) MC777_UNUSED;
+static bool mc777_menus_b_button(McInventory *inventory, Mc777Menu *menu,
+    int32_t button, bool *sent, McError *error)
+{
+    bool accepted = false;
+    if (sent != NULL) *sent = false;
+    if (inventory == NULL || menu == NULL || sent == NULL) {
+        mc777_mb_fail(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_mb_click_button(inventory, menu, button, &accepted, error)) return false;
+    if (!accepted) return true;
+    *sent = true;
+    return mc777_mb_send_button(inventory, menu->container_id, button, error);
+}
+
+/* MerchantScreen.postButtonClick: setSelectionHint, tryMoveItems, then select_trade */
+static bool mc777_menus_b_trade(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, McError *error) MC777_UNUSED;
+static bool mc777_menus_b_trade(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, McError *error)
+{
+    return mc777_menus_b_select_trade(inventory, menu, index, error)
+        && mc777_mb_send_select_trade(inventory, index, error);
 }
 
 /* ===== MEDIUM MENUS-B END ===== */
