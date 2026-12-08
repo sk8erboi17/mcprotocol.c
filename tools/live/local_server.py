@@ -40,7 +40,11 @@ Minecraft EULA (https://aka.ms/MinecraftEULA).
 
 The server jar defaults to ../mcprotocol-ref/26.3/server.jar next to the
 repository; override it with MC_SERVER_JAR. Java comes from PATH or
-MC_JAVA. The port can be overridden with MC_LOCAL_SERVER_PORT.
+MC_JAVA. The port can be overridden with MC_LOCAL_SERVER_PORT or --port,
+the work directory (world, logs, console FIFO) with MC_LOCAL_SERVER_DIR or
+--dir, so two servers can run side by side:
+
+    local_server.py --port 25568 --dir tools/live/.work/server-25568 start
 """
 
 from __future__ import annotations
@@ -149,9 +153,10 @@ def offline_uuid(name: str) -> str:
 class LocalServer:
     """Owns one vanilla server process whose stdin is a FIFO."""
 
-    def __init__(self, directory: Path = SERVER_DIR, port: int | None = None,
+    def __init__(self, directory: Path | None = None, port: int | None = None,
                  jar: Path | None = None, java: str | None = None) -> None:
-        self.directory = Path(directory)
+        self.directory = Path(directory or os.environ.get("MC_LOCAL_SERVER_DIR")
+                              or SERVER_DIR)
         self.port = port or int(os.environ.get("MC_LOCAL_SERVER_PORT",
                                                DEFAULT_PORT))
         self.jar = Path(jar or os.environ.get("MC_SERVER_JAR", DEFAULT_JAR))
@@ -458,6 +463,12 @@ def check_low(server: LocalServer, username: str = "CClient") -> int:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--port", type=int, default=None,
+                        help="server port (default MC_LOCAL_SERVER_PORT or "
+                             f"{DEFAULT_PORT})")
+    parser.add_argument("--dir", type=Path, default=None,
+                        help="work directory (default MC_LOCAL_SERVER_DIR or "
+                             "tools/live/.work/server)")
     sub = parser.add_subparsers(dest="action", required=True)
     start = sub.add_parser("start")
     start.add_argument("--fresh", action="store_true",
@@ -474,7 +485,7 @@ def main(argv: list[str]) -> int:
     check.add_argument("--username", default="CClient")
     args = parser.parse_args(argv)
 
-    server = LocalServer()
+    server = LocalServer(directory=args.dir, port=args.port)
     try:
         if args.action == "start":
             server.start(fresh=args.fresh)

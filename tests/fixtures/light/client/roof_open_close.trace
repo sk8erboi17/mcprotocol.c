@@ -1,0 +1,118 @@
+mclight 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the parser ignores.
+# A 7x7 stone roof three blocks up (server built); the client opens a hole in the middle, widens it and closes it.
+# console: fill 22525 -57 -3 22531 -57 3 stone
+scenario roof_open_close
+source client
+world -64 384 1
+#@ region 22514 -64 -14 22542 -40 14
+fill 22514 -64 -14 22542 -64 14 88  # minecraft:bedrock
+fill 22514 -63 -14 22542 -62 14 10  # minecraft:dirt
+fill 22514 -61 -14 22542 -61 14 9  # minecraft:grass_block[snowy=false]
+fill 22525 -57 -3 22531 -57 3 1  # minecraft:stone
+begin
+# initial light (from the server's chunk data)
+expect 22526 -60 -2 13 0
+expect 22526 -58 -2 13 0
+expect 22526 -60 0 13 0
+expect 22526 -58 0 13 0
+expect 22526 -60 2 13 0
+expect 22526 -58 2 13 0
+expect 22528 -60 -2 13 0
+expect 22528 -58 -2 13 0
+expect 22528 -60 0 11 0
+expect 22528 -58 0 11 0
+expect 22528 -60 2 13 0
+expect 22528 -58 2 13 0
+expect 22530 -60 -2 13 0
+expect 22530 -58 -2 13 0
+expect 22530 -60 0 13 0
+expect 22530 -58 0 13 0
+expect 22530 -60 2 13 0
+expect 22530 -58 2 13 0
+expect 22528 -56 0 15 0
+expect 22532 -60 0 15 0
+update
+update
+update
+update
+update
+update
+update
+#@ step 1 {"do":"set","pos":[22528,-57,0],"block":"air","wait":10}
+set 22528 -57 0 0  # minecraft:air
+update
+#@ step 2 {"do":"expect","note":"hole open","wait":10}
+# hole open
+expect 22526 -60 -2 13 0
+expect 22526 -58 -2 13 0
+expect 22526 -60 0 13 0
+expect 22526 -58 0 13 0
+expect 22526 -60 2 13 0
+expect 22526 -58 2 13 0
+expect 22528 -60 -2 13 0
+expect 22528 -58 -2 13 0
+expect 22528 -60 0 15 0
+expect 22528 -58 0 15 0
+expect 22528 -60 2 13 0
+expect 22528 -58 2 13 0
+expect 22530 -60 -2 13 0
+expect 22530 -58 -2 13 0
+expect 22530 -60 0 13 0
+expect 22530 -58 0 13 0
+expect 22530 -60 2 13 0
+expect 22530 -58 2 13 0
+expect 22528 -56 0 15 0
+expect 22532 -60 0 15 0
+#@ step 3 {"do":"fill","pos":[22527,-57,-1],"to":[22529,-57,1],"block":"air","wait":2}
+fill 22527 -57 -1 22529 -57 1 0  # minecraft:air
+update
+#@ step 4 {"do":"expect","note":"3x3 open","wait":10}
+# 3x3 open
+expect 22526 -60 -2 13 0
+expect 22526 -58 -2 13 0
+expect 22526 -60 0 14 0
+expect 22526 -58 0 14 0
+expect 22526 -60 2 13 0
+expect 22526 -58 2 13 0
+expect 22528 -60 -2 14 0
+expect 22528 -58 -2 14 0
+expect 22528 -60 0 15 0
+expect 22528 -58 0 15 0
+expect 22528 -60 2 14 0
+expect 22528 -58 2 14 0
+expect 22530 -60 -2 13 0
+expect 22530 -58 -2 13 0
+expect 22530 -60 0 14 0
+expect 22530 -58 0 14 0
+expect 22530 -60 2 13 0
+expect 22530 -58 2 13 0
+expect 22528 -56 0 15 0
+expect 22532 -60 0 15 0
+#@ step 5 {"do":"fill","pos":[22527,-57,-1],"to":[22529,-57,1],"block":"stone","wait":2}
+fill 22527 -57 -1 22529 -57 1 1  # minecraft:stone
+update
+#@ step 6 {"do":"expect","note":"closed","wait":10}
+# closed
+expect 22526 -60 -2 13 0
+expect 22526 -58 -2 13 0
+expect 22526 -60 0 13 0
+expect 22526 -58 0 13 0
+expect 22526 -60 2 13 0
+expect 22526 -58 2 13 0
+expect 22528 -60 -2 13 0
+expect 22528 -58 -2 13 0
+expect 22528 -60 0 11 0
+expect 22528 -58 0 11 0
+expect 22528 -60 2 13 0
+expect 22528 -58 2 13 0
+expect 22530 -60 -2 13 0
+expect 22530 -58 -2 13 0
+expect 22530 -60 0 13 0
+expect 22530 -58 0 13 0
+expect 22530 -60 2 13 0
+expect 22530 -58 2 13 0
+expect 22528 -56 0 15 0
+expect 22532 -60 0 15 0
+end

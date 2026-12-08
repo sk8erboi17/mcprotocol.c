@@ -1,0 +1,89 @@
+mclight 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the parser ignores.
+# A closed stone box (server built): no sky light inside; client opens one wall block, then a torch inside.
+# console: fill 23037 -60 -3 23043 -56 3 stone
+# console: fill 23038 -60 -2 23042 -57 2 air
+scenario cave_sky_dark
+source client
+world -64 384 1
+#@ region 23026 -64 -14 23054 -40 14
+fill 23026 -64 -14 23054 -64 14 88  # minecraft:bedrock
+fill 23026 -63 -14 23054 -62 14 10  # minecraft:dirt
+fill 23026 -61 -14 23054 -61 14 9  # minecraft:grass_block[snowy=false]
+fill 23037 -60 -3 23043 -56 -3 1  # minecraft:stone
+fill 23037 -60 -2 23037 -56 3 1  # minecraft:stone
+fill 23043 -60 -2 23043 -56 3 1  # minecraft:stone
+fill 23038 -60 3 23042 -56 3 1  # minecraft:stone
+fill 23038 -56 -2 23042 -56 2 1  # minecraft:stone
+begin
+# initial light (from the server's chunk data)
+expect 23040 -60 0 0 0
+expect 23042 -57 2 0 0
+expect 23038 -60 -2 0 0
+expect 23040 -58 0 0 0
+expect 23042 -60 0 0 0
+expect 23043 -59 0 0 0
+expect 23044 -59 0 15 0
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+#@ step 1 {"do":"expect","note":"closed box","wait":5}
+# closed box
+expect 23040 -60 0 0 0
+expect 23042 -57 2 0 0
+expect 23038 -60 -2 0 0
+expect 23040 -58 0 0 0
+expect 23042 -60 0 0 0
+expect 23043 -59 0 0 0
+expect 23044 -59 0 15 0
+update
+update
+update
+#@ step 2 {"do":"set","pos":[23043,-59,0],"block":"air","wait":5}
+set 23043 -59 0 0  # minecraft:air
+update
+#@ step 3 {"do":"expect","note":"wall opened","wait":10}
+# wall opened
+expect 23040 -60 0 10 0
+expect 23042 -57 2 9 0
+expect 23038 -60 -2 6 0
+expect 23040 -58 0 10 0
+expect 23042 -60 0 12 0
+expect 23043 -59 0 14 0
+expect 23044 -59 0 15 0
+#@ step 4 {"do":"set","pos":[23038,-60,-2],"block":"torch","wait":2}
+set 23038 -60 -2 4926  # minecraft:torch
+update
+#@ step 5 {"do":"expect","note":"torch inside","wait":10}
+# torch inside
+expect 23040 -60 0 10 10
+expect 23042 -57 2 9 3
+expect 23038 -60 -2 6 14
+expect 23040 -58 0 10 8
+expect 23042 -60 0 12 8
+expect 23043 -59 0 14 6
+expect 23044 -59 0 15 5
+#@ step 6 {"do":"set","pos":[23043,-59,0],"block":"stone","wait":2}
+set 23043 -59 0 1  # minecraft:stone
+update
+#@ step 7 {"do":"expect","note":"closed again","wait":10}
+# closed again
+expect 23040 -60 0 0 10
+expect 23042 -57 2 0 3
+expect 23038 -60 -2 0 14
+expect 23040 -58 0 0 8
+expect 23042 -60 0 0 8
+expect 23043 -59 0 0 0
+expect 23044 -59 0 15 0
+end

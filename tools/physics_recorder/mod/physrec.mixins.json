@@ -4,10 +4,15 @@
   "package": "mcprotocol.physrec.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "AnvilScreenMixin",
+    "ClientLevelMixin",
     "ConnectionMixin",
     "KeyboardHandlerMixin",
+    "LocalPlayerMixin",
+    "MerchantScreenMixin",
     "MinecraftMixin",
     "MouseHandlerMixin",
+    "MultiPlayerGameModeMixin",
     "PacketDecoderMixin",
     "PacketUtilsMixin"
   ],

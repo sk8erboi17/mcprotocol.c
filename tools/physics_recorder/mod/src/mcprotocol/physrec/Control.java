@@ -17,9 +17,10 @@ import net.minecraft.client.player.LocalPlayer;
 /**
  * Line-delimited JSON control channel on 127.0.0.1 for the Python driver.
  *
- * Requests: {"op":"ping"}, {"op":"run","scenario":{...}}, {"op":"abort"},
- * {"op":"quit"}. Each request gets one reply line; the recorder also pushes
- * event lines ({"event":"settled"|"tick"|"done"|"error",...}).
+ * Requests: {"op":"ping"}, {"op":"run","scenario":{...}} (physics),
+ * {"op":"inv","scenario":{...}} (inventory or light), {"op":"abort"},
+ * {"op":"quit"}. Each request gets one reply line; the recorders also push
+ * event lines ({"event":"settled"|"tick"|"server"|"done"|"error",...}).
  */
 public final class Control {
     private static PrintWriter out;
@@ -79,6 +80,8 @@ public final class Control {
                         s.addProperty("loaded", mc.getConnection() != null
                             && mc.getConnection().hasClientLoaded());
                         s.addProperty("phase", Recorder.INSTANCE.phaseName());
+                        s.addProperty("invPhase", InvRecorder.INSTANCE.phaseName());
+                        s.addProperty("screen", mc.gui.screen() == null ? "" : mc.gui.screen().getClass().getSimpleName());
                         if (player != null) {
                             s.addProperty("x", player.getX());
                             s.addProperty("y", player.getY());
@@ -95,7 +98,11 @@ public final class Control {
                     Scenario scenario = Scenario.parse(request.getAsJsonObject("scenario"));
                     reply.addProperty("accepted", Recorder.INSTANCE.submit(scenario));
                 }
-                case "abort" -> Recorder.INSTANCE.requestAbort();
+                case "inv" -> reply.addProperty("accepted", InvRecorder.INSTANCE.submit(request.getAsJsonObject("scenario")));
+                case "abort" -> {
+                    Recorder.INSTANCE.requestAbort();
+                    InvRecorder.INSTANCE.requestAbort();
+                }
                 case "quit" -> mc.execute(mc::stop);
                 default -> reply.addProperty("error", "unknown op " + op);
             }
