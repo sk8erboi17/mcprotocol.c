@@ -1,0 +1,8 @@
+# The player stands on the ground with a knockback-like velocity (as set by
+# entity_velocity / damage knockback) and then walks against it.
+name knockback_velocity
+ticks 45
+fill -8 63 -8 8 63 8 minecraft:stone
+start 0.5 64 0.5 0.4 0.4 -0.3 0 0 1
+input 1 20 0 0 0 0 0 0 0
+input 21 45 0 1 0 0 0 0 0

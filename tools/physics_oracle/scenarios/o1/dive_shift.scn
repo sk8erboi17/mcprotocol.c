@@ -1,0 +1,10 @@
+# Shift held and looking down in deep water: on the Player level shift only
+# crouches (the extra sink is LocalPlayer's goDownInWater), so the player
+# sinks with water gravity and drag, reaches the bottom and moves forward.
+name dive_shift
+ticks 60
+fill -9 54 -9 9 63 9 minecraft:stone
+fill -8 55 -8 8 63 8 minecraft:water
+start 0.5 62 0.5 0 0 0 0 60 0
+input 1 45 0 0 0 0 1 0 60
+input 46 60 0 0.3 0 0 1 0 60

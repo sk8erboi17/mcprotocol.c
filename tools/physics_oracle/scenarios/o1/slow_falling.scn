@@ -1,0 +1,9 @@
+# Slow Falling: gravity 0.01 while falling (fall distance stays small); walk
+# forward during the second half.
+name slow_falling
+ticks 60
+fill -4 63 -4 4 63 20 minecraft:stone
+effect minecraft:slow_falling 0 1000
+start 0.5 68 0.5 0 0 0 0 0 0
+input 1 30 0 0 0 0 0 0 0
+input 31 60 0 1 0 0 0 0 0

@@ -1,0 +1,9 @@
+# Drop from 7 blocks onto slime blocks: SlimeBlock.updateEntityMovementAfterFallOn
+# bounces the player repeatedly; the last ticks walk with shift held, which
+# suppresses the bounce.
+name slime_bounce
+ticks 80
+fill -4 63 -4 4 63 12 minecraft:slime_block
+start 0.5 70 0.5 0 0 0 0 0 0
+input 1 60 0 0 0 0 0 0 0
+input 61 80 0 0.3 0 0 1 0 0

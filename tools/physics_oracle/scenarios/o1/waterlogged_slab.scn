@@ -1,0 +1,10 @@
+# Walk and jump on a floor of waterlogged bottom slabs: the slab collides,
+# the water fluid state in the same block makes the player touch water.
+name waterlogged_slab
+ticks 50
+fill -4 63 -4 4 63 16 minecraft:stone
+fill -4 64 -4 4 64 16 minecraft:oak_slab[type=bottom,waterlogged=true]
+start 0.5 64.5 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 25 0 1 0 0 0 0 0
+input 26 40 0 1 1 0 0 0 0
+input 41 50 0 0 0 0 0 0 0

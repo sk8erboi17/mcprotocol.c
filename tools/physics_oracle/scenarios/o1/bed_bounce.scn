@@ -1,0 +1,9 @@
+# Drop onto a bed (9/16 high): BedBlock.updateEntityMovementAfterFallOn
+# bounces with 0.66 of the impact speed until it dies out.
+name bed_bounce
+ticks 60
+fill -3 63 -3 3 63 4 minecraft:stone
+block 0 64 0 minecraft:red_bed[facing=south,part=foot,occupied=false]
+block 0 64 1 minecraft:red_bed[facing=south,part=head,occupied=false]
+start 0.5 70 0.5 0 0 0 0 0 0
+input 1 60 0 0 0 0 0 0 0

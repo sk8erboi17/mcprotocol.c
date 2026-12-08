@@ -1,0 +1,10 @@
+# Walk through a patch of grown sweet berry bushes (stuck multiplier 0.8,
+# 0.75, 0.8), jumping in the middle of it, and out the other side.
+name sweet_berry
+ticks 70
+fill -3 63 -3 3 63 12 minecraft:grass_block
+fill -3 64 3 3 64 5 minecraft:sweet_berry_bush[age=3]
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 20 0 1 0 0 0 0 0
+input 21 30 0 1 1 0 0 0 0
+input 31 70 0 1 0 0 0 0 0

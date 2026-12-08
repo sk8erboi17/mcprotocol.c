@@ -1,0 +1,7 @@
+# Walk forward (+z) on stone for 30 ticks, then release and slide to a stop.
+name walk_flat
+ticks 45
+fill -4 63 -4 4 63 24 minecraft:stone
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 30 0 1 0 0 0 0 0
+input 31 45 0 0 0 0 0 0 0

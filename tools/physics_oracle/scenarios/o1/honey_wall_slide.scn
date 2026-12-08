@@ -1,0 +1,9 @@
+# Fall next to a column of honey blocks while pressing into it:
+# HoneyBlock.entityInside slides the player down slowly (-0.05 per tick).
+name honey_wall_slide
+ticks 70
+fill -3 63 -3 3 63 4 minecraft:stone
+fill -1 64 2 1 74 2 minecraft:honey_block
+start 0.5 74 1.5 0 0 0 0 0 0
+input 1 60 0 1 0 0 0 0 0
+input 61 70 0 0 0 0 0 0 0

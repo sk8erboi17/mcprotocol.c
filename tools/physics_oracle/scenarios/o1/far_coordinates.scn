@@ -1,0 +1,9 @@
+# Sprint towards the +x/-z corner of the default world border
+# (+-29999984) far from the origin: precision of the large coordinates and
+# collision with both border walls.
+name far_coordinates
+ticks 60
+fill 29999974 63 -29999990 29999990 63 -29999974 minecraft:stone
+start 29999978.5 64 -29999977.5 0 -0.0784000015258789 0 -135 0 1
+input 1 50 0 1 0 1 0 -135 0
+input 51 60 0 0 0 0 0 -135 0

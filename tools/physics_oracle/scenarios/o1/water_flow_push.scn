@@ -1,0 +1,20 @@
+# A one-deep channel of flowing water: a source at x = -1 and levels 1..7
+# towards +x (static states, no fluid ticks). The current pushes the player
+# towards +x; then walk against it.
+name water_flow_push
+ticks 60
+fill -2 63 -3 9 63 3 minecraft:stone
+fill -2 64 -3 9 65 -3 minecraft:stone
+fill -2 64 3 9 65 3 minecraft:stone
+fill -2 64 -2 -2 64 2 minecraft:stone
+fill -1 64 -2 -1 64 2 minecraft:water[level=0]
+fill 0 64 -2 0 64 2 minecraft:water[level=1]
+fill 1 64 -2 1 64 2 minecraft:water[level=2]
+fill 2 64 -2 2 64 2 minecraft:water[level=3]
+fill 3 64 -2 3 64 2 minecraft:water[level=4]
+fill 4 64 -2 4 64 2 minecraft:water[level=5]
+fill 5 64 -2 5 64 2 minecraft:water[level=6]
+fill 6 64 -2 6 64 2 minecraft:water[level=7]
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 35 0 0 0 0 0 0 0
+input 36 60 0 1 0 0 0 90 0
