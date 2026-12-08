@@ -1323,10 +1323,16 @@ static void test_pick_close_screens(Fixture *f)
     McInventory *inventory = f->inventory;
     McError error;
     mc_error_clear(&error);
-    check(mc_inventory_pick_block(inventory, 12, -60, -345, true, capture, NULL,
-        &error) && sent_count == 1U, "pick block");
-    check_sent(0U, MC777_INV_SB_PICK_ITEM_FROM_BLOCK, "0000033fffea7fc401",
-        "pick_item_from_block (Mojang bytes)");
+    /* the public wrapper packs the position with the physics MATH slot */
+    if (mc777_block_pos_as_long(mc777_block_pos(12, -60, -345)) == 0) {
+        skip("pick block through mc_inventory_pick_block",
+            "MATH slot (mc777_block_pos) is a stub");
+    } else {
+        check(mc_inventory_pick_block(inventory, 12, -60, -345, true, capture,
+            NULL, &error) && sent_count == 1U, "pick block");
+        check_sent(0U, MC777_INV_SB_PICK_ITEM_FROM_BLOCK, "0000033fffea7fc401",
+            "pick_item_from_block (Mojang bytes)");
+    }
     sent_count = 0U;
     check(mc_inventory_pick_entity(inventory, 1234, false, capture, NULL, &error)
         && sent_count == 1U, "pick entity");

@@ -33,7 +33,7 @@ MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
 	medium_fluid medium_local_player medium_blockdata
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 MEDIUM_INVENTORY_TESTS = medium_itemdata medium_hash medium_inventory \
-	medium_menus medium_gamemode medium_light
+	medium_menus medium_menus_b medium_gamemode medium_light
 MEDIUM_INVENTORY_TEST_BINARIES = \
 	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INVENTORY_TESTS)))
 MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \

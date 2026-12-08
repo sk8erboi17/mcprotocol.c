@@ -6499,7 +6499,7 @@ static void test_patch_editing(void)
     check(mc777_patch_find(&stack, 3, &value, &removed) && !removed && value.size == 1U && value.data[0] == 7U,
         "find the replaced value");
     check(mc777_stack_component(&stack, 6, &value) && value.size == 4U, "stack component from the patch");
-    check(!mc777_stack_component(&stack, 11, &value), "absent component (no prototype)");
+    check(!mc777_stack_component(&stack, MC777_DC_DYED_COLOR, &value), "absent component (not in the stone prototype)");
 
     other.components = (unsigned char *)(uintptr_t)reordered;
     other.components_size = sizeof(reordered);

@@ -49770,9 +49770,10 @@ void mc_session_destroy(McSession *session)
  *   any order is valid) are written in ascending component type id;
  *   traces compare them sorted.
  * - Tags (update_tags), recipe property sets and stonecutter recipes
- *   (update_recipes), enabled features (update_enabled_features) and
- *   dynamic registry keys (registry_data) start empty, as on a vanilla
- *   client before the server sends them. Nothing falls back to vanilla
+ *   (update_recipes) and dynamic registry keys (registry_data) start
+ *   empty, as on a vanilla client before the server sends them; enabled
+ *   features start at FeatureFlags.DEFAULT_FLAGS (MC777_FEATURE_VANILLA)
+ *   until update_enabled_features replaces them. Nothing falls back to vanilla
  *   data except the static registries and Item prototypes generated in
  *   GENERATED-777-ITEMS (and the enchantment definitions of the vanilla
  *   known pack).
@@ -49850,6 +49851,8 @@ void mc_session_destroy(McSession *session)
 #define MC777_INV_SB_SET_CARRIED_ITEM 54
 #define MC777_INV_SB_SET_CREATIVE_MODE_SLOT 57
 #define MC777_INV_SB_USE_ITEM 67
+#define MC777_INV_SB_USE_ITEM_ON 66
+#define MC777_INV_SB_INTERACT 26
 #define MC777_INV_CB_BLOCK_UPDATE 8
 #define MC777_INV_CB_CONTAINER_CLOSE 17
 #define MC777_INV_CB_CONTAINER_SET_CONTENT 18
@@ -49869,6 +49872,7 @@ void mc_session_destroy(McSession *session)
 #define MC777_INV_CB_SET_CURSOR_ITEM 98
 #define MC777_INV_CB_SET_HELD_SLOT 107
 #define MC777_INV_CB_SET_PLAYER_INVENTORY 110
+#define MC777_INV_CB_START_CONFIGURATION 120
 #define MC777_INV_CB_UPDATE_RECIPES 136
 #define MC777_INV_CB_UPDATE_TAGS 137
 #define MC777_INV_CFG_REGISTRY_DATA 7
@@ -50226,6 +50230,14 @@ static const char *mc777_static_registry_key(const char *registry,
     int32_t id) MC777_UNUSED;
 /* [ITEMDATA GENERATED-777-ITEMS] Enchantment definition of the vanilla known pack by key, NULL when unknown */
 static const Mc777EnchantmentDef *mc777_enchantment_def(const char *key) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] item.getClass() as an MC777_ITEM_CLASS_* id, -1 out of range */
+static int32_t mc777_item_class(int32_t item_id) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] item instanceof the Java class item_class (walks the parent chain) */
+static bool mc777_item_instance_of(int32_t item_id, int32_t item_class) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] Item.canFitInsideContainerItems */
+static bool mc777_item_fits_inside_container_items(int32_t item_id) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] BlockItem.getBlock as a block id, -1 for other items */
+static int32_t mc777_item_block(int32_t item_id) MC777_UNUSED;
 
 /* ---- GENERATED-777-LIGHT (LIGHTDATA) ---- */
 
@@ -50382,6 +50394,8 @@ static void mc777_inv_set_default_out(McInventory *inventory,
     McPacketOutFn out, void *userdata) MC777_UNUSED;
 /* [INVENTORY INVENTORY] LivingEntity equipment view the physics reads (hands from selected/offhand, armor) */
 static void mc777_inv_sync_equipment(McInventory *inventory) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ClientPacketListener.handleConfigurationStart: a new RegistryDataCollector (registry_data keys and their tags reset) */
+static void mc777_inv_configuration_start(McInventory *inventory) MC777_UNUSED;
 
 /* ---- MENUS-A: AbstractContainerMenu, Slot, storage menus ---- */
 
@@ -50453,10 +50467,13 @@ static bool mc777_menu_click_menu_button(McInventory *inventory,
 /* [MENUS-A MENUS-A] CrafterMenu.setSlotState */
 static bool mc777_menu_set_slot_state(McInventory *inventory, Mc777Menu *menu,
     int32_t slot, bool enabled, McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] Inventory.add(ItemStack): *added is the Java result; the stack keeps what did not fit */
+static bool mc777_ma_inventory_add(McInventory *inventory, McItemStack *stack,
+    bool *added, McError *error) MC777_UNUSED;
 
 /* ---- MENUS-B: workstation menus ---- */
 
-/* [MENUS-B MENUS-B] client constructors of anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone, lectern, loom, merchant, smithing, stonecutter */
+/* [MENUS-B MENUS-B] client constructors of anvil, cartography_table, enchantment, grindstone, lectern, loom, merchant, smithing, stonecutter (MENUS-A builds beacon and brewing_stand) */
 static bool mc777_menus_b_build(McInventory *inventory, Mc777Menu *menu,
     McError *error) MC777_UNUSED;
 /* [MENUS-B MENUS-B] quickMoveStack of the B menus */
@@ -50489,6 +50506,27 @@ static bool mc777_menus_b_select_trade(McInventory *inventory, Mc777Menu *menu,
 static bool mc777_menus_b_set_item_name(McInventory *inventory,
     Mc777Menu *menu, const char *name, bool *changed,
     McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] Slot.set with the B container classes (SimpleContainer/ResultContainer/MerchantContainer setItem + setChanged) */
+static bool mc777_menus_b_slot_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] Slot.remove with the B container classes */
+static bool mc777_menus_b_slot_remove(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t amount, McItemStack *out, McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] Slot.safeClone (CartographyTableMenu's result slot runs onCraftedBy on the clone) */
+static bool mc777_menus_b_slot_safe_clone(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *out, McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] AbstractContainerMenu.canTakeItemForPickAll overrides (merchant never; stonecutter, smithing, cartography not from the result container) */
+static bool mc777_menus_b_can_take_item_for_pick_all(const Mc777Menu *menu,
+    int32_t slot) MC777_UNUSED;
+/* [MENUS-B MENUS-B] AnvilScreen.onNameChanged: default hover name maps to "", AnvilMenu.setItemName, rename_item via Netty writeUtf */
+static bool mc777_menus_b_rename_item(McInventory *inventory, Mc777Menu *menu,
+    const char *name, McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] screen gate + clickMenuButton, then MultiPlayerGameMode.handleInventoryButtonClick (*sent: container_button_click went out) */
+static bool mc777_menus_b_button(McInventory *inventory, Mc777Menu *menu,
+    int32_t button, bool *sent, McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] MerchantScreen.postButtonClick: setSelectionHint, tryMoveItems, select_trade */
+static bool mc777_menus_b_trade(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, McError *error) MC777_UNUSED;
 
 /* ---- GAMEMODE: MultiPlayerGameMode, screens, hand keys ---- */
 
@@ -60023,16 +60061,9 @@ static const Mc777EnchantmentDef mc777_gen_inv_enchantments[MC777_GEN_INV_ENCHAN
     {"minecraft:wind_burst",3,4,2,"minecraft:enchantable/mace",NULL,NULL,0x002U}
 };
 
-/* Item facts outside the INV-PROTOTYPES contract (reported to INV-INT as
- * missing prototypes): */
-/* [ITEMDATA GENERATED-777-ITEMS] item.getClass() as an MC777_ITEM_CLASS_* id, -1 out of range */
-static int32_t mc777_item_class(int32_t item_id) MC777_UNUSED;
-/* [ITEMDATA GENERATED-777-ITEMS] item instanceof the Java class item_class */
-static bool mc777_item_instance_of(int32_t item_id, int32_t item_class) MC777_UNUSED;
-/* [ITEMDATA GENERATED-777-ITEMS] Item.canFitInsideContainerItems */
-static bool mc777_item_fits_inside_container_items(int32_t item_id) MC777_UNUSED;
-/* [ITEMDATA GENERATED-777-ITEMS] BlockItem.getBlock as a block id, -1 for other items */
-static int32_t mc777_item_block(int32_t item_id) MC777_UNUSED;
+/* Item facts (mc777_item_class, mc777_item_instance_of,
+ * mc777_item_fits_inside_container_items, mc777_item_block) are declared
+ * in INV-PROTOTYPES with the other accessors. */
 
 /* Identifier.parse default namespace: compares key with a full "namespace:path"
  * key, "stone" standing for "minecraft:stone"; strcmp order. */
@@ -70695,9 +70726,6 @@ typedef struct {                   /* one registry of ClientboundUpdateTagsPacke
     size_t tag_count;
 } Mc777InvTagPayload;
 
-/* configuration start: a new RegistryDataCollector (INV-INT calls it when
- * the session enters CONFIGURATION; reported as a missing prototype) */
-static void mc777_inv_configuration_start(McInventory *inventory) MC777_UNUSED;
 
 static const char mc777_inv_default_ns[] = "minecraft";
 
@@ -71331,6 +71359,8 @@ static void mc777_inv_project_stack(const McItemStack *stack,
 static Mc777Registry *mc777_inv_registry_find(const McInventory *inventory,
     const Mc777InvId *id)
 {
+    /* HASH hashes without an inventory (no synced registries) */
+    if (inventory == NULL) return NULL;
     for (size_t i = 0U; i < inventory->registry_count; i++) {
         if (mc777_inv_id_matches(inventory->registries[i].registry, id)) {
             return &inventory->registries[i];
@@ -79224,11 +79254,9 @@ static bool mc777_menus_b_set_item_name(McInventory *inventory,
     return ok;
 }
 
-/* ---- hooks for MENUS-A, GAMEMODE and INV-INT (reported; not in INV-PROTOTYPES) ---- */
+/* ---- hooks for MENUS-A, GAMEMODE and INV-INT (prototypes in INV-PROTOTYPES) ---- */
 
 /* Slot.set on a B menu slot: the container class's setItem, then Slot.setChanged */
-static bool mc777_menus_b_slot_set(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot, const McItemStack *stack, McError *error) MC777_UNUSED;
 static bool mc777_menus_b_slot_set(McInventory *inventory, Mc777Menu *menu,
     int32_t slot, const McItemStack *stack, McError *error)
 {
@@ -79241,8 +79269,6 @@ static bool mc777_menus_b_slot_set(McInventory *inventory, Mc777Menu *menu,
 
 /* Slot.remove on a B menu slot (the container class's removeItem) */
 static bool mc777_menus_b_slot_remove(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot, int32_t amount, McItemStack *out, McError *error) MC777_UNUSED;
-static bool mc777_menus_b_slot_remove(McInventory *inventory, Mc777Menu *menu,
     int32_t slot, int32_t amount, McItemStack *out, McError *error)
 {
     if (inventory == NULL || menu == NULL || out == NULL) {
@@ -79253,8 +79279,6 @@ static bool mc777_menus_b_slot_remove(McInventory *inventory, Mc777Menu *menu,
 }
 
 /* Slot.safeClone (CartographyTableMenu's result slot runs onCraftedBy on the clone) */
-static bool mc777_menus_b_slot_safe_clone(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot, McItemStack *out, McError *error) MC777_UNUSED;
 static bool mc777_menus_b_slot_safe_clone(McInventory *inventory, Mc777Menu *menu,
     int32_t slot, McItemStack *out, McError *error)
 {
@@ -79279,8 +79303,6 @@ static bool mc777_menus_b_slot_safe_clone(McInventory *inventory, Mc777Menu *men
 
 /* AbstractContainerMenu.canTakeItemForPickAll overrides (merchant never; stonecutter, smithing and cartography not from the result container) */
 static bool mc777_menus_b_can_take_item_for_pick_all(const Mc777Menu *menu,
-    int32_t slot) MC777_UNUSED;
-static bool mc777_menus_b_can_take_item_for_pick_all(const Mc777Menu *menu,
     int32_t slot)
 {
     const Mc777MenuSlot *descriptor;
@@ -79296,8 +79318,6 @@ static bool mc777_menus_b_can_take_item_for_pick_all(const Mc777Menu *menu,
 }
 
 /* AnvilScreen.onNameChanged: the typed name (UTF-8), AnvilMenu.setItemName, rename_item when it changed */
-static bool mc777_menus_b_rename_item(McInventory *inventory, Mc777Menu *menu,
-    const char *name, McError *error) MC777_UNUSED;
 static bool mc777_menus_b_rename_item(McInventory *inventory, Mc777Menu *menu,
     const char *name, McError *error)
 {
@@ -79320,8 +79340,6 @@ static bool mc777_menus_b_rename_item(McInventory *inventory, Mc777Menu *menu,
 
 /* the screens' menu button click: gate and clickMenuButton, then MultiPlayerGameMode.handleInventoryButtonClick (*sent: container_button_click went out) */
 static bool mc777_menus_b_button(McInventory *inventory, Mc777Menu *menu,
-    int32_t button, bool *sent, McError *error) MC777_UNUSED;
-static bool mc777_menus_b_button(McInventory *inventory, Mc777Menu *menu,
     int32_t button, bool *sent, McError *error)
 {
     bool accepted = false;
@@ -79337,8 +79355,6 @@ static bool mc777_menus_b_button(McInventory *inventory, Mc777Menu *menu,
 }
 
 /* MerchantScreen.postButtonClick: setSelectionHint, tryMoveItems, then select_trade */
-static bool mc777_menus_b_trade(McInventory *inventory, Mc777Menu *menu,
-    int32_t index, McError *error) MC777_UNUSED;
 static bool mc777_menus_b_trade(McInventory *inventory, Mc777Menu *menu,
     int32_t index, McError *error)
 {
@@ -79392,7 +79408,7 @@ static bool mc777_menus_b_trade(McInventory *inventory, Mc777Menu *menu,
 #define MC777_GM_USE_DURATION_SPYGLASS 1200 /* SpyglassItem.getUseDuration */
 #define MC777_GM_DIRECTION_DOWN 0          /* Direction.DOWN.get3DDataValue() */
 #define MC777_GM_ENTITY_TYPE_PLAYER 159    /* BuiltInRegistries.ENTITY_TYPE id of EntityTypes.PLAYER in 26.3 */
-#define MC777_GM_SB_USE_ITEM_ON 66         /* ServerboundUseItemOnPacket id (not in INV-PROTOTYPES) */
+#define MC777_GM_SB_USE_ITEM_ON MC777_INV_SB_USE_ITEM_ON /* ServerboundUseItemOnPacket id */
 #define MC777_GM_NAME_MAX 512              /* longest tag name compared (identifiers are far shorter) */
 
 typedef enum {                     /* the Item.use that runs for an item */
@@ -83513,6 +83529,17 @@ static bool mc777_inv_session_route(McInventory *inventory, McState state,
             payload, size, error);
     }
     if (state != MC_STATE_PLAY) return true;
+    /* handleConfigurationStart: the configuration that follows collects
+     * registries and tags into a new RegistryDataCollector */
+    if (packet_id == MC777_INV_CB_START_CONFIGURATION) {
+        if (size != 0U) {
+            /* StreamCodec.unit: the packet has no body */
+            mc777_set_error(error, MC_ERROR_TRAILING_BYTES);
+            return false;
+        }
+        mc777_inv_configuration_start(inventory);
+        return true;
+    }
     /* handleLogin: new MultiPlayerGameMode and ClientLevel before the player */
     if (packet_id == MC777_INV_CB_LOGIN) mc777_gm_on_login(inventory);
     return mc_inventory_apply_packet(inventory, packet_id, payload, size,

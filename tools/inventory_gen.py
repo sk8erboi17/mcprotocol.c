@@ -149,12 +149,41 @@ class Contract:
             fail(f"api.c INV-PROTOTYPES struct {name} has fields {self.structs.get(name)!r}, "
                  f"the generator writes {expected!r}")
 
+    def require_prototypes(self, names: list[str]) -> None:
+        """The generated functions other slots call are declared in INV-PROTOTYPES."""
+        missing = [name for name in names
+                   if not re.search(r"\b" + re.escape(name) + r"\s*\(", self.text)]
+        if missing:
+            fail("api.c INV-PROTOTYPES does not declare " + ", ".join(missing))
+
+    def defined_names(self) -> set[str]:
+        """Identifiers api.c defines outside the two generated slots.
+
+        Uses of generated names (calls, macro references, prototypes) are
+        allowed anywhere; a second definition is not."""
+        text = self.outside
+        names = set(re.findall(r"^[ \t]*#[ \t]*define[ \t]+(\w+)", text, re.M))
+        # function definitions: name, parameter list (one nesting level), body
+        names.update(re.findall(
+            r"\b(\w+)\s*\([^;{}()]*(?:\([^;{}()]*\)[^;{}()]*)*\)\s*(?:MC777_UNUSED\s*)?\{", text))
+        # file-scope variables and tables
+        names.update(re.findall(
+            r"^static\b[^;(){}=]*?\b(\w+)\s*(?:\[[^\]]*\]\s*)*(?:=|;)", text, re.M))
+        # typedef names, tags and enum constants
+        names.update(re.findall(r"\}\s*(\w+)\s*;", text))
+        names.update(re.findall(r"\btypedef\b[^;{}]*?\b(\w+)\s*;", text))
+        names.update(re.findall(r"\btypedef\b[^;{}]*\(\s*\*\s*(\w+)\s*\)", text))
+        names.update(re.findall(r"\b(?:struct|enum|union)\s+(\w+)\s*\{", text))
+        for body in re.findall(r"\benum\b[^{;]*\{([^}]*)\}", text):
+            names.update(re.findall(r"(?:^|,)\s*([A-Za-z_]\w*)", body))
+        return names
+
     def check_free(self, names: list[str]) -> None:
-        """Generated identifiers must not exist anywhere else in api.c."""
-        identifiers = set(re.findall(r"\b[A-Za-z_]\w*\b", self.outside))
-        clashes = sorted(name for name in names if name in identifiers)
+        """Generated identifiers must not be defined anywhere else in api.c."""
+        defined = self.defined_names()
+        clashes = sorted(name for name in names if name in defined)
         if clashes:
-            fail("generated names already used elsewhere in api.c: " + ", ".join(clashes[:10]))
+            fail("generated names already defined elsewhere in api.c: " + ", ".join(clashes[:10]))
 
 
 # --------------------------------------------------------------------------- JSON helpers
@@ -827,16 +856,9 @@ def generate_items_slot(model: Model) -> str:
         ]) + "}")
     emit(",\n".join(rows) + "\n};\n")
 
-    emit("\n/* Item facts outside the INV-PROTOTYPES contract (reported to INV-INT as\n"
-         " * missing prototypes): */\n")
-    emit("/* [ITEMDATA GENERATED-777-ITEMS] item.getClass() as an MC777_ITEM_CLASS_* id, -1 out of range */\n"
-         "static int32_t mc777_item_class(int32_t item_id) MC777_UNUSED;\n"
-         "/* [ITEMDATA GENERATED-777-ITEMS] item instanceof the Java class item_class */\n"
-         "static bool mc777_item_instance_of(int32_t item_id, int32_t item_class) MC777_UNUSED;\n"
-         "/* [ITEMDATA GENERATED-777-ITEMS] Item.canFitInsideContainerItems */\n"
-         "static bool mc777_item_fits_inside_container_items(int32_t item_id) MC777_UNUSED;\n"
-         "/* [ITEMDATA GENERATED-777-ITEMS] BlockItem.getBlock as a block id, -1 for other items */\n"
-         "static int32_t mc777_item_block(int32_t item_id) MC777_UNUSED;\n")
+    emit("\n/* Item facts (mc777_item_class, mc777_item_instance_of,\n"
+         " * mc777_item_fits_inside_container_items, mc777_item_block) are declared\n"
+         " * in INV-PROTOTYPES with the other accessors. */\n")
     emit(ITEMS_FUNCTIONS)
     emit("\n")
     return "".join(out)
@@ -894,6 +916,17 @@ def load_json(path: Path) -> dict[str, Any]:
     return data
 
 
+# Generated functions whose prototypes live in INV-PROTOTYPES.
+PROTOTYPED_FUNCTIONS = [
+    "mc777_item_key", "mc777_item_by_key", "mc777_item_prototype",
+    "mc777_item_required_features", "mc777_component_type_key",
+    "mc777_component_type_transient", "mc777_static_registry_key",
+    "mc777_enchantment_def", "mc777_item_class", "mc777_item_instance_of",
+    "mc777_item_fits_inside_container_items", "mc777_item_block",
+    "mc777_block_light", "mc777_light_faces_occlude",
+]
+
+
 def generated_names(model: Model) -> list[str]:
     names = list(model.item_macros)
     names += [f"MC777_ITEM_CLASS_{m}" for m in model.class_macros]
@@ -914,6 +947,7 @@ def updated_source(api_text: str, data: dict[str, Any]) -> str:
     contract = Contract(api_text)
     model = Model(data, contract)
     contract.check_free(generated_names(model))
+    contract.require_prototypes(PROTOTYPED_FUNCTIONS)
     items = generate_items_slot(model)
     light = generate_light_slot(model)
     start, stop = marked_region(api_text, ITEMS_BEGIN, ITEMS_END)
