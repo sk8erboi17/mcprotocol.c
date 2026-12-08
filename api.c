@@ -51209,6 +51209,117 @@ static uint64_t mc777_h_double_key(uint64_t bits)
 
 static bool mc777_h_equal(const Mc777HVal *a, const Mc777HVal *b);
 
+/* ---- key index: the hash lookups Java maps make, instead of quadratic scans ----
+ * Maps up to MC777_H_INDEX_MIN entries are scanned; past that an open-addressing
+ * table over the entries' keys (mc777_h_equal) is kept beside the entry list. */
+
+#define MC777_H_INDEX_MIN 8U
+
+typedef struct {
+    Mc777HEntry **slots;
+    size_t capacity;            /* a power of two; 0 while the map is scanned */
+    size_t used;
+    uint32_t seed;
+} Mc777HIndex;
+
+/* FNV-1a over the parts of a key mc777_h_equal compares (strings, integers, REF ids) */
+static uint32_t mc777_h_key_hash(const Mc777HVal *key, uint32_t seed)
+{
+    uint32_t hash = 2166136261U ^ seed;
+    if (key == NULL) return hash;
+    hash = (hash ^ key->kind) * 16777619U;
+    switch (key->kind) {
+    case MC777_HV_STRING:
+        for (size_t index = 0U; index < key->count; ++index) {
+            hash = (hash ^ (key->s[index] & 0xffU)) * 16777619U;
+            hash = (hash ^ (uint32_t)(key->s[index] >> 8)) * 16777619U;
+        }
+        break;
+    case MC777_HV_BYTE:
+    case MC777_HV_SHORT:
+    case MC777_HV_INT:
+    case MC777_HV_LONG:
+    case MC777_HV_BOOL:
+    case MC777_HV_REF: {
+        uint64_t value = (uint64_t)key->i;
+        for (int part = 0; part < 8; ++part) {
+            hash = (hash ^ (uint32_t)(value & 0xffU)) * 16777619U;
+            value >>= 8;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return hash;
+}
+
+static void mc777_h_index_init(Mc777HIndex *index)
+{
+    index->slots = NULL;
+    index->capacity = 0U;
+    index->used = 0U;
+    /* a per-call seed keeps crafted colliding keys from lining up */
+    index->seed = (uint32_t)((uintptr_t)index >> 4) * 2654435761U;
+}
+
+/* puts entry into a table with room, replacing an equal key's entry */
+static void mc777_h_index_slot(Mc777HEntry **slots, size_t capacity, uint32_t seed, Mc777HEntry *entry,
+    size_t *used)
+{
+    size_t at = mc777_h_key_hash(entry->key, seed) & (capacity - 1U);
+    while (slots[at] != NULL) {
+        if (mc777_h_equal(slots[at]->key, entry->key)) {
+            slots[at] = entry;
+            return;
+        }
+        at = (at + 1U) & (capacity - 1U);
+    }
+    slots[at] = entry;
+    ++*used;
+}
+
+/* the entry of map whose key equals key (the last one of equal keys), or NULL */
+static Mc777HEntry *mc777_h_index_find(const Mc777HIndex *index, const Mc777HVal *map, const Mc777HVal *key)
+{
+    Mc777HEntry *found = NULL;
+    if (index->capacity == 0U) {
+        for (Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+            if (mc777_h_equal(entry->key, key)) found = entry;
+        }
+        return found;
+    }
+    for (size_t at = mc777_h_key_hash(key, index->seed) & (index->capacity - 1U); index->slots[at] != NULL;
+         at = (at + 1U) & (index->capacity - 1U)) {
+        if (mc777_h_equal(index->slots[at]->key, key)) return index->slots[at];
+    }
+    return NULL;
+}
+
+/* takes note of map->last, just appended; builds or grows the table once the map is large */
+static bool mc777_h_index_note(Mc777HCtx *c, Mc777HIndex *index, const Mc777HVal *map)
+{
+    if (map->count <= MC777_H_INDEX_MIN) return true;
+    if (index->capacity == 0U || (index->used + 1U) * 2U > index->capacity) {
+        size_t capacity = index->capacity == 0U ? 32U : index->capacity * 2U;
+        Mc777HEntry **slots = NULL;
+        while (capacity < map->count * 2U) capacity *= 2U;
+        slots = mc777_h_alloc(c, capacity * sizeof(*slots));
+        if (slots == NULL) return false;
+        memset(slots, 0, capacity * sizeof(*slots));
+        index->slots = slots;
+        index->capacity = capacity;
+        index->used = 0U;
+        for (Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+            mc777_h_index_slot(slots, capacity, index->seed, entry, &index->used);
+        }
+        return true;
+    }
+    mc777_h_index_slot(index->slots, index->capacity, index->seed, map->last, &index->used);
+    return true;
+}
+
+
 /* List.equals, or Set.equals for MC777_HF_SET lists */
 static bool mc777_h_list_equal(const Mc777HVal *a, const Mc777HVal *b)
 {
@@ -51256,6 +51367,36 @@ static bool mc777_h_map_equal(const Mc777HVal *a, const Mc777HVal *b)
         if (mc777_h_eq_entry(entry)) right_count++;
     }
     if (left_count != right_count) return false;
+    if (right_count > MC777_H_INDEX_MIN) {
+        /* a table over b's keys (malloc: equality has no context arena) */
+        size_t capacity = 32U;
+        size_t used = 0U;
+        Mc777HEntry **slots = NULL;
+        bool equal = true;
+        uint32_t seed = (uint32_t)((uintptr_t)&used >> 4) * 2654435761U;
+        while (capacity < right_count * 2U) capacity *= 2U;
+        slots = calloc(capacity, sizeof(*slots));
+        if (slots != NULL) {
+            for (const Mc777HEntry *right = b->first; right != NULL; right = right->next) {
+                /* the list owns its entries; the table only points at them */
+                if (mc777_h_eq_entry(right)) mc777_h_index_slot(slots, capacity, seed, (Mc777HEntry *)right, &used);
+            }
+            for (const Mc777HEntry *left = a->first; left != NULL && equal; left = left->next) {
+                const Mc777HEntry *match = NULL;
+                if (!mc777_h_eq_entry(left)) continue;
+                for (size_t at = mc777_h_key_hash(left->key, seed) & (capacity - 1U); slots[at] != NULL;
+                     at = (at + 1U) & (capacity - 1U)) {
+                    if (mc777_h_equal(slots[at]->key, left->key)) {
+                        match = slots[at];
+                        break;
+                    }
+                }
+                equal = match != NULL && mc777_h_equal(left->val, match->val);
+            }
+            free(slots);
+            return equal;
+        }
+    }
     for (const Mc777HEntry *left = a->first; left != NULL; left = left->next) {
         const Mc777HEntry *match = NULL;
         if (!mc777_h_eq_entry(left)) continue;
@@ -51830,6 +51971,8 @@ static const Mc777HVal *mc777_h_nbt_load(Mc777HCtx *c, McReader *reader,
     }
     case 10: {
         Mc777HVal *map = NULL;
+        Mc777HIndex index;
+        mc777_h_index_init(&index);
         if (!mc777_h_push_depth(c, accounter)) return NULL;
         if (!mc777_h_account(c, accounter, 48)) return NULL;
         map = mc777_h_map(c);
@@ -51852,13 +51995,12 @@ static const Mc777HVal *mc777_h_nbt_load(Mc777HCtx *c, McReader *reader,
             if (child > 12U) return mc777_h_bad(c);
             value = mc777_h_nbt_load(c, reader, accounter, child);
             if (value == NULL) return NULL;
-            for (Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
-                if (mc777_h_str_equal(entry->key, key)) existing = entry;
-            }
+            /* CompoundTag's HashMap.put: a repeated key keeps its place, takes the new value */
+            existing = mc777_h_index_find(&index, map, key);
             if (existing != NULL) {
                 existing->val = value;
             } else {
-                if (!mc777_h_append(c, map, key, value)) return NULL;
+                if (!mc777_h_append(c, map, key, value) || !mc777_h_index_note(c, &index, map)) return NULL;
                 if (!mc777_h_account(c, accounter, 36)) return NULL;
             }
         }
@@ -53600,13 +53742,33 @@ static const Mc777HVal *mc777_h_encode_value(Mc777HCtx *c, int32_t type,
 static const Mc777HVal *mc777_h_read_value(Mc777HCtx *c, int32_t type,
     McReader *reader);
 
-/* DataComponentPatch.CODEC: Codec.dispatchedMap of PatchKey to the type codec */
+/* HashMap iteration slot of a String key among count keys put into a new HashMap() (a
+ * CompoundTag read from NBT): the bucket of HashMap.hash(String.hashCode) in the table that
+ * resize() grows at 0.75 load. A bin crowded enough for treeifyBin is not modelled. */
+static uint32_t mc777_h_java_bucket(const Mc777HVal *key, size_t count)
+{
+    uint32_t hash = 0U;
+    uint32_t capacity = 16U;
+    for (size_t index = 0U; index < key->count; ++index) hash = hash * 31U + key->s[index];
+    while (count > (size_t)(capacity / 4U * 3U) && capacity < 0x40000000U) capacity *= 2U;
+    return (hash ^ (hash >> 16)) & (capacity - 1U);
+}
+
+/* DataComponentPatch.CODEC: Codec.dispatchedMap of PatchKey to the type codec, then one value
+ * per type (the xmap puts entries in the CompoundTag's HashMap order, a later one replacing) */
 static const Mc777HVal *mc777_h_c_patch(Mc777HCtx *c, const Mc777HVal *in)
 {
     const Mc777HVal *map = mc777_h_d_map(c, in);
     Mc777HVal *out = mc777_h_map(c);
+    /* per type: the PatchKeys read (bit 0 plain, bit 1 removed) and the entry kept */
+    struct { Mc777HEntry *slot; const Mc777HVal *raw; size_t position; unsigned seen; } *types = NULL;
+    size_t at = 0U;
     if (map == NULL || out == NULL) return NULL;
-    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+    if (map->count == 0U) return out;
+    types = mc777_h_alloc(c, (size_t)MC777_DC_TYPE_COUNT * sizeof(*types));
+    if (types == NULL) return NULL;
+    memset(types, 0, (size_t)MC777_DC_TYPE_COUNT * sizeof(*types));
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next, ++at) {
         const Mc777HVal *key = mc777_h_d_string(c, entry->key);
         bool removed = false;
         int32_t type = -1;
@@ -53626,7 +53788,29 @@ static const Mc777HVal *mc777_h_c_patch(Mc777HCtx *c, const Mc777HVal *in)
             return mc777_h_bad(c);
         }
         value = removed ? mc777_h_c_unit(c, entry->val) : mc777_h_encode_value(c, type, entry->val);
+        if (value == NULL) return NULL;
+        /* DispatchedMapCodec.decode: a PatchKey read twice is a duplicate entry */
+        if ((types[type].seen & (removed ? 2U : 1U)) != 0U) return mc777_h_bad(c);
+        if (types[type].seen != 0U) {
+            /* "x" and "!x": the one later in HashMap order replaces the other */
+            const uint32_t mine = mc777_h_java_bucket(key, map->count);
+            const uint32_t theirs = mc777_h_java_bucket(types[type].raw, map->count);
+            types[type].seen |= removed ? 2U : 1U;
+            if (mine > theirs || (mine == theirs && at > types[type].position)) {
+                const Mc777HVal *name = mc777_h_type_key(c, type, removed);
+                if (name == NULL) return NULL;
+                types[type].slot->key = name;
+                types[type].slot->val = value;
+                types[type].raw = key;
+                types[type].position = at;
+            }
+            continue;
+        }
         if (!mc777_h_append(c, out, mc777_h_type_key(c, type, removed), value)) return NULL;
+        types[type].seen = removed ? 2U : 1U;
+        types[type].slot = out->last;
+        types[type].raw = key;
+        types[type].position = at;
     }
     return out;
 }
@@ -53969,6 +54153,26 @@ static int mc777_h_utf16_compare(const Mc777HVal *a, const Mc777HVal *b)
     return a->count < b->count ? -1 : (a->count > b->count ? 1 : 0);
 }
 
+/* qsort comparator: String.compareTo of two compound entries' keys */
+static int mc777_h_entry_key_compare(const void *a, const void *b)
+{
+    const Mc777HEntry *const *left = a;
+    const Mc777HEntry *const *right = b;
+    return mc777_h_utf16_compare((*left)->key, (*right)->key);
+}
+
+/* the entries of a map in key order (entries.sort(Entry.comparingByKey())) */
+static const Mc777HEntry **mc777_h_sorted_entries(Mc777HCtx *c, const Mc777HVal *map, size_t *count)
+{
+    const Mc777HEntry **sorted = mc777_h_alloc(c, (map->count + 1U) * sizeof(*sorted));
+    size_t used = 0U;
+    if (sorted == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) sorted[used++] = entry;
+    if (used > 1U) qsort((void *)sorted, used, sizeof(*sorted), mc777_h_entry_key_compare);
+    *count = used;
+    return sorted;
+}
+
 /* StringTagVisitor.visit* of one tag */
 static bool mc777_h_snbt(Mc777HText *text, const Mc777HVal *tag)
 {
@@ -54039,16 +54243,8 @@ static bool mc777_h_snbt(Mc777HText *text, const Mc777HVal *tag)
         const Mc777HEntry **sorted = NULL;
         size_t count = 0U;
         if (!mc777_h_text_unit(text, '{')) return false;
-        sorted = mc777_h_alloc(c, (tag->count + 1U) * sizeof(*sorted));
+        sorted = mc777_h_sorted_entries(c, tag, &count);
         if (sorted == NULL) return false;
-        for (const Mc777HEntry *entry = tag->first; entry != NULL; entry = entry->next) {
-            size_t at = count++;
-            while (at > 0U && mc777_h_utf16_compare(sorted[at - 1U]->key, entry->key) > 0) {
-                sorted[at] = sorted[at - 1U];
-                --at;
-            }
-            sorted[at] = entry;
-        }
         c->depth++;
         for (size_t index = 0U; index < count; ++index) {
             if ((index != 0U && !mc777_h_text_unit(text, ','))
@@ -54067,13 +54263,398 @@ static bool mc777_h_snbt(Mc777HText *text, const Mc777HVal *tag)
     }
 }
 
+/* ---- canonical SNBT: the text StringTagVisitor prints, read back ----
+ * TagParser (SnbtGrammar) is not ported. A string that is exactly the
+ * CompoundTag.toString of some tag is read here (quoted strings with the
+ * quoteAndEscape escapes, suffixed numbers, typed arrays, lists, compounds
+ * without spaces) and accepted only when printing the result gives the same
+ * text back: TagParser reads such a text to that same tag, and toString of it
+ * is the text. Any other text is left undecided. */
+
+typedef struct Mc777HSnbtWord {
+    struct Mc777HSnbtWord *next;
+    Mc777HVal *node;        /* a NaN or Infinity number, an unquoted word to TagParser */
+} Mc777HSnbtWord;
+
+typedef struct {
+    Mc777HCtx *c;
+    const uint16_t *s;
+    size_t count;
+    size_t at;
+    unsigned depth;
+    bool off;               /* not canonical SNBT: undecided */
+    bool fatal;             /* text TagParser rejects */
+    Mc777HSnbtWord *words;
+} Mc777HSnbtIn;
+
+static const Mc777HVal *mc777_h_snbt_value(Mc777HSnbtIn *in);
+
+static void *mc777_h_snbt_off(Mc777HSnbtIn *in)
+{
+    in->off = true;
+    return NULL;
+}
+
+static bool mc777_h_snbt_eat(Mc777HSnbtIn *in, uint16_t unit)
+{
+    if (in->at < in->count && in->s[in->at] == unit) {
+        in->at++;
+        return true;
+    }
+    return false;
+}
+
+/* the input continues with the ASCII text word */
+static bool mc777_h_snbt_has(const Mc777HSnbtIn *in, const char *word)
+{
+    size_t index = 0U;
+    for (; word[index] != '\0'; ++index) {
+        if (in->at + index >= in->count || in->s[in->at + index] != (uint16_t)(unsigned char)word[index]) return false;
+    }
+    return true;
+}
+
+static bool mc777_h_snbt_digit(const Mc777HSnbtIn *in)
+{
+    return in->at < in->count && in->s[in->at] >= '0' && in->s[in->at] <= '9';
+}
+
+/* StringTag.quoteAndEscape, read back: \\, the quotes, \b \t \n \f \r and \xHH */
+static const Mc777HVal *mc777_h_snbt_quoted(Mc777HSnbtIn *in)
+{
+    uint16_t quote = 0U;
+    uint16_t *units = NULL;
+    size_t used = 0U;
+    if (in->at >= in->count || (in->s[in->at] != '"' && in->s[in->at] != '\'')) return mc777_h_snbt_off(in);
+    quote = in->s[in->at++];
+    units = mc777_h_alloc(in->c, (in->count - in->at + 1U) * sizeof(uint16_t));
+    if (units == NULL) return NULL;
+    while (in->at < in->count) {
+        uint16_t unit = in->s[in->at++];
+        if (unit == quote) return mc777_h_str(in->c, units, used);
+        if (unit == '\\') {
+            if (in->at >= in->count) return mc777_h_snbt_off(in);
+            unit = in->s[in->at++];
+            switch (unit) {
+            case '\\': case '"': case '\'': break;
+            case 'b': unit = 8U; break;
+            case 't': unit = 9U; break;
+            case 'n': unit = 10U; break;
+            case 'f': unit = 12U; break;
+            case 'r': unit = 13U; break;
+            case 'x': {
+                unsigned value = 0U;
+                for (int digit = 0; digit < 2; ++digit) {
+                    const uint16_t hex = in->at < in->count ? in->s[in->at++] : 0U;
+                    if (hex >= '0' && hex <= '9') value = value * 16U + (unsigned)(hex - '0');
+                    else if (hex >= 'A' && hex <= 'F') value = value * 16U + (unsigned)(hex - 'A' + 10);
+                    else if (hex >= 'a' && hex <= 'f') value = value * 16U + (unsigned)(hex - 'a' + 10);
+                    else return mc777_h_snbt_off(in);
+                }
+                unit = (uint16_t)value;
+                break;
+            }
+            default:
+                return mc777_h_snbt_off(in);
+            }
+        }
+        units[used++] = unit;
+    }
+    return mc777_h_snbt_off(in);
+}
+
+/* a number as StringTagVisitor prints it: an integer with b, s, L or no suffix (B, L in
+ * arrays), or a Float/Double.toString text with f or d */
+static const Mc777HVal *mc777_h_snbt_number(Mc777HSnbtIn *in, uint16_t array)
+{
+    char text[64];
+    size_t used = 0U;
+    size_t fraction = 0U;
+    long exponent = 0;
+    bool negative = false;
+    bool decimal = false;
+    uint64_t magnitude = 0U;
+    uint16_t suffix = 0U;
+    if (mc777_h_snbt_eat(in, '-')) negative = true;
+    if (!mc777_h_snbt_digit(in)) return mc777_h_snbt_off(in);
+    while (mc777_h_snbt_digit(in)) {
+        const unsigned digit = (unsigned)(in->s[in->at++] - '0');
+        if (used >= 40U) return mc777_h_snbt_off(in);
+        text[used++] = (char)('0' + digit);
+        if (magnitude > (UINT64_MAX - digit) / 10U) magnitude = UINT64_MAX;
+        else magnitude = magnitude * 10U + digit;
+    }
+    if (array == 0U && mc777_h_snbt_eat(in, '.')) {
+        decimal = true;
+        if (!mc777_h_snbt_digit(in)) return mc777_h_snbt_off(in);
+        while (mc777_h_snbt_digit(in)) {
+            if (used >= 40U) return mc777_h_snbt_off(in);
+            text[used++] = (char)in->s[in->at++];
+            ++fraction;
+        }
+        if (mc777_h_snbt_eat(in, 'E')) {
+            bool minus = mc777_h_snbt_eat(in, '-');
+            if (!mc777_h_snbt_digit(in)) return mc777_h_snbt_off(in);
+            while (mc777_h_snbt_digit(in)) {
+                exponent = exponent * 10 + (long)(in->s[in->at++] - '0');
+                if (exponent > 1000) return mc777_h_snbt_off(in);
+            }
+            if (minus) exponent = -exponent;
+        }
+    }
+    if (in->at < in->count) suffix = in->s[in->at];
+    if (decimal) {
+        /* no decimal point in the C text: strtod and strtof stay out of LC_NUMERIC */
+        Mc777HVal *result = NULL;
+        if (suffix != 'f' && suffix != 'd') return mc777_h_snbt_off(in);
+        in->at++;
+        (void)snprintf(text + used, sizeof(text) - used, "e%ld", exponent - (long)fraction);
+        result = mc777_h_new(in->c, suffix == 'f' ? MC777_HV_FLOAT : MC777_HV_DOUBLE);
+        if (result == NULL) return NULL;
+        if (suffix == 'f') {
+            float value = strtof(text, NULL);
+            uint32_t bits = 0U;
+            if (negative) value = -value;
+            memcpy(&bits, &value, sizeof(bits));
+            result->bits = bits;
+        } else {
+            double value = strtod(text, NULL);
+            if (negative) value = -value;
+            memcpy(&result->bits, &value, sizeof(value));
+        }
+        return result;
+    }
+    {
+        uint8_t kind = MC777_HV_INT;
+        uint64_t limit = 0x7fffffffULL;
+        if (array == 'B' || (array == 0U && suffix == 'b')) {
+            if (array == 'B' && suffix != 'B') return mc777_h_snbt_off(in);
+            kind = MC777_HV_BYTE;
+            limit = 0x7fULL;
+            in->at++;
+        } else if (array == 0U && suffix == 's') {
+            kind = MC777_HV_SHORT;
+            limit = 0x7fffULL;
+            in->at++;
+        } else if (suffix == 'L' && array != 'I') {
+            kind = MC777_HV_LONG;
+            limit = 0x7fffffffffffffffULL;
+            in->at++;
+        } else if (array == 'L') {
+            return mc777_h_snbt_off(in);
+        }
+        if (magnitude > limit + (negative ? 1U : 0U)) return mc777_h_snbt_off(in);
+        if (negative) {
+            /* -magnitude without signed overflow at the type's minimum */
+            int64_t value = magnitude == 0U ? 0 : -(int64_t)(magnitude - 1U) - 1;
+            return mc777_h_num(in->c, kind, value);
+        }
+        return mc777_h_num(in->c, kind, (int64_t)magnitude);
+    }
+}
+
+/* "[B;...]", "[I;...]", "[L;...]" after the "[" */
+static const Mc777HVal *mc777_h_snbt_array(Mc777HSnbtIn *in, uint16_t type)
+{
+    Mc777HVal *result = mc777_h_new(in->c, type == 'B' ? MC777_HV_BYTES
+        : (type == 'I' ? MC777_HV_INTS : MC777_HV_LONGS));
+    size_t capacity = (in->count - in->at) / 2U + 1U;
+    unsigned char *bytes = NULL;
+    int32_t *ints = NULL;
+    int64_t *longs = NULL;
+    size_t used = 0U;
+    if (result == NULL) return NULL;
+    if (type == 'B') bytes = mc777_h_alloc(in->c, capacity);
+    else if (type == 'I') ints = mc777_h_alloc(in->c, capacity * sizeof(int32_t));
+    else longs = mc777_h_alloc(in->c, capacity * sizeof(int64_t));
+    if (bytes == NULL && ints == NULL && longs == NULL) return NULL;
+    if (!mc777_h_snbt_eat(in, ']')) {
+        do {
+            const Mc777HVal *number = mc777_h_snbt_number(in, type);
+            if (number == NULL) return NULL;
+            if (used >= capacity) return mc777_h_snbt_off(in);
+            if (bytes != NULL) bytes[used] = (unsigned char)(uint8_t)(int8_t)number->i;
+            else if (ints != NULL) ints[used] = (int32_t)number->i;
+            else longs[used] = number->i;
+            ++used;
+        } while (mc777_h_snbt_eat(in, ','));
+        if (!mc777_h_snbt_eat(in, ']')) return mc777_h_snbt_off(in);
+    }
+    result->count = used;
+    result->bytes = bytes;
+    result->ints = ints;
+    result->longs = longs;
+    return result;
+}
+
+/* a compound key: unquoted [A-Za-z0-9._+-]+ or quoted */
+static const Mc777HVal *mc777_h_snbt_key_in(Mc777HSnbtIn *in)
+{
+    const size_t start = in->at;
+    if (in->at < in->count && (in->s[in->at] == '"' || in->s[in->at] == '\'')) {
+        const Mc777HVal *key = mc777_h_snbt_quoted(in);
+        /* SnbtGrammar map_entry: an empty key is an error */
+        if (key != NULL && key->count == 0U) {
+            in->fatal = true;
+            return mc777_h_snbt_off(in);
+        }
+        return key;
+    }
+    while (in->at < in->count) {
+        const uint16_t unit = in->s[in->at];
+        if (!((unit >= 'A' && unit <= 'Z') || (unit >= 'a' && unit <= 'z') || (unit >= '0' && unit <= '9')
+            || unit == '.' || unit == '_' || unit == '+' || unit == '-')) {
+            break;
+        }
+        in->at++;
+    }
+    if (in->at == start) return mc777_h_snbt_off(in);
+    return mc777_h_str(in->c, in->s + start, in->at - start);
+}
+
+static const Mc777HVal *mc777_h_snbt_value(Mc777HSnbtIn *in)
+{
+    Mc777HVal *result = NULL;
+    const Mc777HVal *value = NULL;
+    if (in->c->failed || in->off) return NULL;
+    if (in->at >= in->count) return mc777_h_snbt_off(in);
+    /* deeper than an NBT tag may nest: left undecided */
+    if (in->depth >= 512U) return mc777_h_snbt_off(in);
+    switch (in->s[in->at]) {
+    case '"':
+    case '\'':
+        return mc777_h_snbt_quoted(in);
+    case '{': {
+        const Mc777HEntry **sorted = NULL;
+        size_t count = 0U;
+        in->at++;
+        result = mc777_h_map(in->c);
+        if (result == NULL) return NULL;
+        in->depth++;
+        if (!mc777_h_snbt_eat(in, '}')) {
+            do {
+                const Mc777HVal *key = mc777_h_snbt_key_in(in);
+                if (key == NULL || !mc777_h_snbt_eat(in, ':')) return mc777_h_snbt_off(in);
+                value = mc777_h_snbt_value(in);
+                if (value == NULL || !mc777_h_append(in->c, result, key, value)) return NULL;
+            } while (mc777_h_snbt_eat(in, ','));
+            if (!mc777_h_snbt_eat(in, '}')) return mc777_h_snbt_off(in);
+        }
+        in->depth--;
+        /* a key given twice is not something toString prints */
+        sorted = mc777_h_sorted_entries(in->c, result, &count);
+        if (sorted == NULL) return NULL;
+        for (size_t index = 1U; index < count; ++index) {
+            if (mc777_h_utf16_compare(sorted[index - 1U]->key, sorted[index]->key) == 0) return mc777_h_snbt_off(in);
+        }
+        return result;
+    }
+    case '[': {
+        in->at++;
+        if (in->at + 1U < in->count && in->s[in->at + 1U] == ';'
+            && (in->s[in->at] == 'B' || in->s[in->at] == 'I' || in->s[in->at] == 'L')) {
+            const uint16_t type = in->s[in->at];
+            in->at += 2U;
+            return mc777_h_snbt_array(in, type);
+        }
+        result = mc777_h_list(in->c);
+        if (result == NULL) return NULL;
+        in->depth++;
+        if (!mc777_h_snbt_eat(in, ']')) {
+            do {
+                value = mc777_h_snbt_value(in);
+                if (value == NULL || !mc777_h_add(in->c, result, value)) return NULL;
+            } while (mc777_h_snbt_eat(in, ','));
+            if (!mc777_h_snbt_eat(in, ']')) return mc777_h_snbt_off(in);
+        }
+        in->depth--;
+        return result;
+    }
+    default:
+        break;
+    }
+    /* Float/Double.toString of NaN and the infinities: TagParser reads "NaNd" and
+       "Infinityf" as unquoted strings and cannot start one with '-' */
+    if (mc777_h_snbt_has(in, "-Infinity")) {
+        in->fatal = true;
+        return mc777_h_snbt_off(in);
+    }
+    if (mc777_h_snbt_has(in, "NaN") || mc777_h_snbt_has(in, "Infinity")) {
+        const bool nan = in->s[in->at] == 'N';
+        const size_t length = nan ? 3U : 8U;
+        Mc777HSnbtWord *word = NULL;
+        uint16_t suffix = in->at + length < in->count ? in->s[in->at + length] : 0U;
+        if (suffix != 'f' && suffix != 'd') return mc777_h_snbt_off(in);
+        result = mc777_h_new(in->c, suffix == 'f' ? MC777_HV_FLOAT : MC777_HV_DOUBLE);
+        word = mc777_h_alloc(in->c, sizeof(*word));
+        if (result == NULL || word == NULL) return NULL;
+        result->bits = suffix == 'f' ? (nan ? 0x7fc00000ULL : 0x7f800000ULL)
+                                     : (nan ? 0x7ff8000000000000ULL : 0x7ff0000000000000ULL);
+        word->node = result;
+        word->next = in->words;
+        in->words = word;
+        in->at += length + 1U;
+        return result;
+    }
+    return mc777_h_snbt_number(in, 0U);
+}
+
+/* NbtPredicate's TagParser.FLATTENED_CODEC on a text that toString printed: 1 a compound,
+ * *out the CompoundTag.toString of it; 0 a text TagParser rejects or no compound (a decode
+ * error); -1 undecided */
+static int mc777_h_snbt_read(Mc777HCtx *c, const Mc777HVal *text, const Mc777HVal **out)
+{
+    Mc777HSnbtIn in = { c, text->s, text->count, 0U, 0U, false, false, NULL };
+    Mc777HText printed = { c, NULL, 0U, 0U };
+    const Mc777HVal *tag = mc777_h_snbt_value(&in);
+    *out = NULL;
+    if (c->failed) return -1;
+    if (in.fatal) return 0;
+    if (tag == NULL || in.off || in.at != in.count) return -1;
+    if (!mc777_h_snbt(&printed, tag)) return -1;
+    if (printed.count != text->count
+        || (text->count > 0U && memcmp(printed.units, text->s, text->count * sizeof(uint16_t)) != 0)) {
+        return -1;
+    }
+    if (tag->kind != MC777_HV_MAP) return 0;
+    if (in.words == NULL) {
+        *out = text;
+        return 1;
+    }
+    /* the NaN and Infinity words are strings to TagParser: toString then quotes them */
+    for (Mc777HSnbtWord *word = in.words; word != NULL; word = word->next) {
+        static const uint16_t nan_f[] = { 'N', 'a', 'N', 'f' };
+        static const uint16_t nan_d[] = { 'N', 'a', 'N', 'd' };
+        static const uint16_t inf_f[] = { 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y', 'f' };
+        static const uint16_t inf_d[] = { 'I', 'n', 'f', 'i', 'n', 'i', 't', 'y', 'd' };
+        const bool single = word->node->kind == MC777_HV_FLOAT;
+        const bool nan = single ? word->node->bits != 0x7f800000ULL : word->node->bits != 0x7ff0000000000000ULL;
+        word->node->kind = MC777_HV_STRING;
+        word->node->s = nan ? (single ? nan_f : nan_d) : (single ? inf_f : inf_d);
+        word->node->count = nan ? 4U : 9U;
+        word->node->bits = 0U;
+    }
+    printed.count = 0U;
+    if (!mc777_h_snbt(&printed, tag)) return -1;
+    *out = mc777_h_str(c, printed.units, printed.count);
+    return *out == NULL ? -1 : 1;
+}
+
 /* NbtPredicate.CODEC: TagParser.LENIENT_CODEC, encoded by FLATTENED_CODEC (CompoundTag.toString) */
 static const Mc777HVal *mc777_h_c_nbt_predicate(Mc777HCtx *c, const Mc777HVal *in)
 {
     Mc777HText text = { c, NULL, 0U, 0U };
     if (c->failed) return NULL;
     if (in != NULL && in->kind == MC777_HV_STRING) {
-        /* the SNBT parser (TagParser) is not ported */
+        /* FLATTENED_CODEC: TagParser, then CompoundTag.toString; read only when the text is
+           already that toString (it is then its own encoding) */
+        const Mc777HVal *encoded = NULL;
+        const int read = mc777_h_snbt_read(c, in, &encoded);
+        if (c->failed) return NULL;
+        if (read == 0) return mc777_h_bad(c);
+        if (read > 0) return encoded;
+        /* other SNBT text: a stream decode cannot judge it, a hash cannot be computed */
+        if (c->mode != MC777_HM_HASH) return in;
         return mc777_h_failp(c, MC_ERROR_INVALID_STATE);
     }
     if (mc777_h_d_map(c, in) == NULL) return NULL;
@@ -54161,12 +54742,16 @@ static const Mc777HVal *mc777_h_c_enchantments(Mc777HCtx *c, const Mc777HVal *in
 {
     const Mc777HVal *map = mc777_h_d_map(c, in);
     Mc777HVal *out = mc777_h_map(c);
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
     if (map == NULL || out == NULL) return NULL;
     for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
-        if (!mc777_h_append(c, out, mc777_h_c_enchantment(c, entry->key),
-                mc777_h_c_int(c, entry->val, 1, 255))) {
-            return NULL;
-        }
+        const Mc777HVal *key = mc777_h_c_enchantment(c, entry->key);
+        const Mc777HVal *level = mc777_h_c_int(c, entry->val, 1, 255);
+        if (key == NULL || level == NULL) return NULL;
+        /* BaseMapCodec.decode: a holder read twice is a duplicate entry */
+        if (mc777_h_index_find(&keys, out, key) != NULL) return mc777_h_bad(c);
+        if (!mc777_h_append(c, out, key, level) || !mc777_h_index_note(c, &keys, out)) return NULL;
     }
     return out;
 }
@@ -54176,6 +54761,8 @@ static const Mc777HVal *mc777_h_r_enchantments(Mc777HCtx *c, McReader *reader)
 {
     int32_t count = 0;
     Mc777HVal *map = NULL;
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
     if (!mc777_h_rcount(c, reader, INT32_MAX, &count)) return NULL;
     map = mc777_h_map(c);
     for (int32_t index = 0; index < count && map != NULL; ++index) {
@@ -54183,11 +54770,12 @@ static const Mc777HVal *mc777_h_r_enchantments(Mc777HCtx *c, McReader *reader)
         int32_t level = 0;
         Mc777HEntry *existing = NULL;
         if (key == NULL || !mc777_h_rvarint(c, reader, &level)) return NULL;
-        for (Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
-            if (entry->key->i == key->i) existing = entry;
+        existing = mc777_h_index_find(&keys, map, key);
+        if (existing != NULL) {
+            existing->val = mc777_h_int(c, level);
+        } else if (!mc777_h_append(c, map, key, mc777_h_int(c, level)) || !mc777_h_index_note(c, &keys, map)) {
+            return NULL;
         }
-        if (existing != NULL) existing->val = mc777_h_int(c, level);
-        else if (!mc777_h_append(c, map, key, mc777_h_int(c, level))) return NULL;
     }
     /* the ItemEnchantments constructor checks the levels of the finished map */
     for (const Mc777HEntry *entry = map != NULL ? map->first : NULL; entry != NULL; entry = entry->next) {
@@ -54217,14 +54805,14 @@ static const Mc777HVal *mc777_h_c_state_props(Mc777HCtx *c, const Mc777HVal *in)
 {
     const Mc777HVal *map = mc777_h_d_map(c, in);
     Mc777HVal *out = mc777_h_map(c);
+    Mc777HIndex names;
+    mc777_h_index_init(&names);
     if (map == NULL || out == NULL) return NULL;
     for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
-        for (const Mc777HEntry *seen = out->first; seen != NULL; seen = seen->next) {
-            /* Collectors.toMap throws on a duplicate property name */
-            if (mc777_h_equal(seen->key, entry->key)) return mc777_h_bad(c);
-        }
+        /* Collectors.toMap throws on a duplicate property name */
+        if (mc777_h_index_find(&names, out, entry->key) != NULL) return mc777_h_bad(c);
         if (!mc777_h_append(c, out, mc777_h_d_string(c, entry->key),
-                mc777_h_c_state_matcher(c, entry->val))) {
+                mc777_h_c_state_matcher(c, entry->val)) || !mc777_h_index_note(c, &names, out)) {
             return NULL;
         }
     }
@@ -54274,7 +54862,8 @@ static const Mc777HVal *mc777_h_c_exact(Mc777HCtx *c, const Mc777HVal *in)
             return mc777_h_bad(c);
         }
         for (const Mc777HEntry *seen = out->first; seen != NULL; seen = seen->next) {
-            if (mc777_h_equal(seen->key, id)) return mc777_h_failp(c, MC_ERROR_INVALID_STATE);
+            /* DispatchedMapCodec.decode: a type read twice is a duplicate entry */
+            if (mc777_h_equal(seen->key, id)) return mc777_h_bad(c);
         }
         if (!mc777_h_append(c, out, id, mc777_h_encode_value(c, type, entry->val))) return NULL;
     }
@@ -54302,36 +54891,9 @@ static const Mc777HVal *mc777_h_r_exact(Mc777HCtx *c, McReader *reader)
     return map;
 }
 
-/* DataComponentPredicate.CODEC (partial predicates): not ported */
-static const Mc777HVal *mc777_h_c_partial(Mc777HCtx *c, const Mc777HVal *in)
-{
-    const Mc777HVal *map = mc777_h_d_map(c, in);
-    if (map == NULL) return NULL;
-    if (map->count == 0U) return map;
-    return mc777_h_failp(c, MC_ERROR_INVALID_STATE);
-}
-
-/* DataComponentPredicate.STREAM_CODEC: list(64) of a predicate type and its NBT value */
-static const Mc777HVal *mc777_h_r_partial(Mc777HCtx *c, McReader *reader)
-{
-    int32_t count = 0;
-    Mc777HVal *map = NULL;
-    if (!mc777_h_rcount(c, reader, 64, &count)) return NULL;
-    map = mc777_h_map(c);
-    for (int32_t index = 0; index < count && map != NULL; ++index) {
-        bool concrete = false;
-        int32_t id = 0;
-        const Mc777HVal *tag = NULL;
-        if (!mc777_h_rbool(c, reader, &concrete) || !mc777_h_rvarint(c, reader, &id)) return NULL;
-        if (id < 0 || (!concrete && id >= MC777_DC_TYPE_COUNT)) return mc777_h_bad(c);
-        tag = mc777_h_rtag(c, reader);
-        if (!mc777_h_append(c, map, mc777_h_ref(c, concrete
-                ? "minecraft:data_component_predicate_type" : MC777_R_DATA_COMPONENT_TYPE, id), tag)) {
-            return NULL;
-        }
-    }
-    return map;
-}
+/* DataComponentPredicate.CODEC and STREAM_CODEC: defined after ItemPredicate.CODEC, which they nest */
+static const Mc777HVal *mc777_h_c_partial(Mc777HCtx *c, const Mc777HVal *in);
+static const Mc777HVal *mc777_h_r_partial(Mc777HCtx *c, McReader *reader);
 
 /* BlockPredicate.CODEC */
 static const Mc777HVal *mc777_h_c_block_predicate(Mc777HCtx *c, const Mc777HVal *in)
@@ -56489,6 +57051,8 @@ static const Mc777HVal *mc777_h_r_block_state(Mc777HCtx *c, McReader *reader)
 {
     int32_t count = 0;
     Mc777HVal *map = NULL;
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
     if (!mc777_h_rcount(c, reader, INT32_MAX, &count)) return NULL;
     map = mc777_h_map(c);
     for (int32_t index = 0; index < count && map != NULL; ++index) {
@@ -56496,11 +57060,12 @@ static const Mc777HVal *mc777_h_r_block_state(Mc777HCtx *c, McReader *reader)
         const Mc777HVal *value = key == NULL ? NULL : mc777_h_r_string(c, reader);
         Mc777HEntry *existing = NULL;
         if (value == NULL) return NULL;
-        for (Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
-            if (mc777_h_str_equal(entry->key, key)) existing = entry;
+        existing = mc777_h_index_find(&keys, map, key);
+        if (existing != NULL) {
+            existing->val = value;
+        } else if (!mc777_h_append(c, map, key, value) || !mc777_h_index_note(c, &keys, map)) {
+            return NULL;
         }
-        if (existing != NULL) existing->val = value;
-        else if (!mc777_h_append(c, map, key, value)) return NULL;
     }
     return map;
 }
@@ -56684,11 +57249,16 @@ static const Mc777HVal *mc777_h_c_debug_stick(Mc777HCtx *c, const Mc777HVal *in)
 {
     const Mc777HVal *map = mc777_h_d_map(c, in);
     Mc777HVal *out = mc777_h_map(c);
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
     if (map == NULL || out == NULL) return NULL;
     for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
-        if (!mc777_h_append(c, out, mc777_h_c_block_holder(c, entry->key), mc777_h_d_string(c, entry->val))) {
-            return NULL;
-        }
+        const Mc777HVal *key = mc777_h_c_block_holder(c, entry->key);
+        const Mc777HVal *value = mc777_h_d_string(c, entry->val);
+        if (key == NULL || value == NULL) return NULL;
+        /* DispatchedMapCodec.decode: a holder read twice is a duplicate entry */
+        if (mc777_h_index_find(&keys, out, key) != NULL) return mc777_h_bad(c);
+        if (!mc777_h_append(c, out, key, value) || !mc777_h_index_note(c, &keys, out)) return NULL;
     }
     return out;
 }
@@ -56738,8 +57308,8 @@ static const Mc777HVal *mc777_h_c_int_bounds(Mc777HCtx *c, const Mc777HVal *in)
     return out;
 }
 
-/* LockCode.CODEC: ItemPredicate.CODEC (items, count, DataComponentMatchers) */
-static const Mc777HVal *mc777_h_c_lock(Mc777HCtx *c, const Mc777HVal *in)
+/* ItemPredicate.CODEC: items, count and the DataComponentMatchers fields */
+static const Mc777HVal *mc777_h_c_item_predicate(Mc777HCtx *c, const Mc777HVal *in)
 {
     Mc777HVal *out = mc777_h_map(c);
     const Mc777HVal *count = NULL;
@@ -56760,6 +57330,476 @@ static const Mc777HVal *mc777_h_c_lock(Mc777HCtx *c, const Mc777HVal *in)
     if (exact != NULL && exact->count > 0U && !mc777_h_put(c, out, "components", exact)) return NULL;
     if (partial != NULL && partial->count > 0U && !mc777_h_put(c, out, "predicates", partial)) return NULL;
     return out;
+}
+
+/* LockCode.CODEC: ItemPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_lock(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_item_predicate(c, in);
+}
+
+/* ---- DataComponentPredicates: the partial "predicates" of DataComponentMatchers ---- */
+
+/* DataComponentPredicates: registration order, the DATA_COMPONENT_PREDICATE_TYPE ids */
+static const char *const mc777_h_predicate_names[] = {
+    "damage", "enchantments", "stored_enchantments", "potion_contents", "custom_data",
+    "container", "bundle_contents", "firework_explosion", "fireworks", "writable_book_content",
+    "written_book_content", "attribute_modifiers", "trim", "jukebox_playable", "villager/variant"
+};
+#define MC777_H_PREDICATE_TYPES 15
+
+/* BuiltInRegistries.DATA_COMPONENT_PREDICATE_TYPE.byNameCodec: the id of a key, -1 when absent */
+static int32_t mc777_h_predicate_by_key(const Mc777HVal *key)
+{
+    for (int32_t index = 0; index < MC777_H_PREDICATE_TYPES; ++index) {
+        char buffer[48];
+        (void)snprintf(buffer, sizeof(buffer), "minecraft:%s", mc777_h_predicate_names[index]);
+        if (mc777_h_is(key, buffer)) return index;
+    }
+    return -1;
+}
+
+/* Double.doubleToLongBits as the signed long Double.compare orders */
+static int64_t mc777_h_double_long_bits(uint64_t bits)
+{
+    const uint64_t key = mc777_h_double_key(bits);
+    int64_t result = 0;
+    memcpy(&result, &key, sizeof(result));
+    return result;
+}
+
+/* Double.compare */
+static int mc777_h_double_compare(uint64_t a, uint64_t b)
+{
+    double x = 0.0;
+    double y = 0.0;
+    int64_t long_a = mc777_h_double_long_bits(a);
+    int64_t long_b = mc777_h_double_long_bits(b);
+    memcpy(&x, &a, sizeof(x));
+    memcpy(&y, &b, sizeof(y));
+    if (x < y) return -1;
+    if (x > y) return 1;
+    return long_a == long_b ? 0 : (long_a < long_b ? -1 : 1);
+}
+
+/* MinMaxBounds.Doubles.CODEC: either({min, max}, a double), a point encoded as the double */
+static const Mc777HVal *mc777_h_c_double_bounds(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *min = NULL;
+    const Mc777HVal *max = NULL;
+    Mc777HVal *out = NULL;
+    if (c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_MAP) {
+        if (!mc777_h_field(c, in, "min", mc777_h_c_double, &min)
+            || !mc777_h_field(c, in, "max", mc777_h_c_double, &max)) {
+            return NULL;
+        }
+    } else {
+        min = mc777_h_c_double(c, in);
+        max = min;
+        if (min == NULL) return NULL;
+    }
+    /* MinMaxBounds.Bounds.validateSwappedBoundsInCodec: Double.compareTo */
+    if (min != NULL && max != NULL && mc777_h_double_compare(min->bits, max->bits) > 0) return mc777_h_bad(c);
+    /* MinMaxBounds.Bounds.asPoint: Optional<Double>.equals */
+    if (min != NULL && max != NULL
+        && mc777_h_double_long_bits(min->bits) == mc777_h_double_long_bits(max->bits)) {
+        return min;
+    }
+    out = mc777_h_map(c);
+    if (out == NULL) return NULL;
+    if (min != NULL && !mc777_h_put(c, out, "min", min)) return NULL;
+    if (max != NULL && !mc777_h_put(c, out, "max", max)) return NULL;
+    return out;
+}
+
+/* optionalFieldOf(name, MinMaxBounds.Ints.ANY): an absent or unbounded range is left out */
+static bool mc777_h_int_bounds_field(Mc777HCtx *c, const Mc777HVal *in, Mc777HVal *out,
+    const char *name)
+{
+    return mc777_h_def(c, in, out, name, mc777_h_c_int_bounds, mc777_h_map(c));
+}
+
+/* CollectionPredicate.codec: contains, count and size over an element predicate */
+static const Mc777HVal *mc777_h_collection(Mc777HCtx *c, const Mc777HVal *in,
+    Mc777HCodec element)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    const Mc777HVal *raw = NULL;
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    /* CollectionContentsPredicate.codec: elementCodec.listOf() */
+    raw = mc777_h_get(in, "contains");
+    if (raw != NULL && !mc777_h_put(c, out, "contains", mc777_h_c_list(c, raw, element, 0U, SIZE_MAX))) {
+        return NULL;
+    }
+    /* CollectionCountsPredicate.codec: Entry.codec(elementCodec).listOf() */
+    raw = mc777_h_get(in, "count");
+    if (raw != NULL) {
+        const Mc777HVal *list = mc777_h_d_list(c, raw);
+        Mc777HVal *counts = mc777_h_list(c);
+        if (list == NULL || counts == NULL) return NULL;
+        for (const Mc777HEntry *entry = list->first; entry != NULL; entry = entry->next) {
+            /* CollectionCountsPredicate.Entry.codec: test and count, both required */
+            Mc777HVal *pair = mc777_h_map(c);
+            const Mc777HVal *test = NULL;
+            const Mc777HVal *count = NULL;
+            if (mc777_h_d_map(c, entry->val) == NULL || pair == NULL) return NULL;
+            test = mc777_h_get(entry->val, "test");
+            count = mc777_h_get(entry->val, "count");
+            if (test == NULL || count == NULL) return mc777_h_bad(c);
+            if (!mc777_h_put(c, pair, "test", element(c, test))
+                || !mc777_h_put(c, pair, "count", mc777_h_c_int_bounds(c, count))
+                || !mc777_h_add(c, counts, pair)) {
+                return NULL;
+            }
+        }
+        if (!mc777_h_put(c, out, "count", counts)) return NULL;
+    }
+    if (!mc777_h_opt(c, in, out, "size", mc777_h_c_int_bounds)) return NULL;
+    return out;
+}
+
+/* RegistryCodecs.holderSet(Registries.ENCHANTMENT) */
+static const Mc777HVal *mc777_h_c_enchantment_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_ENCHANTMENT);
+}
+
+/* RegistryCodecs.holderSet(Registries.POTION) */
+static const Mc777HVal *mc777_h_c_potion_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_POTION);
+}
+
+/* RegistryCodecs.holderSet(Registries.ATTRIBUTE) */
+static const Mc777HVal *mc777_h_c_attribute_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_ATTRIBUTE);
+}
+
+/* RegistryCodecs.holderSet(Registries.TRIM_MATERIAL) */
+static const Mc777HVal *mc777_h_c_trim_material_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_TRIM_MATERIAL);
+}
+
+/* RegistryCodecs.holderSet(Registries.TRIM_PATTERN) */
+static const Mc777HVal *mc777_h_c_trim_pattern_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_TRIM_PATTERN);
+}
+
+/* RegistryCodecs.holderSet(Registries.JUKEBOX_SONG) */
+static const Mc777HVal *mc777_h_c_jukebox_song_set(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, MC777_R_JUKEBOX_SONG);
+}
+
+/* DamagePredicate.CODEC */
+static const Mc777HVal *mc777_h_c_damage_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_int_bounds_field(c, in, out, "durability")
+        || !mc777_h_int_bounds_field(c, in, out, "damage")) {
+        return NULL;
+    }
+    return out;
+}
+
+/* EnchantmentPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_enchantment_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "enchantments", mc777_h_c_enchantment_set)
+        || !mc777_h_int_bounds_field(c, in, out, "levels")) {
+        return NULL;
+    }
+    return out;
+}
+
+/* EnchantmentsPredicate.codec: EnchantmentPredicate.CODEC.listOf() */
+static const Mc777HVal *mc777_h_c_enchantments_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_list(c, in, mc777_h_c_enchantment_predicate, 0U, SIZE_MAX);
+}
+
+/* MobEffectsPredicate.MobEffectInstancePredicate.CODEC */
+static const Mc777HVal *mc777_h_c_effect_instance_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_int_bounds_field(c, in, out, "amplifier")
+        || !mc777_h_int_bounds_field(c, in, out, "duration")
+        || !mc777_h_opt(c, in, out, "ambient", mc777_h_c_bool)
+        || !mc777_h_opt(c, in, out, "visible", mc777_h_c_bool)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* MobEffectsPredicate.CODEC: Codec.unboundedMap(MobEffect.CODEC, MobEffectInstancePredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_mob_effects_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = mc777_h_d_map(c, in);
+    Mc777HVal *out = mc777_h_map(c);
+    Mc777HIndex keys;
+    mc777_h_index_init(&keys);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        const Mc777HVal *key = mc777_h_c_mob_effect(c, entry->key);
+        const Mc777HVal *value = mc777_h_c_effect_instance_predicate(c, entry->val);
+        if (key == NULL || value == NULL) return NULL;
+        /* BaseMapCodec.decode: a holder read twice is a duplicate entry */
+        if (mc777_h_index_find(&keys, out, key) != NULL) return mc777_h_bad(c);
+        if (!mc777_h_append(c, out, key, value) || !mc777_h_index_note(c, &keys, out)) return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(MobEffectsPredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_effects_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_mob_effects_predicate);
+}
+
+/* PotionsPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_potions_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "potions", mc777_h_c_potion_set)
+        || !mc777_h_opt(c, in, out, "effects", mc777_h_c_effects_collection)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(ItemPredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_items_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_item_predicate);
+}
+
+/* ContainerPredicate.CODEC and BundlePredicate.CODEC */
+static const Mc777HVal *mc777_h_c_items_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "items", mc777_h_c_items_collection)) return NULL;
+    return out;
+}
+
+/* FireworkExplosionPredicate.FireworkPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_firework_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "shape", mc777_h_c_shape)
+        || !mc777_h_opt(c, in, out, "has_twinkle", mc777_h_c_bool)
+        || !mc777_h_opt(c, in, out, "has_trail", mc777_h_c_bool)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(FireworkExplosionPredicate.FireworkPredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_fireworks_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_firework_predicate);
+}
+
+/* FireworksPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_fireworks_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "explosions", mc777_h_c_fireworks_collection)
+        || !mc777_h_int_bounds_field(c, in, out, "flight_duration")) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(WritableBookPredicate.PagePredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_writable_pages_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_any_string);
+}
+
+/* WritableBookPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_writable_book_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "pages", mc777_h_c_writable_pages_collection)) return NULL;
+    return out;
+}
+
+/* CollectionPredicate.codec(WrittenBookPredicate.PagePredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_written_pages_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_component);
+}
+
+/* WrittenBookPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_written_book_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "pages", mc777_h_c_written_pages_collection)
+        || !mc777_h_opt(c, in, out, "author", mc777_h_c_any_string)
+        || !mc777_h_opt(c, in, out, "title", mc777_h_c_any_string)
+        || !mc777_h_int_bounds_field(c, in, out, "generation")
+        || !mc777_h_opt(c, in, out, "resolved", mc777_h_c_bool)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* AttributeModifiersPredicate.EntryPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_modifier_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "attribute", mc777_h_c_attribute_set)
+        || !mc777_h_opt(c, in, out, "id", mc777_h_c_identifier)
+        || !mc777_h_def(c, in, out, "amount", mc777_h_c_double_bounds, mc777_h_map(c))
+        || !mc777_h_opt(c, in, out, "operation", mc777_h_c_operation)
+        || !mc777_h_opt(c, in, out, "slot", mc777_h_c_slot_group)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* CollectionPredicate.codec(AttributeModifiersPredicate.EntryPredicate.CODEC) */
+static const Mc777HVal *mc777_h_c_modifiers_collection(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_collection(c, in, mc777_h_c_modifier_predicate);
+}
+
+/* AttributeModifiersPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_modifiers_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "modifiers", mc777_h_c_modifiers_collection)) return NULL;
+    return out;
+}
+
+/* TrimPredicate.CODEC */
+static const Mc777HVal *mc777_h_c_trim_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "material", mc777_h_c_trim_material_set)
+        || !mc777_h_opt(c, in, out, "pattern", mc777_h_c_trim_pattern_set)) {
+        return NULL;
+    }
+    return out;
+}
+
+/* JukeboxPlayablePredicate.CODEC */
+static const Mc777HVal *mc777_h_c_jukebox_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    Mc777HVal *out = mc777_h_map(c);
+    if (mc777_h_d_map(c, in) == NULL || out == NULL) return NULL;
+    if (!mc777_h_opt(c, in, out, "song", mc777_h_c_jukebox_song_set)) return NULL;
+    return out;
+}
+
+/* VillagerTypePredicate.CODEC: RegistryCodecs.holderSet(Registries.VILLAGER_TYPE) */
+static const Mc777HVal *mc777_h_c_villager_type_predicate(Mc777HCtx *c, const Mc777HVal *in)
+{
+    return mc777_h_c_holder_set(c, in, "minecraft:villager_type");
+}
+
+/* DataComponentPredicate.Type.codec of each DataComponentPredicates entry, by id */
+static const Mc777HCodec mc777_h_predicate_codecs[MC777_H_PREDICATE_TYPES] = {
+    mc777_h_c_damage_predicate, mc777_h_c_enchantments_predicate,
+    mc777_h_c_enchantments_predicate, mc777_h_c_potions_predicate, mc777_h_c_nbt_predicate,
+    mc777_h_c_items_predicate, mc777_h_c_items_predicate, mc777_h_c_firework_predicate,
+    mc777_h_c_fireworks_predicate, mc777_h_c_writable_book_predicate,
+    mc777_h_c_written_book_predicate, mc777_h_c_modifiers_predicate, mc777_h_c_trim_predicate,
+    mc777_h_c_jukebox_predicate, mc777_h_c_villager_type_predicate
+};
+
+/* DataComponentPredicate.Type.codec: one entry of the partial map, a concrete predicate
+ * (index >= 0) or an AnyValueType of a component type */
+static bool mc777_h_partial_entry(Mc777HCtx *c, Mc777HVal *out, int32_t index, int32_t type,
+    const Mc777HVal *value, bool *seen)
+{
+    const Mc777HVal *converted = NULL;
+    if (c->failed) return false;
+    if (index >= 0) {
+        char key[48];
+        /* concrete types are registry singletons: a second one is a duplicate key
+           (DispatchedMapCodec.decode, Collectors.toMap) */
+        if (seen[index]) return mc777_h_fail(c, MC_ERROR_INVALID_PACKET_BODY);
+        seen[index] = true;
+        (void)snprintf(key, sizeof(key), "minecraft:%s", mc777_h_predicate_names[index]);
+        if (c->depth > MC777_H_MAX_DEPTH) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
+        c->depth++;
+        converted = mc777_h_predicate_codecs[index](c, value);
+        c->depth--;
+        return mc777_h_append(c, out, mc777_h_ascii(c, key), converted);
+    }
+    /* DataComponentPredicate.AnyValueType: MapCodec.unitCodec, a map in, an empty map out;
+       each AnyValueType is a new instance, so a repeated component stays */
+    if (mc777_h_d_map(c, value) == NULL) return false;
+    return mc777_h_append(c, out, mc777_h_type_key(c, type, false), mc777_h_map(c));
+}
+
+/* DataComponentPredicate.CODEC: Codec.dispatchedMap(Type.CODEC, Type::codec) */
+static const Mc777HVal *mc777_h_c_partial(Mc777HCtx *c, const Mc777HVal *in)
+{
+    const Mc777HVal *map = NULL;
+    Mc777HVal *out = NULL;
+    bool seen[MC777_H_PREDICATE_TYPES] = { false };
+    if (c->failed) return NULL;
+    if (in != NULL && in->kind == MC777_HV_MAP && (in->flags & MC777_HF_DONE) != 0U) return in;
+    map = mc777_h_d_map(c, in);
+    out = mc777_h_map(c);
+    if (map == NULL || out == NULL) return NULL;
+    for (const Mc777HEntry *entry = map->first; entry != NULL; entry = entry->next) {
+        /* DataComponentPredicate.Type.CODEC: either(predicate type by name, component type by name) */
+        const Mc777HVal *id = mc777_h_c_identifier(c, entry->key);
+        int32_t index = id == NULL ? -1 : mc777_h_predicate_by_key(id);
+        int32_t type = -1;
+        if (id == NULL) return NULL;
+        if (index < 0) {
+            type = mc777_h_type_by_key(id);
+            if (type < 0) return mc777_h_bad(c);
+        }
+        if (!mc777_h_partial_entry(c, out, index, type, entry->val, seen)) return NULL;
+    }
+    return out;
+}
+
+/* DataComponentPredicate.STREAM_CODEC: list(64) of Single, each a type then its value as an
+ * NBT tag parsed by the type's codec (TypeBase.singleStreamCodec) */
+static const Mc777HVal *mc777_h_r_partial(Mc777HCtx *c, McReader *reader)
+{
+    int32_t count = 0;
+    Mc777HVal *map = NULL;
+    bool seen[MC777_H_PREDICATE_TYPES] = { false };
+    if (!mc777_h_rcount(c, reader, 64, &count)) return NULL;
+    map = mc777_h_map(c);
+    if (map == NULL) return NULL;
+    map->flags = MC777_HF_DONE;
+    for (int32_t index = 0; index < count; ++index) {
+        bool concrete = false;
+        int32_t id = 0;
+        const Mc777HVal *tag = NULL;
+        /* DataComponentPredicate.Type.STREAM_CODEC: ByteBufCodecs.either of two registry ids */
+        if (!mc777_h_rbool(c, reader, &concrete) || !mc777_h_rvarint(c, reader, &id)) return NULL;
+        if (id < 0 || id >= (concrete ? MC777_H_PREDICATE_TYPES : MC777_DC_TYPE_COUNT)) return mc777_h_bad(c);
+        tag = mc777_h_rtag(c, reader);
+        if (tag == NULL) return NULL;
+        if (!mc777_h_partial_entry(c, map, concrete ? id : -1, concrete ? -1 : id, tag, seen)) return NULL;
+    }
+    return map;
 }
 
 /* ---- remaining enums, holders and scalars ---- */
