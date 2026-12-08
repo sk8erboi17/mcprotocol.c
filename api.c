@@ -51783,77 +51783,2557 @@ static bool mc777_gm_slot_state_changed(McInventory *inventory, int32_t slot,
 
 /* LevelLightEngine, BlockLightEngine, SkyLightEngine, their section
  * storages, ChunkSkyLightSources and the ClientLevel light queue
- * (queueLightUpdate, pollLightUpdates). */
+ * (queueLightUpdate, pollLightUpdates).
+ *
+ * The engine is a port of the 26.3 client classes: positions are packed
+ * like BlockPos/SectionPos/ChunkPos longs, the sets and maps follow
+ * fastutil's open hashing (the iteration order of blockNodesToCheck decides
+ * the order of the checks), the decrease and increase queues are FIFO and
+ * a DataLayer is shared between the visible and the updating section maps
+ * until the first write of an update copies it, as in Java.
+ *
+ * Not ported, because nothing the client reads depends on them:
+ * sectionsAffectedByLightUpdates and markSectionAndNeighborsAsAffected
+ * (render dirtiness), the two-entry chunk and section caches,
+ * columnsToRetainQueuedDataFor and retainData (server only) and
+ * propagateLightSources (server only).
+ *
+ * Block reads go through Mc777LightChunkGetter: an unloaded column reads as
+ * bedrock (LightEngine.getState) and a y outside the build height as air
+ * (LevelChunk.getBlockState). Every column of a standalone world
+ * (columns_loaded_by_default) has light enabled until it is unloaded. A
+ * column record keeps what LevelChunk holds for light: its
+ * ChunkSkyLightSources heights and which sections hold blocks.
+ *
+ * Packets are validated when they arrive. A light array the queued task
+ * would consume that is missing or not 2048 bytes long throws in vanilla
+ * when the task runs; here the packet is rejected and changes nothing.
+ *
+ * Until INV-INT moves the engine into struct McWorld, the engine of a world
+ * lives in a side registry (not thread safe across worlds). */
+
+#define MC777_LIGHT_STATE_BEDROCK 88       /* Blocks.BEDROCK.defaultBlockState() id in 26.3 */
+#define MC777_LIGHT_MAX_LEVEL 15           /* LightEngine.MAX_LEVEL */
+#define MC777_LIGHT_LAYER_BYTES 2048U      /* DataLayer.SIZE */
+#define MC777_LIGHT_DIR_DOWN 0             /* Direction ordinals */
+#define MC777_LIGHT_DIR_UP 1
+#define MC777_LIGHT_DIR_NORTH 2
+#define MC777_LIGHT_DIR_SOUTH 3
+#define MC777_LIGHT_DIR_WEST 4
+#define MC777_LIGHT_DIR_EAST 5
+#define MC777_LIGHT_ENTRY_LEVEL 15ULL                  /* QueueEntry.LEVEL_MASK */
+#define MC777_LIGHT_ENTRY_DIRECTIONS 1008ULL           /* QueueEntry.DIRECTIONS_MASK */
+#define MC777_LIGHT_ENTRY_FROM_EMPTY_SHAPE 1024ULL     /* QueueEntry.FLAG_FROM_EMPTY_SHAPE */
+#define MC777_LIGHT_ENTRY_FROM_EMISSION 2048ULL        /* QueueEntry.FLAG_INCREASE_FROM_EMISSION */
+#define MC777_LIGHT_STATE_HAS_DATA 32U     /* LayerLightSectionStorage.SectionState.HAS_DATA_BIT */
+#define MC777_LIGHT_STATE_NEIGHBORS 31U    /* SectionState.NEIGHBOR_COUNT_BITS */
+#define MC777_LIGHT_TASK_CHUNK 0           /* handleLevelChunkWithLight task */
+#define MC777_LIGHT_TASK_UPDATE 1          /* handleLightUpdatePacket task */
+#define MC777_LIGHT_TASK_REMOVAL 2         /* queueLightRemoval task */
+
+/* Direction.getStepX/Y/Z in ordinal order */
+static const int8_t mc777_light_steps[6][3] = {
+    { 0, -1, 0 }, { 0, 1, 0 }, { 0, 0, -1 }, { 0, 0, 1 }, { -1, 0, 0 }, { 1, 0, 0 }
+};
+
+/* light properties of a state the generated table does not know */
+static const Mc777BlockLight mc777_light_air_props = {
+    0U, 0U, MC777_LIGHT_FLAG_SKYLIGHT_DOWN, { 0U, 0U, 0U, 0U, 0U, 0U }
+};
+
+/* ---- DataLayer ---- */
+
+typedef struct {
+    uint32_t refs;                   /* references from maps and callers */
+    uint8_t default_value;           /* DataLayer.defaultValue */
+    uint8_t *data;                   /* DataLayer.data: NULL or DataLayer.SIZE bytes */
+} Mc777DataLayer;
+
+/* ---- fastutil open hashing ---- */
+
+struct Mc777LightColumn;
+
+typedef union {
+    Mc777DataLayer *layer;
+    struct Mc777LightColumn *column;
+    int32_t value;
+} Mc777LightValue;
+
+typedef struct {                   /* LongOpenHashSet / Long2*OpenHashMap */
+    uint64_t *keys;                  /* n + 1 slots; slot n belongs to the key 0 */
+    Mc777LightValue *values;         /* n + 1 slots, NULL for a set */
+    uint32_t n, mask, max_fill, min_n, size;
+    bool contains_null;
+    bool half_load;                  /* load factor 0.5F, else 0.75F */
+} Mc777LightMap;
+
+typedef struct {                   /* LongArrayFIFOQueue */
+    uint64_t *items;
+    size_t capacity, head, count;
+} Mc777LightQueue;
+
+/* ---- section storages and engines ---- */
+
+typedef struct {                   /* DataLayerStorageMap (+ SkyDataLayerStorageMap) */
+    Mc777LightMap layers;            /* map */
+    Mc777LightMap top_sections;      /* topSections (sky) */
+    int32_t current_lowest_y;        /* currentLowestY (sky) */
+} Mc777LightSectionMap;
+
+typedef struct {                   /* LightEngine + LayerLightSectionStorage */
+    struct Mc777LightEngine *level;
+    bool sky;
+    Mc777LightMap section_states;    /* sectionStates */
+    Mc777LightMap columns_with_sources; /* columnsWithSources (columns without light in a standalone world) */
+    Mc777LightSectionMap visible;    /* visibleSectionData */
+    Mc777LightSectionMap updating;   /* updatingSectionData */
+    Mc777LightMap changed_sections;  /* changedSections */
+    Mc777LightMap queued_sections;   /* queuedSections */
+    Mc777LightMap to_remove;         /* toRemove */
+    bool has_inconsistencies;        /* hasInconsistencies */
+    Mc777LightMap nodes_to_check;    /* blockNodesToCheck */
+    Mc777LightQueue decrease_queue;  /* decreaseQueue */
+    Mc777LightQueue increase_queue;  /* increaseQueue */
+} Mc777LightLayerEngine;
+
+typedef struct Mc777LightColumn {  /* the light part of a LevelChunk */
+    int32_t sources[256];            /* ChunkSkyLightSources heights (x + z * 16), minY = min_y - 1 */
+    uint8_t non_empty[];             /* !LevelChunkSection.hasOnlyAir per section index */
+} Mc777LightColumn;
+
+typedef struct {                   /* a Runnable of ClientLevel.lightUpdateQueue */
+    int32_t kind;                    /* MC777_LIGHT_TASK_* */
+    int32_t x, z;
+    unsigned char *data;             /* ClientboundLightUpdatePacketData bytes */
+    size_t size;
+} Mc777LightTask;
+
+struct Mc777LightEngine {          /* LevelLightEngine with ClientLevel's light queue */
+    Mc777LightChunkGetter getter;
+    int32_t min_y, height;
+    int32_t min_section, section_count; /* LevelHeightAccessor.getMinSectionY, getSectionsCount */
+    bool arena;                      /* every column loaded and lit (standalone world) */
+    bool has_sky;
+    bool oom;                        /* an allocation failed: the light state is incomplete */
+    Mc777LightLayerEngine block;     /* blockEngine */
+    Mc777LightLayerEngine sky;       /* skyEngine (when has_sky) */
+    Mc777LightMap columns;           /* ChunkPos.pack -> column record */
+    Mc777LightTask *tasks;           /* lightUpdateQueue (ring) */
+    size_t task_head, task_count, task_capacity;
+    const Mc777BlockLight *(*block_light)(int32_t state_id);
+    bool (*faces_occlude)(uint16_t face_a, uint16_t face_b);
+};
+
+/* ---- positions ---- */
+
+/* the signed value of the low bits of a packed field */
+static int32_t mc777_light_signed(uint64_t value, unsigned bits)
+{
+    const uint64_t sign = 1ULL << (bits - 1U);
+    const uint64_t field = value & ((sign << 1U) - 1U);
+    return (int32_t)((int64_t)(field ^ sign) - (int64_t)sign);
+}
+
+/* SectionPos.blockToSectionCoord */
+static int32_t mc777_light_to_section(int64_t coordinate)
+{
+    return (int32_t)(coordinate >= 0 ? coordinate / 16 : -((15 - coordinate) / 16));
+}
+
+/* SectionPos.sectionToBlockCoord (Java int arithmetic) */
+static int32_t mc777_light_to_block(int32_t section)
+{
+    return (int32_t)((uint32_t)section << 4U);
+}
+
+/* SectionPos.sectionRelative */
+static int32_t mc777_light_local(int32_t coordinate)
+{
+    return (int32_t)((uint32_t)coordinate & 15U);
+}
+
+/* BlockPos.asLong */
+static uint64_t mc777_light_node(int32_t x, int32_t y, int32_t z)
+{
+    return (((uint64_t)(uint32_t)x & 0x3FFFFFFULL) << 38U)
+        | ((uint64_t)(uint32_t)y & 0xFFFULL)
+        | (((uint64_t)(uint32_t)z & 0x3FFFFFFULL) << 12U);
+}
+
+/* BlockPos.getX */
+static int32_t mc777_light_node_x(uint64_t node)
+{
+    return mc777_light_signed(node >> 38U, 26U);
+}
+
+/* BlockPos.getY */
+static int32_t mc777_light_node_y(uint64_t node)
+{
+    return mc777_light_signed(node, 12U);
+}
+
+/* BlockPos.getZ */
+static int32_t mc777_light_node_z(uint64_t node)
+{
+    return mc777_light_signed(node >> 12U, 26U);
+}
+
+/* BlockPos.offset(long, Direction) */
+static uint64_t mc777_light_node_step(uint64_t node, int direction)
+{
+    return mc777_light_node(mc777_light_node_x(node) + mc777_light_steps[direction][0],
+        mc777_light_node_y(node) + mc777_light_steps[direction][1],
+        mc777_light_node_z(node) + mc777_light_steps[direction][2]);
+}
+
+/* SectionPos.asLong */
+static uint64_t mc777_light_section(int32_t x, int32_t y, int32_t z)
+{
+    return (((uint64_t)(uint32_t)x & 0x3FFFFFULL) << 42U)
+        | ((uint64_t)(uint32_t)y & 0xFFFFFULL)
+        | (((uint64_t)(uint32_t)z & 0x3FFFFFULL) << 20U);
+}
+
+/* SectionPos.x */
+static int32_t mc777_light_section_x(uint64_t section)
+{
+    return mc777_light_signed(section >> 42U, 22U);
+}
+
+/* SectionPos.y */
+static int32_t mc777_light_section_y(uint64_t section)
+{
+    return mc777_light_signed(section, 20U);
+}
+
+/* SectionPos.z */
+static int32_t mc777_light_section_z(uint64_t section)
+{
+    return mc777_light_signed(section >> 20U, 22U);
+}
+
+/* SectionPos.offset(long, int, int, int) */
+static uint64_t mc777_light_section_offset(uint64_t section, int32_t dx,
+    int32_t dy, int32_t dz)
+{
+    return mc777_light_section(mc777_light_section_x(section) + dx,
+        mc777_light_section_y(section) + dy, mc777_light_section_z(section) + dz);
+}
+
+/* SectionPos.getZeroNode(long) */
+static uint64_t mc777_light_zero_node(uint64_t section)
+{
+    return section & ~0xFFFFFULL;
+}
+
+/* SectionPos.blockToSection(long) */
+static uint64_t mc777_light_node_section(uint64_t node)
+{
+    return mc777_light_section(mc777_light_to_section(mc777_light_node_x(node)),
+        mc777_light_to_section(mc777_light_node_y(node)),
+        mc777_light_to_section(mc777_light_node_z(node)));
+}
+
+/* ChunkPos.pack */
+static uint64_t mc777_light_chunk_key(int32_t x, int32_t z)
+{
+    return (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)z << 32U);
+}
+
+/* ---- DataLayer ---- */
+
+/* new DataLayer(defaultValue) */
+static Mc777DataLayer *mc777_light_layer_new(int32_t default_value)
+{
+    Mc777DataLayer *layer = calloc(1U, sizeof(*layer));
+    if (layer == NULL) return NULL;
+    layer->refs = 1U;
+    layer->default_value = (uint8_t)(default_value & 15);
+    return layer;
+}
+
+/* new DataLayer(byte[]) over a copy of DataLayer.SIZE bytes */
+static Mc777DataLayer *mc777_light_layer_from_bytes(const unsigned char *bytes)
+{
+    Mc777DataLayer *layer = mc777_light_layer_new(0);
+    if (layer == NULL) return NULL;
+    layer->data = malloc(MC777_LIGHT_LAYER_BYTES);
+    if (layer->data == NULL) {
+        free(layer);
+        return NULL;
+    }
+    memcpy(layer->data, bytes, MC777_LIGHT_LAYER_BYTES);
+    return layer;
+}
+
+/* another reference to a layer */
+static Mc777DataLayer *mc777_light_layer_retain(Mc777DataLayer *layer)
+{
+    layer->refs++;
+    return layer;
+}
+
+/* drops a reference to a layer */
+static void mc777_light_layer_release(Mc777DataLayer *layer)
+{
+    if (layer == NULL || --layer->refs != 0U) return;
+    free(layer->data);
+    free(layer);
+}
+
+/* DataLayer.get(int, int, int) */
+static int32_t mc777_light_layer_get(const Mc777DataLayer *layer, int32_t x,
+    int32_t y, int32_t z)
+{
+    if (layer->data == NULL) return layer->default_value;
+    const uint32_t cell = ((uint32_t)y << 8U) | ((uint32_t)z << 4U) | (uint32_t)x;
+    return (int32_t)((layer->data[cell >> 1U] >> (4U * (cell & 1U))) & 15U);
+}
+
+/* DataLayer.getData (NULL when out of memory) */
+static uint8_t *mc777_light_layer_bytes(Mc777DataLayer *layer)
+{
+    if (layer->data == NULL) {
+        layer->data = malloc(MC777_LIGHT_LAYER_BYTES);
+        if (layer->data == NULL) return NULL;
+        /* DataLayer.packFilled */
+        memset(layer->data, layer->default_value | (layer->default_value << 4U),
+            MC777_LIGHT_LAYER_BYTES);
+    }
+    return layer->data;
+}
+
+/* DataLayer.set(int, int, int, int) */
+static bool mc777_light_layer_set(Mc777DataLayer *layer, int32_t x, int32_t y,
+    int32_t z, int32_t value)
+{
+    uint8_t *data = mc777_light_layer_bytes(layer);
+    if (data == NULL) return false;
+    const uint32_t cell = ((uint32_t)y << 8U) | ((uint32_t)z << 4U) | (uint32_t)x;
+    const unsigned shift = 4U * (cell & 1U);
+    data[cell >> 1U] = (uint8_t)((data[cell >> 1U] & ~(15U << shift))
+        | (((uint32_t)value & 15U) << shift));
+    return true;
+}
+
+/* DataLayer.fill */
+static void mc777_light_layer_fill(Mc777DataLayer *layer, int32_t value)
+{
+    layer->default_value = (uint8_t)(value & 15);
+    free(layer->data);
+    layer->data = NULL;
+}
+
+/* DataLayer.copy */
+static Mc777DataLayer *mc777_light_layer_copy(const Mc777DataLayer *layer)
+{
+    return layer->data == NULL ? mc777_light_layer_new(layer->default_value)
+                               : mc777_light_layer_from_bytes(layer->data);
+}
+
+/* DataLayer.isEmpty */
+static bool mc777_light_layer_is_empty(const Mc777DataLayer *layer)
+{
+    return layer->data == NULL && layer->default_value == 0U;
+}
+
+/* ---- fastutil maps ---- */
+
+/* HashCommon.mix(long) */
+static uint64_t mc777_light_mix(uint64_t key)
+{
+    uint64_t h = key * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 32U;
+    return h ^ (h >> 16U);
+}
+
+/* HashCommon.nextPowerOfTwo(long) */
+static uint64_t mc777_light_next_power(uint64_t value)
+{
+    uint64_t power = 1U;
+    while (power < value) power <<= 1U;
+    return power;
+}
+
+/* HashCommon.arraySize: 0 when the table would exceed 2^30 slots */
+static uint32_t mc777_light_map_array_size(uint64_t expected, bool half_load)
+{
+    /* Math.ceil(expected / f) for f = 0.5F or 0.75F */
+    const uint64_t slots = half_load ? 2U * expected : (4U * expected + 2U) / 3U;
+    const uint64_t n = mc777_light_next_power(slots);
+    if (n > (1ULL << 30U)) return 0U;
+    return n < 2U ? 2U : (uint32_t)n;
+}
+
+/* HashCommon.maxFill */
+static uint32_t mc777_light_map_max_fill(uint32_t n, bool half_load)
+{
+    /* Math.ceil(n * f) */
+    const uint64_t fill = half_load ? ((uint64_t)n + 1U) / 2U : (3U * (uint64_t)n + 3U) / 4U;
+    return fill < (uint64_t)n - 1U ? (uint32_t)fill : n - 1U;
+}
+
+/* new LongOpenHashSet(expected, f) / new Long2*OpenHashMap(expected, f) */
+static bool mc777_light_map_init(Mc777LightMap *map, uint32_t expected,
+    bool half_load, bool has_values)
+{
+    memset(map, 0, sizeof(*map));
+    map->half_load = half_load;
+    map->n = mc777_light_map_array_size(expected, half_load);
+    map->min_n = map->n;
+    map->mask = map->n - 1U;
+    map->max_fill = mc777_light_map_max_fill(map->n, half_load);
+    map->keys = calloc((size_t)map->n + 1U, sizeof(*map->keys));
+    if (has_values) map->values = calloc((size_t)map->n + 1U, sizeof(*map->values));
+    if (map->keys == NULL || (has_values && map->values == NULL)) {
+        free(map->keys);
+        free(map->values);
+        memset(map, 0, sizeof(*map));
+        return false;
+    }
+    return true;
+}
+
+/* releases a map's tables */
+static void mc777_light_map_free(Mc777LightMap *map)
+{
+    free(map->keys);
+    free(map->values);
+    memset(map, 0, sizeof(*map));
+}
+
+/* the slot of key, or the free slot where it would go */
+static bool mc777_light_map_find(const Mc777LightMap *map, uint64_t key,
+    uint32_t *slot)
+{
+    if (key == 0U) {
+        *slot = map->n;
+        return map->contains_null;
+    }
+    uint32_t pos = (uint32_t)mc777_light_mix(key) & map->mask;
+    while (map->keys[pos] != 0U) {
+        if (map->keys[pos] == key) {
+            *slot = pos;
+            return true;
+        }
+        pos = (pos + 1U) & map->mask;
+    }
+    *slot = pos;
+    return false;
+}
+
+/* rehash into new tables of new_n slots (the tables are taken over) */
+static void mc777_light_map_rehash_into(Mc777LightMap *map, uint32_t new_n,
+    uint64_t *keys, Mc777LightValue *values)
+{
+    const uint32_t mask = new_n - 1U;
+    uint32_t i = map->n;
+    for (uint32_t j = map->size - (map->contains_null ? 1U : 0U); j-- != 0U;) {
+        do {
+            i--;
+        } while (map->keys[i] == 0U);
+        uint32_t pos = (uint32_t)mc777_light_mix(map->keys[i]) & mask;
+        while (keys[pos] != 0U) pos = (pos + 1U) & mask;
+        keys[pos] = map->keys[i];
+        if (values != NULL) values[pos] = map->values[i];
+    }
+    if (values != NULL) values[new_n] = map->values[map->n];
+    free(map->keys);
+    free(map->values);
+    map->keys = keys;
+    map->values = values;
+    map->n = new_n;
+    map->mask = mask;
+    map->max_fill = mc777_light_map_max_fill(new_n, map->half_load);
+}
+
+/* new tables for a rehash; false when out of memory */
+static bool mc777_light_map_tables(const Mc777LightMap *map, uint32_t new_n,
+    uint64_t **keys, Mc777LightValue **values)
+{
+    *keys = calloc((size_t)new_n + 1U, sizeof(**keys));
+    *values = NULL;
+    if (map->values != NULL) *values = calloc((size_t)new_n + 1U, sizeof(**values));
+    if (*keys == NULL || (map->values != NULL && *values == NULL)) {
+        free(*keys);
+        free(*values);
+        return false;
+    }
+    return true;
+}
+
+/* rehash (a failure keeps the current tables) */
+static bool mc777_light_map_rehash(Mc777LightMap *map, uint32_t new_n)
+{
+    uint64_t *keys;
+    Mc777LightValue *values;
+    if (new_n == 0U || !mc777_light_map_tables(map, new_n, &keys, &values)) return false;
+    mc777_light_map_rehash_into(map, new_n, keys, values);
+    return true;
+}
+
+/* insert at a free slot, then grow as fastutil does; false when out of memory (map unchanged) */
+static bool mc777_light_map_insert(Mc777LightMap *map, uint32_t slot, uint64_t key,
+    Mc777LightValue value)
+{
+    uint64_t *keys = NULL;
+    Mc777LightValue *values = NULL;
+    uint32_t new_n = 0U;
+    if (map->size >= map->max_fill) {
+        new_n = mc777_light_map_array_size((uint64_t)map->size + 2U, map->half_load);
+        if (new_n == 0U || !mc777_light_map_tables(map, new_n, &keys, &values)) return false;
+    }
+    if (slot == map->n) map->contains_null = true;
+    map->keys[slot] = key;
+    if (map->values != NULL) map->values[slot] = value;
+    map->size++;
+    if (keys != NULL) mc777_light_map_rehash_into(map, new_n, keys, values);
+    return true;
+}
+
+/* LongOpenHashSet.add: 1 added, 0 already present, -1 out of memory */
+static int mc777_light_map_add(Mc777LightMap *map, uint64_t key)
+{
+    uint32_t slot;
+    if (mc777_light_map_find(map, key, &slot)) return 0;
+    Mc777LightValue none;
+    memset(&none, 0, sizeof(none));
+    return mc777_light_map_insert(map, slot, key, none) ? 1 : -1;
+}
+
+/* Long2*OpenHashMap.put: 1 inserted, 0 replaced (*old set), -1 out of memory */
+static int mc777_light_map_put(Mc777LightMap *map, uint64_t key,
+    Mc777LightValue value, Mc777LightValue *old)
+{
+    uint32_t slot;
+    if (mc777_light_map_find(map, key, &slot)) {
+        *old = map->values[slot];
+        map->values[slot] = value;
+        return 0;
+    }
+    return mc777_light_map_insert(map, slot, key, value) ? 1 : -1;
+}
+
+/* LongOpenHashSet.contains / Long2*OpenHashMap.containsKey */
+static bool mc777_light_map_contains(const Mc777LightMap *map, uint64_t key)
+{
+    uint32_t slot;
+    return mc777_light_map_find(map, key, &slot);
+}
+
+/* Long2*OpenHashMap.get: false when absent */
+static bool mc777_light_map_get(const Mc777LightMap *map, uint64_t key,
+    Mc777LightValue *value)
+{
+    uint32_t slot;
+    if (!mc777_light_map_find(map, key, &slot)) return false;
+    *value = map->values[slot];
+    return true;
+}
+
+/* shiftKeys */
+static void mc777_light_map_shift_keys(Mc777LightMap *map, uint32_t pos)
+{
+    for (;;) {
+        const uint32_t last = pos;
+        uint64_t current;
+        pos = (last + 1U) & map->mask;
+        for (;;) {
+            current = map->keys[pos];
+            if (current == 0U) {
+                map->keys[last] = 0U;
+                if (map->values != NULL) memset(&map->values[last], 0, sizeof(map->values[last]));
+                return;
+            }
+            const uint32_t home = (uint32_t)mc777_light_mix(current) & map->mask;
+            if (last <= pos ? (last >= home || home > pos) : (last >= home && home > pos)) break;
+            pos = (pos + 1U) & map->mask;
+        }
+        map->keys[last] = current;
+        if (map->values != NULL) map->values[last] = map->values[pos];
+    }
+}
+
+/* LongOpenHashSet.remove / Long2*OpenHashMap.remove: false when absent */
+static bool mc777_light_map_remove(Mc777LightMap *map, uint64_t key,
+    Mc777LightValue *old)
+{
+    uint32_t slot;
+    if (!mc777_light_map_find(map, key, &slot)) return false;
+    if (old != NULL && map->values != NULL) *old = map->values[slot];
+    map->size--;
+    if (key == 0U) {
+        map->contains_null = false;
+        if (map->values != NULL) memset(&map->values[slot], 0, sizeof(map->values[slot]));
+    } else {
+        mc777_light_map_shift_keys(map, slot);
+    }
+    if (map->n > map->min_n && map->size < map->max_fill / 4U && map->n > 16U) {
+        (void)mc777_light_map_rehash(map, map->n / 2U);
+    }
+    return true;
+}
+
+/* LongOpenHashSet.clear */
+static void mc777_light_map_clear(Mc777LightMap *map)
+{
+    if (map->size == 0U) return;
+    map->size = 0U;
+    map->contains_null = false;
+    memset(map->keys, 0, ((size_t)map->n + 1U) * sizeof(*map->keys));
+    if (map->values != NULL) memset(map->values, 0, ((size_t)map->n + 1U) * sizeof(*map->values));
+}
+
+/* LongOpenHashSet.trim(int) */
+static void mc777_light_map_trim(Mc777LightMap *map, uint32_t expected)
+{
+    const uint64_t slots = map->half_load ? 2U * (uint64_t)expected
+                                          : (4U * (uint64_t)expected + 2U) / 3U;
+    const uint64_t l = mc777_light_next_power(slots);
+    if (l >= map->n || map->size > mc777_light_map_max_fill((uint32_t)l, map->half_load)) return;
+    (void)mc777_light_map_rehash(map, (uint32_t)l);
+}
+
+/* Long2*OpenHashMap.clone */
+static bool mc777_light_map_clone(Mc777LightMap *copy, const Mc777LightMap *map)
+{
+    *copy = *map;
+    copy->keys = malloc(((size_t)map->n + 1U) * sizeof(*map->keys));
+    copy->values = NULL;
+    if (map->values != NULL) copy->values = malloc(((size_t)map->n + 1U) * sizeof(*map->values));
+    if (copy->keys == NULL || (map->values != NULL && copy->values == NULL)) {
+        free(copy->keys);
+        free(copy->values);
+        memset(copy, 0, sizeof(*copy));
+        return false;
+    }
+    memcpy(copy->keys, map->keys, ((size_t)map->n + 1U) * sizeof(*map->keys));
+    if (map->values != NULL) {
+        memcpy(copy->values, map->values, ((size_t)map->n + 1U) * sizeof(*map->values));
+    }
+    return true;
+}
+
+/* the keys in iterator order (the key 0 first, then from the last slot down); caller frees */
+static uint64_t *mc777_light_map_keys(const Mc777LightMap *map, uint32_t *count)
+{
+    uint64_t *keys = malloc(((size_t)map->size + 1U) * sizeof(*keys));
+    uint32_t used = 0U;
+    if (keys == NULL) return NULL;
+    if (map->contains_null) keys[used++] = 0U;
+    for (uint32_t i = map->n; i-- != 0U;) {
+        if (map->keys[i] != 0U) keys[used++] = map->keys[i];
+    }
+    *count = used;
+    return keys;
+}
+
+/* ---- LongArrayFIFOQueue ---- */
+
+/* LongArrayFIFOQueue.enqueue of a node and its entry */
+static bool mc777_light_queue_push(Mc777LightQueue *queue, uint64_t node, uint64_t entry)
+{
+    if (queue->count + 2U > queue->capacity) {
+        const size_t capacity = queue->capacity == 0U ? 64U : queue->capacity * 2U;
+        uint64_t *items = malloc(capacity * sizeof(*items));
+        if (items == NULL) return false;
+        for (size_t i = 0U; i < queue->count; i++) {
+            items[i] = queue->items[(queue->head + i) % queue->capacity];
+        }
+        free(queue->items);
+        queue->items = items;
+        queue->capacity = capacity;
+        queue->head = 0U;
+    }
+    queue->items[(queue->head + queue->count) % queue->capacity] = node;
+    queue->items[(queue->head + queue->count + 1U) % queue->capacity] = entry;
+    queue->count += 2U;
+    return true;
+}
+
+/* LongArrayFIFOQueue.dequeueLong of a node and its entry */
+static bool mc777_light_queue_pop(Mc777LightQueue *queue, uint64_t *node, uint64_t *entry)
+{
+    if (queue->count < 2U) return false;
+    *node = queue->items[queue->head];
+    *entry = queue->items[(queue->head + 1U) % queue->capacity];
+    queue->head = (queue->head + 2U) % queue->capacity;
+    queue->count -= 2U;
+    return true;
+}
+
+/* ---- block light properties ---- */
+
+/* the light properties of a state, never NULL */
+static const Mc777BlockLight *mc777_light_props(const Mc777LightEngine *level,
+    int32_t state_id)
+{
+    const Mc777BlockLight *props = level->block_light(state_id);
+    return props != NULL ? props : &mc777_light_air_props;
+}
+
+/* LightEngine.isEmptyShape */
+static bool mc777_light_is_empty_shape(const Mc777BlockLight *props)
+{
+    return (props->flags & MC777_LIGHT_FLAG_CAN_OCCLUDE) == 0U
+        || (props->flags & MC777_LIGHT_FLAG_USE_SHAPE) == 0U;
+}
+
+/* LightEngine.getOcclusionShape(BlockState, Direction) as a face shape id */
+static uint16_t mc777_light_occlusion_face(const Mc777BlockLight *props, int direction)
+{
+    return mc777_light_is_empty_shape(props) ? (uint16_t)MC777_LIGHT_FACE_EMPTY
+                                             : props->face_shape[direction];
+}
+
+/* Shapes.faceShapeOccludes */
+static bool mc777_light_face_occludes(const Mc777LightEngine *level, uint16_t shape,
+    uint16_t occluder)
+{
+    if (shape == MC777_LIGHT_FACE_BLOCK || occluder == MC777_LIGHT_FACE_BLOCK) return true;
+    if (shape == MC777_LIGHT_FACE_EMPTY && occluder == MC777_LIGHT_FACE_EMPTY) return false;
+    return level->faces_occlude(shape, occluder);
+}
+
+/* LightEngine.shapeOccludes */
+static bool mc777_light_shape_occludes(const Mc777LightEngine *level,
+    const Mc777BlockLight *from, const Mc777BlockLight *to, int direction)
+{
+    return mc777_light_face_occludes(level, mc777_light_occlusion_face(from, direction),
+        mc777_light_occlusion_face(to, direction ^ 1));
+}
+
+/* LightEngine.getOpacity */
+static int32_t mc777_light_opacity(const Mc777BlockLight *props)
+{
+    return props->dampening > 1U ? (int32_t)props->dampening : 1;
+}
+
+/* LightEngine.hasDifferentLightProperties */
+static bool mc777_light_different_properties(const Mc777LightEngine *level,
+    int32_t old_state, int32_t new_state)
+{
+    if (new_state == old_state) return false;
+    const Mc777BlockLight *old_props = mc777_light_props(level, old_state);
+    const Mc777BlockLight *new_props = mc777_light_props(level, new_state);
+    return new_props->dampening != old_props->dampening
+        || new_props->emission != old_props->emission
+        || (new_props->flags & MC777_LIGHT_FLAG_USE_SHAPE) != 0U
+        || (old_props->flags & MC777_LIGHT_FLAG_USE_SHAPE) != 0U;
+}
+
+/* ChunkSkyLightSources.isEdgeOccluded */
+static bool mc777_light_edge_occluded(const Mc777LightEngine *level,
+    const Mc777BlockLight *top, const Mc777BlockLight *bottom)
+{
+    if (bottom->dampening != 0U) return true;
+    return mc777_light_face_occludes(level,
+        mc777_light_occlusion_face(top, MC777_LIGHT_DIR_DOWN),
+        mc777_light_occlusion_face(bottom, MC777_LIGHT_DIR_UP));
+}
+
+/* ---- block access ---- */
+
+/* LightEngine.getState: bedrock in an unloaded column, air outside the build height */
+static const Mc777BlockLight *mc777_light_state_props(const Mc777LightEngine *level,
+    uint64_t node)
+{
+    const int32_t x = mc777_light_node_x(node);
+    const int32_t y = mc777_light_node_y(node);
+    const int32_t z = mc777_light_node_z(node);
+    if (!level->getter.has_chunk(level->getter.world, mc777_light_to_section(x),
+            mc777_light_to_section(z))) {
+        return mc777_light_props(level, MC777_LIGHT_STATE_BEDROCK);
+    }
+    if ((int64_t)y < level->min_y || (int64_t)y - level->min_y >= level->height) {
+        return mc777_light_props(level, MC777_STATE_AIR);
+    }
+    const Mc777BlockPos pos = { x, y, z };
+    return mc777_light_props(level, level->getter.block_state(level->getter.world, pos));
+}
+
+/* LevelChunk.getBlockState of a loaded column (air outside the build height) */
+static const Mc777BlockLight *mc777_light_column_props(const Mc777LightEngine *level,
+    int32_t chunk_x, int32_t chunk_z, int32_t local_x, int32_t y, int32_t local_z)
+{
+    if ((int64_t)y < level->min_y || (int64_t)y - level->min_y >= level->height) {
+        return mc777_light_props(level, MC777_STATE_AIR);
+    }
+    const Mc777BlockPos pos = {
+        (int32_t)((int64_t)chunk_x * 16 + local_x), y, (int32_t)((int64_t)chunk_z * 16 + local_z)
+    };
+    return mc777_light_props(level, level->getter.block_state(level->getter.world, pos));
+}
+
+/* the column record of a chunk, NULL when absent */
+static Mc777LightColumn *mc777_light_column(const Mc777LightEngine *level,
+    int32_t chunk_x, int32_t chunk_z)
+{
+    Mc777LightValue value;
+    if (!mc777_light_map_get(&level->columns, mc777_light_chunk_key(chunk_x, chunk_z), &value)) {
+        return NULL;
+    }
+    return value.column;
+}
+
+/* a column record with every section empty and no sky light sources */
+static Mc777LightColumn *mc777_light_column_new(const Mc777LightEngine *level)
+{
+    Mc777LightColumn *column = calloc(1U, sizeof(*column) + (size_t)level->section_count);
+    if (column == NULL) return NULL;
+    for (int i = 0; i < 256; i++) column->sources[i] = level->min_y - 1;
+    return column;
+}
+
+/* stores a column record, freeing the one it replaces */
+static bool mc777_light_column_store(Mc777LightEngine *level, int32_t chunk_x,
+    int32_t chunk_z, Mc777LightColumn *column)
+{
+    Mc777LightValue value, old;
+    value.column = column;
+    const int result = mc777_light_map_put(&level->columns,
+        mc777_light_chunk_key(chunk_x, chunk_z), value, &old);
+    if (result < 0) return false;
+    if (result == 0) free(old.column);
+    return true;
+}
+
+/* drops a column record */
+static void mc777_light_column_drop(Mc777LightEngine *level, int32_t chunk_x,
+    int32_t chunk_z)
+{
+    Mc777LightValue old;
+    if (mc777_light_map_remove(&level->columns, mc777_light_chunk_key(chunk_x, chunk_z), &old)) {
+        free(old.column);
+    }
+}
+
+/* ---- ChunkSkyLightSources ---- */
+
+/* SkyLightEngine.getLowestSourceY over SkyLightEngine.getChunkSources */
+static int32_t mc777_light_lowest_source(const Mc777LightEngine *level, int32_t x,
+    int32_t z, int32_t default_value)
+{
+    const int32_t chunk_x = mc777_light_to_section(x);
+    const int32_t chunk_z = mc777_light_to_section(z);
+    if (!level->getter.has_chunk(level->getter.world, chunk_x, chunk_z)) return default_value;
+    const Mc777LightColumn *column = mc777_light_column(level, chunk_x, chunk_z);
+    if (column == NULL) return INT32_MIN;
+    /* ChunkSkyLightSources.getLowestSourceY, extendSourcesBelowWorld */
+    const int32_t value = column->sources[mc777_light_local(x) + mc777_light_local(z) * 16];
+    return value == level->min_y - 1 ? INT32_MIN : value;
+}
+
+/* ChunkSkyLightSources.getHighestLowestSourceY (a missing record is a new ChunkSkyLightSources) */
+static int32_t mc777_light_highest_source(const Mc777LightEngine *level,
+    const Mc777LightColumn *column)
+{
+    int32_t highest = level->min_y - 1;
+    if (column != NULL) {
+        for (int i = 0; i < 256; i++) {
+            if (column->sources[i] > highest) highest = column->sources[i];
+        }
+    }
+    return highest == level->min_y - 1 ? INT32_MIN : highest;
+}
+
+/* ChunkSkyLightSources.findLowestSourceBelow */
+static int32_t mc777_light_source_below(const Mc777LightEngine *level, int32_t chunk_x,
+    int32_t chunk_z, int32_t local_x, int32_t local_z, int32_t start_y,
+    const Mc777BlockLight *start)
+{
+    const int32_t min = level->min_y - 1;
+    int32_t top_y = start_y;
+    int32_t bottom_y = start_y - 1;
+    const Mc777BlockLight *top = start;
+    while (bottom_y >= min) {
+        const Mc777BlockLight *bottom = mc777_light_column_props(level, chunk_x, chunk_z,
+            local_x, bottom_y, local_z);
+        if (mc777_light_edge_occluded(level, top, bottom)) return top_y;
+        top = bottom;
+        top_y = bottom_y;
+        bottom_y--;
+    }
+    return min;
+}
+
+/* ChunkSkyLightSources.updateEdge */
+static bool mc777_light_source_edge(const Mc777LightEngine *level, Mc777LightColumn *column,
+    int32_t chunk_x, int32_t chunk_z, int32_t local_x, int32_t local_z, int32_t old_top,
+    int32_t top_y, const Mc777BlockLight *top, int32_t bottom_y, const Mc777BlockLight *bottom)
+{
+    const int32_t cell = local_x + local_z * 16;
+    if (mc777_light_edge_occluded(level, top, bottom)) {
+        if (top_y > old_top) {
+            column->sources[cell] = top_y;
+            return true;
+        }
+    } else if (top_y == old_top) {
+        column->sources[cell] = mc777_light_source_below(level, chunk_x, chunk_z, local_x,
+            local_z, bottom_y, bottom);
+        return true;
+    }
+    return false;
+}
+
+/* ChunkSkyLightSources.update (the level is the chunk) */
+static void mc777_light_source_update(const Mc777LightEngine *level, Mc777LightColumn *column,
+    int32_t chunk_x, int32_t chunk_z, int32_t local_x, int32_t y, int32_t local_z)
+{
+    const int32_t current = column->sources[local_x + local_z * 16];
+    if (y + 1 < current) return;
+    const Mc777BlockLight *top = mc777_light_column_props(level, chunk_x, chunk_z,
+        local_x, y + 1, local_z);
+    const Mc777BlockLight *middle = mc777_light_column_props(level, chunk_x, chunk_z,
+        local_x, y, local_z);
+    if (mc777_light_source_edge(level, column, chunk_x, chunk_z, local_x, local_z, current,
+            y + 1, top, y, middle)) {
+        return;
+    }
+    const Mc777BlockLight *bottom = mc777_light_column_props(level, chunk_x, chunk_z,
+        local_x, y - 1, local_z);
+    (void)mc777_light_source_edge(level, column, chunk_x, chunk_z, local_x, local_z, current,
+        y, middle, y - 1, bottom);
+}
+
+/* ChunkSkyLightSources.findLowestSourceY over the sections of a chunk packet */
+static bool mc777_light_source_scan(const Mc777LightEngine *level,
+    const Mc777LightColumn *column, const McChunkSectionView *sections, int32_t top_index,
+    int32_t x, int32_t z, int32_t *lowest)
+{
+    int32_t top_y = mc777_light_to_block(level->min_section + top_index + 1);
+    int32_t bottom_y = top_y - 1;
+    const Mc777BlockLight *top = mc777_light_props(level, MC777_STATE_AIR);
+    for (int32_t index = top_index; index >= 0; index--) {
+        if (column->non_empty[index] == 0U) {
+            top = mc777_light_props(level, MC777_STATE_AIR);
+            top_y = mc777_light_to_block(level->min_section + index);
+            bottom_y = top_y - 1;
+            continue;
+        }
+        for (int32_t y = 15; y >= 0; y--) {
+            int32_t state = MC777_STATE_AIR;
+            if (!mc_chunk_section_block_state(&sections[index],
+                    (uint32_t)((y << 8) | (z << 4) | x), &state)) {
+                return false;
+            }
+            const Mc777BlockLight *bottom = mc777_light_props(level, state);
+            if (mc777_light_edge_occluded(level, top, bottom)) {
+                *lowest = top_y;
+                return true;
+            }
+            top = bottom;
+            top_y = bottom_y;
+            bottom_y--;
+        }
+    }
+    *lowest = level->min_y - 1;
+    return true;
+}
+
+/* ChunkSkyLightSources.fillFrom over the sections of a chunk packet */
+static bool mc777_light_source_fill(const Mc777LightEngine *level, Mc777LightColumn *column,
+    const McChunkSectionView *sections)
+{
+    const int32_t min = level->min_y - 1;
+    int32_t top_index = -1;
+    for (int32_t index = level->section_count - 1; index >= 0; index--) {
+        if (column->non_empty[index] != 0U) {
+            top_index = index;
+            break;
+        }
+    }
+    for (int32_t z = 0; z < 16; z++) {
+        for (int32_t x = 0; x < 16; x++) {
+            int32_t lowest = min;
+            if (top_index >= 0
+                && !mc777_light_source_scan(level, column, sections, top_index, x, z, &lowest)) {
+                return false;
+            }
+            column->sources[x + z * 16] = lowest > min ? lowest : min;
+        }
+    }
+    return true;
+}
+
+/* ---- LayerLightSectionStorage ---- */
+
+/* DataLayerStorageMap.getLayer */
+static Mc777DataLayer *mc777_light_st_layer(const Mc777LightSectionMap *sections,
+    uint64_t section)
+{
+    Mc777LightValue value;
+    return mc777_light_map_get(&sections->layers, section, &value) ? value.layer : NULL;
+}
+
+/* DataLayerStorageMap.setLayer (the map takes its own reference) */
+static bool mc777_light_st_set_layer(Mc777LightLayerEngine *engine,
+    Mc777LightSectionMap *sections, uint64_t section, Mc777DataLayer *layer)
+{
+    Mc777LightValue value, old;
+    value.layer = layer;
+    const int result = mc777_light_map_put(&sections->layers, section, value, &old);
+    if (result < 0) {
+        engine->level->oom = true;
+        return false;
+    }
+    (void)mc777_light_layer_retain(layer);
+    if (result == 0) mc777_light_layer_release(old.layer);
+    return true;
+}
+
+/* SkyDataLayerStorageMap.topSections.get (default currentLowestY) */
+static int32_t mc777_light_st_top(const Mc777LightSectionMap *sections, uint64_t zero_node)
+{
+    Mc777LightValue value;
+    return mc777_light_map_get(&sections->top_sections, zero_node, &value)
+        ? value.value : sections->current_lowest_y;
+}
+
+/* SkyDataLayerStorageMap.topSections.put */
+static void mc777_light_st_set_top(Mc777LightLayerEngine *engine, uint64_t zero_node,
+    int32_t top)
+{
+    Mc777LightValue value, old;
+    value.value = top;
+    if (mc777_light_map_put(&engine->updating.top_sections, zero_node, value, &old) < 0) {
+        engine->level->oom = true;
+    }
+}
+
+/* LayerLightSectionStorage.storingLightForSection */
+static bool mc777_light_st_storing(const Mc777LightLayerEngine *engine, uint64_t section)
+{
+    return mc777_light_st_layer(&engine->updating, section) != NULL;
+}
+
+/* LayerLightSectionStorage.lightOnInSection / lightOnInColumn */
+static bool mc777_light_st_light_on(const Mc777LightLayerEngine *engine, uint64_t zero_node)
+{
+    const bool listed = mc777_light_map_contains(&engine->columns_with_sources, zero_node);
+    return engine->level->arena ? !listed : listed;
+}
+
+/* LayerLightSectionStorage.setLightEnabled */
+static void mc777_light_st_set_light_enabled(Mc777LightLayerEngine *engine,
+    uint64_t zero_node, bool enable)
+{
+    if (enable != engine->level->arena) {
+        if (mc777_light_map_add(&engine->columns_with_sources, zero_node) < 0) {
+            engine->level->oom = true;
+        }
+    } else {
+        (void)mc777_light_map_remove(&engine->columns_with_sources, zero_node, NULL);
+    }
+}
+
+/* adds a section to changedSections: true when it was not there yet */
+static bool mc777_light_st_mark_changed(Mc777LightLayerEngine *engine, uint64_t section,
+    bool *failed)
+{
+    const int added = mc777_light_map_add(&engine->changed_sections, section);
+    *failed = added < 0;
+    if (*failed) engine->level->oom = true;
+    return added > 0;
+}
+
+/* DataLayerStorageMap.copyDataLayer */
+static Mc777DataLayer *mc777_light_st_copy_layer(Mc777LightLayerEngine *engine,
+    uint64_t section, const Mc777DataLayer *layer)
+{
+    Mc777DataLayer *copy = mc777_light_layer_copy(layer);
+    if (copy == NULL) {
+        engine->level->oom = true;
+        return NULL;
+    }
+    const bool stored = mc777_light_st_set_layer(engine, &engine->updating, section, copy);
+    mc777_light_layer_release(copy);
+    return stored ? copy : NULL;
+}
+
+/* LayerLightSectionStorage.getDataLayerToWrite */
+static Mc777DataLayer *mc777_light_st_layer_to_write(Mc777LightLayerEngine *engine,
+    uint64_t section)
+{
+    Mc777DataLayer *layer = mc777_light_st_layer(&engine->updating, section);
+    bool failed;
+    if (layer == NULL) return NULL;
+    if (mc777_light_st_mark_changed(engine, section, &failed)) {
+        layer = mc777_light_st_copy_layer(engine, section, layer);
+    }
+    return failed ? NULL : layer;
+}
+
+/* LayerLightSectionStorage.getStoredLevel */
+static int32_t mc777_light_st_get_level(const Mc777LightLayerEngine *engine, uint64_t node)
+{
+    const Mc777DataLayer *layer = mc777_light_st_layer(&engine->updating,
+        mc777_light_node_section(node));
+    if (layer == NULL) return 0; /* a NullPointerException in Java: never reached */
+    return mc777_light_layer_get(layer, mc777_light_local(mc777_light_node_x(node)),
+        mc777_light_local(mc777_light_node_y(node)), mc777_light_local(mc777_light_node_z(node)));
+}
+
+/* LayerLightSectionStorage.setStoredLevel */
+static void mc777_light_st_set_level(Mc777LightLayerEngine *engine, uint64_t node,
+    int32_t value)
+{
+    const uint64_t section = mc777_light_node_section(node);
+    bool failed;
+    const bool first = mc777_light_st_mark_changed(engine, section, &failed);
+    Mc777DataLayer *layer = mc777_light_st_layer(&engine->updating, section);
+    if (failed || layer == NULL) return;
+    if (first) {
+        layer = mc777_light_st_copy_layer(engine, section, layer);
+        if (layer == NULL) return;
+    }
+    if (!mc777_light_layer_set(layer, mc777_light_local(mc777_light_node_x(node)),
+            mc777_light_local(mc777_light_node_y(node)),
+            mc777_light_local(mc777_light_node_z(node)), value)) {
+        engine->level->oom = true;
+    }
+}
+
+/* SkyLightSectionStorage.repeatFirstLayer */
+static Mc777DataLayer *mc777_light_st_repeat_first_layer(const Mc777DataLayer *data)
+{
+    if (data->data == NULL) return mc777_light_layer_copy(data);
+    unsigned char output[MC777_LIGHT_LAYER_BYTES];
+    for (size_t i = 0U; i < 16U; i++) memcpy(output + i * 128U, data->data, 128U);
+    return mc777_light_layer_from_bytes(output);
+}
+
+/* LayerLightSectionStorage.createDataLayer / SkyLightSectionStorage.createDataLayer (a new reference) */
+static Mc777DataLayer *mc777_light_st_create_layer(Mc777LightLayerEngine *engine,
+    uint64_t section)
+{
+    Mc777LightValue queued;
+    if (mc777_light_map_get(&engine->queued_sections, section, &queued)) {
+        return mc777_light_layer_retain(queued.layer);
+    }
+    if (!engine->sky) return mc777_light_layer_new(0);
+    const uint64_t zero_node = mc777_light_zero_node(section);
+    const int32_t top = mc777_light_st_top(&engine->updating, zero_node);
+    if (top != engine->updating.current_lowest_y && mc777_light_section_y(section) < top) {
+        uint64_t above = mc777_light_section_offset(section, 0, 1, 0);
+        const Mc777DataLayer *above_data;
+        while ((above_data = mc777_light_st_layer(&engine->updating, above)) == NULL
+            && mc777_light_section_y(above) < top) {
+            above = mc777_light_section_offset(above, 0, 1, 0);
+        }
+        /* topSections always has a layer below its top: the walk ends on one */
+        if (above_data != NULL) return mc777_light_st_repeat_first_layer(above_data);
+    }
+    return mc777_light_layer_new(mc777_light_st_light_on(engine, zero_node) ? 15 : 0);
+}
+
+/* SkyLightSectionStorage.onNodeAdded */
+static void mc777_light_sky_node_added(Mc777LightLayerEngine *engine, uint64_t section)
+{
+    const int32_t y = mc777_light_section_y(section);
+    if (engine->updating.current_lowest_y > y) engine->updating.current_lowest_y = y;
+    const uint64_t zero_node = mc777_light_zero_node(section);
+    if (mc777_light_st_top(&engine->updating, zero_node) < y + 1) {
+        mc777_light_st_set_top(engine, zero_node, y + 1);
+    }
+}
+
+/* SkyLightSectionStorage.onNodeRemoved */
+static void mc777_light_sky_node_removed(Mc777LightLayerEngine *engine, uint64_t section)
+{
+    const uint64_t zero_node = mc777_light_zero_node(section);
+    int32_t y = mc777_light_section_y(section);
+    if (mc777_light_st_top(&engine->updating, zero_node) != y + 1) return;
+    uint64_t top = section;
+    while (!mc777_light_st_storing(engine, top) && y >= engine->updating.current_lowest_y) {
+        y--;
+        top = mc777_light_section_offset(top, 0, -1, 0);
+    }
+    if (mc777_light_st_storing(engine, top)) {
+        mc777_light_st_set_top(engine, zero_node, y + 1);
+    } else {
+        (void)mc777_light_map_remove(&engine->updating.top_sections, zero_node, NULL);
+    }
+}
+
+/* LayerLightSectionStorage.initializeSection */
+static void mc777_light_st_initialize_section(Mc777LightLayerEngine *engine, uint64_t section)
+{
+    if (mc777_light_map_remove(&engine->to_remove, section, NULL)) return;
+    Mc777DataLayer *layer = mc777_light_st_create_layer(engine, section);
+    bool failed;
+    if (layer == NULL) {
+        engine->level->oom = true;
+        return;
+    }
+    (void)mc777_light_st_set_layer(engine, &engine->updating, section, layer);
+    mc777_light_layer_release(layer);
+    (void)mc777_light_st_mark_changed(engine, section, &failed);
+    if (engine->sky) mc777_light_sky_node_added(engine, section);
+    engine->has_inconsistencies = true;
+}
+
+/* LayerLightSectionStorage.putSectionState (with removeSection) */
+static void mc777_light_st_put_state(Mc777LightLayerEngine *engine, uint64_t section,
+    uint32_t state)
+{
+    Mc777LightValue value, old;
+    if (state != 0U) {
+        value.value = (int32_t)state;
+        const int result = mc777_light_map_put(&engine->section_states, section, value, &old);
+        if (result < 0) {
+            engine->level->oom = true;
+        } else if (result > 0 || old.value == 0) {
+            mc777_light_st_initialize_section(engine, section);
+        }
+    } else if (mc777_light_map_remove(&engine->section_states, section, &old) && old.value != 0) {
+        /* removeSection */
+        if (mc777_light_map_add(&engine->to_remove, section) < 0) engine->level->oom = true;
+        engine->has_inconsistencies = true;
+    }
+}
+
+/* Long2ByteOpenHashMap.get of sectionStates (default 0) */
+static uint32_t mc777_light_st_state(const Mc777LightLayerEngine *engine, uint64_t section)
+{
+    Mc777LightValue value;
+    return mc777_light_map_get(&engine->section_states, section, &value)
+        ? (uint32_t)value.value : 0U;
+}
+
+/* LayerLightSectionStorage.updateSectionStatus */
+static void mc777_light_st_update_section_status(Mc777LightLayerEngine *engine,
+    uint64_t section, bool empty)
+{
+    const uint32_t state = mc777_light_st_state(engine, section);
+    const uint32_t new_state = empty ? state & ~MC777_LIGHT_STATE_HAS_DATA
+                                     : state | MC777_LIGHT_STATE_HAS_DATA;
+    if (state == new_state) return;
+    mc777_light_st_put_state(engine, section, new_state);
+    for (int32_t dx = -1; dx <= 1; dx++) {
+        for (int32_t dy = -1; dy <= 1; dy++) {
+            for (int32_t dz = -1; dz <= 1; dz++) {
+                if (dx == 0 && dy == 0 && dz == 0) continue;
+                const uint64_t neighbor = mc777_light_section_offset(section, dx, dy, dz);
+                const uint32_t neighbor_state = mc777_light_st_state(engine, neighbor);
+                const int32_t count = (int32_t)(neighbor_state & MC777_LIGHT_STATE_NEIGHBORS)
+                    + (empty ? -1 : 1);
+                if (count < 0 || count > 26) continue; /* IllegalArgumentException: never reached */
+                mc777_light_st_put_state(engine, neighbor,
+                    (neighbor_state & ~MC777_LIGHT_STATE_NEIGHBORS) | (uint32_t)count);
+            }
+        }
+    }
+}
+
+/* LayerLightSectionStorage.queueSectionData (NULL data removes the queued layer) */
+static void mc777_light_st_queue_section_data(Mc777LightLayerEngine *engine,
+    uint64_t section, Mc777DataLayer *data)
+{
+    Mc777LightValue value, old;
+    if (data != NULL) {
+        value.layer = data;
+        const int result = mc777_light_map_put(&engine->queued_sections, section, value, &old);
+        if (result < 0) {
+            engine->level->oom = true;
+            return;
+        }
+        (void)mc777_light_layer_retain(data);
+        if (result == 0) mc777_light_layer_release(old.layer);
+        engine->has_inconsistencies = true;
+    } else if (mc777_light_map_remove(&engine->queued_sections, section, &old)) {
+        mc777_light_layer_release(old.layer);
+    }
+}
+
+/* LayerLightSectionStorage.markNewInconsistencies */
+static void mc777_light_st_mark_new_inconsistencies(Mc777LightLayerEngine *engine)
+{
+    if (!engine->has_inconsistencies) return;
+    engine->has_inconsistencies = false;
+    uint32_t count = 0U;
+    uint64_t *nodes = mc777_light_map_keys(&engine->to_remove, &count);
+    if (nodes == NULL) {
+        engine->level->oom = true;
+        return;
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        Mc777LightValue old;
+        if (mc777_light_map_remove(&engine->queued_sections, nodes[i], &old)) {
+            mc777_light_layer_release(old.layer);
+        }
+        if (mc777_light_map_remove(&engine->updating.layers, nodes[i], &old)) {
+            mc777_light_layer_release(old.layer);
+        }
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        bool failed;
+        if (engine->sky) mc777_light_sky_node_removed(engine, nodes[i]);
+        (void)mc777_light_st_mark_changed(engine, nodes[i], &failed);
+    }
+    free(nodes);
+    mc777_light_map_clear(&engine->to_remove);
+    nodes = mc777_light_map_keys(&engine->queued_sections, &count);
+    if (nodes == NULL) {
+        engine->level->oom = true;
+        return;
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        if (!mc777_light_st_storing(engine, nodes[i])) continue;
+        Mc777LightValue data;
+        bool failed;
+        (void)mc777_light_map_get(&engine->queued_sections, nodes[i], &data);
+        if (mc777_light_st_layer(&engine->updating, nodes[i]) != data.layer) {
+            (void)mc777_light_st_set_layer(engine, &engine->updating, nodes[i], data.layer);
+            (void)mc777_light_st_mark_changed(engine, nodes[i], &failed);
+        }
+        if (mc777_light_map_remove(&engine->queued_sections, nodes[i], &data)) {
+            mc777_light_layer_release(data.layer);
+        }
+    }
+    free(nodes);
+}
+
+/* releases the layers and tables of a section map */
+static void mc777_light_st_free_sections(Mc777LightSectionMap *sections)
+{
+    if (sections->layers.keys != NULL) {
+        for (uint32_t i = 0U; i <= sections->layers.n; i++) {
+            if (i == sections->layers.n ? sections->layers.contains_null
+                                        : sections->layers.keys[i] != 0U) {
+                mc777_light_layer_release(sections->layers.values[i].layer);
+            }
+        }
+    }
+    mc777_light_map_free(&sections->layers);
+    mc777_light_map_free(&sections->top_sections);
+}
+
+/* LayerLightSectionStorage.swapSectionMap */
+static void mc777_light_st_swap_section_map(Mc777LightLayerEngine *engine)
+{
+    if (engine->changed_sections.size == 0U) return;
+    /* SkyDataLayerStorageMap.copy / BlockDataLayerStorageMap.copy */
+    Mc777LightSectionMap copy;
+    memset(&copy, 0, sizeof(copy));
+    if (!mc777_light_map_clone(&copy.layers, &engine->updating.layers)
+        || !mc777_light_map_clone(&copy.top_sections, &engine->updating.top_sections)) {
+        mc777_light_map_free(&copy.layers);
+        engine->level->oom = true;
+        return;
+    }
+    copy.current_lowest_y = engine->updating.current_lowest_y;
+    for (uint32_t i = 0U; i <= copy.layers.n; i++) {
+        if (i == copy.layers.n ? copy.layers.contains_null : copy.layers.keys[i] != 0U) {
+            (void)mc777_light_layer_retain(copy.layers.values[i].layer);
+        }
+    }
+    mc777_light_st_free_sections(&engine->visible);
+    engine->visible = copy;
+    mc777_light_map_clear(&engine->changed_sections);
+}
+
+/* BlockLightSectionStorage.getLightValue */
+static int32_t mc777_light_block_value(const Mc777LightLayerEngine *engine, uint64_t node)
+{
+    const Mc777DataLayer *layer = mc777_light_st_layer(&engine->visible,
+        mc777_light_node_section(node));
+    if (layer == NULL) return 0;
+    return mc777_light_layer_get(layer, mc777_light_local(mc777_light_node_x(node)),
+        mc777_light_local(mc777_light_node_y(node)), mc777_light_local(mc777_light_node_z(node)));
+}
+
+/* SkyLightSectionStorage.getLightValue(blockNode, false) */
+static int32_t mc777_light_sky_value(const Mc777LightLayerEngine *engine, uint64_t node)
+{
+    uint64_t section = mc777_light_node_section(node);
+    int32_t section_y = mc777_light_section_y(section);
+    const Mc777LightSectionMap *sections = &engine->visible;
+    const int32_t top = mc777_light_st_top(sections, mc777_light_zero_node(section));
+    if (top == sections->current_lowest_y || section_y >= top) return 15;
+    const Mc777DataLayer *layer = mc777_light_st_layer(sections, section);
+    if (layer == NULL) {
+        node &= ~15ULL; /* BlockPos.getFlatIndex */
+        while (layer == NULL) {
+            if (++section_y >= top) return 15;
+            section = mc777_light_section_offset(section, 0, 1, 0);
+            layer = mc777_light_st_layer(sections, section);
+        }
+    }
+    return mc777_light_layer_get(layer, mc777_light_local(mc777_light_node_x(node)),
+        mc777_light_local(mc777_light_node_y(node)), mc777_light_local(mc777_light_node_z(node)));
+}
+
+/* SkyLightSectionStorage.hasLightDataAtOrBelow */
+static bool mc777_light_sky_data_at_or_below(const Mc777LightLayerEngine *engine,
+    int32_t section_y)
+{
+    return section_y >= engine->updating.current_lowest_y;
+}
+
+/* SkyLightSectionStorage.isAboveData */
+static bool mc777_light_sky_above_data(const Mc777LightLayerEngine *engine, uint64_t section)
+{
+    const int32_t top = mc777_light_st_top(&engine->updating, mc777_light_zero_node(section));
+    return top == engine->updating.current_lowest_y || mc777_light_section_y(section) >= top;
+}
+
+/* ---- LightEngine ---- */
+
+/* LightEngine.enqueueDecrease */
+static void mc777_light_enqueue_decrease(Mc777LightLayerEngine *engine, uint64_t node,
+    uint64_t entry)
+{
+    if (!mc777_light_queue_push(&engine->decrease_queue, node, entry)) engine->level->oom = true;
+}
+
+/* LightEngine.enqueueIncrease */
+static void mc777_light_enqueue_increase(Mc777LightLayerEngine *engine, uint64_t node,
+    uint64_t entry)
+{
+    if (!mc777_light_queue_push(&engine->increase_queue, node, entry)) engine->level->oom = true;
+}
+
+/* QueueEntry.decreaseAllDirections */
+static uint64_t mc777_light_decrease_all(int32_t level)
+{
+    return MC777_LIGHT_ENTRY_DIRECTIONS | ((uint64_t)level & MC777_LIGHT_ENTRY_LEVEL);
+}
+
+/* QueueEntry.decreaseSkipOneDirection */
+static uint64_t mc777_light_decrease_skip(int32_t level, int direction)
+{
+    return (MC777_LIGHT_ENTRY_DIRECTIONS & ~(1ULL << (direction + 4)))
+        | ((uint64_t)level & MC777_LIGHT_ENTRY_LEVEL);
+}
+
+/* QueueEntry.increaseLightFromEmission */
+static uint64_t mc777_light_increase_emission(int32_t level, bool from_empty_shape)
+{
+    return MC777_LIGHT_ENTRY_DIRECTIONS | MC777_LIGHT_ENTRY_FROM_EMISSION
+        | (from_empty_shape ? MC777_LIGHT_ENTRY_FROM_EMPTY_SHAPE : 0U)
+        | ((uint64_t)level & MC777_LIGHT_ENTRY_LEVEL);
+}
+
+/* QueueEntry.increaseSkipOneDirection */
+static uint64_t mc777_light_increase_skip(int32_t level, bool from_empty_shape, int direction)
+{
+    return (MC777_LIGHT_ENTRY_DIRECTIONS & ~(1ULL << (direction + 4)))
+        | (from_empty_shape ? MC777_LIGHT_ENTRY_FROM_EMPTY_SHAPE : 0U)
+        | ((uint64_t)level & MC777_LIGHT_ENTRY_LEVEL);
+}
+
+/* QueueEntry.increaseOnlyOneDirection */
+static uint64_t mc777_light_increase_one(int32_t level, bool from_empty_shape, int direction)
+{
+    return (1ULL << (direction + 4)) | (from_empty_shape ? MC777_LIGHT_ENTRY_FROM_EMPTY_SHAPE : 0U)
+        | ((uint64_t)level & MC777_LIGHT_ENTRY_LEVEL);
+}
+
+/* QueueEntry.shouldPropagateInDirection */
+static bool mc777_light_entry_direction(uint64_t entry, int direction)
+{
+    return (entry & (1ULL << (direction + 4))) != 0U;
+}
+
+/* the level of an entry: QueueEntry.getFromLevel */
+static int32_t mc777_light_entry_level(uint64_t entry)
+{
+    return (int32_t)(entry & MC777_LIGHT_ENTRY_LEVEL);
+}
+
+/* ---- BlockLightEngine ---- */
+
+/* BlockLightEngine.getEmission */
+static int32_t mc777_light_block_emission(const Mc777LightLayerEngine *engine, uint64_t node,
+    const Mc777BlockLight *props)
+{
+    if (props->emission == 0U) return 0;
+    return mc777_light_st_light_on(engine, mc777_light_zero_node(mc777_light_node_section(node)))
+        ? (int32_t)props->emission : 0;
+}
+
+/* BlockLightEngine.checkNode */
+static void mc777_light_block_check_node(Mc777LightLayerEngine *engine, uint64_t node)
+{
+    if (!mc777_light_st_storing(engine, mc777_light_node_section(node))) return;
+    const Mc777BlockLight *props = mc777_light_state_props(engine->level, node);
+    const int32_t emission = mc777_light_block_emission(engine, node, props);
+    const int32_t old_level = mc777_light_st_get_level(engine, node);
+    if (emission < old_level) {
+        mc777_light_st_set_level(engine, node, 0);
+        mc777_light_enqueue_decrease(engine, node, mc777_light_decrease_all(old_level));
+    } else {
+        mc777_light_enqueue_decrease(engine, node, mc777_light_decrease_all(1)); /* PULL_LIGHT_IN_ENTRY */
+    }
+    if (emission > 0) {
+        mc777_light_enqueue_increase(engine, node,
+            mc777_light_increase_emission(emission, mc777_light_is_empty_shape(props)));
+    }
+}
+
+/* BlockLightEngine.propagateIncrease */
+static void mc777_light_block_propagate_increase(Mc777LightLayerEngine *engine,
+    uint64_t from, uint64_t entry, int32_t from_level)
+{
+    const Mc777BlockLight *from_props = NULL;
+    for (int direction = 0; direction < 6; direction++) {
+        if (!mc777_light_entry_direction(entry, direction)) continue;
+        const uint64_t to = mc777_light_node_step(from, direction);
+        if (!mc777_light_st_storing(engine, mc777_light_node_section(to))) continue;
+        const int32_t to_level = mc777_light_st_get_level(engine, to);
+        if (from_level - 1 <= to_level) continue;
+        const Mc777BlockLight *to_props = mc777_light_state_props(engine->level, to);
+        const int32_t new_level = from_level - mc777_light_opacity(to_props);
+        if (new_level <= to_level) continue;
+        if (from_props == NULL) {
+            from_props = (entry & MC777_LIGHT_ENTRY_FROM_EMPTY_SHAPE) != 0U
+                ? mc777_light_props(engine->level, MC777_STATE_AIR)
+                : mc777_light_state_props(engine->level, from);
+        }
+        if (mc777_light_shape_occludes(engine->level, from_props, to_props, direction)) continue;
+        mc777_light_st_set_level(engine, to, new_level);
+        if (new_level > 1) {
+            mc777_light_enqueue_increase(engine, to, mc777_light_increase_skip(new_level,
+                mc777_light_is_empty_shape(to_props), direction ^ 1));
+        }
+    }
+}
+
+/* BlockLightEngine.propagateDecrease */
+static void mc777_light_block_propagate_decrease(Mc777LightLayerEngine *engine,
+    uint64_t from, uint64_t entry)
+{
+    const int32_t old_from_level = mc777_light_entry_level(entry);
+    for (int direction = 0; direction < 6; direction++) {
+        if (!mc777_light_entry_direction(entry, direction)) continue;
+        const uint64_t to = mc777_light_node_step(from, direction);
+        if (!mc777_light_st_storing(engine, mc777_light_node_section(to))) continue;
+        const int32_t to_level = mc777_light_st_get_level(engine, to);
+        if (to_level == 0) continue;
+        if (to_level <= old_from_level - 1) {
+            const Mc777BlockLight *to_props = mc777_light_state_props(engine->level, to);
+            const int32_t to_emission = mc777_light_block_emission(engine, to, to_props);
+            mc777_light_st_set_level(engine, to, 0);
+            if (to_emission < to_level) {
+                mc777_light_enqueue_decrease(engine, to,
+                    mc777_light_decrease_skip(to_level, direction ^ 1));
+            }
+            if (to_emission > 0) {
+                mc777_light_enqueue_increase(engine, to, mc777_light_increase_emission(
+                    to_emission, mc777_light_is_empty_shape(to_props)));
+            }
+        } else {
+            mc777_light_enqueue_increase(engine, to,
+                mc777_light_increase_one(to_level, false, direction ^ 1));
+        }
+    }
+}
+
+/* ---- SkyLightEngine ---- */
+
+/* SkyLightEngine.removeSourcesBelow */
+static void mc777_light_sky_remove_sources_below(Mc777LightLayerEngine *engine, int32_t x,
+    int32_t z, int32_t lowest_source_y, int32_t world_bottom_y)
+{
+    if (lowest_source_y <= world_bottom_y) return;
+    const int32_t section_x = mc777_light_to_section(x);
+    const int32_t section_z = mc777_light_to_section(z);
+    const int32_t start_y = lowest_source_y - 1;
+    for (int32_t section_y = mc777_light_to_section(start_y);
+        mc777_light_sky_data_at_or_below(engine, section_y); section_y--) {
+        if (!mc777_light_st_storing(engine, mc777_light_section(section_x, section_y, section_z))) {
+            continue;
+        }
+        const int32_t section_bottom_y = mc777_light_to_block(section_y);
+        const int32_t section_top_y = section_bottom_y + 15;
+        for (int32_t y = section_top_y < start_y ? section_top_y : start_y;
+            y >= section_bottom_y; y--) {
+            const uint64_t node = mc777_light_node(x, y, z);
+            if (mc777_light_st_get_level(engine, node) != MC777_LIGHT_MAX_LEVEL) return;
+            mc777_light_st_set_level(engine, node, 0);
+            mc777_light_enqueue_decrease(engine, node, y == lowest_source_y - 1
+                ? mc777_light_decrease_all(15)                       /* REMOVE_TOP_SKY_SOURCE_ENTRY */
+                : mc777_light_decrease_skip(15, MC777_LIGHT_DIR_UP)); /* REMOVE_SKY_SOURCE_ENTRY */
+        }
+    }
+}
+
+/* SkyLightEngine.addSourcesAbove */
+static void mc777_light_sky_add_sources_above(Mc777LightLayerEngine *engine, int32_t x,
+    int32_t z, int32_t lowest_source_y, int32_t world_bottom_y)
+{
+    const Mc777LightEngine *level = engine->level;
+    const int32_t section_x = mc777_light_to_section(x);
+    const int32_t section_z = mc777_light_to_section(z);
+    const int32_t west = mc777_light_lowest_source(level, x - 1, z, INT32_MIN);
+    const int32_t east = mc777_light_lowest_source(level, x + 1, z, INT32_MIN);
+    const int32_t north = mc777_light_lowest_source(level, x, z - 1, INT32_MIN);
+    const int32_t south = mc777_light_lowest_source(level, x, z + 1, INT32_MIN);
+    const int32_t horizontal = west > east ? west : east;
+    const int32_t depth = north > south ? north : south;
+    const int32_t neighbor_lowest_source_y = horizontal > depth ? horizontal : depth;
+    const int32_t start_y = lowest_source_y > world_bottom_y ? lowest_source_y : world_bottom_y;
+    for (uint64_t section = mc777_light_section(section_x, mc777_light_to_section(start_y),
+             section_z);
+        !mc777_light_sky_above_data(engine, section);
+        section = mc777_light_section_offset(section, 0, 1, 0)) {
+        if (!mc777_light_st_storing(engine, section)) continue;
+        const int32_t section_bottom_y = mc777_light_to_block(mc777_light_section_y(section));
+        const int32_t section_top_y = section_bottom_y + 15;
+        for (int32_t y = section_bottom_y > start_y ? section_bottom_y : start_y;
+            y <= section_top_y; y++) {
+            const uint64_t node = mc777_light_node(x, y, z);
+            if (mc777_light_st_get_level(engine, node) == MC777_LIGHT_MAX_LEVEL) return;
+            mc777_light_st_set_level(engine, node, 15);
+            if (y < neighbor_lowest_source_y || y == lowest_source_y) {
+                mc777_light_enqueue_increase(engine, node,
+                    mc777_light_increase_skip(15, false, MC777_LIGHT_DIR_UP)); /* ADD_SKY_SOURCE_ENTRY */
+            }
+        }
+    }
+}
+
+/* SkyLightEngine.checkNode */
+static void mc777_light_sky_check_node(Mc777LightLayerEngine *engine, uint64_t node)
+{
+    const int32_t x = mc777_light_node_x(node);
+    const int32_t y = mc777_light_node_y(node);
+    const int32_t z = mc777_light_node_z(node);
+    const uint64_t section = mc777_light_node_section(node);
+    const int32_t lowest_source_y =
+        mc777_light_st_light_on(engine, mc777_light_zero_node(section))
+        ? mc777_light_lowest_source(engine->level, x, z, INT32_MAX) : INT32_MAX;
+    if (lowest_source_y != INT32_MAX) {
+        /* SkyLightEngine.updateSourcesInColumn */
+        const int32_t world_bottom_y = mc777_light_to_block(engine->updating.current_lowest_y);
+        mc777_light_sky_remove_sources_below(engine, x, z, lowest_source_y, world_bottom_y);
+        mc777_light_sky_add_sources_above(engine, x, z, lowest_source_y, world_bottom_y);
+    }
+    if (!mc777_light_st_storing(engine, section)) return;
+    if (y >= lowest_source_y) {
+        mc777_light_enqueue_decrease(engine, node,
+            mc777_light_decrease_skip(15, MC777_LIGHT_DIR_UP));        /* REMOVE_SKY_SOURCE_ENTRY */
+        mc777_light_enqueue_increase(engine, node,
+            mc777_light_increase_skip(15, false, MC777_LIGHT_DIR_UP)); /* ADD_SKY_SOURCE_ENTRY */
+    } else {
+        const int32_t old_level = mc777_light_st_get_level(engine, node);
+        if (old_level > 0) {
+            mc777_light_st_set_level(engine, node, 0);
+            mc777_light_enqueue_decrease(engine, node, mc777_light_decrease_all(old_level));
+        } else {
+            mc777_light_enqueue_decrease(engine, node, mc777_light_decrease_all(1)); /* PULL_LIGHT_IN_ENTRY */
+        }
+    }
+}
+
+/* SkyLightEngine.countEmptySectionsBelowIfAtBorder */
+static int32_t mc777_light_sky_empty_sections_below(const Mc777LightLayerEngine *engine,
+    uint64_t node)
+{
+    const int32_t y = mc777_light_node_y(node);
+    if (mc777_light_local(y) != 0) return 0;
+    const int32_t x = mc777_light_node_x(node);
+    const int32_t z = mc777_light_node_z(node);
+    const int32_t local_x = mc777_light_local(x);
+    const int32_t local_z = mc777_light_local(z);
+    if (local_x != 0 && local_x != 15 && local_z != 0 && local_z != 15) return 0;
+    const int32_t section_x = mc777_light_to_section(x);
+    const int32_t section_y = mc777_light_to_section(y);
+    const int32_t section_z = mc777_light_to_section(z);
+    int32_t empty = 0;
+    while (!mc777_light_st_storing(engine,
+               mc777_light_section(section_x, section_y - empty - 1, section_z))
+        && mc777_light_sky_data_at_or_below(engine, section_y - empty - 1)) {
+        empty++;
+    }
+    return empty;
+}
+
+/* SkyLightEngine.crossedSectionEdge */
+static bool mc777_light_sky_crossed_edge(int direction, int32_t local_x, int32_t local_z)
+{
+    switch (direction) {
+    case MC777_LIGHT_DIR_NORTH: return local_z == 15;
+    case MC777_LIGHT_DIR_SOUTH: return local_z == 0;
+    case MC777_LIGHT_DIR_WEST: return local_x == 15;
+    case MC777_LIGHT_DIR_EAST: return local_x == 0;
+    default: return false;
+    }
+}
+
+/* SkyLightEngine.propagateFromEmptySections */
+static void mc777_light_sky_from_empty_sections(Mc777LightLayerEngine *engine, uint64_t to,
+    int direction, int32_t to_level, bool increase, int32_t empty_sections_below)
+{
+    if (empty_sections_below == 0) return;
+    const int32_t x = mc777_light_node_x(to);
+    const int32_t z = mc777_light_node_z(to);
+    if (!mc777_light_sky_crossed_edge(direction, mc777_light_local(x), mc777_light_local(z))) {
+        return;
+    }
+    const int32_t section_x = mc777_light_to_section(x);
+    const int32_t section_z = mc777_light_to_section(z);
+    int32_t section_y = mc777_light_to_section(mc777_light_node_y(to)) - 1;
+    const int32_t bottom_section_y = section_y - empty_sections_below + 1;
+    while (section_y >= bottom_section_y) {
+        if (!mc777_light_st_storing(engine, mc777_light_section(section_x, section_y, section_z))) {
+            section_y--;
+            continue;
+        }
+        const int32_t section_min_y = mc777_light_to_block(section_y);
+        for (int32_t local_y = 15; local_y >= 0; local_y--) {
+            const uint64_t node = mc777_light_node(x, section_min_y + local_y, z);
+            if (increase) {
+                mc777_light_st_set_level(engine, node, to_level);
+                if (to_level > 1) {
+                    mc777_light_enqueue_increase(engine, node,
+                        mc777_light_increase_skip(to_level, true, direction ^ 1));
+                }
+            } else {
+                mc777_light_st_set_level(engine, node, 0);
+                mc777_light_enqueue_decrease(engine, node,
+                    mc777_light_decrease_skip(to_level, direction ^ 1));
+            }
+        }
+        section_y--;
+    }
+}
+
+/* SkyLightEngine.propagateIncrease */
+static void mc777_light_sky_propagate_increase(Mc777LightLayerEngine *engine,
+    uint64_t from, uint64_t entry, int32_t from_level)
+{
+    const Mc777BlockLight *from_props = NULL;
+    const int32_t empty_sections_below = mc777_light_sky_empty_sections_below(engine, from);
+    for (int direction = 0; direction < 6; direction++) {
+        if (!mc777_light_entry_direction(entry, direction)) continue;
+        const uint64_t to = mc777_light_node_step(from, direction);
+        if (!mc777_light_st_storing(engine, mc777_light_node_section(to))) continue;
+        const int32_t to_level = mc777_light_st_get_level(engine, to);
+        if (from_level - 1 <= to_level) continue;
+        const Mc777BlockLight *to_props = mc777_light_state_props(engine->level, to);
+        const int32_t new_level = from_level - mc777_light_opacity(to_props);
+        if (new_level <= to_level) continue;
+        if (from_props == NULL) {
+            from_props = (entry & MC777_LIGHT_ENTRY_FROM_EMPTY_SHAPE) != 0U
+                ? mc777_light_props(engine->level, MC777_STATE_AIR)
+                : mc777_light_state_props(engine->level, from);
+        }
+        if (mc777_light_shape_occludes(engine->level, from_props, to_props, direction)) continue;
+        mc777_light_st_set_level(engine, to, new_level);
+        if (new_level > 1) {
+            mc777_light_enqueue_increase(engine, to, mc777_light_increase_skip(new_level,
+                mc777_light_is_empty_shape(to_props), direction ^ 1));
+        }
+        mc777_light_sky_from_empty_sections(engine, to, direction, new_level, true,
+            empty_sections_below);
+    }
+}
+
+/* SkyLightEngine.propagateDecrease */
+static void mc777_light_sky_propagate_decrease(Mc777LightLayerEngine *engine,
+    uint64_t from, uint64_t entry)
+{
+    const int32_t empty_sections_below = mc777_light_sky_empty_sections_below(engine, from);
+    const int32_t old_from_level = mc777_light_entry_level(entry);
+    for (int direction = 0; direction < 6; direction++) {
+        if (!mc777_light_entry_direction(entry, direction)) continue;
+        const uint64_t to = mc777_light_node_step(from, direction);
+        if (!mc777_light_st_storing(engine, mc777_light_node_section(to))) continue;
+        const int32_t to_level = mc777_light_st_get_level(engine, to);
+        if (to_level == 0) continue;
+        if (to_level <= old_from_level - 1) {
+            mc777_light_st_set_level(engine, to, 0);
+            mc777_light_enqueue_decrease(engine, to,
+                mc777_light_decrease_skip(to_level, direction ^ 1));
+            mc777_light_sky_from_empty_sections(engine, to, direction, to_level, false,
+                empty_sections_below);
+        } else {
+            mc777_light_enqueue_increase(engine, to,
+                mc777_light_increase_one(to_level, false, direction ^ 1));
+        }
+    }
+}
+
+/* LightEngine.runLightUpdates */
+static void mc777_light_engine_run(Mc777LightLayerEngine *engine)
+{
+    Mc777LightMap *nodes = &engine->nodes_to_check;
+    if (nodes->contains_null) {
+        if (engine->sky) mc777_light_sky_check_node(engine, 0U);
+        else mc777_light_block_check_node(engine, 0U);
+    }
+    for (uint32_t i = nodes->n; i-- != 0U;) {
+        if (nodes->keys[i] == 0U) continue;
+        if (engine->sky) mc777_light_sky_check_node(engine, nodes->keys[i]);
+        else mc777_light_block_check_node(engine, nodes->keys[i]);
+    }
+    mc777_light_map_clear(nodes);
+    mc777_light_map_trim(nodes, 512U);
+    uint64_t node, entry;
+    /* LightEngine.propagateDecreases */
+    while (mc777_light_queue_pop(&engine->decrease_queue, &node, &entry)) {
+        if (engine->sky) mc777_light_sky_propagate_decrease(engine, node, entry);
+        else mc777_light_block_propagate_decrease(engine, node, entry);
+    }
+    /* LightEngine.propagateIncreases */
+    while (mc777_light_queue_pop(&engine->increase_queue, &node, &entry)) {
+        int32_t from_level = mc777_light_st_get_level(engine, node);
+        const int32_t target = mc777_light_entry_level(entry);
+        if ((entry & MC777_LIGHT_ENTRY_FROM_EMISSION) != 0U && from_level < target) {
+            mc777_light_st_set_level(engine, node, target);
+            from_level = target;
+        }
+        if (from_level != target) continue;
+        if (engine->sky) mc777_light_sky_propagate_increase(engine, node, entry, from_level);
+        else mc777_light_block_propagate_increase(engine, node, entry, from_level);
+    }
+    mc777_light_st_mark_new_inconsistencies(engine);
+    mc777_light_st_swap_section_map(engine);
+}
+
+/* new BlockLightEngine / new SkyLightEngine with their storages */
+static bool mc777_light_engine_init(Mc777LightLayerEngine *engine, Mc777LightEngine *level,
+    bool sky)
+{
+    memset(engine, 0, sizeof(*engine));
+    engine->level = level;
+    engine->sky = sky;
+    engine->visible.current_lowest_y = INT32_MAX;
+    engine->updating.current_lowest_y = INT32_MAX;
+    return mc777_light_map_init(&engine->section_states, 16U, false, true)
+        && mc777_light_map_init(&engine->columns_with_sources, 16U, false, false)
+        && mc777_light_map_init(&engine->visible.layers, 16U, false, true)
+        && mc777_light_map_init(&engine->visible.top_sections, 16U, false, true)
+        && mc777_light_map_init(&engine->updating.layers, 16U, false, true)
+        && mc777_light_map_init(&engine->updating.top_sections, 16U, false, true)
+        && mc777_light_map_init(&engine->changed_sections, 16U, false, false)
+        && mc777_light_map_init(&engine->queued_sections, 16U, false, true)
+        && mc777_light_map_init(&engine->to_remove, 16U, false, false)
+        && mc777_light_map_init(&engine->nodes_to_check, 512U, true, false);
+}
+
+/* releases an engine's storage */
+static void mc777_light_engine_free(Mc777LightLayerEngine *engine)
+{
+    mc777_light_map_free(&engine->section_states);
+    mc777_light_map_free(&engine->columns_with_sources);
+    mc777_light_st_free_sections(&engine->visible);
+    mc777_light_st_free_sections(&engine->updating);
+    mc777_light_map_free(&engine->changed_sections);
+    if (engine->queued_sections.keys != NULL) {
+        for (uint32_t i = 0U; i <= engine->queued_sections.n; i++) {
+            if (i == engine->queued_sections.n ? engine->queued_sections.contains_null
+                                               : engine->queued_sections.keys[i] != 0U) {
+                mc777_light_layer_release(engine->queued_sections.values[i].layer);
+            }
+        }
+    }
+    mc777_light_map_free(&engine->queued_sections);
+    mc777_light_map_free(&engine->to_remove);
+    mc777_light_map_free(&engine->nodes_to_check);
+    free(engine->decrease_queue.items);
+    free(engine->increase_queue.items);
+    memset(engine, 0, sizeof(*engine));
+}
+
+/* ---- LevelLightEngine ---- */
+
+/* LevelLightEngine.updateSectionStatus */
+static void mc777_light_level_section_status(Mc777LightEngine *level, uint64_t section,
+    bool empty)
+{
+    mc777_light_st_update_section_status(&level->block, section, empty);
+    if (level->has_sky) mc777_light_st_update_section_status(&level->sky, section, empty);
+}
+
+/* LevelLightEngine.checkBlock */
+static void mc777_light_level_check_block(Mc777LightEngine *level, uint64_t node)
+{
+    if (mc777_light_map_add(&level->block.nodes_to_check, node) < 0) level->oom = true;
+    if (level->has_sky && mc777_light_map_add(&level->sky.nodes_to_check, node) < 0) {
+        level->oom = true;
+    }
+}
+
+/* LevelLightEngine.setLightEnabled (SkyLightEngine.setLightEnabled fills the sky above the sources) */
+static void mc777_light_level_set_light_enabled(Mc777LightEngine *level, int32_t chunk_x,
+    int32_t chunk_z, bool enable)
+{
+    const uint64_t zero_node = mc777_light_section(chunk_x, 0, chunk_z);
+    mc777_light_st_set_light_enabled(&level->block, zero_node, enable);
+    if (!level->has_sky) return;
+    Mc777LightLayerEngine *sky = &level->sky;
+    mc777_light_st_set_light_enabled(sky, zero_node, enable);
+    if (!enable) return;
+    const Mc777LightColumn *column =
+        level->getter.has_chunk(level->getter.world, chunk_x, chunk_z)
+        ? mc777_light_column(level, chunk_x, chunk_z) : NULL;
+    const int32_t highest = mc777_light_highest_source(level, column);
+    const int64_t highest_non_source = highest == INT32_MIN ? INT32_MAX : (int64_t)highest - 1;
+    const int64_t lowest_fully_source = (int64_t)mc777_light_to_section(highest_non_source) + 1;
+    const int64_t top = mc777_light_st_top(&sky->updating, zero_node);
+    const int64_t bottom = sky->updating.current_lowest_y > lowest_fully_source
+        ? sky->updating.current_lowest_y : lowest_fully_source;
+    for (int64_t section_y = top - 1; section_y >= bottom; section_y--) {
+        Mc777DataLayer *layer = mc777_light_st_layer_to_write(sky,
+            mc777_light_section(chunk_x, (int32_t)section_y, chunk_z));
+        if (layer != NULL && mc777_light_layer_is_empty(layer)) mc777_light_layer_fill(layer, 15);
+    }
+}
+
+/* LevelLightEngine.queueSectionData (a sky layer without a sky engine is dropped) */
+static void mc777_light_level_queue_section(Mc777LightEngine *level, bool sky,
+    uint64_t section, Mc777DataLayer *data)
+{
+    if (!sky) mc777_light_st_queue_section_data(&level->block, section, data);
+    else if (level->has_sky) mc777_light_st_queue_section_data(&level->sky, section, data);
+}
+
+/* LevelLightEngine.runLightUpdates */
+static void mc777_light_level_run(Mc777LightEngine *level)
+{
+    mc777_light_engine_run(&level->block);
+    if (level->has_sky) mc777_light_engine_run(&level->sky);
+}
+
+/* ---- ClientPacketListener light data ---- */
+
+typedef struct {                   /* ClientboundLightUpdatePacketData */
+    McBytes masks[4];                /* skyYMask, blockYMask, emptySkyYMask, emptyBlockYMask (BitSet bytes) */
+    McBytes lists[2];                /* skyUpdates, blockUpdates (the arrays after the count) */
+    int32_t counts[2];
+} Mc777LightData;
+
+/* ClientboundLightUpdatePacketData.STREAM_CODEC decode */
+static bool mc777_light_read_data(McReader *reader, Mc777LightData *data)
+{
+    memset(data, 0, sizeof(*data));
+    for (int i = 0; i < 4; i++) {
+        if (!mc_reader_buffer_varint(reader, &data->masks[i])) return false;
+        if (data->masks[i].size > MC_MAX_CHUNK_SECTIONS * 8U) return typed_invalid(reader);
+    }
+    for (int list = 0; list < 2; list++) {
+        int32_t count = -1;
+        if (!mc_reader_varint(reader, &count)
+            || !typed_count(reader, count, MC_MAX_CHUNK_LIGHT_ARRAYS)) {
+            return false;
+        }
+        const size_t start = reader->offset;
+        for (int32_t i = 0; i < count; i++) {
+            McBytes array;
+            if (!mc_reader_buffer_varint(reader, &array)) return false;
+            if (array.size > MC777_LIGHT_LAYER_BYTES) return typed_invalid(reader); /* byteArray(2048) */
+        }
+        data->lists[list] = (McBytes){ reader->data + start, reader->offset - start };
+        data->counts[list] = count;
+    }
+    return true;
+}
+
+/* BitSet.get over BitSet.valueOf(byte[]) */
+static bool mc777_light_mask_bit(McBytes mask, int32_t bit)
+{
+    const size_t byte = (size_t)bit / 8U;
+    return byte < mask.size && ((mask.data[byte] >> ((unsigned)bit % 8U)) & 1U) != 0U;
+}
+
+/* readSectionList would take only arrays that exist and hold DataLayer.SIZE bytes */
+static bool mc777_light_data_usable(const Mc777LightEngine *level, const Mc777LightData *data)
+{
+    for (int list = 0; list < 2; list++) {
+        McReader reader;
+        int32_t used = 0;
+        mc_reader_init_mode(&reader, data->lists[list].data, data->lists[list].size,
+            MC_DECODE_VANILLA_COMPAT, NULL);
+        for (int32_t i = 0; i < level->section_count + 2; i++) {
+            if (!mc777_light_mask_bit(data->masks[list], i)) continue;
+            McBytes array;
+            if (used >= data->counts[list] || !mc_reader_buffer_varint(&reader, &array)
+                || array.size != MC777_LIGHT_LAYER_BYTES) {
+                return false;
+            }
+            used++;
+        }
+    }
+    return true;
+}
+
+/* ClientPacketListener.applyLightData (readSectionList for SKY, then BLOCK) */
+static void mc777_light_apply_data(Mc777LightEngine *level, int32_t chunk_x, int32_t chunk_z,
+    const unsigned char *bytes, size_t size)
+{
+    McReader reader;
+    Mc777LightData data;
+    mc_reader_init_mode(&reader, bytes, size, MC_DECODE_VANILLA_COMPAT, NULL);
+    if (!mc777_light_read_data(&reader, &data)) return; /* validated when the packet arrived */
+    for (int list = 0; list < 2; list++) {
+        McReader arrays;
+        mc_reader_init_mode(&arrays, data.lists[list].data, data.lists[list].size,
+            MC_DECODE_VANILLA_COMPAT, NULL);
+        for (int32_t i = 0; i < level->section_count + 2; i++) {
+            const bool have_data = mc777_light_mask_bit(data.masks[list], i);
+            const bool have_empty = mc777_light_mask_bit(data.masks[list + 2], i);
+            if (!have_data && !have_empty) continue;
+            Mc777DataLayer *layer = NULL;
+            if (have_data) {
+                McBytes array;
+                if (!mc_reader_buffer_varint(&arrays, &array)) return;
+                layer = mc777_light_layer_from_bytes(array.data);
+            } else {
+                layer = mc777_light_layer_new(0);
+            }
+            if (layer == NULL) {
+                level->oom = true;
+                continue;
+            }
+            mc777_light_level_queue_section(level, list == 0,
+                mc777_light_section(chunk_x, level->min_section - 1 + i, chunk_z), layer);
+            mc777_light_layer_release(layer);
+        }
+    }
+    mc777_light_level_set_light_enabled(level, chunk_x, chunk_z, true);
+}
+
+/* a Runnable of ClientLevel.lightUpdateQueue */
+static void mc777_light_run_task(Mc777LightEngine *level, const Mc777LightTask *task)
+{
+    switch (task->kind) {
+    case MC777_LIGHT_TASK_CHUNK:
+        /* handleLevelChunkWithLight: applyLightData, then enableChunkLight */
+        mc777_light_apply_data(level, task->x, task->z, task->data, task->size);
+        if (level->getter.has_chunk(level->getter.world, task->x, task->z)) {
+            const Mc777LightColumn *column = mc777_light_column(level, task->x, task->z);
+            for (int32_t index = 0; index < level->section_count; index++) {
+                mc777_light_level_section_status(level,
+                    mc777_light_section(task->x, level->min_section + index, task->z),
+                    column == NULL || column->non_empty[index] == 0U);
+            }
+        }
+        break;
+    case MC777_LIGHT_TASK_UPDATE:
+        /* handleLightUpdatePacket */
+        mc777_light_apply_data(level, task->x, task->z, task->data, task->size);
+        break;
+    default:
+        /* queueLightRemoval */
+        mc777_light_level_set_light_enabled(level, task->x, task->z, false);
+        for (int32_t i = 0; i < level->section_count + 2; i++) {
+            const uint64_t section = mc777_light_section(task->x, level->min_section - 1 + i, task->z);
+            mc777_light_level_queue_section(level, false, section, NULL);
+            mc777_light_level_queue_section(level, true, section, NULL);
+        }
+        for (int32_t index = 0; index < level->section_count; index++) {
+            mc777_light_level_section_status(level,
+                mc777_light_section(task->x, level->min_section + index, task->z), true);
+        }
+        break;
+    }
+}
+
+/* ClientLevel.queueLightUpdate (the task keeps a copy of the light data) */
+static bool mc777_light_queue_task(Mc777LightEngine *level, int32_t kind, int32_t chunk_x,
+    int32_t chunk_z, const unsigned char *bytes, size_t size)
+{
+    if (level->task_count == level->task_capacity) {
+        const size_t capacity = level->task_capacity == 0U ? 16U : level->task_capacity * 2U;
+        Mc777LightTask *tasks = malloc(capacity * sizeof(*tasks));
+        if (tasks == NULL) return false;
+        for (size_t i = 0U; i < level->task_count; i++) {
+            tasks[i] = level->tasks[(level->task_head + i) % level->task_capacity];
+        }
+        free(level->tasks);
+        level->tasks = tasks;
+        level->task_capacity = capacity;
+        level->task_head = 0U;
+    }
+    Mc777LightTask task;
+    memset(&task, 0, sizeof(task));
+    task.kind = kind;
+    task.x = chunk_x;
+    task.z = chunk_z;
+    if (size != 0U) {
+        task.data = malloc(size);
+        if (task.data == NULL) return false;
+        memcpy(task.data, bytes, size);
+        task.size = size;
+    }
+    level->tasks[(level->task_head + level->task_count) % level->task_capacity] = task;
+    level->task_count++;
+    return true;
+}
+
+/* records a rejected light packet on the caller's error (protocol 777, PLAY, clientbound) */
+static bool mc777_light_packet_fail(McError *error, const McError *local, int32_t packet_id)
+{
+    if (error == NULL || error->code != MC_ERROR_NONE) return false;
+    record_error(error, local->code != MC_ERROR_NONE ? local->code : MC_ERROR_INVALID_PACKET_BODY,
+        local->code != MC_ERROR_NONE ? local->offset : MC_ERROR_OFFSET_UNKNOWN);
+    error->protocol = MC777_PROTOCOL;
+    error->state = MC_STATE_PLAY;
+    error->direction = MC_PACKET_CLIENTBOUND;
+    error->packet_id = packet_id;
+    return false;
+}
+
+/* handleLevelChunkWithLight light part: LevelChunk.initializeLightSources now, the light data queued */
+static bool mc777_light_handle_chunk(Mc777LightEngine *level, const unsigned char *payload,
+    size_t size, McError *error)
+{
+    McError local;
+    McReader reader;
+    McChunkEnvelope chunk;
+    Mc777LightData data;
+    memset(&chunk, 0, sizeof(chunk));
+    mc_reader_init_mode(&reader, payload, size, MC_DECODE_VANILLA_COMPAT, &local);
+    if (!typed_decode_chunk(&reader, MC777_PROTOCOL, &chunk) || !mc_reader_finish(&reader)) {
+        return mc777_light_packet_fail(error, &local, MC777_INV_CB_LEVEL_CHUNK_WITH_LIGHT);
+    }
+    McReader light;
+    mc_reader_init_mode(&light, chunk.light_data.data, chunk.light_data.size,
+        MC_DECODE_VANILLA_COMPAT, &local);
+    if (!mc777_light_read_data(&light, &data) || !mc_reader_finish(&light)
+        || !mc777_light_data_usable(level, &data)) {
+        return mc777_light_packet_fail(error, &local, MC777_INV_CB_LEVEL_CHUNK_WITH_LIGHT);
+    }
+    /* LevelChunk.replaceWithPacketData reads every section */
+    McChunkSectionView *sections = calloc((size_t)level->section_count, sizeof(*sections));
+    if (sections == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    McChunkSectionIterator iterator;
+    bool valid = mc_chunk_section_iterator_init(&chunk, MC777_PROTOCOL,
+        (uint32_t)level->section_count, &iterator);
+    for (int32_t index = 0; valid && index < level->section_count; index++) {
+        valid = mc_chunk_section_iterator_next(&iterator, &sections[index]);
+    }
+    Mc777LightColumn *column = NULL;
+    if (valid && level->getter.has_chunk(level->getter.world, chunk.chunk_x, chunk.chunk_z)) {
+        column = mc777_light_column_new(level);
+        if (column == NULL) {
+            free(sections);
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        for (int32_t index = 0; index < level->section_count; index++) {
+            column->non_empty[index] = sections[index].non_air_block_count != 0U ? 1U : 0U;
+        }
+        valid = mc777_light_source_fill(level, column, sections);
+    }
+    free(sections);
+    if (!valid) {
+        free(column);
+        memset(&local, 0, sizeof(local));
+        return mc777_light_packet_fail(error, &local, MC777_INV_CB_LEVEL_CHUNK_WITH_LIGHT);
+    }
+    if (!mc777_light_queue_task(level, MC777_LIGHT_TASK_CHUNK, chunk.chunk_x, chunk.chunk_z,
+            chunk.light_data.data, chunk.light_data.size)) {
+        free(column);
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    if (column != NULL && !mc777_light_column_store(level, chunk.chunk_x, chunk.chunk_z, column)) {
+        free(column);
+        level->oom = true;
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    return true;
+}
+
+/* handleLightUpdatePacket: the light data queued */
+static bool mc777_light_handle_update(Mc777LightEngine *level, const unsigned char *payload,
+    size_t size, McError *error)
+{
+    McError local;
+    McReader reader;
+    Mc777LightData data;
+    int32_t chunk_x = 0, chunk_z = 0;
+    mc_reader_init_mode(&reader, payload, size, MC_DECODE_VANILLA_COMPAT, &local);
+    if (!mc_reader_varint(&reader, &chunk_x) || !mc_reader_varint(&reader, &chunk_z)) {
+        return mc777_light_packet_fail(error, &local, MC777_INV_CB_LIGHT_UPDATE);
+    }
+    const size_t start = reader.offset;
+    if (!mc777_light_read_data(&reader, &data) || !mc_reader_finish(&reader)
+        || !mc777_light_data_usable(level, &data)) {
+        return mc777_light_packet_fail(error, &local, MC777_INV_CB_LIGHT_UPDATE);
+    }
+    if (!mc777_light_queue_task(level, MC777_LIGHT_TASK_UPDATE, chunk_x, chunk_z,
+            payload + start, size - start)) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    return true;
+}
+
+/* handleForgetLevelChunk light part: ClientLevel.unload of a loaded chunk, then queueLightRemoval */
+static bool mc777_light_handle_forget(Mc777LightEngine *level, const unsigned char *payload,
+    size_t size, McError *error)
+{
+    McError local;
+    McReader reader;
+    McUnloadChunkPacket forget;
+    memset(&forget, 0, sizeof(forget));
+    mc_reader_init_mode(&reader, payload, size, MC_DECODE_VANILLA_COMPAT, &local);
+    if (!typed_decode_unload_chunk(&reader, MC777_PROTOCOL, &forget) || !mc_reader_finish(&reader)) {
+        return mc777_light_packet_fail(error, &local, MC777_INV_CB_FORGET_LEVEL_CHUNK);
+    }
+    if (!mc777_light_queue_task(level, MC777_LIGHT_TASK_REMOVAL, forget.chunk_x, forget.chunk_z,
+            NULL, 0U)) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    if (level->getter.has_chunk(level->getter.world, forget.chunk_x, forget.chunk_z)) {
+        mc777_light_level_set_light_enabled(level, forget.chunk_x, forget.chunk_z, false);
+    }
+    mc777_light_column_drop(level, forget.chunk_x, forget.chunk_z);
+    return true;
+}
+
+/* ---- engine entry points ---- */
+
+/* ClientPacketListener light parts of a packet (other packet ids are ignored) */
+static bool mc777_light_engine_apply_packet(Mc777LightEngine *level, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    if (level == NULL || (payload == NULL && size != 0U)) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    bool ok = true;
+    switch (packet_id) {
+    case MC777_INV_CB_LEVEL_CHUNK_WITH_LIGHT:
+        ok = mc777_light_handle_chunk(level, payload, size, error);
+        break;
+    case MC777_INV_CB_LIGHT_UPDATE:
+        ok = mc777_light_handle_update(level, payload, size, error);
+        break;
+    case MC777_INV_CB_FORGET_LEVEL_CHUNK:
+        ok = mc777_light_handle_forget(level, payload, size, error);
+        break;
+    default:
+        break;
+    }
+    if (ok && level->oom) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    return ok;
+}
+
+/* LevelChunk.setBlockState light part */
+static void mc777_light_engine_block_changed(Mc777LightEngine *level, Mc777BlockPos pos,
+    int32_t old_state, int32_t new_state, bool section_was_empty, bool section_is_empty)
+{
+    if (level == NULL || (int64_t)pos.y < level->min_y
+        || (int64_t)pos.y - level->min_y >= level->height) {
+        return;
+    }
+    const int32_t chunk_x = mc777_light_to_section(pos.x);
+    const int32_t chunk_z = mc777_light_to_section(pos.z);
+    const bool emptiness_changed = section_was_empty != section_is_empty;
+    const bool light_changed = mc777_light_different_properties(level, old_state, new_state);
+    if (!emptiness_changed && !light_changed) return;
+    Mc777LightColumn *column = mc777_light_column(level, chunk_x, chunk_z);
+    if (column == NULL) {
+        column = mc777_light_column_new(level);
+        if (column == NULL || !mc777_light_column_store(level, chunk_x, chunk_z, column)) {
+            free(column);
+            level->oom = true;
+            return;
+        }
+    }
+    if (emptiness_changed) {
+        column->non_empty[mc777_light_to_section(pos.y) - level->min_section] =
+            section_is_empty ? 0U : 1U;
+        mc777_light_level_section_status(level, mc777_light_section(chunk_x,
+            mc777_light_to_section(pos.y), chunk_z), section_is_empty);
+    }
+    if (light_changed) {
+        mc777_light_source_update(level, column, chunk_x, chunk_z, mc777_light_local(pos.x),
+            pos.y, mc777_light_local(pos.z));
+        mc777_light_level_check_block(level, mc777_light_node(pos.x, pos.y, pos.z));
+    }
+}
+
+/* ClientLevel.update light part: pollLightUpdates, then LevelLightEngine.runLightUpdates */
+static bool mc777_light_engine_update(Mc777LightEngine *level, McError *error)
+{
+    const size_t size = level->task_count;
+    const size_t per_frame = size < 1000U ? (size / 10U > 10U ? size / 10U : 10U) : size;
+    for (size_t i = 0U; i < per_frame && level->task_count != 0U; i++) {
+        Mc777LightTask task = level->tasks[level->task_head];
+        level->task_head = (level->task_head + 1U) % level->task_capacity;
+        level->task_count--;
+        mc777_light_run_task(level, &task);
+        free(task.data);
+    }
+    mc777_light_level_run(level);
+    if (level->oom) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    return true;
+}
+
+/* LevelLightEngine.getLayerListener(SKY/BLOCK).getLightValue; false outside the light sections */
+static bool mc777_light_engine_get(const Mc777LightEngine *level, Mc777BlockPos pos,
+    int32_t *sky, int32_t *block)
+{
+    const int32_t section_y = mc777_light_to_section(pos.y);
+    if (section_y < level->min_section - 1 || section_y > level->min_section + level->section_count) {
+        return false;
+    }
+    const uint64_t node = mc777_light_node(pos.x, pos.y, pos.z);
+    *sky = level->has_sky ? mc777_light_sky_value(&level->sky, node) : 0;
+    *block = mc777_light_block_value(&level->block, node);
+    return true;
+}
 
 /* new LevelLightEngine(chunkGetter, true, hasSkyLight) over a world's section range */
 static Mc777LightEngine *mc777_light_engine_create(const Mc777LightChunkGetter *getter,
     int32_t min_y, int32_t height, bool has_sky_light,
     McError *error)
 {
-    (void)getter;
-    (void)min_y;
-    (void)height;
-    (void)has_sky_light;
-    (void)error;
-    return NULL;
+    /* DimensionType: 16 <= height <= 4064, -2032 <= minY, minY + height <= 2032, multiples of 16 */
+    if (getter == NULL || getter->has_chunk == NULL || getter->block_state == NULL
+        || height < 16 || height > 4064 || min_y < -2032 || (int64_t)min_y + height > 2032
+        || height % 16 != 0 || min_y % 16 != 0) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return NULL;
+    }
+    Mc777LightEngine *level = calloc(1U, sizeof(*level));
+    if (level == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    level->getter = *getter;
+    level->min_y = min_y;
+    level->height = height;
+    level->min_section = min_y / 16;
+    level->section_count = height / 16;
+    level->arena = getter->world != NULL && getter->world->columns_loaded_by_default;
+    level->has_sky = has_sky_light;
+    level->block_light = mc777_block_light;
+    level->faces_occlude = mc777_light_faces_occlude;
+    if (!mc777_light_engine_init(&level->block, level, false)
+        || (has_sky_light && !mc777_light_engine_init(&level->sky, level, true))
+        || !mc777_light_map_init(&level->columns, 16U, false, true)) {
+        mc777_light_engine_destroy(level);
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    return level;
 }
 
 /* releases a light engine */
 static void mc777_light_engine_destroy(Mc777LightEngine *engine)
 {
-    (void)engine;
+    if (engine == NULL) return;
+    mc777_light_engine_free(&engine->block);
+    mc777_light_engine_free(&engine->sky);
+    if (engine->columns.keys != NULL) {
+        for (uint32_t i = 0U; i <= engine->columns.n; i++) {
+            if (i == engine->columns.n ? engine->columns.contains_null
+                                       : engine->columns.keys[i] != 0U) {
+                free(engine->columns.values[i].column);
+            }
+        }
+    }
+    mc777_light_map_free(&engine->columns);
+    for (size_t i = 0U; i < engine->task_count; i++) {
+        free(engine->tasks[(engine->task_head + i) % engine->task_capacity].data);
+    }
+    free(engine->tasks);
+    free(engine);
+}
+
+/* a new engine relit from the column records of an old one (moved over) and its queued tasks */
+static void mc777_light_engine_relight(Mc777LightEngine *fresh, Mc777LightEngine *old)
+{
+    Mc777LightMap columns = fresh->columns;
+    fresh->columns = old->columns;
+    old->columns = columns;
+    Mc777LightTask *tasks = fresh->tasks;
+    fresh->tasks = old->tasks;
+    fresh->task_head = old->task_head;
+    fresh->task_count = old->task_count;
+    fresh->task_capacity = old->task_capacity;
+    old->tasks = tasks;
+    old->task_head = 0U;
+    old->task_count = 0U;
+    old->task_capacity = 0U;
+    uint32_t count = 0U;
+    uint64_t *keys = mc777_light_map_keys(&fresh->columns, &count);
+    if (keys == NULL) {
+        fresh->oom = true;
+        return;
+    }
+    /* the oracle arena: every loaded column lit as all air, the blocks then checked as placed */
+    for (uint32_t i = 0U; i < count; i++) {
+        const int32_t chunk_x = (int32_t)(uint32_t)(keys[i] & 0xFFFFFFFFULL);
+        const int32_t chunk_z = (int32_t)(uint32_t)(keys[i] >> 32U);
+        const Mc777LightColumn *column = mc777_light_column(fresh, chunk_x, chunk_z);
+        if (!fresh->arena) mc777_light_level_set_light_enabled(fresh, chunk_x, chunk_z, true);
+        for (int32_t index = 0; index < fresh->section_count; index++) {
+            if (column->non_empty[index] != 0U) {
+                mc777_light_level_section_status(fresh,
+                    mc777_light_section(chunk_x, fresh->min_section + index, chunk_z), false);
+            }
+        }
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        const int32_t chunk_x = (int32_t)(uint32_t)(keys[i] & 0xFFFFFFFFULL);
+        const int32_t chunk_z = (int32_t)(uint32_t)(keys[i] >> 32U);
+        const Mc777LightColumn *column = mc777_light_column(fresh, chunk_x, chunk_z);
+        for (int32_t index = 0; index < fresh->section_count; index++) {
+            if (column->non_empty[index] == 0U) continue;
+            const int32_t base_y = mc777_light_to_block(fresh->min_section + index);
+            for (int32_t y = 0; y < 16; y++) {
+                for (int32_t z = 0; z < 16; z++) {
+                    for (int32_t x = 0; x < 16; x++) {
+                        const Mc777BlockPos pos = { chunk_x * 16 + x, base_y + y, chunk_z * 16 + z };
+                        const int32_t state = fresh->getter.block_state(fresh->getter.world, pos);
+                        if (mc777_light_different_properties(fresh, MC777_STATE_AIR, state)) {
+                            mc777_light_level_check_block(fresh,
+                                mc777_light_node(pos.x, pos.y, pos.z));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(keys);
+    mc777_light_level_run(fresh);
+}
+
+/* ---- per-world registry (until INV-INT moves the engine into struct McWorld) ---- */
+
+typedef struct {
+    const McWorld *world;
+    Mc777LightEngine *engine;
+} Mc777LightRegistryEntry;
+
+static Mc777LightRegistryEntry *mc777_light_registry = NULL;
+static size_t mc777_light_registry_count = 0U;
+static size_t mc777_light_registry_capacity = 0U;
+
+/* the registry slot of a world, or the count when absent */
+static size_t mc777_light_registry_find(const McWorld *world)
+{
+    for (size_t i = 0U; i < mc777_light_registry_count; i++) {
+        if (mc777_light_registry[i].world == world) return i;
+    }
+    return mc777_light_registry_count;
 }
 
 /* the light engine of a world (NULL before mc777_light_world_init) */
 static Mc777LightEngine *mc777_light_world(const McWorld *world)
 {
-    (void)world;
-    return NULL;
+    const size_t slot = mc777_light_registry_find(world);
+    return slot < mc777_light_registry_count ? mc777_light_registry[slot].engine : NULL;
 }
 
 /* ClientLevel.update light part: pollLightUpdates, then LevelLightEngine.runLightUpdates */
 static bool mc777_light_update(McWorld *world, McError *error)
 {
-    (void)world;
-    (void)error;
-    return false;
+    Mc777LightEngine *level = mc777_light_world(world);
+    return level == NULL || mc777_light_engine_update(level, error);
 }
 
 /* LevelLightEngine.getLayerListener(SKY/BLOCK).getLightValue */
 static bool mc777_light_get(const McWorld *world, Mc777BlockPos pos,
     int32_t *sky, int32_t *block)
 {
-    (void)world;
-    (void)pos;
-    (void)sky;
-    (void)block;
-    return false;
+    if (world == NULL || sky == NULL || block == NULL) return false;
+    const Mc777LightEngine *level = mc777_light_world(world);
+    if (level != NULL) return mc777_light_engine_get(level, pos, sky, block);
+    /* no engine yet: an all-air world with sky light */
+    const int64_t min_section = mc777_light_to_section(world->min_y);
+    const int64_t section_y = mc777_light_to_section(pos.y);
+    if (section_y < min_section - 1 || section_y > min_section + world->height / 16) return false;
+    *sky = 15;
+    *block = 0;
+    return true;
 }
 
 /* DimensionType.hasSkyLight change: new engine, relit as an all-air arena (standalone worlds) */
 static bool mc777_light_set_sky(McWorld *world, bool has_sky_light,
     McError *error)
 {
-    (void)world;
-    (void)has_sky_light;
-    (void)error;
-    return false;
+    const size_t slot = mc777_light_registry_find(world);
+    if (slot == mc777_light_registry_count) return true; /* no engine to change yet */
+    Mc777LightEngine *old = mc777_light_registry[slot].engine;
+    if (old->has_sky == has_sky_light) return true;
+    Mc777LightEngine *fresh = mc777_light_engine_create(&old->getter, old->min_y, old->height,
+        has_sky_light, error);
+    if (fresh == NULL) return false;
+    fresh->block_light = old->block_light;
+    fresh->faces_occlude = old->faces_occlude;
+    mc777_light_engine_relight(fresh, old);
+    mc777_light_engine_destroy(old);
+    mc777_light_registry[slot].engine = fresh;
+    if (fresh->oom) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    return true;
 }
 
 /* world light engine setup (hook of mc777_world_init) */
 static bool mc777_light_world_init(McWorld *world, bool has_sky_light,
     McError *error)
 {
-    (void)world;
-    (void)has_sky_light;
-    (void)error;
+    if (world == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    const Mc777LightChunkGetter getter = {
+        world, mc777_world_has_chunk, mc777_world_get_block_state
+    };
+    Mc777LightEngine *level = mc777_light_engine_create(&getter, world->min_y, world->height,
+        has_sky_light, error);
+    if (level == NULL) return false;
+    const size_t slot = mc777_light_registry_find(world);
+    if (slot < mc777_light_registry_count) {
+        mc777_light_engine_destroy(mc777_light_registry[slot].engine);
+        mc777_light_registry[slot].engine = level;
+        return true;
+    }
+    if (mc777_light_registry_count == mc777_light_registry_capacity) {
+        const size_t capacity = mc777_light_registry_capacity == 0U ? 4U
+                                                                    : mc777_light_registry_capacity * 2U;
+        Mc777LightRegistryEntry *entries = realloc(mc777_light_registry,
+            capacity * sizeof(*entries));
+        if (entries == NULL) {
+            mc777_light_engine_destroy(level);
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        mc777_light_registry = entries;
+        mc777_light_registry_capacity = capacity;
+    }
+    mc777_light_registry[mc777_light_registry_count].world = world;
+    mc777_light_registry[mc777_light_registry_count].engine = level;
+    mc777_light_registry_count++;
     return true;
 }
 
 /* world light engine release (hook of mc777_world_free) */
 static void mc777_light_world_free(McWorld *world)
 {
-    (void)world;
+    const size_t slot = mc777_light_registry_find(world);
+    if (slot == mc777_light_registry_count) return;
+    mc777_light_engine_destroy(mc777_light_registry[slot].engine);
+    mc777_light_registry[slot] = mc777_light_registry[mc777_light_registry_count - 1U];
+    mc777_light_registry_count--;
+    if (mc777_light_registry_count == 0U) {
+        free(mc777_light_registry);
+        mc777_light_registry = NULL;
+        mc777_light_registry_capacity = 0U;
+    }
 }
 
 /* LevelChunk.setBlockState light part (updateSectionStatus, skyLightSources.update, checkBlock) */
@@ -51861,24 +54341,17 @@ static void mc777_light_on_block_changed(McWorld *world, Mc777BlockPos pos,
     int32_t old_state, int32_t new_state, bool section_was_empty,
     bool section_is_empty)
 {
-    (void)world;
-    (void)pos;
-    (void)old_state;
-    (void)new_state;
-    (void)section_was_empty;
-    (void)section_is_empty;
+    mc777_light_engine_block_changed(mc777_light_world(world), pos, old_state, new_state,
+        section_was_empty, section_is_empty);
 }
 
 /* ClientPacketListener light parts of level_chunk_with_light, light_update and forget_level_chunk */
 static bool mc777_light_apply_packet(McWorld *world, int32_t packet_id,
     const unsigned char *payload, size_t size, McError *error)
 {
-    (void)world;
-    (void)packet_id;
-    (void)payload;
-    (void)size;
-    (void)error;
-    return false;
+    Mc777LightEngine *level = mc777_light_world(world);
+    if (level == NULL) return true;
+    return mc777_light_engine_apply_packet(level, packet_id, payload, size, error);
 }
 
 /* ===== MEDIUM LIGHT END ===== */
