@@ -55892,6 +55892,18 @@ static void mc777_lp_update_keyboard(McLocalPlayer *player,
     mc777_lp_keyboard.sprint = local->sprint_toggled;
 }
 
+/* ClientChunkCache.hasChunk(SectionPos.blockToSectionCoord(x), blockToSectionCoord(z)).
+ * Not LevelReader.hasChunkAt: ClientLevel.hasChunk is always true, while
+ * the loading tracker and entity ticking need the chunk to be loaded. */
+static bool mc777_lp_chunk_loaded_at(const McWorld *world, Mc777BlockPos pos)
+{
+    const int32_t chunk_x = (int32_t)(pos.x >= 0 ? pos.x / 16
+        : -1 - ((-1 - (int64_t)pos.x) / 16));
+    const int32_t chunk_z = (int32_t)(pos.z >= 0 ? pos.z / 16
+        : -1 - ((-1 - (int64_t)pos.z) / 16));
+    return mc777_world_has_chunk(world, chunk_x, chunk_z);
+}
+
 /* ClientPacketListener.tick: LevelLoadTracker.tickClientLoad, isLevelReady, notifyPlayerLoaded */
 static void mc777_lp_tick_level_load(McLocalPlayer *player)
 {
@@ -55917,7 +55929,7 @@ static void mc777_lp_tick_level_load(McLocalPlayer *player)
             player->entity.position.z);
         ready = mc777_world_is_outside_build_height(player->world, camera.y)
             || mc777_player_is_spectator(player) || !mc777_living_is_alive(player)
-            || mc777_world_has_chunk_at(player->world, camera);
+            || mc777_lp_chunk_loaded_at(player->world, camera);
     }
     if (!ready) return;
     (void)mc777_lp_set_load_stage(player, MC777_LOAD_NONE, false);
@@ -55937,7 +55949,7 @@ static void mc777_lp_tick_attached_fireworks(McLocalPlayer *player)
     if (world == NULL || world->entities == NULL) return;
     /* ClientLevel ticks a non-player entity only in a ticking chunk; an
      * attached rocket sits on the player */
-    if (!mc777_world_has_chunk_at(world, mc777_block_pos_containing(
+    if (!mc777_lp_chunk_loaded_at(world, mc777_block_pos_containing(
             player->entity.position.x, player->entity.position.y,
             player->entity.position.z))) {
         return;
