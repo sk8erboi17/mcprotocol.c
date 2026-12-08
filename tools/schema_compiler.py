@@ -4116,6 +4116,28 @@ def verify_existing_embedded(api_header: Path, api_source: Path, report: Path,
             raise ValueError(f"legacy generated production file must be removed: {legacy}")
 
 
+def sync_medium_generated_slot(api_source: Path, check: bool) -> None:
+    """Regenerate (or with check, verify) api.c's MEDIUM GENERATED-777 slot.
+
+    tools/physics_gen.py derives the slot from the committed
+    schema/derived/777-block-physics.json, so this needs no minecraft-data.
+    Sources without the slot markers are left alone."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "physics_gen", Path(__file__).resolve().with_name("physics_gen.py"))
+    if spec is None or spec.loader is None:
+        raise ValueError("cannot load tools/physics_gen.py")
+    physics_gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(physics_gen)
+    if not physics_gen.has_slot(api_source.read_text(encoding="utf-8")):
+        return
+    if physics_gen.sync(api_source, physics_gen.DEFAULT_JSON, check):
+        print(f"updated MEDIUM GENERATED-777 slot in {api_source}")
+    elif check:
+        print("verified MEDIUM GENERATED-777 slot")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--protocol-json", type=Path)
@@ -4185,6 +4207,7 @@ def main() -> int:
             args.overlay.expanduser().resolve() if args.overlay is not None else None,
         )
         print(f"verified embedded generated protocol {args.protocol_number}")
+        sync_medium_generated_slot(args.api_source.expanduser().resolve(), check=True)
         return 0
     if args.protocol_json is None or args.protocol_number is None:
         parser.error("single-schema mode requires --protocol-json and --protocol-number")
@@ -4245,6 +4268,7 @@ def main() -> int:
             component_report,
         )
         write_embedded_schema_outputs(outputs, args.check)
+        sync_medium_generated_slot(args.api_source.expanduser().resolve(), args.check)
     else:
         outputs = single_schema_outputs(args.protocol_number, header, source, manifest)
         write_single_schema_outputs(
