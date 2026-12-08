@@ -106,7 +106,7 @@ generate-check:
 		printf '%s\n' "minecraft-data unavailable: embedded-region integrity checked; full regeneration skipped"; \
 	fi
 
-test: test-unit test-codec test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-stream test-generated test-schema
+test: test-unit test-codec test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-stream test-generated test-schema test-medium test-medium-traces
 
 test-unit: tests/api_test
 	./tests/api_test
@@ -154,8 +154,8 @@ test-generated: tests/generated_test
 test-schema:
 	$(PYTHON) tests/schema_compiler_test.py
 
-# MEDIUM (protocol 777 physics). Not yet part of `test`: Task 11 adds both
-# targets there once the slots are integrated.
+# MEDIUM (protocol 777 physics): per-area unit tests and the O1/O2 trace
+# replay. Both are part of `test`.
 test-medium: $(MEDIUM_TEST_BINARIES)
 	@for test in $(MEDIUM_TEST_BINARIES); do ./$$test || exit 1; done
 
