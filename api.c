@@ -46945,206 +46945,1215 @@ static void mc777_aabb_list_free(Mc777AabbList *list)
 /* ===== MEDIUM WORLD BEGIN ===== */
 /* Owner: Task 6 (world model, collision getters, world border). */
 
+/*
+ * World model of the 26.3 client (ClientLevel, ClientChunkCache, LevelChunk,
+ * LevelChunkSection, PalettedContainer, WorldBorder, the collidable part of
+ * the entity storage) and the collision getters built on it.
+ *
+ * Chunk storage: an open-addressing hash of columns; a column holds
+ * height / 16 LevelChunkSections, each a PalettedContainer with the
+ * vanilla configurations (SingleValuePalette, 4-bit LinearPalette, 5..8-bit
+ * HashMapPalette, 16-bit GlobalPalette) packed in 64-bit words like
+ * SimpleBitStorage. Biome containers are validated and skipped.
+ *
+ * Deviations, all on input vanilla never sends or never reads back:
+ * - palette entries, global ids and palette indices of block containers are
+ *   validated when the chunk packet is applied (vanilla throws lazily on the
+ *   first read of a bad entry);
+ * - a received HashMapPalette is limited to 4096 entries;
+ * - a global biome container uses the wire bit count as its storage width
+ *   (vanilla uses the biome registry size, which a world cannot know; vanilla
+ *   servers write that same width), and bit counts outside 1..32 are refused;
+ * - Cursor3D ranges of more than 2^31 - 1 cells (only reachable with
+ *   non-finite or astronomically large boxes) visit nothing;
+ * - BlockStateBase.getInteractionShape is taken as empty in clip (the
+ *   override only changes the hit face of composters, cauldrons, hoppers),
+ *   the VISUAL clip shape is the collision shape (powder snow: empty) and the
+ *   OUTLINE shape is outline_shape moved by the block offset;
+ * - only boats, chest boats, rafts and shulkers are tracked: pushes of the
+ *   local player by entities, happy ghasts, the scale attribute, ClientLevel
+ *   view-range rejection of chunks and the local player as an obstacle of a
+ *   boat's interpolation are not modelled;
+ * - entity data entries are applied by index and serializer for the tracked
+ *   fields only (vanilla throws on a serializer mismatch).
+ */
+
+#define MC777_WORLD_STATE_VOID_AIR 18649      /* Block.getId(Blocks.VOID_AIR.defaultBlockState()) */
+#define MC777_WORLD_STATE_CAVE_AIR 18650      /* Block.getId(Blocks.CAVE_AIR.defaultBlockState()) */
+#define MC777_WORLD_MAX_CHUNK_COORDINATE 2097061 /* ChunkPyramid.MAX_CHUNK_COORDINATE_VALUE */
+#define MC777_WORLD_DEFAULT_ABSOLUTE_MAX_SIZE 29999984 /* WorldBorder.absoluteMaxSize */
+#define MC777_WORLD_GLOBAL_BITS 16U           /* Strategy.globalPaletteBitsInMemory (35723 states) */
+#define MC777_WORLD_SECTION_VOLUME 4096U
+#define MC777_WORLD_LINEAR_CAPACITY 16U       /* Strategy.FOUR_BITS_LINEAR */
+#define MC777_WORLD_MAX_PALETTE 4096U
+#define MC777_WORLD_BOAT_INTERPOLATION_STEPS 3 /* AbstractBoat: LinearInterpolationHandler.create(this, 3) */
+#define MC777_WORLD_FAR_TELEPORT_SQR 4096.0   /* ClientPacketListener tooBigToInterpolate */
+
+/* 777 PLAY clientbound packet ids consumed by the world. */
+#define MC777_WORLD_PKT_ADD_ENTITY 1
+#define MC777_WORLD_PKT_BLOCK_UPDATE 8
+#define MC777_WORLD_PKT_ENTITY_POSITION_SYNC 35
+#define MC777_WORLD_PKT_FORGET_LEVEL_CHUNK 38
+#define MC777_WORLD_PKT_INITIALIZE_BORDER 44
+#define MC777_WORLD_PKT_LEVEL_CHUNK 46
+#define MC777_WORLD_PKT_MOVE_ENTITY_POS 54
+#define MC777_WORLD_PKT_MOVE_ENTITY_POS_ROT 55
+#define MC777_WORLD_PKT_MOVE_ENTITY_ROT 57
+#define MC777_WORLD_PKT_REMOVE_ENTITIES 78
+#define MC777_WORLD_PKT_SECTION_BLOCKS_UPDATE 86
+#define MC777_WORLD_PKT_SET_BORDER_CENTER 90
+#define MC777_WORLD_PKT_SET_BORDER_LERP_SIZE 91
+#define MC777_WORLD_PKT_SET_BORDER_SIZE 92
+#define MC777_WORLD_PKT_SET_BORDER_WARNING_DELAY 93
+#define MC777_WORLD_PKT_SET_BORDER_WARNING_DISTANCE 94
+#define MC777_WORLD_PKT_SET_ENTITY_DATA 101
+#define MC777_WORLD_PKT_SET_TIME 115
+#define MC777_WORLD_PKT_TELEPORT_ENTITY 128
+
+/* Entity data accessors and serializer ids (EntityDataSerializers.getSerializedId). */
+#define MC777_WORLD_DATA_HEALTH 9U             /* LivingEntity.DATA_HEALTH_ID */
+#define MC777_WORLD_DATA_ATTACH_FACE 16U       /* Shulker.DATA_ATTACH_FACE_ID */
+#define MC777_WORLD_DATA_PEEK 17U              /* Shulker.DATA_PEEK_ID */
+#define MC777_WORLD_SERIALIZER_BYTE 0
+#define MC777_WORLD_SERIALIZER_FLOAT 3
+#define MC777_WORLD_SERIALIZER_DIRECTION 12
+
+/* Relative bit indices (Relative.SET_STREAM_CODEC). */
+#define MC777_WORLD_RELATIVE_X (1U << 0)
+#define MC777_WORLD_RELATIVE_Y (1U << 1)
+#define MC777_WORLD_RELATIVE_Z (1U << 2)
+#define MC777_WORLD_RELATIVE_Y_ROT (1U << 3)
+#define MC777_WORLD_RELATIVE_X_ROT (1U << 4)
+#define MC777_WORLD_RELATIVE_DELTA_X (1U << 5)
+#define MC777_WORLD_RELATIVE_DELTA_Y (1U << 6)
+#define MC777_WORLD_RELATIVE_DELTA_Z (1U << 7)
+#define MC777_WORLD_RELATIVE_ROTATE_DELTA (1U << 8)
+
+typedef enum {
+    MC777_PALETTE_SINGLE = 0,      /* SingleValuePalette, ZeroBitStorage */
+    MC777_PALETTE_LINEAR,          /* LinearPalette */
+    MC777_PALETTE_HASHMAP,         /* HashMapPalette */
+    MC777_PALETTE_GLOBAL           /* GlobalPalette */
+} Mc777PaletteKind;
+
+typedef struct {                   /* PalettedContainer<BlockState> */
+    uint8_t kind;                    /* Mc777PaletteKind */
+    uint8_t bits;                    /* SimpleBitStorage bits (0 for SINGLE) */
+    uint16_t single_value;           /* SINGLE */
+    uint16_t *palette;               /* LINEAR, HASHMAP */
+    uint32_t palette_size;
+    uint32_t palette_capacity;
+    uint64_t *data;                  /* bits != 0 */
+} Mc777WorldStates;
+
+typedef struct {                   /* LevelChunkSection */
+    int16_t non_empty_block_count;
+    int16_t fluid_count;
+    Mc777WorldStates states;
+} Mc777WorldSection;
+
+typedef struct {                   /* one ClientChunkCache slot */
+    int32_t x, z;
+    bool used;
+    bool loaded;
+    Mc777WorldSection *sections;     /* NULL: every section is air with zero counts */
+} Mc777WorldColumn;
+
+typedef struct {                   /* entity state that Mc777TrackedEntity does not hold */
+    int64_t section_key;             /* SectionPos.asLong of the entity section */
+    uint64_t section_seq;            /* insertion order in that EntitySection */
+    uint64_t tick_seq;               /* insertion order in ClientLevel.tickingEntities */
+    bool ticking;
+    bool tick_pending;               /* in the EntityTickList snapshot of this tick */
+    Mc777BlockPos block_position;    /* Entity.blockPosition */
+    int32_t tick_count;              /* Entity.tickCount */
+    float current_peek, current_peek_o; /* Shulker.currentPeekAmount(O) */
+    float health;                    /* LivingEntity DATA_HEALTH_ID */
+    Mc777Vec3 codec_base;            /* Entity.positionCodec */
+    Mc777Vec3 last_position;         /* AbstractInterpolationHandler.lastPositionAndRotation */
+    float last_y_rot, last_x_rot;
+    Mc777Vec3 old_position;          /* Entity.xo/yo/zo */
+    float y_rot_o, x_rot_o;
+} Mc777WorldEntityExtra;
+
+struct Mc777ChunkStore {
+    Mc777WorldColumn *columns;
+    size_t column_capacity;          /* power of two, 0 when empty */
+    size_t column_count;
+    int32_t section_count;
+    Mc777WorldEntityExtra *extras;   /* parallel to McWorld.entities */
+    uint64_t next_section_seq;
+    uint64_t next_tick_seq;
+};
+
+/* ---- Java integer helpers ---- */
+
+/* Java int + int (two's complement wrap) */
+static int32_t mc777_world_iadd(int32_t a, int32_t b)
+{
+    return (int32_t)((uint32_t)a + (uint32_t)b);
+}
+
+/* Java int - int */
+static int32_t mc777_world_isub(int32_t a, int32_t b)
+{
+    return (int32_t)((uint32_t)a - (uint32_t)b);
+}
+
+/* SectionPos.blockToSectionCoord(int) */
+static int32_t mc777_world_section_coord(int32_t value)
+{
+    return (int32_t)(value >= 0 ? value / 16 : -1 - ((-1 - (int64_t)value) / 16));
+}
+
+/* SectionPos.posToSectionCoord(double) */
+static int32_t mc777_world_pos_to_section_coord(double value)
+{
+    return mc777_world_section_coord(mc777_mth_floor(value));
+}
+
+/* SectionPos.asLong(int, int, int) */
+static int64_t mc777_world_section_key(int32_t x, int32_t y, int32_t z)
+{
+    uint64_t key = ((uint64_t)(uint32_t)x & 0x3FFFFFU) << 42;
+    key |= ((uint64_t)(uint32_t)z & 0x3FFFFFU) << 20;
+    key |= (uint64_t)(uint32_t)y & 0xFFFFFU;
+    return (int64_t)key;
+}
+
+/* SectionPos.x(long) */
+static int32_t mc777_world_section_key_x(int64_t key)
+{
+    uint64_t bits = (uint64_t)key >> 42;
+    return (bits & 0x200000U) != 0U ? (int32_t)((int64_t)bits - 0x400000) : (int32_t)bits;
+}
+
+/* SectionPos.y(long) */
+static int32_t mc777_world_section_key_y(int64_t key)
+{
+    uint64_t bits = (uint64_t)key & 0xFFFFFU;
+    return (bits & 0x80000U) != 0U ? (int32_t)((int64_t)bits - 0x100000) : (int32_t)bits;
+}
+
+/* SectionPos.z(long) */
+static int32_t mc777_world_section_key_z(int64_t key)
+{
+    uint64_t bits = ((uint64_t)key >> 20) & 0x3FFFFFU;
+    return (bits & 0x200000U) != 0U ? (int32_t)((int64_t)bits - 0x400000) : (int32_t)bits;
+}
+
+/* Math.round(double) */
+static int64_t mc777_world_java_round(double value)
+{
+    if (isnan(value)) return 0;
+    if (value >= 9223372036854775807.0) return INT64_MAX;
+    if (value <= -9223372036854775808.0) return INT64_MIN;
+    double floor_value = mc777_java_floor(value);
+    int64_t result = (int64_t)floor_value;
+    if (value - floor_value >= 0.5) result++;
+    return result;
+}
+
+/* Java float remainder (x % y, fmod semantics) without libm */
+static float mc777_world_java_frem(float x, float y)
+{
+    if (isnan(x) || isnan(y) || isinf(x) || y == 0.0F) return x * 0.0F / 0.0F;
+    if (isinf(y)) return x;
+    float ax = x < 0.0F ? -x : x;
+    float ay = y < 0.0F ? -y : y;
+    while (ax >= ay) {
+        float step = ay;
+        while (step * 2.0F <= ax && !isinf(step * 2.0F)) step *= 2.0F;
+        ax -= step;  /* exact: step <= ax < 2 * step (Sterbenz) */
+    }
+    return x < 0.0F ? -ax : ax;
+}
+
+/* Mth.unpackDegrees(byte) */
+static float mc777_world_unpack_degrees(int8_t rot)
+{
+    return (float)((int32_t)rot * 360) / 256.0F;
+}
+
+/* Mth.rotLerp(double, double, double) */
+static double mc777_world_rot_lerp(double alpha, double a, double b)
+{
+    return a + alpha * mc777_mth_wrap_degrees_d(b - a);
+}
+
+/* Mth.positiveModulo(int, int) */
+static int32_t mc777_world_positive_modulo(int32_t value, int32_t divisor)
+{
+    int32_t result = value % divisor;
+    return result < 0 ? result + divisor : result;
+}
+
+/* Vec3.equals (Double.compare per component) */
+static bool mc777_world_vec3_equals(Mc777Vec3 a, Mc777Vec3 b)
+{
+    double av[3] = {a.x, a.y, a.z};
+    double bv[3] = {b.x, b.y, b.z};
+    for (int i = 0; i < 3; i++) {
+        if (isnan(av[i]) || isnan(bv[i])) {
+            if (!(isnan(av[i]) && isnan(bv[i]))) return false;
+        } else if (av[i] != bv[i] || signbit(av[i]) != signbit(bv[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Direction.getApproximateNearest(float, float, float) */
+static Mc777Direction mc777_world_approximate_nearest(double dx, double dy,
+    double dz)
+{
+    static const int8_t normals[6][3] = {
+        {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}
+    };
+    float fx = (float)dx;
+    float fy = (float)dy;
+    float fz = (float)dz;
+    Mc777Direction result = MC777_DIRECTION_NORTH;
+    float highest = 1.40129846e-45F; /* Float.MIN_VALUE */
+    for (int i = 0; i < 6; i++) {
+        float dot = fx * (float)normals[i][0] + fy * (float)normals[i][1]
+            + fz * (float)normals[i][2];
+        if (dot > highest) {
+            highest = dot;
+            result = (Mc777Direction)i;
+        }
+    }
+    return result;
+}
+
+/* BlockState.isAir: exactly Blocks.AIR, VOID_AIR and CAVE_AIR in 26.3 */
+static bool mc777_world_state_is_air(int32_t state_id)
+{
+    return state_id == MC777_STATE_AIR || state_id == MC777_WORLD_STATE_VOID_AIR
+        || state_id == MC777_WORLD_STATE_CAVE_AIR;
+}
+
+/* !BlockState.getFluidState().isEmpty() */
+static bool mc777_world_state_has_fluid(int32_t state_id)
+{
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    return phys != NULL && phys->fluid != (uint8_t)MC777_FLUID_EMPTY;
+}
+
+/* ---- PalettedContainer<BlockState> ---- */
+
+/* number of 64-bit words of a SimpleBitStorage(bits, 4096) */
+static uint32_t mc777_world_storage_words(uint32_t bits)
+{
+    uint32_t per_word = 64U / bits;
+    return (MC777_WORLD_SECTION_VOLUME + per_word - 1U) / per_word;
+}
+
+/* SimpleBitStorage.get */
+static uint32_t mc777_world_storage_get(const uint64_t *data, uint32_t bits,
+    uint32_t index)
+{
+    uint32_t per_word = 64U / bits;
+    uint64_t word = data[index / per_word];
+    uint32_t shift = (index % per_word) * bits;
+    return (uint32_t)((word >> shift) & ((1ULL << bits) - 1ULL));
+}
+
+/* SimpleBitStorage.set */
+static void mc777_world_storage_set(uint64_t *data, uint32_t bits,
+    uint32_t index, uint32_t value)
+{
+    uint32_t per_word = 64U / bits;
+    uint64_t mask = (1ULL << bits) - 1ULL;
+    uint32_t shift = (index % per_word) * bits;
+    uint64_t *word = &data[index / per_word];
+    *word = (*word & ~(mask << shift)) | (((uint64_t)value & mask) << shift);
+}
+
+/* releases a container */
+static void mc777_world_states_free(Mc777WorldStates *states)
+{
+    free(states->palette);
+    free(states->data);
+    memset(states, 0, sizeof(*states));
+}
+
+/* PalettedContainer(T value, Strategy) */
+static void mc777_world_states_init_single(Mc777WorldStates *states,
+    uint16_t value)
+{
+    memset(states, 0, sizeof(*states));
+    states->kind = (uint8_t)MC777_PALETTE_SINGLE;
+    states->single_value = value;
+}
+
+/* PalettedContainer.get(index) */
+static int32_t mc777_world_states_get(const Mc777WorldStates *states,
+    uint32_t index)
+{
+    if (states->kind == (uint8_t)MC777_PALETTE_SINGLE) return states->single_value;
+    uint32_t value = mc777_world_storage_get(states->data, states->bits, index);
+    if (states->kind == (uint8_t)MC777_PALETTE_GLOBAL) return (int32_t)value;
+    return value < states->palette_size ? states->palette[value] : MC777_STATE_AIR;
+}
+
+/* Strategy.getConfigurationForBitCount for block states: kind and storage bits */
+static void mc777_world_states_config(uint32_t entry_bits, uint8_t *kind,
+    uint8_t *bits, uint32_t *capacity)
+{
+    if (entry_bits == 0U) {
+        *kind = (uint8_t)MC777_PALETTE_SINGLE;
+        *bits = 0U;
+        *capacity = 1U;
+    } else if (entry_bits <= 4U) {
+        *kind = (uint8_t)MC777_PALETTE_LINEAR;
+        *bits = 4U;
+        *capacity = MC777_WORLD_LINEAR_CAPACITY;
+    } else if (entry_bits <= 8U) {
+        *kind = (uint8_t)MC777_PALETTE_HASHMAP;
+        *bits = (uint8_t)entry_bits;
+        *capacity = 1U << entry_bits;
+    } else {
+        *kind = (uint8_t)MC777_PALETTE_GLOBAL;
+        *bits = (uint8_t)MC777_WORLD_GLOBAL_BITS;
+        *capacity = 0U;
+    }
+}
+
+/* PalettedContainer.onResize + Data.copyFrom: repacks every value with at
+ * least entry_bits, adding extra_value to the palette. The container is
+ * replaced only when every allocation succeeded. */
+static bool mc777_world_states_repack(Mc777WorldStates *states,
+    uint32_t entry_bits, uint16_t extra_value)
+{
+    uint16_t values[MC777_WORLD_SECTION_VOLUME];
+    for (uint32_t i = 0; i < MC777_WORLD_SECTION_VOLUME; i++) {
+        values[i] = (uint16_t)mc777_world_states_get(states, i);
+    }
+    for (;;) {
+        uint8_t kind = 0U;
+        uint8_t bits = 0U;
+        uint32_t capacity = 0U;
+        mc777_world_states_config(entry_bits, &kind, &bits, &capacity);
+        Mc777WorldStates next;
+        memset(&next, 0, sizeof(next));
+        next.kind = kind;
+        next.bits = bits;
+        if (kind == (uint8_t)MC777_PALETTE_GLOBAL) {
+            next.data = calloc(mc777_world_storage_words(bits), sizeof(uint64_t));
+            if (next.data == NULL) return false;
+            for (uint32_t i = 0; i < MC777_WORLD_SECTION_VOLUME; i++) {
+                mc777_world_storage_set(next.data, bits, i, values[i]);
+            }
+            mc777_world_states_free(states);
+            *states = next;
+            return true;
+        }
+        next.palette = malloc(capacity * sizeof(uint16_t));
+        next.data = calloc(mc777_world_storage_words(bits), sizeof(uint64_t));
+        if (next.palette == NULL || next.data == NULL) {
+            free(next.palette);
+            free(next.data);
+            return false;
+        }
+        next.palette_capacity = capacity;
+        bool fits = true;
+        for (uint32_t i = 0; i <= MC777_WORLD_SECTION_VOLUME && fits; i++) {
+            uint16_t value = i < MC777_WORLD_SECTION_VOLUME ? values[i] : extra_value;
+            uint32_t id = 0U;
+            while (id < next.palette_size && next.palette[id] != value) id++;
+            if (id == next.palette_size) {
+                if (next.palette_size == capacity) {
+                    fits = false;
+                    break;
+                }
+                next.palette[next.palette_size++] = value;
+            }
+            if (i < MC777_WORLD_SECTION_VOLUME) {
+                mc777_world_storage_set(next.data, bits, i, id);
+            }
+        }
+        if (fits) {
+            mc777_world_states_free(states);
+            *states = next;
+            return true;
+        }
+        free(next.palette);
+        free(next.data);
+        entry_bits = kind == (uint8_t)MC777_PALETTE_LINEAR ? 5U : (uint32_t)bits + 1U;
+    }
+}
+
+/* PalettedContainer.getAndSet (Palette.idFor with onResize) */
+static bool mc777_world_states_set(Mc777WorldStates *states, uint32_t index,
+    uint16_t value)
+{
+    switch (states->kind) {
+    case MC777_PALETTE_SINGLE:
+        if (states->single_value == value) return true;
+        if (!mc777_world_states_repack(states, 1U, value)) return false;
+        break;
+    case MC777_PALETTE_GLOBAL:
+        mc777_world_storage_set(states->data, states->bits, index, value);
+        return true;
+    default: {
+        uint32_t id = 0U;
+        while (id < states->palette_size && states->palette[id] != value) id++;
+        if (id < states->palette_size) {
+            mc777_world_storage_set(states->data, states->bits, index, id);
+            return true;
+        }
+        if (states->palette_size < states->palette_capacity
+            && states->palette_size < (1U << states->bits)) {
+            states->palette[states->palette_size++] = value;
+            mc777_world_storage_set(states->data, states->bits, index, id);
+            return true;
+        }
+        uint32_t next_bits = states->kind == (uint8_t)MC777_PALETTE_LINEAR
+            ? 5U : (uint32_t)states->bits + 1U;
+        if (!mc777_world_states_repack(states, next_bits, value)) return false;
+        break;
+    }
+    }
+    /* the repacked container holds value in its palette */
+    if (states->kind == (uint8_t)MC777_PALETTE_GLOBAL) {
+        mc777_world_storage_set(states->data, states->bits, index, value);
+        return true;
+    }
+    uint32_t id = 0U;
+    while (id < states->palette_size && states->palette[id] != value) id++;
+    mc777_world_storage_set(states->data, states->bits, index, id);
+    return true;
+}
+
+/* reads a varint-counted list of state ids (Palette.read with byIdOrThrow) */
+static bool mc777_world_read_palette(McReader *reader, uint32_t limit,
+    Mc777WorldStates *states)
+{
+    int32_t size = 0;
+    if (!mc_reader_varint(reader, &size)) return false;
+    if (size < 0 || (uint32_t)size > limit) return typed_invalid(reader);
+    uint32_t capacity = (uint32_t)size > states->palette_capacity
+        ? (uint32_t)size : states->palette_capacity;
+    if (capacity == 0U) capacity = 1U;
+    states->palette = malloc(capacity * sizeof(uint16_t));
+    if (states->palette == NULL) {
+        return reader_fail(reader, MC_ERROR_OUT_OF_MEMORY, reader->offset);
+    }
+    states->palette_capacity = capacity;
+    for (int32_t i = 0; i < size; i++) {
+        int32_t id = 0;
+        if (!mc_reader_varint(reader, &id)) return false;
+        if (id < 0 || id >= MC777_BLOCK_STATE_COUNT) return typed_invalid(reader);
+        states->palette[states->palette_size++] = (uint16_t)id;
+    }
+    return true;
+}
+
+/* PalettedContainer.read for block states, validating every entry */
+static bool mc777_world_read_states(McReader *reader, Mc777WorldStates *states)
+{
+    int8_t wire_bits = 0;
+    memset(states, 0, sizeof(*states));
+    if (!mc_reader_i8(reader, &wire_bits)) return false;
+    if (wire_bits == 0) {
+        int32_t id = 0;
+        if (!mc_reader_varint(reader, &id)) return false;
+        if (id < 0 || id >= MC777_BLOCK_STATE_COUNT) return typed_invalid(reader);
+        mc777_world_states_init_single(states, (uint16_t)id);
+        return true;
+    }
+    uint8_t kind = 0U;
+    uint8_t bits = 0U;
+    uint32_t capacity = 0U;
+    mc777_world_states_config(wire_bits < 0 ? 64U : (uint32_t)wire_bits,
+        &kind, &bits, &capacity);
+    states->kind = kind;
+    states->bits = bits;
+    if (kind != (uint8_t)MC777_PALETTE_GLOBAL) {
+        states->palette_capacity = capacity;
+        if (!mc777_world_read_palette(reader,
+                kind == (uint8_t)MC777_PALETTE_LINEAR ? capacity : MC777_WORLD_MAX_PALETTE,
+                states)) {
+            return false;
+        }
+    }
+    uint32_t words = mc777_world_storage_words(bits);
+    states->data = malloc((size_t)words * sizeof(uint64_t));
+    if (states->data == NULL) {
+        return reader_fail(reader, MC_ERROR_OUT_OF_MEMORY, reader->offset);
+    }
+    for (uint32_t i = 0; i < words; i++) {
+        int64_t word = 0;
+        if (!mc_reader_i64(reader, &word)) return false;
+        states->data[i] = (uint64_t)word;
+    }
+    for (uint32_t i = 0; i < MC777_WORLD_SECTION_VOLUME; i++) {
+        uint32_t value = mc777_world_storage_get(states->data, bits, i);
+        if (kind == (uint8_t)MC777_PALETTE_GLOBAL
+                ? value >= (uint32_t)MC777_BLOCK_STATE_COUNT
+                : value >= states->palette_size) {
+            return typed_invalid(reader);
+        }
+    }
+    return true;
+}
+
+/* PalettedContainer.read for biomes (validated and dropped) */
+static bool mc777_world_skip_biomes(McReader *reader)
+{
+    int8_t wire_bits = 0;
+    if (!mc_reader_i8(reader, &wire_bits)) return false;
+    if (wire_bits == 0) {
+        int32_t id = 0;
+        if (!mc_reader_varint(reader, &id)) return false;
+        return id >= 0 ? true : typed_invalid(reader);
+    }
+    if (wire_bits < 0 || wire_bits > 32) return typed_invalid(reader);
+    if (wire_bits <= 3) {
+        int32_t size = 0;
+        if (!mc_reader_varint(reader, &size)) return false;
+        if (size < 0 || size > (1 << wire_bits)) return typed_invalid(reader);
+        for (int32_t i = 0; i < size; i++) {
+            int32_t id = 0;
+            if (!mc_reader_varint(reader, &id)) return false;
+            if (id < 0) return typed_invalid(reader);
+        }
+    }
+    uint32_t per_word = 64U / (uint32_t)wire_bits;
+    uint32_t words = (64U + per_word - 1U) / per_word;
+    for (uint32_t i = 0; i < words; i++) {
+        int64_t word = 0;
+        if (!mc_reader_i64(reader, &word)) return false;
+    }
+    return true;
+}
+
+/* LevelChunkSection.read */
+static bool mc777_world_read_section(McReader *reader, Mc777WorldSection *section)
+{
+    memset(section, 0, sizeof(*section));
+    return mc_reader_i16(reader, &section->non_empty_block_count)
+        && mc_reader_i16(reader, &section->fluid_count)
+        && mc777_world_read_states(reader, &section->states)
+        && mc777_world_skip_biomes(reader);
+}
+
+/* releases height / 16 sections */
+static void mc777_world_sections_free(Mc777WorldSection *sections, int32_t count)
+{
+    if (sections == NULL) return;
+    for (int32_t i = 0; i < count; i++) mc777_world_states_free(&sections[i].states);
+    free(sections);
+}
+
+/* new LevelChunk: every section SingleValuePalette(AIR), zero counts */
+static Mc777WorldSection *mc777_world_sections_new(int32_t count)
+{
+    Mc777WorldSection *sections = calloc((size_t)count, sizeof(*sections));
+    if (sections == NULL) return NULL;
+    for (int32_t i = 0; i < count; i++) {
+        mc777_world_states_init_single(&sections[i].states, (uint16_t)MC777_STATE_AIR);
+    }
+    return sections;
+}
+
+/* ---- ClientChunkCache storage ---- */
+
+/* hash of a ChunkPos */
+static size_t mc777_world_column_hash(int32_t x, int32_t z, size_t mask)
+{
+    uint64_t key = ((uint64_t)(uint32_t)x << 32) | (uint64_t)(uint32_t)z;
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdULL;
+    key ^= key >> 33;
+    key *= 0xc4ceb9fe1a85ec53ULL;
+    key ^= key >> 33;
+    return (size_t)key & mask;
+}
+
+/* column slot of (x, z), NULL when absent */
+static Mc777WorldColumn *mc777_world_column_find(const McWorld *world,
+    int32_t x, int32_t z)
+{
+    const struct Mc777ChunkStore *store = world->chunks;
+    if (store == NULL || store->column_capacity == 0U) return NULL;
+    size_t mask = store->column_capacity - 1U;
+    for (size_t i = mc777_world_column_hash(x, z, mask);; i = (i + 1U) & mask) {
+        Mc777WorldColumn *column = &store->columns[i];
+        if (!column->used) return NULL;
+        if (column->x == x && column->z == z) return column;
+    }
+}
+
+/* column slot of (x, z), inserted (unloaded, implicit air) when absent */
+static Mc777WorldColumn *mc777_world_column_insert(McWorld *world, int32_t x,
+    int32_t z)
+{
+    struct Mc777ChunkStore *store = world->chunks;
+    Mc777WorldColumn *found = mc777_world_column_find(world, x, z);
+    if (found != NULL) return found;
+    if ((store->column_count + 1U) * 2U > store->column_capacity) {
+        size_t capacity = store->column_capacity == 0U ? 16U : store->column_capacity * 2U;
+        Mc777WorldColumn *columns = calloc(capacity, sizeof(*columns));
+        if (columns == NULL) return NULL;
+        for (size_t i = 0; i < store->column_capacity; i++) {
+            Mc777WorldColumn *old = &store->columns[i];
+            if (!old->used) continue;
+            size_t j = mc777_world_column_hash(old->x, old->z, capacity - 1U);
+            while (columns[j].used) j = (j + 1U) & (capacity - 1U);
+            columns[j] = *old;
+        }
+        free(store->columns);
+        store->columns = columns;
+        store->column_capacity = capacity;
+    }
+    size_t mask = store->column_capacity - 1U;
+    size_t i = mc777_world_column_hash(x, z, mask);
+    while (store->columns[i].used) i = (i + 1U) & mask;
+    Mc777WorldColumn *column = &store->columns[i];
+    memset(column, 0, sizeof(*column));
+    column->x = x;
+    column->z = z;
+    column->used = true;
+    store->column_count++;
+    return column;
+}
+
+/* removes a column slot (backward-shift deletion) */
+static void mc777_world_column_remove(McWorld *world, Mc777WorldColumn *column)
+{
+    struct Mc777ChunkStore *store = world->chunks;
+    size_t mask = store->column_capacity - 1U;
+    size_t hole = (size_t)(column - store->columns);
+    mc777_world_sections_free(column->sections, store->section_count);
+    memset(column, 0, sizeof(*column));
+    store->column_count--;
+    for (size_t i = (hole + 1U) & mask; store->columns[i].used; i = (i + 1U) & mask) {
+        size_t home = mc777_world_column_hash(store->columns[i].x, store->columns[i].z, mask);
+        bool movable = hole <= i ? (home <= hole || home > i) : (home <= hole && home > i);
+        if (movable) {
+            store->columns[hole] = store->columns[i];
+            memset(&store->columns[i], 0, sizeof(store->columns[i]));
+            hole = i;
+        }
+    }
+}
+
+/* ClientChunkCache.hasChunk: the column is loaded; *out is its slot or NULL */
+static bool mc777_world_column_loaded(const McWorld *world, int32_t chunk_x,
+    int32_t chunk_z, Mc777WorldColumn **out)
+{
+    Mc777WorldColumn *column = mc777_world_column_find(world, chunk_x, chunk_z);
+    if (out != NULL) *out = column;
+    return column != NULL ? column->loaded : world->columns_loaded_by_default;
+}
+
+/* LevelChunk.getBlockState (AIR outside the sections and in hasOnlyAir sections) */
+static int32_t mc777_world_chunk_get(const McWorld *world,
+    const Mc777WorldColumn *column, int32_t x, int32_t y, int32_t z)
+{
+    if (column == NULL || column->sections == NULL) return MC777_STATE_AIR;
+    int64_t index = (int64_t)mc777_world_section_coord(y)
+        - (int64_t)mc777_world_section_coord(world->min_y);
+    if (index < 0 || index >= world->chunks->section_count) return MC777_STATE_AIR;
+    const Mc777WorldSection *section = &column->sections[index];
+    if (section->non_empty_block_count == 0) return MC777_STATE_AIR;
+    uint32_t local = ((uint32_t)(y & 15) << 8) | ((uint32_t)(z & 15) << 4)
+        | (uint32_t)(x & 15);
+    return mc777_world_states_get(&section->states, local);
+}
+
+/* Level.isInValidBounds (build height and ChunkPos.isValid) */
+static bool mc777_world_is_in_valid_bounds(const McWorld *world,
+    Mc777BlockPos pos)
+{
+    if (mc777_world_is_outside_build_height(world, pos.y)) return false;
+    int64_t cx = mc777_world_section_coord(pos.x);
+    int64_t cz = mc777_world_section_coord(pos.z);
+    if (cx < 0) cx = -cx;
+    if (cz < 0) cz = -cz;
+    return (cx > cz ? cx : cz) <= MC777_WORLD_MAX_CHUNK_COORDINATE;
+}
+
+/* LevelChunk.setBlockState + LevelChunkSection.setBlockState (counts) */
+static bool mc777_world_chunk_set(McWorld *world, Mc777WorldColumn *column,
+    Mc777BlockPos pos, int32_t state_id, McError *error)
+{
+    struct Mc777ChunkStore *store = world->chunks;
+    int64_t index = (int64_t)mc777_world_section_coord(pos.y)
+        - (int64_t)mc777_world_section_coord(world->min_y);
+    if (index < 0 || index >= store->section_count) return true;
+    bool fresh = column->sections == NULL;
+    if (fresh && mc777_world_state_is_air(state_id)) return true;
+    if (fresh) {
+        column->sections = mc777_world_sections_new(store->section_count);
+        if (column->sections == NULL) {
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+    }
+    Mc777WorldSection *section = &column->sections[index];
+    if (section->non_empty_block_count == 0 && mc777_world_state_is_air(state_id)) {
+        return true;
+    }
+    uint32_t local = ((uint32_t)(pos.y & 15) << 8) | ((uint32_t)(pos.z & 15) << 4)
+        | (uint32_t)(pos.x & 15);
+    int32_t previous = mc777_world_states_get(&section->states, local);
+    if (!mc777_world_states_set(&section->states, local, (uint16_t)state_id)) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    if (!mc777_world_state_is_air(previous)) {
+        section->non_empty_block_count = (int16_t)(uint16_t)((uint32_t)(uint16_t)section->non_empty_block_count - 1U);
+        if (mc777_world_state_has_fluid(previous)) {
+            section->fluid_count = (int16_t)(uint16_t)((uint32_t)(uint16_t)section->fluid_count - 1U);
+        }
+    }
+    if (!mc777_world_state_is_air(state_id)) {
+        section->non_empty_block_count = (int16_t)(uint16_t)((uint32_t)(uint16_t)section->non_empty_block_count + 1U);
+        if (mc777_world_state_has_fluid(state_id)) {
+            section->fluid_count = (int16_t)(uint16_t)((uint32_t)(uint16_t)section->fluid_count + 1U);
+        }
+    }
+    return true;
+}
+
+/* ---- WorldBorder ---- */
+
+/* WorldBorder.StaticBorderExtent.updateBox */
+static void mc777_border_update_box(Mc777WorldBorder *border)
+{
+    double max = (double)border->absolute_max_size;
+    /* (double)(-absoluteMaxSize): Java int negation wraps */
+    double min = (double)(int32_t)(0U - (uint32_t)border->absolute_max_size);
+    border->min_x = mc777_mth_clamp(border->center_x - border->size / 2.0, min, max);
+    border->min_z = mc777_mth_clamp(border->center_z - border->size / 2.0, min, max);
+    border->max_x = mc777_mth_clamp(border->center_x + border->size / 2.0, min, max);
+    border->max_z = mc777_mth_clamp(border->center_z + border->size / 2.0, min, max);
+}
+
+/* new WorldBorder.StaticBorderExtent(size) */
+static void mc777_border_make_static(Mc777WorldBorder *border, double size)
+{
+    border->moving = false;
+    border->size = size;
+    border->previous_size = size;
+    border->lerp_progress = 0;
+    mc777_border_update_box(border);
+}
+
+/* WorldBorder.MovingBorderExtent.calculateSize */
+static double mc777_border_calculate_size(const Mc777WorldBorder *border)
+{
+    double progress = (border->lerp_duration - (double)border->lerp_progress)
+        / border->lerp_duration;
+    return progress < 1.0
+        ? mc777_mth_lerp(progress, border->lerp_from, border->lerp_to)
+        : border->lerp_to;
+}
+
+/* new WorldBorder() */
+static void mc777_border_init(Mc777WorldBorder *border)
+{
+    memset(border, 0, sizeof(*border));
+    border->damage_per_block = 0.2;
+    border->safe_zone = 5.0;
+    border->warning_time = 15;
+    border->warning_blocks = 5;
+    border->absolute_max_size = MC777_WORLD_DEFAULT_ABSOLUTE_MAX_SIZE;
+    mc777_border_make_static(border, (double)5.999997E7F);
+}
+
+/* WorldBorder.setCenter */
+static void mc777_border_set_center(Mc777WorldBorder *border, double x, double z)
+{
+    border->center_x = x;
+    border->center_z = z;
+    if (!border->moving) mc777_border_update_box(border);
+}
+
+/* WorldBorder.setAbsoluteMaxSize */
+static void mc777_border_set_absolute_max_size(Mc777WorldBorder *border,
+    int32_t size)
+{
+    border->absolute_max_size = size;
+    if (!border->moving) mc777_border_update_box(border);
+}
+
+/* WorldBorder.lerpSizeBetween on a border value */
+static void mc777_border_lerp(Mc777WorldBorder *border, double from, double to,
+    int64_t ticks, int64_t game_time)
+{
+    if (from == to) {
+        mc777_border_make_static(border, to);
+        return;
+    }
+    border->moving = true;
+    border->lerp_from = from;
+    border->lerp_to = to;
+    border->lerp_duration = (double)ticks;
+    border->lerp_progress = ticks;
+    border->lerp_begin = game_time;
+    border->lerp_end = (int64_t)((uint64_t)game_time + (uint64_t)ticks);
+    border->size = mc777_border_calculate_size(border);
+    border->previous_size = border->size;
+}
+
+/* WorldBorder.setCenter + WorldBorder.setSize */
+static void mc777_border_set(McWorld *world, double center_x, double center_z,
+    double size)
+{
+    if (world == NULL) return;
+    mc777_border_set_center(&world->border, center_x, center_z);
+    mc777_border_make_static(&world->border, size);
+}
+
+/* WorldBorder.lerpSizeBetween */
+static void mc777_border_lerp_size_between(McWorld *world, double from,
+    double to, int64_t ticks, int64_t game_time)
+{
+    if (world == NULL) return;
+    mc777_border_lerp(&world->border, from, to, ticks, game_time);
+}
+
+/* WorldBorder.tick */
+static void mc777_border_tick(McWorld *world)
+{
+    if (world == NULL || !world->border.moving) return;
+    Mc777WorldBorder *border = &world->border;
+    border->lerp_progress = (int64_t)((uint64_t)border->lerp_progress - 1U);
+    border->previous_size = border->size;
+    border->size = mc777_border_calculate_size(border);
+    if (border->lerp_progress <= 0) mc777_border_make_static(border, border->lerp_to);
+}
+
+/* WorldBorder.MovingBorderExtent.getMinX(0.0F) family */
+static double mc777_border_moving_edge(const Mc777WorldBorder *border,
+    double center, double sign)
+{
+    double max = (double)border->absolute_max_size;
+    double min = (double)(int32_t)(0U - (uint32_t)border->absolute_max_size);
+    double size = mc777_mth_lerp((double)0.0F, border->previous_size, border->size);
+    return mc777_mth_clamp(center + sign * (size / 2.0), min, max);
+}
+
+/* WorldBorder.getMinX */
+static double mc777_border_min_x(const McWorld *world)
+{
+    if (world == NULL) return 0.0;
+    const Mc777WorldBorder *border = &world->border;
+    return border->moving ? mc777_border_moving_edge(border, border->center_x, -1.0)
+        : border->min_x;
+}
+
+/* WorldBorder.getMaxX */
+static double mc777_border_max_x(const McWorld *world)
+{
+    if (world == NULL) return 0.0;
+    const Mc777WorldBorder *border = &world->border;
+    return border->moving ? mc777_border_moving_edge(border, border->center_x, 1.0)
+        : border->max_x;
+}
+
+/* WorldBorder.getMinZ */
+static double mc777_border_min_z(const McWorld *world)
+{
+    if (world == NULL) return 0.0;
+    const Mc777WorldBorder *border = &world->border;
+    return border->moving ? mc777_border_moving_edge(border, border->center_z, -1.0)
+        : border->min_z;
+}
+
+/* WorldBorder.getMaxZ */
+static double mc777_border_max_z(const McWorld *world)
+{
+    if (world == NULL) return 0.0;
+    const Mc777WorldBorder *border = &world->border;
+    return border->moving ? mc777_border_moving_edge(border, border->center_z, 1.0)
+        : border->max_z;
+}
+
+/* WorldBorder.getSize */
+static double mc777_border_size(const McWorld *world)
+{
+    return world == NULL ? 0.0 : world->border.size;
+}
+
+/* WorldBorder.getCollisionShape (false where Shapes.box throws) */
+static bool mc777_border_collision_shape(const McWorld *world, Mc777Shape *out)
+{
+    if (world == NULL || out == NULL) return false;
+    Mc777Shape infinity;
+    Mc777Shape inside;
+    mc777_shape_infinity(&infinity);
+    if (!mc777_shapes_box(mc777_java_floor(mc777_border_min_x(world)),
+            -(double)INFINITY, mc777_java_floor(mc777_border_min_z(world)),
+            mc777_java_ceil(mc777_border_max_x(world)), (double)INFINITY,
+            mc777_java_ceil(mc777_border_max_z(world)), &inside)) {
+        return false;
+    }
+    return mc777_shapes_join(&infinity, &inside, MC777_OP_ONLY_FIRST, out);
+}
+
+/* WorldBorder.isWithinBounds(double, double, double) */
+static bool mc777_border_is_within_bounds_margin(const McWorld *world, double x,
+    double z, double margin)
+{
+    return x >= mc777_border_min_x(world) - margin && x < mc777_border_max_x(world) + margin
+        && z >= mc777_border_min_z(world) - margin && z < mc777_border_max_z(world) + margin;
+}
+
+/* WorldBorder.isWithinBounds(double, double) */
+static bool mc777_border_is_within_bounds_xz(const McWorld *world, double x,
+    double z)
+{
+    if (world == NULL) return false;
+    return mc777_border_is_within_bounds_margin(world, x, z, 0.0);
+}
+
+/* WorldBorder.isWithinBounds(AABB) */
+static bool mc777_border_is_within_bounds_aabb(const McWorld *world,
+    Mc777Aabb box)
+{
+    if (world == NULL) return false;
+    return mc777_border_is_within_bounds_xz(world, box.min_x, box.min_z)
+        && mc777_border_is_within_bounds_xz(world, box.max_x - (double)1.0E-5F,
+            box.max_z - (double)1.0E-5F);
+}
+
+/* WorldBorder.getDistanceToBorder(double, double) */
+static double mc777_border_distance_to_border(const McWorld *world, double x,
+    double z)
+{
+    if (world == NULL) return 0.0;
+    double from_north = z - mc777_border_min_z(world);
+    double from_south = mc777_border_max_z(world) - z;
+    double from_west = x - mc777_border_min_x(world);
+    double from_east = mc777_border_max_x(world) - x;
+    double min = mc777_java_min(from_west, from_east);
+    min = mc777_java_min(min, from_north);
+    return mc777_java_min(min, from_south);
+}
+
+/* WorldBorder.isInsideCloseToBorder for an entity at (x, z) */
+static bool mc777_border_close_at(const McWorld *world, double x, double z,
+    Mc777Aabb box)
+{
+    double bb_max = mc777_java_max(mc777_mth_abs_max(mc777_aabb_get_xsize(box),
+        mc777_aabb_get_zsize(box)), 1.0);
+    return mc777_border_distance_to_border(world, x, z) < bb_max * 2.0
+        && mc777_border_is_within_bounds_margin(world, x, z, bb_max);
+}
+
+/* WorldBorder.isInsideCloseToBorder(Entity, AABB) */
+static bool mc777_border_is_inside_close_to_border(const McWorld *world,
+    const McLocalPlayer *player, Mc777Aabb box)
+{
+    if (world == NULL || player == NULL) return false;
+    return mc777_border_close_at(world, player->entity.position.x,
+        player->entity.position.z, box);
+}
+
+/* CollisionGetter.noBorderCollision for a source at (x, z) */
+static bool mc777_world_no_border_collision_at(const McWorld *world, double x,
+    double z, Mc777Aabb box)
+{
+    if (!mc777_border_close_at(world, x, z, box)) return true;
+    Mc777Shape border;
+    Mc777Shape probe;
+    if (!mc777_border_collision_shape(world, &border)) return true;
+    mc777_shapes_create(box, &probe);
+    return !mc777_shapes_join_is_not_empty(&border, &probe, MC777_OP_AND);
+}
+
+/* ---- ClientLevel construction and height ---- */
+
 /* ClientLevel construction (empty chunk storage, default WorldBorder) */
 static bool mc777_world_init(McWorld *world, int32_t min_y, int32_t height,
     bool columns_loaded_by_default, McError *error)
 {
-    (void)world;
-    (void)min_y;
-    (void)height;
-    (void)columns_loaded_by_default;
-    (void)error;
+    if (world == NULL || height < 16 || height % 16 != 0 || min_y % 16 != 0
+        || (int64_t)min_y + (int64_t)height > (int64_t)INT32_MAX) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    struct Mc777ChunkStore *store = calloc(1U, sizeof(*store));
+    if (store == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    store->section_count = height / 16;
+    world->min_y = min_y;
+    world->height = height;
+    world->columns_loaded_by_default = columns_loaded_by_default;
+    world->chunks = store;
+    world->entities = NULL;
+    world->entity_count = 0U;
+    world->entity_capacity = 0U;
+    mc777_border_init(&world->border);
     return true;
 }
 
 /* releases chunk storage and tracked entities */
 static void mc777_world_free(McWorld *world)
 {
-    (void)world;
+    if (world == NULL) return;
+    struct Mc777ChunkStore *store = world->chunks;
+    if (store != NULL) {
+        for (size_t i = 0; i < store->column_capacity; i++) {
+            if (store->columns[i].used) {
+                mc777_world_sections_free(store->columns[i].sections, store->section_count);
+            }
+        }
+        free(store->columns);
+        free(store->extras);
+        free(store);
+    }
+    free(world->entities);
+    world->chunks = NULL;
+    world->entities = NULL;
+    world->entity_count = 0U;
+    world->entity_capacity = 0U;
 }
 
-/* LevelChunk.setBlockState (keeps LevelChunkSection counts) */
+/* LevelHeightAccessor.getMinY */
+static int32_t mc777_world_min_y(const McWorld *world)
+{
+    return world == NULL ? 0 : world->min_y;
+}
+
+/* LevelHeightAccessor.getMaxY */
+static int32_t mc777_world_max_y(const McWorld *world)
+{
+    return world == NULL ? 0 : world->min_y + world->height - 1;
+}
+
+/* LevelHeightAccessor.isOutsideBuildHeight(int) */
+static bool mc777_world_is_outside_build_height(const McWorld *world, int32_t y)
+{
+    if (world == NULL) return true;
+    return y < world->min_y || (int64_t)y > (int64_t)world->min_y + world->height - 1;
+}
+
+/* LevelChunk.setBlockState through Level.setBlock (keeps LevelChunkSection counts) */
 static bool mc777_world_set_block_state(McWorld *world, Mc777BlockPos pos,
     int32_t state_id, McError *error)
 {
-    (void)world;
-    (void)pos;
-    (void)state_id;
-    (void)error;
-    return false;
+    if (world == NULL || world->chunks == NULL || state_id < 0
+        || state_id >= MC777_BLOCK_STATE_COUNT || !mc777_world_is_in_valid_bounds(world, pos)) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    int32_t chunk_x = mc777_world_section_coord(pos.x);
+    int32_t chunk_z = mc777_world_section_coord(pos.z);
+    Mc777WorldColumn *column = NULL;
+    if (!mc777_world_column_loaded(world, chunk_x, chunk_z, &column)) {
+        mc777_set_error(error, MC_ERROR_INVALID_STATE);
+        return false;
+    }
+    if (column == NULL) {
+        if (mc777_world_state_is_air(state_id)) return true;
+        column = mc777_world_column_insert(world, chunk_x, chunk_z);
+        if (column == NULL) {
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        column->loaded = true;
+    }
+    return mc777_world_chunk_set(world, column, pos, state_id, error);
 }
 
 /* state id, -1 when the column is unloaded or y is outside the build height */
 static int32_t mc777_world_get_block_raw(const McWorld *world,
     Mc777BlockPos pos)
 {
-    (void)world;
-    (void)pos;
-    return -1;
+    if (world == NULL || world->chunks == NULL || !mc777_world_is_in_valid_bounds(world, pos)) {
+        return -1;
+    }
+    Mc777WorldColumn *column = NULL;
+    if (!mc777_world_column_loaded(world, mc777_world_section_coord(pos.x),
+            mc777_world_section_coord(pos.z), &column)) {
+        return -1;
+    }
+    return mc777_world_chunk_get(world, column, pos.x, pos.y, pos.z);
 }
 
-/* ClientPacketListener.handle* for world packets (chunks, blocks, border, entities) */
-static bool mc777_world_apply_packet(McWorld *world, int32_t packet_id,
-    const unsigned char *payload, size_t size, McError *error)
-{
-    (void)world;
-    (void)packet_id;
-    (void)payload;
-    (void)size;
-    (void)error;
-    return false;
-}
-
-/* ClientLevel.tick (game time, WorldBorder.tick, tracked entity interpolation) */
-static void mc777_world_tick(McWorld *world)
-{
-    (void)world;
-}
-
-/* ClientLevel.getBlockState (air when unloaded or outside height) */
+/* ClientLevel.getBlockState (VOID_AIR when unloaded or outside the valid bounds) */
 static int32_t mc777_world_get_block_state(const McWorld *world,
     Mc777BlockPos pos)
 {
-    (void)world;
-    (void)pos;
-    return MC777_STATE_AIR;
+    int32_t state = mc777_world_get_block_raw(world, pos);
+    return state < 0 ? MC777_WORLD_STATE_VOID_AIR : state;
 }
 
 /* mc777_block_phys(getBlockState(pos)), never NULL */
 static const Mc777BlockPhys *mc777_world_get_block_phys(const McWorld *world,
     Mc777BlockPos pos)
 {
-    (void)world;
-    (void)pos;
-    return mc777_block_phys(MC777_STATE_AIR);
+    const Mc777BlockPhys *phys = mc777_block_phys(mc777_world_get_block_state(world, pos));
+    return phys != NULL ? phys : mc777_block_phys(MC777_STATE_AIR);
 }
 
 /* ClientChunkCache.hasChunk */
 static bool mc777_world_has_chunk(const McWorld *world, int32_t chunk_x,
     int32_t chunk_z)
 {
-    (void)world;
-    (void)chunk_x;
-    (void)chunk_z;
-    return false;
+    if (world == NULL || world->chunks == NULL) return false;
+    return mc777_world_column_loaded(world, chunk_x, chunk_z, NULL);
 }
 
-/* LevelReader.hasChunkAt(BlockPos) */
+/* LevelReader.hasChunkAt(BlockPos): ClientLevel.hasChunk is always true */
 static bool mc777_world_has_chunk_at(const McWorld *world, Mc777BlockPos pos)
 {
-    (void)world;
     (void)pos;
-    return false;
+    return world != NULL;
 }
 
-/* LevelReader.hasChunksAt(int, int, int, int) */
+/* LevelReader.hasChunksAt(int, int, int, int): ClientLevel.hasChunk is always true */
 static bool mc777_world_has_chunks_at(const McWorld *world, int32_t x0,
     int32_t z0, int32_t x1, int32_t z1)
 {
-    (void)world;
     (void)x0;
     (void)z0;
     (void)x1;
     (void)z1;
-    return false;
+    return world != NULL;
 }
 
 /* LevelChunkSection.hasFluid (fluidCount from the chunk packet, kept by setBlockState) */
 static bool mc777_world_section_has_fluid(const McWorld *world, int32_t chunk_x,
     int32_t section_y, int32_t chunk_z, bool *chunk_loaded)
 {
-    (void)world;
-    (void)chunk_x;
-    (void)section_y;
-    (void)chunk_z;
-    (void)chunk_loaded;
-    return false;
+    if (chunk_loaded != NULL) *chunk_loaded = false;
+    if (world == NULL || world->chunks == NULL) return false;
+    Mc777WorldColumn *column = NULL;
+    bool loaded = mc777_world_column_loaded(world, chunk_x, chunk_z, &column);
+    if (chunk_loaded != NULL) *chunk_loaded = loaded;
+    if (!loaded || column == NULL || column->sections == NULL) return false;
+    int64_t index = (int64_t)section_y - (int64_t)mc777_world_section_coord(world->min_y);
+    if (index < 0 || index >= world->chunks->section_count) return false;
+    return column->sections[index].fluid_count > 0;
 }
 
-/* LevelHeightAccessor.getMinY */
-static int32_t mc777_world_min_y(const McWorld *world)
-{
-    (void)world;
-    return 0;
-}
-
-/* LevelHeightAccessor.getMaxY */
-static int32_t mc777_world_max_y(const McWorld *world)
-{
-    (void)world;
-    return 0;
-}
-
-/* LevelHeightAccessor.isOutsideBuildHeight(int) */
-static bool mc777_world_is_outside_build_height(const McWorld *world, int32_t y)
-{
-    (void)world;
-    (void)y;
-    return false;
-}
+/* ---- block shapes and collision contexts ---- */
 
 /* BlockBehaviour.BlockStateBase.getOffset (offsetFunction) */
 static Mc777Vec3 mc777_block_offset(const Mc777BlockPhys *phys,
     Mc777BlockPos pos)
 {
-    (void)phys;
-    (void)pos;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
-}
-
-/* BlockStateBase.getCollisionShape(level, pos, context) in block-local coordinates */
-static bool mc777_block_collision_shape(const McWorld *world, int32_t state_id,
-    Mc777BlockPos pos, const Mc777CollisionContext *context, Mc777Shape *out)
-{
-    (void)world;
-    (void)state_id;
-    (void)pos;
-    (void)context;
-    (void)out;
-    return false;
-}
-
-/* BlockStateBase.getEntityInsideCollisionShape */
-static bool mc777_block_entity_inside_shape(const McWorld *world,
-    int32_t state_id, Mc777BlockPos pos, const McLocalPlayer *player,
-    Mc777Shape *out)
-{
-    (void)world;
-    (void)state_id;
-    (void)pos;
-    (void)player;
-    (void)out;
-    return false;
-}
-
-/* BlockStateBase.isFaceSturdy(level, pos, direction) (SupportType.FULL) */
-static bool mc777_block_is_face_sturdy(const Mc777BlockPhys *phys,
-    Mc777Direction direction)
-{
-    (void)phys;
-    (void)direction;
-    return false;
-}
-
-/* CollisionContext.of(Entity) (EntityCollisionContext) */
-static Mc777CollisionContext mc777_collision_context_of(const McLocalPlayer *player)
-{
-    (void)player;
-    Mc777CollisionContext result;
-    memset(&result, 0, sizeof(result));
-    return result;
-}
-
-/* CollisionContext.withPosition(Entity, double) */
-static Mc777CollisionContext mc777_collision_context_with_position(const McLocalPlayer *player,
-    double entity_bottom)
-{
-    (void)player;
-    (void)entity_bottom;
-    Mc777CollisionContext result;
-    memset(&result, 0, sizeof(result));
+    Mc777Vec3 result = {0.0, 0.0, 0.0};
+    if (phys == NULL || phys->offset_type == (uint8_t)MC777_OFFSET_NONE) return result;
+    uint64_t seed = (uint64_t)mc777_mth_get_seed(pos.x, 0, pos.z);
+    float max_horizontal = phys->max_horizontal_offset;
+    if (phys->offset_type == (uint8_t)MC777_OFFSET_XYZ) {
+        result.y = ((double)((float)(seed >> 4 & 15U) / 15.0F) - 1.0)
+            * (double)phys->max_vertical_offset;
+    }
+    result.x = mc777_mth_clamp(((double)((float)(seed & 15U) / 15.0F) - 0.5) * 0.5,
+        (double)(-max_horizontal), (double)max_horizontal);
+    result.z = mc777_mth_clamp(((double)((float)(seed >> 8 & 15U) / 15.0F) - 0.5) * 0.5,
+        (double)(-max_horizontal), (double)max_horizontal);
     return result;
 }
 
@@ -47153,6 +48162,68 @@ static Mc777CollisionContext mc777_collision_context_empty(void)
 {
     Mc777CollisionContext result;
     memset(&result, 0, sizeof(result));
+    result.entity_bottom = -DBL_MAX;
+    return result;
+}
+
+/* CollisionContext.emptyWithFluidCollisions() */
+static Mc777CollisionContext mc777_world_context_empty_with_fluid(void)
+{
+    Mc777CollisionContext result = mc777_collision_context_empty();
+    result.always_collide_with_fluid = true;
+    return result;
+}
+
+/* EntityCollisionContext(Entity, boolean, boolean) for the local player */
+static Mc777CollisionContext mc777_world_context_of_player(const McLocalPlayer *player,
+    bool always_collide_with_fluid, bool placement)
+{
+    Mc777CollisionContext result = mc777_collision_context_empty();
+    result.is_entity = true;
+    result.descending = mc777_entity_is_shift_key_down(player);
+    result.entity_bottom = player->entity.position.y;
+    result.always_collide_with_fluid = always_collide_with_fluid;
+    result.placement = placement;
+    result.fall_distance = player->entity.fall_distance;
+    const Mc777ItemStack *feet = &player->living.equipment[MC777_SLOT_FEET];
+    const Mc777ItemPhys *boots = feet->count > 0 && feet->item_id != 0
+        ? mc777_item_phys(feet->item_id) : NULL;
+    result.can_walk_on_powder_snow = boots != NULL
+        && (boots->flags & MC777_ITEM_LEATHER_BOOTS) != 0U;
+    const Mc777ItemStack *held = &player->living.equipment[MC777_SLOT_MAINHAND];
+    result.held_item_id = held->count > 0 ? held->item_id : 0;
+    return result;
+}
+
+/* CollisionContext.of(Entity) (EntityCollisionContext) */
+static Mc777CollisionContext mc777_collision_context_of(const McLocalPlayer *player)
+{
+    if (player == NULL) return mc777_collision_context_empty();
+    return mc777_world_context_of_player(player, false, false);
+}
+
+/* CollisionContext.withPosition(Entity, double) */
+static Mc777CollisionContext mc777_collision_context_with_position(const McLocalPlayer *player,
+    double entity_bottom)
+{
+    Mc777CollisionContext result;
+    if (player == NULL) {
+        result = mc777_collision_context_empty();
+        result.is_entity = true;
+        result.placement = true;
+        return result;
+    }
+    result = mc777_world_context_of_player(player, false, true);
+    result.entity_bottom = entity_bottom;
+    return result;
+}
+
+/* CollisionContext.of(Entity) for a tracked non-living entity (boat) */
+static Mc777CollisionContext mc777_world_context_of_tracked(const Mc777TrackedEntity *entity)
+{
+    Mc777CollisionContext result = mc777_collision_context_empty();
+    result.is_entity = true;
+    result.entity_bottom = entity->position.y;
     return result;
 }
 
@@ -47160,11 +48231,213 @@ static Mc777CollisionContext mc777_collision_context_empty(void)
 static bool mc777_collision_context_is_above(const Mc777CollisionContext *context,
     const Mc777Shape *shape, Mc777BlockPos pos, bool default_value)
 {
-    (void)context;
-    (void)shape;
-    (void)pos;
-    (void)default_value;
-    return false;
+    if (context == NULL || !context->is_entity) return default_value;
+    return context->entity_bottom
+        > (double)pos.y + mc777_shape_max(shape, MC777_AXIS_Y) - (double)1.0E-5F;
+}
+
+/* generated shape by id, false when the table lacks it */
+static bool mc777_world_shape(uint16_t shape_id, Mc777Shape *out)
+{
+    if (shape_id == MC777_SHAPE_ID_EMPTY) {
+        mc777_shape_empty(out);
+        return true;
+    }
+    if (shape_id == MC777_SHAPE_ID_BLOCK) {
+        mc777_shape_block(out);
+        return true;
+    }
+    return mc777_shape_from_id(shape_id, out);
+}
+
+/* BlockStateBase.getCollisionShape(level, pos, context) in block-local coordinates */
+static bool mc777_block_collision_shape(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos, const Mc777CollisionContext *context, Mc777Shape *out)
+{
+    (void)world;
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    Mc777CollisionContext empty = mc777_collision_context_empty();
+    if (context == NULL) context = &empty;
+    if (out == NULL) return false;
+    if (phys == NULL) {
+        mc777_shape_empty(out);
+        return false;
+    }
+    switch (phys->collision_kind) {
+    case MC777_COLLISION_SCAFFOLDING: {
+        /* ScaffoldingBlock.getCollisionShape */
+        Mc777Shape block;
+        Mc777Shape below;
+        mc777_shape_block(&block);
+        if (context->placement) {
+            mc777_shape_empty(out);
+            return true;
+        }
+        if (mc777_collision_context_is_above(context, &block, pos, true) && !context->descending) {
+            return mc777_world_shape(phys->collision_shape, out);
+        }
+        if ((phys->flags & MC777_BP_SCAFFOLD_UNSTABLE_BOTTOM) != 0U) {
+            if (!mc777_world_shape(phys->collision_shape_alt2, &below)) return false;
+            if (mc777_collision_context_is_above(context, &below, pos, true)) {
+                return mc777_world_shape(phys->collision_shape_alt, out);
+            }
+        }
+        mc777_shape_empty(out);
+        return true;
+    }
+    case MC777_COLLISION_POWDER_SNOW: {
+        /* PowderSnowBlock.getCollisionShape: an entity context with an entity */
+        if (!context->placement && context->is_entity) {
+            Mc777Shape block;
+            mc777_shape_block(&block);
+            if (context->fall_distance > 2.5) {
+                return mc777_world_shape(phys->collision_shape_alt, out);
+            }
+            if (context->can_walk_on_powder_snow
+                && mc777_collision_context_is_above(context, &block, pos, false)
+                && !context->descending) {
+                return mc777_world_shape(phys->collision_shape, out);
+            }
+        }
+        mc777_shape_empty(out);
+        return true;
+    }
+    case MC777_COLLISION_LIQUID:
+        /* LiquidBlock.getCollisionShape: players never stand on fluids */
+        if (context->always_collide_with_fluid) {
+            mc777_shape_block(out);
+        } else {
+            mc777_shape_empty(out);
+        }
+        return true;
+    case MC777_COLLISION_OFFSET: {
+        /* BambooStalkBlock / PointedDripstoneBlock: SHAPE.move(state.getOffset(pos)) */
+        Mc777Shape base;
+        Mc777Vec3 offset = mc777_block_offset(phys, pos);
+        if (!mc777_world_shape(phys->collision_shape, &base)) return false;
+        return mc777_shape_move(&base, offset.x, offset.y, offset.z, out);
+    }
+    case MC777_COLLISION_MOVING_PISTON:
+        mc777_shape_empty(out);
+        return true;
+    default:
+        return mc777_world_shape(phys->collision_shape, out);
+    }
+}
+
+/* BlockStateBase.getEntityInsideCollisionShape */
+static bool mc777_block_entity_inside_shape(const McWorld *world,
+    int32_t state_id, Mc777BlockPos pos, const McLocalPlayer *player,
+    Mc777Shape *out)
+{
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    if (out == NULL) return false;
+    if (phys == NULL) {
+        mc777_shape_block(out);
+        return false;
+    }
+    switch (phys->entity_inside_kind) {
+    case MC777_INSIDE_SHAPE:
+        return mc777_world_shape(phys->entity_inside_shape, out);
+    case MC777_INSIDE_COLLISION_OR_BLOCK: {
+        /* PowderSnowBlock.getEntityInsideCollisionShape */
+        Mc777CollisionContext context = mc777_collision_context_of(player);
+        if (!mc777_block_collision_shape(world, state_id, pos, &context, out)) return false;
+        if (mc777_shape_is_empty(out)) mc777_shape_block(out);
+        return true;
+    }
+    default:
+        mc777_shape_block(out);
+        return true;
+    }
+}
+
+/* BlockStateBase.isFaceSturdy(level, pos, direction) (SupportType.FULL) */
+static bool mc777_block_is_face_sturdy(const Mc777BlockPhys *phys,
+    Mc777Direction direction)
+{
+    if (phys == NULL || (unsigned)direction > 5U) return false;
+    return ((phys->face_sturdy_full >> (unsigned)direction) & 1U) != 0U;
+}
+
+/* ---- BlockCollisions ---- */
+
+/* BlockCollisions.computeNext over the whole Cursor3D; false when the visitor stopped */
+static bool mc777_world_block_collisions(const McWorld *world,
+    const Mc777CollisionContext *context, Mc777Aabb box,
+    bool only_suffocating_blocks, Mc777BlockShapeVisitor visit, void *userdata)
+{
+    if (world == NULL || world->chunks == NULL || visit == NULL) return true;
+    Mc777CollisionContext empty = mc777_collision_context_empty();
+    if (context == NULL) context = &empty;
+    Mc777Shape entity_shape;
+    mc777_shapes_create(box, &entity_shape);
+    int32_t x0 = mc777_world_iadd(mc777_mth_floor(box.min_x - 1.0E-7), -1);
+    int32_t x1 = mc777_world_iadd(mc777_mth_floor(box.max_x + 1.0E-7), 1);
+    int32_t y0 = mc777_world_iadd(mc777_mth_floor(box.min_y - 1.0E-7), -1);
+    int32_t y1 = mc777_world_iadd(mc777_mth_floor(box.max_y + 1.0E-7), 1);
+    int32_t z0 = mc777_world_iadd(mc777_mth_floor(box.min_z - 1.0E-7), -1);
+    int32_t z1 = mc777_world_iadd(mc777_mth_floor(box.max_z + 1.0E-7), 1);
+    int64_t width = (int64_t)x1 - x0 + 1;
+    int64_t height = (int64_t)y1 - y0 + 1;
+    int64_t depth = (int64_t)z1 - z0 + 1;
+    if (width <= 0 || height <= 0 || depth <= 0
+        || width * height > INT32_MAX || width * height * depth > INT32_MAX) {
+        return true;
+    }
+    int64_t end = width * height * depth;
+    bool cached = false;
+    int32_t cached_x = 0;
+    int32_t cached_z = 0;
+    Mc777WorldColumn *cached_column = NULL;
+    bool cached_loaded = false;
+    for (int64_t index = 0; index < end; index++) {
+        int64_t cx = index % width;
+        int64_t slice = index / width;
+        int64_t cy = slice % height;
+        int64_t cz = slice / height;
+        int type = 0;
+        if (cx == 0 || cx == width - 1) type++;
+        if (cy == 0 || cy == height - 1) type++;
+        if (cz == 0 || cz == depth - 1) type++;
+        if (type == 3) continue;
+        Mc777BlockPos pos;
+        pos.x = (int32_t)(x0 + cx);
+        pos.y = (int32_t)(y0 + cy);
+        pos.z = (int32_t)(z0 + cz);
+        int32_t chunk_x = mc777_world_section_coord(pos.x);
+        int32_t chunk_z = mc777_world_section_coord(pos.z);
+        if (!cached || chunk_x != cached_x || chunk_z != cached_z) {
+            cached = true;
+            cached_x = chunk_x;
+            cached_z = chunk_z;
+            cached_loaded = mc777_world_column_loaded(world, chunk_x, chunk_z, &cached_column);
+        }
+        if (!cached_loaded) continue;
+        int32_t state = mc777_world_chunk_get(world, cached_column, pos.x, pos.y, pos.z);
+        const Mc777BlockPhys *phys = mc777_block_phys(state);
+        if (phys == NULL) continue;
+        if (only_suffocating_blocks && (phys->flags & MC777_BP_SUFFOCATING) == 0U) continue;
+        if (type == 1 && (phys->flags & MC777_BP_LARGE_COLLISION) == 0U) continue;
+        if (type == 2 && phys->kind != (uint8_t)MC777_BLOCK_KIND_MOVING_PISTON) continue;
+        Mc777Shape block_shape;
+        Mc777Shape moved;
+        if (!mc777_block_collision_shape(world, state, pos, context, &block_shape)) continue;
+        if (mc777_shape_is_block_singleton(&block_shape)) {
+            if (mc777_aabb_intersects_xyz(box, (double)pos.x, (double)pos.y, (double)pos.z,
+                    (double)pos.x + 1.0, (double)pos.y + 1.0, (double)pos.z + 1.0)
+                && mc777_shape_move(&block_shape, (double)pos.x, (double)pos.y,
+                    (double)pos.z, &moved)) {
+                if (!visit(userdata, pos, &moved)) return false;
+            }
+        } else if (mc777_shape_move(&block_shape, (double)pos.x, (double)pos.y,
+                       (double)pos.z, &moved)
+            && !mc777_shape_is_empty(&moved)
+            && mc777_shapes_join_is_not_empty(&moved, &entity_shape, MC777_OP_AND)) {
+            if (!visit(userdata, pos, &moved)) return false;
+        }
+    }
+    return true;
 }
 
 /* BlockCollisions iteration (Cursor3D order, shapes moved to world coordinates); false when the visitor stopped */
@@ -47172,208 +48445,1833 @@ static bool mc777_world_for_each_block_collision(const McWorld *world,
     const Mc777CollisionContext *context, Mc777Aabb box,
     bool only_suffocating_blocks, Mc777BlockShapeVisitor visit, void *userdata)
 {
-    (void)world;
-    (void)context;
-    (void)box;
-    (void)only_suffocating_blocks;
-    (void)visit;
-    (void)userdata;
-    return false;
+    return mc777_world_block_collisions(world, context, box, only_suffocating_blocks,
+        visit, userdata);
+}
+
+/* collects every shape into a Mc777ShapeList */
+static bool mc777_world_collect_shape(void *userdata, Mc777BlockPos pos,
+    const Mc777Shape *shape)
+{
+    (void)pos;
+    Mc777ShapeList *list = userdata;
+    return mc777_shape_list_push(list, shape);
 }
 
 /* CollisionGetter.getBlockCollisions (appends) */
 static bool mc777_world_get_block_collisions(const McWorld *world,
     const Mc777CollisionContext *context, Mc777Aabb box, Mc777ShapeList *out)
 {
-    (void)world;
-    (void)context;
-    (void)box;
-    (void)out;
+    if (out == NULL) return false;
+    return mc777_world_block_collisions(world, context, box, false,
+        mc777_world_collect_shape, out) && !out->failed;
+}
+
+/* stops at the first non-empty shape */
+static bool mc777_world_stop_at_shape(void *userdata, Mc777BlockPos pos,
+    const Mc777Shape *shape)
+{
+    (void)pos;
+    if (mc777_shape_is_empty(shape)) return true;
+    *(bool *)userdata = true;
     return false;
+}
+
+/* CollisionGetter.noBlockCollision(Entity, AABB, boolean) for any context */
+static bool mc777_world_no_block_collision_ctx(const McWorld *world,
+    const Mc777CollisionContext *context, Mc777Aabb box)
+{
+    bool hit = false;
+    mc777_world_block_collisions(world, context, box, false,
+        mc777_world_stop_at_shape, &hit);
+    return !hit;
+}
+
+/* ---- collidable entities ---- */
+
+/* Entity.canBeCollidedWith of a tracked entity */
+static bool mc777_world_entity_can_be_collided_with(const Mc777TrackedEntity *entity)
+{
+    if (entity->kind == (uint8_t)MC777_ENTITY_KIND_BOAT) return true;
+    if (entity->kind == (uint8_t)MC777_ENTITY_KIND_SHULKER) return entity->alive;
+    return false;
+}
+
+typedef struct {                   /* one candidate of EntitySectionStorage order */
+    size_t index;
+    int32_t section_x;
+    uint64_t section_low;
+    uint64_t section_seq;
+} Mc777WorldEntityOrder;
+
+/* EntitySectionStorage.forEachAccessibleNonEmptySection order */
+static int mc777_world_entity_order_compare(const void *a, const void *b)
+{
+    const Mc777WorldEntityOrder *left = a;
+    const Mc777WorldEntityOrder *right = b;
+    if (left->section_x != right->section_x) return left->section_x < right->section_x ? -1 : 1;
+    if (left->section_low != right->section_low) return left->section_low < right->section_low ? -1 : 1;
+    if (left->section_seq != right->section_seq) return left->section_seq < right->section_seq ? -1 : 1;
+    return 0;
+}
+
+/* EntityGetter.getEntityCollisions excluding tracked entity `exclude` (SIZE_MAX: none) */
+static bool mc777_world_entity_collisions(const McWorld *world, size_t exclude,
+    Mc777Aabb box, Mc777ShapeList *out, bool *any)
+{
+    if (any != NULL) *any = false;
+    if (world == NULL || world->chunks == NULL || world->entity_count == 0U) return true;
+    if (mc777_aabb_get_size(box) < 1.0E-7) return true;
+    Mc777Aabb area = mc777_aabb_inflate_all(box, 1.0E-7);
+    int32_t min_x = mc777_world_pos_to_section_coord(area.min_x - 2.0);
+    int32_t min_y = mc777_world_pos_to_section_coord(area.min_y - 4.0);
+    int32_t min_z = mc777_world_pos_to_section_coord(area.min_z - 2.0);
+    int32_t max_x = mc777_world_pos_to_section_coord(area.max_x + 2.0);
+    int32_t max_y = mc777_world_pos_to_section_coord(area.max_y + 0.0);
+    int32_t max_z = mc777_world_pos_to_section_coord(area.max_z + 2.0);
+    Mc777WorldEntityOrder *order = malloc(world->entity_count * sizeof(*order));
+    if (order == NULL) {
+        if (out != NULL) out->failed = true;
+        return false;
+    }
+    size_t count = 0U;
+    for (size_t i = 0; i < world->entity_count; i++) {
+        const Mc777TrackedEntity *entity = &world->entities[i];
+        const Mc777WorldEntityExtra *extra = &world->chunks->extras[i];
+        if (i == exclude || !mc777_world_entity_can_be_collided_with(entity)) continue;
+        int32_t sx = mc777_world_section_key_x(extra->section_key);
+        int32_t sy = mc777_world_section_key_y(extra->section_key);
+        int32_t sz = mc777_world_section_key_z(extra->section_key);
+        if (sx < min_x || sx > max_x || sy < min_y || sy > max_y || sz < min_z || sz > max_z) {
+            continue;
+        }
+        if (!mc777_aabb_intersects(entity->bb, area)) continue;
+        order[count].index = i;
+        order[count].section_x = sx;
+        order[count].section_low = (uint64_t)extra->section_key & ((1ULL << 42) - 1ULL);
+        order[count].section_seq = extra->section_seq;
+        count++;
+    }
+    if (count > 1U) qsort(order, count, sizeof(*order), mc777_world_entity_order_compare);
+    if (any != NULL) *any = count > 0U;
+    for (size_t i = 0; i < count && out != NULL; i++) {
+        Mc777Shape shape;
+        mc777_shapes_create(world->entities[order[i].index].bb, &shape);
+        mc777_shape_list_push(out, &shape);
+    }
+    free(order);
+    return out == NULL || !out->failed;
 }
 
 /* EntityGetter.getEntityCollisions (appends) */
 static bool mc777_world_get_entity_collisions(const McWorld *world,
     const McLocalPlayer *source, Mc777Aabb box, Mc777ShapeList *out)
 {
-    (void)world;
     (void)source;
-    (void)box;
-    (void)out;
-    return false;
+    if (out == NULL) return false;
+    return mc777_world_entity_collisions(world, SIZE_MAX, box, out, NULL);
 }
 
 /* CollisionGetter.noCollision(Entity, AABB[, boolean]) */
 static bool mc777_world_no_collision(const McWorld *world,
     const McLocalPlayer *source, Mc777Aabb box, bool check_liquid)
 {
-    (void)world;
-    (void)source;
-    (void)box;
-    (void)check_liquid;
-    return false;
+    if (world == NULL) return true;
+    Mc777CollisionContext context = source == NULL
+        ? (check_liquid ? mc777_world_context_empty_with_fluid() : mc777_collision_context_empty())
+        : mc777_world_context_of_player(source, check_liquid, false);
+    if (!mc777_world_no_block_collision_ctx(world, &context, box)) return false;
+    bool any = false;
+    mc777_world_entity_collisions(world, SIZE_MAX, box, NULL, &any);
+    if (any) return false;
+    if (source == NULL) return true;
+    return mc777_world_no_border_collision_at(world, source->entity.position.x,
+        source->entity.position.z, box);
 }
 
 /* CollisionGetter.noBlockCollision(Entity, AABB) */
 static bool mc777_world_no_block_collision(const McWorld *world,
     const McLocalPlayer *source, Mc777Aabb box)
 {
-    (void)world;
-    (void)source;
-    (void)box;
-    return false;
+    Mc777CollisionContext context = mc777_collision_context_of(source);
+    return mc777_world_no_block_collision_ctx(world, &context, box);
 }
 
 /* CollisionGetter.collidesWithSuffocatingBlock */
 static bool mc777_world_collides_with_suffocating_block(const McWorld *world,
     const McLocalPlayer *source, Mc777Aabb box)
 {
-    (void)world;
-    (void)source;
-    (void)box;
-    return false;
+    Mc777CollisionContext context = mc777_collision_context_of(source);
+    bool hit = false;
+    mc777_world_block_collisions(world, &context, box, true,
+        mc777_world_stop_at_shape, &hit);
+    return hit;
+}
+
+typedef struct {                   /* CollisionGetter.findSupportingBlock state */
+    Mc777Vec3 position;
+    bool found;
+    Mc777BlockPos best;
+    double best_distance;
+} Mc777WorldSupport;
+
+/* CollisionGetter.findSupportingBlock loop body */
+static bool mc777_world_support_visit(void *userdata, Mc777BlockPos pos,
+    const Mc777Shape *shape)
+{
+    (void)shape;
+    Mc777WorldSupport *support = userdata;
+    double distance = mc777_block_pos_dist_to_center_sqr(pos, support->position);
+    if (distance < support->best_distance
+        || (distance == support->best_distance
+            && (!support->found || mc777_block_pos_compare(support->best, pos) < 0))) {
+        support->found = true;
+        support->best = pos;
+        support->best_distance = distance;
+    }
+    return true;
 }
 
 /* CollisionGetter.findSupportingBlock */
 static bool mc777_world_find_supporting_block(const McWorld *world,
     const McLocalPlayer *source, Mc777Aabb box, Mc777BlockPos *out)
 {
-    (void)world;
-    (void)source;
-    (void)box;
-    (void)out;
+    if (world == NULL || source == NULL || out == NULL) return false;
+    Mc777CollisionContext context = mc777_collision_context_of(source);
+    Mc777WorldSupport support;
+    memset(&support, 0, sizeof(support));
+    support.position = source->entity.position;
+    support.best_distance = DBL_MAX;
+    mc777_world_block_collisions(world, &context, box, false,
+        mc777_world_support_visit, &support);
+    if (support.found) *out = support.best;
+    return support.found;
+}
+
+/* ---- BlockGetter.forEachBlockIntersectedBetween ---- */
+
+typedef struct {                   /* LongOpenHashSet of BlockPos.asLong */
+    int64_t *keys;
+    bool *used;
+    size_t capacity;
+    size_t count;
+    bool failed;
+} Mc777WorldLongSet;
+
+/* LongSet.add: true when the key was absent */
+static bool mc777_world_long_set_add(Mc777WorldLongSet *set, int64_t key)
+{
+    if ((set->count + 1U) * 2U > set->capacity) {
+        size_t capacity = set->capacity == 0U ? 64U : set->capacity * 2U;
+        int64_t *keys = malloc(capacity * sizeof(*keys));
+        bool *used = calloc(capacity, sizeof(*used));
+        if (keys == NULL || used == NULL) {
+            free(keys);
+            free(used);
+            set->failed = true;
+            return false;
+        }
+        for (size_t i = 0; i < set->capacity; i++) {
+            if (!set->used[i]) continue;
+            size_t j = mc777_world_column_hash((int32_t)(set->keys[i] >> 32),
+                (int32_t)set->keys[i], capacity - 1U);
+            while (used[j]) j = (j + 1U) & (capacity - 1U);
+            keys[j] = set->keys[i];
+            used[j] = true;
+        }
+        free(set->keys);
+        free(set->used);
+        set->keys = keys;
+        set->used = used;
+        set->capacity = capacity;
+    }
+    size_t mask = set->capacity - 1U;
+    size_t i = mc777_world_column_hash((int32_t)(key >> 32), (int32_t)key, mask);
+    while (set->used[i]) {
+        if (set->keys[i] == key) return false;
+        i = (i + 1U) & mask;
+    }
+    set->keys[i] = key;
+    set->used[i] = true;
+    set->count++;
+    return true;
+}
+
+typedef struct {                   /* BlockPos.betweenCornersInDirection iterator */
+    int32_t start[3];
+    int32_t first_dir[3], second_dir[3], third_dir[3];
+    int32_t first_max, second_max, third_max;
+    int32_t first_index, second_index, third_index;
+    bool end;
+} Mc777WorldCornerIterator;
+
+/* step of a Direction along one axis of the movement sign */
+static void mc777_world_axis_dir(Mc777Axis axis, Mc777Vec3 direction, int32_t out[3])
+{
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[axis] = mc777_vec3_get(direction, axis) >= 0.0 ? 1 : -1;
+}
+
+/* BlockPos.betweenCornersInDirection(int x6, Vec3) */
+static void mc777_world_corner_iterator(Mc777WorldCornerIterator *it,
+    int32_t x0, int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1,
+    Mc777Vec3 direction)
+{
+    int32_t min[3] = {x0 < x1 ? x0 : x1, y0 < y1 ? y0 : y1, z0 < z1 ? z0 : z1};
+    int32_t max[3] = {x0 > x1 ? x0 : x1, y0 > y1 ? y0 : y1, z0 > z1 ? z0 : z1};
+    int32_t diff[3];
+    Mc777Axis axes[3];
+    for (int i = 0; i < 3; i++) diff[i] = mc777_world_isub(max[i], min[i]);
+    it->start[0] = direction.x >= 0.0 ? min[0] : max[0];
+    it->start[1] = direction.y >= 0.0 ? min[1] : max[1];
+    it->start[2] = direction.z >= 0.0 ? min[2] : max[2];
+    mc777_direction_axis_step_order(direction, axes);
+    mc777_world_axis_dir(axes[0], direction, it->first_dir);
+    mc777_world_axis_dir(axes[1], direction, it->second_dir);
+    mc777_world_axis_dir(axes[2], direction, it->third_dir);
+    it->first_max = diff[axes[0]];
+    it->second_max = diff[axes[1]];
+    it->third_max = diff[axes[2]];
+    it->first_index = 0;
+    it->second_index = 0;
+    it->third_index = 0;
+    it->end = false;
+}
+
+/* AbstractIterator.computeNext of betweenCornersInDirection */
+static bool mc777_world_corner_next(Mc777WorldCornerIterator *it, Mc777BlockPos *pos)
+{
+    if (it->end) return false;
+    int32_t coords[3];
+    for (int i = 0; i < 3; i++) {
+        int32_t value = it->start[i];
+        value = mc777_world_iadd(value, (int32_t)((uint32_t)it->first_dir[i] * (uint32_t)it->first_index));
+        value = mc777_world_iadd(value, (int32_t)((uint32_t)it->second_dir[i] * (uint32_t)it->second_index));
+        value = mc777_world_iadd(value, (int32_t)((uint32_t)it->third_dir[i] * (uint32_t)it->third_index));
+        coords[i] = value;
+    }
+    pos->x = coords[0];
+    pos->y = coords[1];
+    pos->z = coords[2];
+    if (it->third_index < it->third_max) {
+        it->third_index++;
+    } else if (it->second_index < it->second_max) {
+        it->second_index++;
+        it->third_index = 0;
+    } else if (it->first_index < it->first_max) {
+        it->first_index++;
+        it->third_index = 0;
+        it->second_index = 0;
+    } else {
+        it->end = true;
+    }
+    return true;
+}
+
+/* AABB.clipPoint */
+static bool mc777_world_clip_point(double *scale, double da, double db,
+    double dc, double point, double min_b, double max_b, double min_c,
+    double max_c, double from_a, double from_b, double from_c)
+{
+    double s = (point - from_a) / da;
+    double pb = from_b + s * db;
+    double pc = from_c + s * dc;
+    if (0.0 < s && s < *scale && min_b - 1.0E-7 < pb && pb < max_b + 1.0E-7
+        && min_c - 1.0E-7 < pc && pc < max_c + 1.0E-7) {
+        *scale = s;
+        return true;
+    }
     return false;
+}
+
+/* AABB.getDirection(minX..maxZ, from, scaleReference, direction, dx, dy, dz); -1 for null */
+static int mc777_world_clip_direction(double min_x, double min_y, double min_z,
+    double max_x, double max_y, double max_z, Mc777Vec3 from, double *scale,
+    int direction, double dx, double dy, double dz)
+{
+    if (dx > 1.0E-7) {
+        if (mc777_world_clip_point(scale, dx, dy, dz, min_x, min_y, max_y, min_z, max_z,
+                from.x, from.y, from.z)) direction = MC777_DIRECTION_WEST;
+    } else if (dx < -1.0E-7) {
+        if (mc777_world_clip_point(scale, dx, dy, dz, max_x, min_y, max_y, min_z, max_z,
+                from.x, from.y, from.z)) direction = MC777_DIRECTION_EAST;
+    }
+    if (dy > 1.0E-7) {
+        if (mc777_world_clip_point(scale, dy, dz, dx, min_y, min_z, max_z, min_x, max_x,
+                from.y, from.z, from.x)) direction = MC777_DIRECTION_DOWN;
+    } else if (dy < -1.0E-7) {
+        if (mc777_world_clip_point(scale, dy, dz, dx, max_y, min_z, max_z, min_x, max_x,
+                from.y, from.z, from.x)) direction = MC777_DIRECTION_UP;
+    }
+    if (dz > 1.0E-7) {
+        if (mc777_world_clip_point(scale, dz, dx, dy, min_z, min_x, max_x, min_y, max_y,
+                from.z, from.x, from.y)) direction = MC777_DIRECTION_NORTH;
+    } else if (dz < -1.0E-7) {
+        if (mc777_world_clip_point(scale, dz, dx, dy, max_z, min_x, max_x, min_y, max_y,
+                from.z, from.x, from.y)) direction = MC777_DIRECTION_SOUTH;
+    }
+    return direction;
+}
+
+/* BlockGetter.getFurthestCorner */
+static void mc777_world_furthest_corner(Mc777Vec3 direction, int32_t out[3])
+{
+    double x_dot = mc777_java_abs(mc777_vec3_dot(mc777_vec3(1.0, 0.0, 0.0), direction));
+    double y_dot = mc777_java_abs(mc777_vec3_dot(mc777_vec3(0.0, 1.0, 0.0), direction));
+    double z_dot = mc777_java_abs(mc777_vec3_dot(mc777_vec3(0.0, 0.0, 1.0), direction));
+    int32_t x_sign = direction.x >= 0.0 ? 1 : -1;
+    int32_t y_sign = direction.y >= 0.0 ? 1 : -1;
+    int32_t z_sign = direction.z >= 0.0 ? 1 : -1;
+    if (x_dot <= y_dot && x_dot <= z_dot) {
+        out[0] = -x_sign;
+        out[1] = -z_sign;
+        out[2] = y_sign;
+    } else if (y_dot <= z_dot) {
+        out[0] = z_sign;
+        out[1] = -y_sign;
+        out[2] = -x_sign;
+    } else {
+        out[0] = -y_sign;
+        out[1] = x_sign;
+        out[2] = -z_sign;
+    }
+}
+
+/* BlockGetter.addCollisionsAlongTravel; -1 when the visitor stopped */
+static int32_t mc777_world_add_collisions_along_travel(Mc777WorldLongSet *visited,
+    Mc777Vec3 delta, Mc777Aabb box, Mc777BlockStepVisitor visit, void *userdata)
+{
+    double size_x = mc777_aabb_get_xsize(box);
+    double size_y = mc777_aabb_get_ysize(box);
+    double size_z = mc777_aabb_get_zsize(box);
+    int32_t corner[3];
+    mc777_world_furthest_corner(delta, corner);
+    Mc777Vec3 center = mc777_aabb_get_center(box);
+    Mc777Vec3 to_corner = mc777_vec3(center.x + size_x * 0.5 * (double)corner[0],
+        center.y + size_y * 0.5 * (double)corner[1],
+        center.z + size_z * 0.5 * (double)corner[2]);
+    Mc777Vec3 from_corner = mc777_vec3_subtract(to_corner, delta);
+    int32_t block_x = mc777_mth_floor(from_corner.x);
+    int32_t block_y = mc777_mth_floor(from_corner.y);
+    int32_t block_z = mc777_mth_floor(from_corner.z);
+    int32_t sign_x = mc777_mth_sign(delta.x);
+    int32_t sign_y = mc777_mth_sign(delta.y);
+    int32_t sign_z = mc777_mth_sign(delta.z);
+    double t_delta_x = sign_x == 0 ? DBL_MAX : (double)sign_x / delta.x;
+    double t_delta_y = sign_y == 0 ? DBL_MAX : (double)sign_y / delta.y;
+    double t_delta_z = sign_z == 0 ? DBL_MAX : (double)sign_z / delta.z;
+    double t_x = t_delta_x * (sign_x > 0 ? 1.0 - mc777_mth_frac(from_corner.x) : mc777_mth_frac(from_corner.x));
+    double t_y = t_delta_y * (sign_y > 0 ? 1.0 - mc777_mth_frac(from_corner.y) : mc777_mth_frac(from_corner.y));
+    double t_z = t_delta_z * (sign_z > 0 ? 1.0 - mc777_mth_frac(from_corner.z) : mc777_mth_frac(from_corner.z));
+    int32_t iterations = 0;
+    while (t_x <= 1.0 || t_y <= 1.0 || t_z <= 1.0) {
+        if (t_x < t_y) {
+            if (t_x < t_z) {
+                block_x = mc777_world_iadd(block_x, sign_x);
+                t_x += t_delta_x;
+            } else {
+                block_z = mc777_world_iadd(block_z, sign_z);
+                t_z += t_delta_z;
+            }
+        } else if (t_y < t_z) {
+            block_y = mc777_world_iadd(block_y, sign_y);
+            t_y += t_delta_y;
+        } else {
+            block_z = mc777_world_iadd(block_z, sign_z);
+            t_z += t_delta_z;
+        }
+        double scale = 1.0;
+        int direction = mc777_world_clip_direction((double)block_x, (double)block_y,
+            (double)block_z, (double)mc777_world_iadd(block_x, 1),
+            (double)mc777_world_iadd(block_y, 1), (double)mc777_world_iadd(block_z, 1),
+            from_corner, &scale, -1, to_corner.x - from_corner.x,
+            to_corner.y - from_corner.y, to_corner.z - from_corner.z);
+        if (direction < 0) continue;
+        iterations++;
+        Mc777Vec3 hit = mc777_vec3_add_xyz(from_corner, scale * (to_corner.x - from_corner.x),
+            scale * (to_corner.y - from_corner.y), scale * (to_corner.z - from_corner.z));
+        double hit_x = mc777_mth_clamp(hit.x, (double)((float)block_x + 1.0E-5F),
+            (double)block_x + 1.0 - (double)1.0E-5F);
+        double hit_y = mc777_mth_clamp(hit.y, (double)((float)block_y + 1.0E-5F),
+            (double)block_y + 1.0 - (double)1.0E-5F);
+        double hit_z = mc777_mth_clamp(hit.z, (double)((float)block_z + 1.0E-5F),
+            (double)block_z + 1.0 - (double)1.0E-5F);
+        int32_t opposite_x = mc777_mth_floor(hit_x - size_x * (double)corner[0]);
+        int32_t opposite_y = mc777_mth_floor(hit_y - size_y * (double)corner[1]);
+        int32_t opposite_z = mc777_mth_floor(hit_z - size_z * (double)corner[2]);
+        Mc777WorldCornerIterator it;
+        Mc777BlockPos pos;
+        mc777_world_corner_iterator(&it, block_x, block_y, block_z, opposite_x,
+            opposite_y, opposite_z, delta);
+        while (mc777_world_corner_next(&it, &pos)) {
+            if (mc777_world_long_set_add(visited, mc777_block_pos_as_long(pos))
+                && !visit(userdata, pos, iterations)) {
+                return -1;
+            }
+            if (visited->failed) return -1;
+        }
+    }
+    return iterations;
 }
 
 /* BlockGetter.forEachBlockIntersectedBetween */
 static bool mc777_world_for_each_block_intersected_between(Mc777Vec3 from,
     Mc777Vec3 to, Mc777Aabb box, Mc777BlockStepVisitor visit, void *userdata)
 {
-    (void)from;
-    (void)to;
-    (void)box;
-    (void)visit;
-    (void)userdata;
-    return false;
+    if (visit == NULL) return true;
+    Mc777Vec3 travel = mc777_vec3_subtract(to, from);
+    Mc777WorldCornerIterator it;
+    Mc777BlockPos pos;
+    if (mc777_vec3_length_sqr(travel) < (double)mc777_mth_squaref(1.0E-5F)) {
+        /* BlockPos.betweenClosed(AABB) */
+        Mc777BlockPos a = mc777_block_pos_containing(box.min_x, box.min_y, box.min_z);
+        Mc777BlockPos b = mc777_block_pos_containing(box.max_x, box.max_y, box.max_z);
+        int64_t min_x = a.x < b.x ? a.x : b.x;
+        int64_t min_y = a.y < b.y ? a.y : b.y;
+        int64_t min_z = a.z < b.z ? a.z : b.z;
+        int64_t width = (int64_t)(a.x > b.x ? a.x : b.x) - min_x + 1;
+        int64_t height = (int64_t)(a.y > b.y ? a.y : b.y) - min_y + 1;
+        int64_t depth = (int64_t)(a.z > b.z ? a.z : b.z) - min_z + 1;
+        if (width * height > INT32_MAX || width * height * depth > INT32_MAX) return true;
+        int64_t end = width * height * depth;
+        for (int64_t index = 0; index < end; index++) {
+            int64_t slice = index / width;
+            pos.x = (int32_t)(min_x + index % width);
+            pos.y = (int32_t)(min_y + slice % height);
+            pos.z = (int32_t)(min_z + slice / height);
+            if (!visit(userdata, pos, 0)) return false;
+        }
+        return true;
+    }
+    Mc777WorldLongSet visited;
+    memset(&visited, 0, sizeof(visited));
+    bool result = true;
+    Mc777Aabb start = mc777_aabb_move_vec(box, mc777_vec3_scale(travel, -1.0));
+    mc777_world_corner_iterator(&it, mc777_mth_floor(start.min_x), mc777_mth_floor(start.min_y),
+        mc777_mth_floor(start.min_z), mc777_mth_floor(start.max_x), mc777_mth_floor(start.max_y),
+        mc777_mth_floor(start.max_z), travel);
+    while (result && mc777_world_corner_next(&it, &pos)) {
+        if (!visit(userdata, pos, 0)) {
+            result = false;
+            break;
+        }
+        mc777_world_long_set_add(&visited, mc777_block_pos_as_long(pos));
+        if (visited.failed) result = false;
+    }
+    int32_t iterations = result
+        ? mc777_world_add_collisions_along_travel(&visited, travel, box, visit, userdata) : -1;
+    if (iterations < 0) result = false;
+    if (result) {
+        mc777_world_corner_iterator(&it, mc777_mth_floor(box.min_x), mc777_mth_floor(box.min_y),
+            mc777_mth_floor(box.min_z), mc777_mth_floor(box.max_x), mc777_mth_floor(box.max_y),
+            mc777_mth_floor(box.max_z), travel);
+        while (mc777_world_corner_next(&it, &pos)) {
+            if (mc777_world_long_set_add(&visited, mc777_block_pos_as_long(pos))
+                && !visit(userdata, pos, mc777_world_iadd(iterations, 1))) {
+                result = false;
+                break;
+            }
+            if (visited.failed) {
+                result = false;
+                break;
+            }
+        }
+    }
+    free(visited.keys);
+    free(visited.used);
+    return result;
+}
+
+/* ---- BlockGetter.clip ---- */
+
+/* VoxelShape.clip(from, to, pos): 1 hit, 0 miss, -1 allocation failure */
+static int mc777_world_shape_clip(const Mc777Shape *shape, Mc777Vec3 from,
+    Mc777Vec3 to, Mc777BlockPos pos, Mc777BlockHitResult *out)
+{
+    if (mc777_shape_is_empty(shape)) return 0;
+    Mc777Vec3 diff = mc777_vec3_subtract(to, from);
+    if (mc777_vec3_length_sqr(diff) < 1.0E-7) return 0;
+    Mc777Vec3 test = mc777_vec3_add(from, mc777_vec3_scale(diff, 0.001));
+    int32_t ix = mc777_shape_find_index(shape, MC777_AXIS_X, test.x - (double)pos.x);
+    int32_t iy = mc777_shape_find_index(shape, MC777_AXIS_Y, test.y - (double)pos.y);
+    int32_t iz = mc777_shape_find_index(shape, MC777_AXIS_Z, test.z - (double)pos.z);
+    if (ix >= 0 && iy >= 0 && iz >= 0 && ix < shape->discrete.x_size
+        && iy < shape->discrete.y_size && iz < shape->discrete.z_size
+        && mc777_shape_is_full(shape, ix, iy, iz)) {
+        out->miss = false;
+        out->location = test;
+        out->direction = mc777_direction_opposite(
+            mc777_world_approximate_nearest(diff.x, diff.y, diff.z));
+        out->pos = pos;
+        out->inside = true;
+        return 1;
+    }
+    /* AABB.clip(Iterable<AABB>, from, to, pos) */
+    Mc777AabbList boxes;
+    memset(&boxes, 0, sizeof(boxes));
+    if (!mc777_shape_to_aabbs(shape, &boxes) || boxes.failed) {
+        mc777_aabb_list_free(&boxes);
+        return -1;
+    }
+    double scale = 1.0;
+    int direction = -1;
+    for (size_t i = 0; i < boxes.count; i++) {
+        Mc777Aabb box = mc777_aabb_move(boxes.items[i], (double)pos.x, (double)pos.y,
+            (double)pos.z);
+        direction = mc777_world_clip_direction(box.min_x, box.min_y, box.min_z,
+            box.max_x, box.max_y, box.max_z, from, &scale, direction, diff.x, diff.y, diff.z);
+    }
+    mc777_aabb_list_free(&boxes);
+    if (direction < 0) return 0;
+    out->miss = false;
+    out->location = mc777_vec3_add_xyz(from, scale * diff.x, scale * diff.y, scale * diff.z);
+    out->direction = (Mc777Direction)direction;
+    out->pos = pos;
+    out->inside = false;
+    return 1;
+}
+
+/* ClipContext.getBlockShape */
+static bool mc777_world_clip_block_shape(const McWorld *world,
+    const Mc777ClipContext *context, int32_t state_id, Mc777BlockPos pos,
+    Mc777Shape *out)
+{
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    if (phys == NULL) {
+        mc777_shape_empty(out);
+        return true;
+    }
+    switch (context->block) {
+    case MC777_CLIP_BLOCK_OUTLINE: {
+        Mc777Shape base;
+        Mc777Vec3 offset = mc777_block_offset(phys, pos);
+        if (!mc777_world_shape(phys->outline_shape, &base)) return false;
+        if (phys->offset_type == (uint8_t)MC777_OFFSET_NONE) {
+            *out = base;
+            return true;
+        }
+        return mc777_shape_move(&base, offset.x, offset.y, offset.z, out);
+    }
+    case MC777_CLIP_BLOCK_VISUAL:
+        if (phys->kind == (uint8_t)MC777_BLOCK_KIND_POWDER_SNOW) {
+            mc777_shape_empty(out);
+            return true;
+        }
+        return mc777_block_collision_shape(world, state_id, pos, &context->collision, out);
+    case MC777_CLIP_BLOCK_FALLDAMAGE_RESETTING:
+        if ((phys->flags & MC777_BP_TAG_FALL_DAMAGE_RESETTING) != 0U
+            || (context->entity_is_player && context->collision.is_entity
+                && (phys->kind == (uint8_t)MC777_BLOCK_KIND_END_GATEWAY
+                    || phys->kind == (uint8_t)MC777_BLOCK_KIND_END_PORTAL))) {
+            mc777_shape_block(out);
+        } else {
+            mc777_shape_empty(out);
+        }
+        return true;
+    default:
+        return mc777_block_collision_shape(world, state_id, pos, &context->collision, out);
+    }
+}
+
+/* ClipContext.Fluid.canPick */
+static bool mc777_world_clip_can_pick(const Mc777ClipContext *context,
+    const Mc777BlockPhys *phys)
+{
+    if (phys == NULL || phys->fluid == (uint8_t)MC777_FLUID_EMPTY) return false;
+    switch (context->fluid) {
+    case MC777_CLIP_FLUID_SOURCE_ONLY:
+        return (phys->flags & MC777_BP_FLUID_SOURCE) != 0U;
+    case MC777_CLIP_FLUID_ANY:
+        return true;
+    case MC777_CLIP_FLUID_WATER:
+        return mc777_fluid_is_tag((Mc777FluidType)phys->fluid, MC777_FLUID_TAG_WATER);
+    default:
+        return false;
+    }
+}
+
+/* BlockGetter.clip consumer for one position: 1 hit, 0 miss, -1 failure */
+static int mc777_world_clip_at(const McWorld *world, const Mc777ClipContext *context,
+    Mc777BlockPos pos, Mc777BlockHitResult *out)
+{
+    int32_t state = mc777_world_get_block_state(world, pos);
+    const Mc777BlockPhys *phys = mc777_block_phys(state);
+    Mc777Shape block_shape;
+    Mc777Shape fluid_shape;
+    Mc777BlockHitResult block_result;
+    Mc777BlockHitResult liquid_result;
+    if (!mc777_world_clip_block_shape(world, context, state, pos, &block_shape)) return -1;
+    int block_hit = mc777_world_shape_clip(&block_shape, context->from, context->to, pos,
+        &block_result);
+    if (block_hit < 0) return -1;
+    int liquid_hit = 0;
+    if (mc777_world_clip_can_pick(context, phys)) {
+        if (!mc777_fluid_get_shape(world, state, pos, &fluid_shape)) return -1;
+        liquid_hit = mc777_world_shape_clip(&fluid_shape, context->from, context->to, pos,
+            &liquid_result);
+        if (liquid_hit < 0) return -1;
+    }
+    double block_distance = block_hit != 0
+        ? mc777_vec3_distance_to_sqr(context->from, block_result.location) : DBL_MAX;
+    double liquid_distance = liquid_hit != 0
+        ? mc777_vec3_distance_to_sqr(context->from, liquid_result.location) : DBL_MAX;
+    if (block_distance <= liquid_distance) {
+        if (block_hit == 0) return 0;
+        *out = block_result;
+        return 1;
+    }
+    *out = liquid_result;
+    return 1;
 }
 
 /* BlockGetter.clip */
 static bool mc777_world_clip(const McWorld *world,
     const Mc777ClipContext *context, Mc777BlockHitResult *out)
 {
-    (void)world;
-    (void)context;
-    (void)out;
-    return false;
+    if (world == NULL || context == NULL || out == NULL) return false;
+    Mc777Vec3 from = context->from;
+    Mc777Vec3 to = context->to;
+    if (!mc777_world_vec3_equals(from, to)) {
+        /* BlockGetter.traverseBlocks */
+        double to_x = mc777_mth_lerp(-1.0E-7, to.x, from.x);
+        double to_y = mc777_mth_lerp(-1.0E-7, to.y, from.y);
+        double to_z = mc777_mth_lerp(-1.0E-7, to.z, from.z);
+        double from_x = mc777_mth_lerp(-1.0E-7, from.x, to.x);
+        double from_y = mc777_mth_lerp(-1.0E-7, from.y, to.y);
+        double from_z = mc777_mth_lerp(-1.0E-7, from.z, to.z);
+        Mc777BlockPos pos;
+        pos.x = mc777_mth_floor(from_x);
+        pos.y = mc777_mth_floor(from_y);
+        pos.z = mc777_mth_floor(from_z);
+        int hit = mc777_world_clip_at(world, context, pos, out);
+        if (hit != 0) return hit > 0;
+        double dx = to_x - from_x;
+        double dy = to_y - from_y;
+        double dz = to_z - from_z;
+        int32_t sign_x = mc777_mth_sign(dx);
+        int32_t sign_y = mc777_mth_sign(dy);
+        int32_t sign_z = mc777_mth_sign(dz);
+        double t_delta_x = sign_x == 0 ? DBL_MAX : (double)sign_x / dx;
+        double t_delta_y = sign_y == 0 ? DBL_MAX : (double)sign_y / dy;
+        double t_delta_z = sign_z == 0 ? DBL_MAX : (double)sign_z / dz;
+        double t_x = t_delta_x * (sign_x > 0 ? 1.0 - mc777_mth_frac(from_x) : mc777_mth_frac(from_x));
+        double t_y = t_delta_y * (sign_y > 0 ? 1.0 - mc777_mth_frac(from_y) : mc777_mth_frac(from_y));
+        double t_z = t_delta_z * (sign_z > 0 ? 1.0 - mc777_mth_frac(from_z) : mc777_mth_frac(from_z));
+        while (t_x <= 1.0 || t_y <= 1.0 || t_z <= 1.0) {
+            if (t_x < t_y) {
+                if (t_x < t_z) {
+                    pos.x = mc777_world_iadd(pos.x, sign_x);
+                    t_x += t_delta_x;
+                } else {
+                    pos.z = mc777_world_iadd(pos.z, sign_z);
+                    t_z += t_delta_z;
+                }
+            } else if (t_y < t_z) {
+                pos.y = mc777_world_iadd(pos.y, sign_y);
+                t_y += t_delta_y;
+            } else {
+                pos.z = mc777_world_iadd(pos.z, sign_z);
+                t_z += t_delta_z;
+            }
+            hit = mc777_world_clip_at(world, context, pos, out);
+            if (hit != 0) return hit > 0;
+        }
+    }
+    /* BlockHitResult.miss */
+    Mc777Vec3 delta = mc777_vec3_subtract(from, to);
+    out->miss = true;
+    out->location = to;
+    out->direction = mc777_world_approximate_nearest(delta.x, delta.y, delta.z);
+    out->pos = mc777_block_pos_containing(to.x, to.y, to.z);
+    out->inside = false;
+    return true;
 }
 
-/* WorldBorder.setCenter + WorldBorder.setSize */
-static void mc777_border_set(McWorld *world, double center_x, double center_z,
-    double size)
+/* ---- tracked entities (ClientLevel entity storage, AbstractBoat, Shulker) ---- */
+
+typedef struct {                   /* PositionMoveRotation */
+    Mc777Vec3 position;
+    Mc777Vec3 delta;
+    float y_rot, x_rot;
+} Mc777WorldMoveRotation;
+
+/* index of the tracked entity with entity_id, SIZE_MAX when absent */
+static size_t mc777_world_entity_find(const McWorld *world, int32_t entity_id)
 {
-    (void)world;
-    (void)center_x;
-    (void)center_z;
-    (void)size;
+    for (size_t i = 0; i < world->entity_count; i++) {
+        if (world->entities[i].entity_id == entity_id) return i;
+    }
+    return SIZE_MAX;
 }
 
-/* WorldBorder.lerpSizeBetween */
-static void mc777_border_lerp_size_between(McWorld *world, double from,
-    double to, int64_t ticks, int64_t game_time)
+/* grows McWorld.entities and the parallel extras to hold one more entity */
+static bool mc777_world_entity_reserve(McWorld *world)
 {
-    (void)world;
-    (void)from;
-    (void)to;
-    (void)ticks;
-    (void)game_time;
+    struct Mc777ChunkStore *store = world->chunks;
+    if (world->entity_count < world->entity_capacity) return true;
+    size_t capacity = world->entity_capacity == 0U ? 8U : world->entity_capacity * 2U;
+    Mc777TrackedEntity *entities = realloc(world->entities, capacity * sizeof(*entities));
+    if (entities == NULL) return false;
+    world->entities = entities;
+    Mc777WorldEntityExtra *extras = realloc(store->extras, capacity * sizeof(*extras));
+    if (extras == NULL) return false;
+    store->extras = extras;
+    world->entity_capacity = capacity;
+    return true;
 }
 
-/* WorldBorder.tick */
-static void mc777_border_tick(McWorld *world)
+/* ClientLevel.removeEntity: drops the entity from storage and the ticking list */
+static void mc777_world_entity_remove_at(McWorld *world, size_t index)
 {
-    (void)world;
+    struct Mc777ChunkStore *store = world->chunks;
+    size_t last = world->entity_count - 1U;
+    if (index != last) {
+        world->entities[index] = world->entities[last];
+        store->extras[index] = store->extras[last];
+    }
+    world->entity_count = last;
 }
 
-/* WorldBorder.getMinX */
-static double mc777_border_min_x(const McWorld *world)
+/* Math.clamp(float, float, float) */
+static float mc777_world_math_clampf(float value, float min, float max)
 {
-    (void)world;
-    return 0.0;
+    return mc777_java_minf(max, mc777_java_maxf(value, min));
 }
 
-/* WorldBorder.getMaxX */
-static double mc777_border_max_x(const McWorld *world)
+/* Shulker.getPhysicalPeek */
+static float mc777_world_shulker_physical_peek(float amount)
 {
-    (void)world;
-    return 0.0;
+    return 0.5F - mc777_mth_sin((double)((0.5F + amount) * 3.14159274F)) * 0.5F;
 }
 
-/* WorldBorder.getMinZ */
-static double mc777_border_min_z(const McWorld *world)
+/* Shulker.getProgressDeltaAabb */
+static Mc777Aabb mc777_world_shulker_progress_aabb(float size, Mc777Direction direction,
+    float progress_from, float progress_to, Mc777Vec3 position)
 {
-    (void)world;
-    return 0.0;
+    Mc777Aabb bounds = mc777_aabb((double)(-size) * 0.5, 0.0, (double)(-size) * 0.5,
+        (double)size * 0.5, (double)size, (double)size * 0.5);
+    double max_movement = (double)mc777_java_maxf(progress_from, progress_to);
+    double min_movement = (double)mc777_java_minf(progress_from, progress_to);
+    int32_t step_x = mc777_direction_step_x(direction);
+    int32_t step_y = mc777_direction_step_y(direction);
+    int32_t step_z = mc777_direction_step_z(direction);
+    Mc777Aabb box = mc777_aabb_expand_towards(bounds,
+        mc777_vec3((double)step_x * max_movement * (double)size,
+            (double)step_y * max_movement * (double)size,
+            (double)step_z * max_movement * (double)size));
+    box = mc777_aabb_contract(box,
+        (double)(-step_x) * (1.0 + min_movement) * (double)size,
+        (double)(-step_y) * (1.0 + min_movement) * (double)size,
+        (double)(-step_z) * (1.0 + min_movement) * (double)size);
+    return mc777_aabb_move(box, position.x, position.y, position.z);
 }
 
-/* WorldBorder.getMaxZ */
-static double mc777_border_max_z(const McWorld *world)
+/* Entity.makeBoundingBox(Vec3) (Shulker: getProgressAabb with the current peek) */
+static Mc777Aabb mc777_world_entity_make_bounding_box(const Mc777TrackedEntity *entity,
+    const Mc777WorldEntityExtra *extra, Mc777Vec3 position)
 {
-    (void)world;
-    return 0.0;
+    if (entity->kind == (uint8_t)MC777_ENTITY_KIND_SHULKER) {
+        float peek = mc777_world_shulker_physical_peek(extra->current_peek);
+        Mc777Direction direction = mc777_direction_opposite(
+            (Mc777Direction)entity->attach_face);
+        return mc777_world_shulker_progress_aabb(1.0F, direction, -1.0F, peek, position);
+    }
+    return mc777_dimensions_make_bounding_box(&entity->dimensions, position);
 }
 
-/* WorldBorder.getSize */
-static double mc777_border_size(const McWorld *world)
+/* TransientEntitySectionManager ticking status of a chunk */
+static bool mc777_world_chunk_ticking(const McWorld *world, int32_t chunk_x, int32_t chunk_z)
 {
-    (void)world;
-    return 0.0;
+    return mc777_world_column_loaded(world, chunk_x, chunk_z, NULL);
 }
 
-/* WorldBorder.getCollisionShape */
-static bool mc777_border_collision_shape(const McWorld *world, Mc777Shape *out)
+/* TransientEntitySectionManager.Callback.onMove */
+static void mc777_world_entity_on_move(McWorld *world, size_t index)
 {
-    (void)world;
-    (void)out;
-    return false;
+    struct Mc777ChunkStore *store = world->chunks;
+    Mc777WorldEntityExtra *extra = &store->extras[index];
+    Mc777BlockPos pos = extra->block_position;
+    int64_t key = mc777_world_section_key(mc777_world_section_coord(pos.x),
+        mc777_world_section_coord(pos.y), mc777_world_section_coord(pos.z));
+    if (key == extra->section_key) return;
+    extra->section_key = key;
+    extra->section_seq = store->next_section_seq++;
+    bool ticking = mc777_world_chunk_ticking(world, mc777_world_section_key_x(key),
+        mc777_world_section_key_z(key));
+    if (ticking && !extra->ticking) extra->tick_seq = store->next_tick_seq++;
+    extra->ticking = ticking;
 }
 
-/* WorldBorder.isWithinBounds(double, double) */
-static bool mc777_border_is_within_bounds_xz(const McWorld *world, double x,
-    double z)
+/* Entity.setPosRaw */
+static void mc777_world_entity_set_pos_raw(McWorld *world, size_t index, double x,
+    double y, double z)
 {
-    (void)world;
-    (void)x;
-    (void)z;
-    return false;
+    Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    if (entity->position.x != x || entity->position.y != y || entity->position.z != z) {
+        entity->position = mc777_vec3(x, y, z);
+        extra->block_position = mc777_block_pos(mc777_mth_floor(x), mc777_mth_floor(y),
+            mc777_mth_floor(z));
+        mc777_world_entity_on_move(world, index);
+    }
 }
 
-/* WorldBorder.isWithinBounds(AABB) */
-static bool mc777_border_is_within_bounds_aabb(const McWorld *world,
+/* Entity.setPos (Shulker.setPos snaps to the block grid and closes on a block change) */
+static void mc777_world_entity_set_pos(McWorld *world, size_t index, double x,
+    double y, double z)
+{
+    Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    if (entity->kind == (uint8_t)MC777_ENTITY_KIND_SHULKER) {
+        Mc777BlockPos old = extra->block_position;
+        mc777_world_entity_set_pos_raw(world, index, (double)mc777_mth_floor(x) + 0.5,
+            (double)mc777_mth_floor(y + 0.5), (double)mc777_mth_floor(z) + 0.5);
+        entity->bb = mc777_world_entity_make_bounding_box(entity, extra, entity->position);
+        if (extra->tick_count != 0 && !mc777_block_pos_equal(extra->block_position, old)) {
+            entity->peek = 0U;
+        }
+        return;
+    }
+    mc777_world_entity_set_pos_raw(world, index, x, y, z);
+    entity->bb = mc777_world_entity_make_bounding_box(entity, extra, entity->position);
+}
+
+/* Entity.reapplyPosition */
+static void mc777_world_entity_reapply_position(McWorld *world, size_t index)
+{
+    Mc777Vec3 position = world->entities[index].position;
+    mc777_world_entity_set_pos(world, index, position.x, position.y, position.z);
+}
+
+/* Entity.setYRot */
+static void mc777_world_entity_set_y_rot(Mc777TrackedEntity *entity, float y_rot)
+{
+    if (isfinite(y_rot)) entity->y_rot = y_rot;
+}
+
+/* Entity.setXRot */
+static void mc777_world_entity_set_x_rot(Mc777TrackedEntity *entity, float x_rot)
+{
+    if (isfinite(x_rot)) {
+        entity->x_rot = mc777_world_math_clampf(mc777_world_java_frem(x_rot, 360.0F),
+            -90.0F, 90.0F);
+    }
+}
+
+/* Entity.setRot */
+static void mc777_world_entity_set_rot(Mc777TrackedEntity *entity, float y_rot,
+    float x_rot)
+{
+    mc777_world_entity_set_y_rot(entity, mc777_world_java_frem(y_rot, 360.0F));
+    mc777_world_entity_set_x_rot(entity, mc777_world_java_frem(x_rot, 360.0F));
+}
+
+/* Entity.setOldPosAndRot */
+static void mc777_world_entity_set_old_pos_and_rot(McWorld *world, size_t index)
+{
+    const Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    extra->old_position = entity->position;
+    extra->y_rot_o = entity->y_rot;
+    extra->x_rot_o = entity->x_rot;
+}
+
+/* Entity.setDeltaMovement (Shulker ignores it) */
+static void mc777_world_entity_set_delta_movement(Mc777TrackedEntity *entity,
+    Mc777Vec3 delta)
+{
+    if (entity->kind == (uint8_t)MC777_ENTITY_KIND_SHULKER) return;
+    if (mc777_vec3_is_finite(delta)) entity->delta_movement = delta;
+}
+
+/* Entity.snapTo(double, double, double, float, float) */
+static void mc777_world_entity_snap_to(McWorld *world, size_t index, Mc777Vec3 pos,
+    float y_rot, float x_rot)
+{
+    Mc777TrackedEntity *entity = &world->entities[index];
+    mc777_world_entity_set_pos_raw(world, index, pos.x, pos.y, pos.z);
+    mc777_world_entity_set_y_rot(entity, y_rot);
+    mc777_world_entity_set_x_rot(entity, x_rot);
+    mc777_world_entity_set_old_pos_and_rot(world, index);
+    mc777_world_entity_reapply_position(world, index);
+}
+
+/* Entity.absSnapTo(double, double, double, float, float) (LivingEntity.recreateFromPacket) */
+static void mc777_world_entity_abs_snap_to(McWorld *world, size_t index, Mc777Vec3 pos,
+    float y_rot, float x_rot)
+{
+    Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    double cx = mc777_mth_clamp(pos.x, -3.0E7, 3.0E7);
+    double cz = mc777_mth_clamp(pos.z, -3.0E7, 3.0E7);
+    extra->old_position = mc777_vec3(cx, pos.y, cz);
+    mc777_world_entity_set_pos(world, index, cx, pos.y, cz);
+    entity = &world->entities[index];
+    mc777_world_entity_set_y_rot(entity, mc777_world_java_frem(y_rot, 360.0F));
+    mc777_world_entity_set_x_rot(entity, mc777_world_java_frem(
+        mc777_mth_clampf(x_rot, -90.0F, 90.0F), 360.0F));
+    extra->y_rot_o = entity->y_rot;
+    extra->x_rot_o = entity->x_rot;
+}
+
+/* AbstractInterpolationHandler.setLastPositionAndRotation */
+static void mc777_world_entity_set_last(McWorld *world, size_t index)
+{
+    const Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    extra->last_position = entity->position;
+    extra->last_y_rot = entity->y_rot;
+    extra->last_x_rot = entity->x_rot;
+}
+
+/* AbstractInterpolationHandler.interpolateTo (NO_OP handler: false) */
+static bool mc777_world_entity_interpolate_to(McWorld *world, size_t index,
+    const Mc777Vec3 *end, float y_rot, float x_rot, bool has_rotation)
+{
+    Mc777TrackedEntity *entity = &world->entities[index];
+    if (entity->kind != (uint8_t)MC777_ENTITY_KIND_BOAT) return false;
+    bool active = entity->lerp_steps > 0;
+    Mc777Vec3 position = end != NULL ? *end
+        : (active ? entity->lerp_target : entity->position);
+    float target_y = has_rotation ? y_rot : (active ? entity->lerp_y_rot : entity->y_rot);
+    float target_x = has_rotation ? x_rot : (active ? entity->lerp_x_rot : entity->x_rot);
+    if (!active || !(entity->lerp_y_rot == target_y && entity->lerp_x_rot == target_x
+            && mc777_world_vec3_equals(entity->lerp_target, position))) {
+        entity->lerp_target = position;
+        entity->lerp_y_rot = target_y;
+        entity->lerp_x_rot = target_x;
+        entity->lerp_steps = MC777_WORLD_BOAT_INTERPOLATION_STEPS;
+        mc777_world_entity_set_last(world, index);
+    }
+    return true;
+}
+
+/* Entity.moveOrInterpolateTo(PositionPath, float, float, boolean) */
+static void mc777_world_entity_move_or_interpolate_to(McWorld *world, size_t index,
+    const Mc777Vec3 *end, float y_rot, float x_rot, bool has_rotation)
+{
+    if (mc777_world_entity_interpolate_to(world, index, end, y_rot, x_rot, has_rotation)) {
+        return;
+    }
+    if (end != NULL) mc777_world_entity_set_pos(world, index, end->x, end->y, end->z);
+    if (has_rotation) mc777_world_entity_set_rot(&world->entities[index], y_rot, x_rot);
+}
+
+/* forward declaration: CollisionGetter.noCollision(Entity, AABB) for a tracked source */
+static bool mc777_world_tracked_no_collision(const McWorld *world, size_t index,
+    Mc777Aabb box);
+
+/* AbstractInterpolationHandler.interpolate + LinearInterpolationHandler.doInterpolate */
+static void mc777_world_entity_interpolate(McWorld *world, size_t index)
+{
+    Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    if (entity->kind != (uint8_t)MC777_ENTITY_KIND_BOAT) return;
+    if (entity->lerp_steps <= 0) {
+        entity->lerp_steps = 0;
+        return;
+    }
+    /* adjustInterpolationTargetFromDeltas */
+    Mc777Vec3 moved = mc777_vec3_subtract(entity->position, extra->last_position);
+    if (mc777_vec3_length_sqr(moved) > (double)1.0E-5F) {
+        Mc777Vec3 adjusted = mc777_vec3_add(entity->lerp_target, moved);
+        if (mc777_world_tracked_no_collision(world, index,
+                mc777_world_entity_make_bounding_box(entity, extra, adjusted))) {
+            entity->lerp_target = adjusted;
+        }
+    }
+    entity->lerp_y_rot += entity->y_rot - extra->last_y_rot;
+    entity->lerp_x_rot += entity->x_rot - extra->last_x_rot;
+    /* doInterpolate */
+    double alpha = 1.0 / (double)entity->lerp_steps;
+    Mc777Vec3 position = mc777_vec3(mc777_mth_lerp(alpha, entity->position.x, entity->lerp_target.x),
+        mc777_mth_lerp(alpha, entity->position.y, entity->lerp_target.y),
+        mc777_mth_lerp(alpha, entity->position.z, entity->lerp_target.z));
+    float y_rot = (float)mc777_world_rot_lerp(alpha, (double)entity->y_rot,
+        (double)entity->lerp_y_rot);
+    float x_rot = (float)mc777_mth_lerp(alpha, (double)entity->x_rot,
+        (double)entity->lerp_x_rot);
+    mc777_world_entity_set_pos(world, index, position.x, position.y, position.z);
+    entity = &world->entities[index];
+    mc777_world_entity_set_rot(entity, y_rot, x_rot);
+    entity->lerp_steps--;
+    mc777_world_entity_set_last(world, index);
+}
+
+/* CollisionGetter.noCollision(Entity, AABB) with a tracked entity as the source */
+static bool mc777_world_tracked_no_collision(const McWorld *world, size_t index,
     Mc777Aabb box)
 {
-    (void)world;
-    (void)box;
+    const Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777CollisionContext context = mc777_world_context_of_tracked(entity);
+    bool any = false;
+    if (!mc777_world_no_block_collision_ctx(world, &context, box)) return false;
+    mc777_world_entity_collisions(world, index, box, NULL, &any);
+    if (any) return false;
+    return mc777_world_no_border_collision_at(world, entity->position.x,
+        entity->position.z, box);
+}
+
+/* PositionMoveRotation.calculateAbsolute */
+static Mc777WorldMoveRotation mc777_world_calculate_absolute(Mc777WorldMoveRotation source,
+    Mc777WorldMoveRotation change, uint32_t relatives)
+{
+    Mc777WorldMoveRotation result;
+    double offset_x = (relatives & MC777_WORLD_RELATIVE_X) != 0U ? source.position.x : 0.0;
+    double offset_y = (relatives & MC777_WORLD_RELATIVE_Y) != 0U ? source.position.y : 0.0;
+    double offset_z = (relatives & MC777_WORLD_RELATIVE_Z) != 0U ? source.position.z : 0.0;
+    float offset_y_rot = (relatives & MC777_WORLD_RELATIVE_Y_ROT) != 0U ? source.y_rot : 0.0F;
+    float offset_x_rot = (relatives & MC777_WORLD_RELATIVE_X_ROT) != 0U ? source.x_rot : 0.0F;
+    result.position = mc777_vec3(offset_x + change.position.x, offset_y + change.position.y,
+        offset_z + change.position.z);
+    result.y_rot = offset_y_rot + change.y_rot;
+    result.x_rot = mc777_mth_clampf(offset_x_rot + change.x_rot, -90.0F, 90.0F);
+    Mc777Vec3 rotated = source.delta;
+    if ((relatives & MC777_WORLD_RELATIVE_ROTATE_DELTA) != 0U) {
+        float diff_y_rot = source.y_rot - result.y_rot;
+        float diff_x_rot = source.x_rot - result.x_rot;
+        rotated = mc777_vec3_x_rot(rotated, (float)mc777_java_to_radians((double)diff_x_rot));
+        rotated = mc777_vec3_y_rot(rotated, (float)mc777_java_to_radians((double)diff_y_rot));
+    }
+    result.delta = mc777_vec3(
+        (relatives & MC777_WORLD_RELATIVE_DELTA_X) != 0U ? rotated.x + change.delta.x : change.delta.x,
+        (relatives & MC777_WORLD_RELATIVE_DELTA_Y) != 0U ? rotated.y + change.delta.y : change.delta.y,
+        (relatives & MC777_WORLD_RELATIVE_DELTA_Z) != 0U ? rotated.z + change.delta.z : change.delta.z);
+    return result;
+}
+
+/* Entity.getClientPositionAndRotation + getKnownMovement (PositionMoveRotation.of) */
+static Mc777WorldMoveRotation mc777_world_entity_move_rotation(const Mc777TrackedEntity *entity)
+{
+    Mc777WorldMoveRotation result;
+    bool active = entity->kind == (uint8_t)MC777_ENTITY_KIND_BOAT && entity->lerp_steps > 0;
+    result.position = active ? entity->lerp_target : entity->position;
+    result.y_rot = active ? entity->lerp_y_rot : entity->y_rot;
+    result.x_rot = active ? entity->lerp_x_rot : entity->x_rot;
+    result.delta = entity->kind == (uint8_t)MC777_ENTITY_KIND_SHULKER
+        ? mc777_vec3(0.0, 0.0, 0.0) : entity->delta_movement;
+    return result;
+}
+
+/* TransientEntitySectionManager.startTicking for one chunk (section key order, then section order) */
+static void mc777_world_start_ticking_chunk(McWorld *world, int32_t chunk_x, int32_t chunk_z)
+{
+    struct Mc777ChunkStore *store = world->chunks;
+    for (;;) {
+        size_t best = SIZE_MAX;
+        for (size_t i = 0; i < world->entity_count; i++) {
+            const Mc777WorldEntityExtra *extra = &store->extras[i];
+            if (extra->ticking || mc777_world_section_key_x(extra->section_key) != chunk_x
+                || mc777_world_section_key_z(extra->section_key) != chunk_z) {
+                continue;
+            }
+            if (best == SIZE_MAX) {
+                best = i;
+                continue;
+            }
+            uint64_t key = (uint64_t)extra->section_key & 0xFFFFFU;
+            uint64_t best_key = (uint64_t)store->extras[best].section_key & 0xFFFFFU;
+            if (key < best_key || (key == best_key
+                    && extra->section_seq < store->extras[best].section_seq)) {
+                best = i;
+            }
+        }
+        if (best == SIZE_MAX) return;
+        store->extras[best].ticking = true;
+        store->extras[best].tick_seq = store->next_tick_seq++;
+    }
+}
+
+/* TransientEntitySectionManager.stopTicking for one chunk */
+static void mc777_world_stop_ticking_chunk(McWorld *world, int32_t chunk_x, int32_t chunk_z)
+{
+    struct Mc777ChunkStore *store = world->chunks;
+    for (size_t i = 0; i < world->entity_count; i++) {
+        Mc777WorldEntityExtra *extra = &store->extras[i];
+        if (mc777_world_section_key_x(extra->section_key) == chunk_x
+            && mc777_world_section_key_z(extra->section_key) == chunk_z) {
+            extra->ticking = false;
+        }
+    }
+}
+
+/* Shulker.updatePeekAmount + onPeekAmountChange (reapplyPosition, refreshDimensions) */
+static void mc777_world_shulker_tick(McWorld *world, size_t index)
+{
+    Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    extra->current_peek_o = extra->current_peek;
+    float target = (float)(int8_t)entity->peek * 0.01F;
+    if (extra->current_peek == target) return;
+    if (extra->current_peek > target) {
+        extra->current_peek = mc777_mth_clampf(extra->current_peek - 0.05F, target, 1.0F);
+    } else {
+        extra->current_peek = mc777_mth_clampf(extra->current_peek + 0.05F, 0.0F, target);
+    }
+    /* reapplyPosition; the client refreshDimensions only reapplies the position again */
+    mc777_world_entity_reapply_position(world, index);
+}
+
+/* ClientLevel.tickNonPassenger: Entity.commonTick then the entity's tick; false when it was discarded */
+static void mc777_world_tick_entity(McWorld *world, size_t index)
+{
+    Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    /* Entity.commonTick */
+    mc777_world_entity_set_old_pos_and_rot(world, index);
+    mc777_world_entity_interpolate(world, index);
+    entity = &world->entities[index];
+    extra->tick_count = (int32_t)((uint32_t)extra->tick_count + 1U);
+    /* Entity.baseTick: checkBelowWorld (Entity.onBelowWorld discards; LivingEntity only hurts) */
+    if (entity->kind == (uint8_t)MC777_ENTITY_KIND_BOAT) {
+        if (entity->position.y < (double)(world->min_y - 64)) {
+            mc777_world_entity_remove_at(world, index);
+            return;
+        }
+        /* AbstractBoat.tick: a remote boat stops */
+        entity->delta_movement = mc777_vec3(0.0, 0.0, 0.0);
+        return;
+    }
+    if (entity->kind == (uint8_t)MC777_ENTITY_KIND_SHULKER) {
+        mc777_world_shulker_tick(world, index);
+    }
+}
+
+/* ClientLevel.tickEntities (EntityTickList snapshot order) then ClientLevel.tick (WorldBorder.tick, tickTime) */
+static void mc777_world_tick(McWorld *world)
+{
+    if (world == NULL || world->chunks == NULL) return;
+    struct Mc777ChunkStore *store = world->chunks;
+    for (size_t i = 0; i < world->entity_count; i++) {
+        store->extras[i].tick_pending = store->extras[i].ticking;
+    }
+    for (;;) {
+        size_t best = SIZE_MAX;
+        for (size_t i = 0; i < world->entity_count; i++) {
+            if (store->extras[i].tick_pending
+                && (best == SIZE_MAX || store->extras[i].tick_seq < store->extras[best].tick_seq)) {
+                best = i;
+            }
+        }
+        if (best == SIZE_MAX) break;
+        store->extras[best].tick_pending = false;
+        mc777_world_tick_entity(world, best);
+    }
+    mc777_border_tick(world);
+    world->game_time = (int64_t)((uint64_t)world->game_time + 1U);
+}
+
+/* ---- ClientPacketListener world handlers ---- */
+
+/* records a failed packet on the caller's error (protocol 777, PLAY, clientbound) */
+static bool mc777_world_packet_fail(McError *error, const McError *local, int32_t packet_id)
+{
+    if (error == NULL || error->code != MC_ERROR_NONE) return false;
+    record_error(error, local->code != MC_ERROR_NONE ? local->code : MC_ERROR_INVALID_PACKET_BODY,
+        local->code != MC_ERROR_NONE ? local->offset : MC_ERROR_OFFSET_UNKNOWN);
+    error->protocol = MC777_PROTOCOL;
+    error->state = MC_STATE_PLAY;
+    error->direction = MC_PACKET_CLIENTBOUND;
+    error->packet_id = packet_id;
     return false;
 }
 
-/* WorldBorder.isInsideCloseToBorder(Entity, AABB) */
-static bool mc777_border_is_inside_close_to_border(const McWorld *world,
-    const McLocalPlayer *player, Mc777Aabb box)
+/* Level.setBlock from the server (setServerVerifiedBlockState): ignores unloaded columns */
+static bool mc777_world_set_server_block(McWorld *world, Mc777BlockPos pos,
+    int32_t state_id, McError *error)
 {
-    (void)world;
-    (void)player;
-    (void)box;
-    return false;
+    if (!mc777_world_is_in_valid_bounds(world, pos)) return true;
+    int32_t chunk_x = mc777_world_section_coord(pos.x);
+    int32_t chunk_z = mc777_world_section_coord(pos.z);
+    Mc777WorldColumn *column = NULL;
+    if (!mc777_world_column_loaded(world, chunk_x, chunk_z, &column)) return true;
+    if (column == NULL) {
+        if (mc777_world_state_is_air(state_id)) return true;
+        column = mc777_world_column_insert(world, chunk_x, chunk_z);
+        if (column == NULL) {
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        column->loaded = true;
+    }
+    return mc777_world_chunk_set(world, column, pos, state_id, error);
 }
 
-/* WorldBorder.getDistanceToBorder(double, double) */
-static double mc777_border_distance_to_border(const McWorld *world, double x,
-    double z)
+/* ClientboundLevelChunkWithLightPacket: ClientChunkCache.replaceWithPacketData + ClientLevel.onChunkLoaded */
+static bool mc777_world_handle_level_chunk(McWorld *world, McReader *reader, McError *error)
 {
-    (void)world;
-    (void)x;
-    (void)z;
-    return 0.0;
+    McChunkEnvelope chunk;
+    memset(&chunk, 0, sizeof(chunk));
+    if (!typed_decode_chunk(reader, MC777_PROTOCOL, &chunk) || !mc_reader_finish(reader)) {
+        return false;
+    }
+    int32_t count = world->chunks->section_count;
+    Mc777WorldSection *sections = calloc((size_t)count, sizeof(*sections));
+    if (sections == NULL) {
+        return reader_fail(reader, MC_ERROR_OUT_OF_MEMORY, MC_ERROR_OFFSET_UNKNOWN);
+    }
+    McReader data;
+    mc_reader_init_mode(&data, chunk.chunk_data.data, chunk.chunk_data.size,
+        MC_DECODE_VANILLA_COMPAT, NULL);
+    data.error = reader->error;
+    for (int32_t i = 0; i < count; i++) {
+        if (!mc777_world_read_section(&data, &sections[i])) {
+            mc777_world_sections_free(sections, count);
+            if (!reader->failed) reader->failed = true;
+            return false;
+        }
+    }
+    int64_t ax = chunk.chunk_x < 0 ? -(int64_t)chunk.chunk_x : chunk.chunk_x;
+    int64_t az = chunk.chunk_z < 0 ? -(int64_t)chunk.chunk_z : chunk.chunk_z;
+    if (ax > MC777_WORLD_MAX_CHUNK_COORDINATE || az > MC777_WORLD_MAX_CHUNK_COORDINATE) {
+        /* outside every view range: "Ignoring chunk since it's not in the view range" */
+        mc777_world_sections_free(sections, count);
+        return true;
+    }
+    Mc777WorldColumn *column = mc777_world_column_insert(world, chunk.chunk_x, chunk.chunk_z);
+    if (column == NULL) {
+        mc777_world_sections_free(sections, count);
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return true;
+    }
+    mc777_world_sections_free(column->sections, count);
+    column->sections = sections;
+    column->loaded = true;
+    mc777_world_start_ticking_chunk(world, chunk.chunk_x, chunk.chunk_z);
+    return true;
+}
+
+/* ClientboundForgetLevelChunkPacket: ClientChunkCache.drop + ClientLevel.unload */
+static bool mc777_world_handle_forget_chunk(McWorld *world, McReader *reader, McError *error)
+{
+    McUnloadChunkPacket forget;
+    memset(&forget, 0, sizeof(forget));
+    if (!typed_decode_unload_chunk(reader, MC777_PROTOCOL, &forget) || !mc_reader_finish(reader)) {
+        return false;
+    }
+    Mc777WorldColumn *column = mc777_world_column_find(world, forget.chunk_x, forget.chunk_z);
+    if (world->columns_loaded_by_default) {
+        if (column == NULL) {
+            column = mc777_world_column_insert(world, forget.chunk_x, forget.chunk_z);
+            if (column == NULL) {
+                mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+                return true;
+            }
+        }
+        mc777_world_sections_free(column->sections, world->chunks->section_count);
+        column->sections = NULL;
+        column->loaded = false;
+    } else if (column != NULL) {
+        mc777_world_column_remove(world, column);
+    }
+    mc777_world_stop_ticking_chunk(world, forget.chunk_x, forget.chunk_z);
+    return true;
+}
+
+/* ClientboundBlockUpdatePacket: setServerVerifiedBlockState */
+static bool mc777_world_handle_block_update(McWorld *world, McReader *reader, McError *error)
+{
+    McPosition position;
+    int32_t state = -1;
+    memset(&position, 0, sizeof(position));
+    if (!mc_reader_block_change(reader, MC777_PROTOCOL, &position, &state)) return false;
+    if (state < 0 || state >= MC777_BLOCK_STATE_COUNT) return typed_invalid(reader);
+    if (!mc_reader_finish(reader)) return false;
+    Mc777BlockPos pos = {position.x, position.y, position.z};
+    mc777_world_set_server_block(world, pos, state, error);
+    return true;
+}
+
+/* ClientboundSectionBlocksUpdatePacket: runUpdates with setServerVerifiedBlockState */
+static bool mc777_world_handle_section_update(McWorld *world, McReader *reader, McError *error)
+{
+    int64_t section = 0;
+    int32_t count = -1;
+    if (!mc_reader_i64(reader, &section) || !mc_reader_varint(reader, &count)) return false;
+    if (count < 0 || (size_t)count > mc_reader_remaining(reader)) return typed_invalid(reader);
+    size_t start = reader->offset;
+    for (int32_t i = 0; i < count; i++) {
+        int64_t info = 0;
+        if (!mc_reader_varlong(reader, &info)) return false;
+        int32_t state = (int32_t)(uint32_t)((uint64_t)info >> 12);
+        if (state < 0 || state >= MC777_BLOCK_STATE_COUNT) return typed_invalid(reader);
+    }
+    if (!mc_reader_finish(reader)) return false;
+    int32_t min_x = (int32_t)((uint32_t)(int32_t)(section >> 42) << 4);
+    int32_t min_y = (int32_t)((uint32_t)(int32_t)((int64_t)((uint64_t)section << 44) >> 44) << 4);
+    int32_t min_z = (int32_t)((uint32_t)(int32_t)((int64_t)((uint64_t)section << 22) >> 42) << 4);
+    McReader again;
+    mc_reader_init_mode(&again, reader->data + start, reader->size - start,
+        MC_DECODE_VANILLA_COMPAT, NULL);
+    for (int32_t i = 0; i < count; i++) {
+        int64_t info = 0;
+        (void)mc_reader_varlong(&again, &info);
+        uint32_t relative = (uint32_t)((uint64_t)info & 4095U);
+        int32_t state = (int32_t)(uint32_t)((uint64_t)info >> 12);
+        Mc777BlockPos pos = {mc777_world_iadd(min_x, (int32_t)(relative >> 8 & 15U)),
+            mc777_world_iadd(min_y, (int32_t)(relative & 15U)),
+            mc777_world_iadd(min_z, (int32_t)(relative >> 4 & 15U))};
+        if (!mc777_world_set_server_block(world, pos, state, error)) return true;
+    }
+    return true;
+}
+
+/* ClientboundInitializeBorderPacket and the ClientboundSetBorder* packets */
+static bool mc777_world_handle_border(McWorld *world, int32_t packet_id, McReader *reader)
+{
+    Mc777WorldBorder *border = &world->border;
+    double a = 0.0;
+    double b = 0.0;
+    double c = 0.0;
+    double d = 0.0;
+    int64_t ticks = 0;
+    int32_t absolute = 0;
+    int32_t warning_blocks = 0;
+    int32_t warning_time = 0;
+    switch (packet_id) {
+    case MC777_WORLD_PKT_INITIALIZE_BORDER:
+        if (!mc_reader_double(reader, &a) || !mc_reader_double(reader, &b)
+            || !mc_reader_double(reader, &c) || !mc_reader_double(reader, &d)
+            || !mc_reader_varlong(reader, &ticks) || !mc_reader_varint(reader, &absolute)
+            || !mc_reader_varint(reader, &warning_blocks)
+            || !mc_reader_varint(reader, &warning_time) || !mc_reader_finish(reader)) {
+            return false;
+        }
+        mc777_border_set_center(border, a, b);
+        if (ticks > 0) {
+            mc777_border_lerp(border, c, d, ticks, world->game_time);
+        } else {
+            mc777_border_make_static(border, d);
+        }
+        mc777_border_set_absolute_max_size(border, absolute);
+        border->warning_blocks = warning_blocks;
+        border->warning_time = warning_time;
+        return true;
+    case MC777_WORLD_PKT_SET_BORDER_CENTER:
+        if (!mc_reader_double(reader, &a) || !mc_reader_double(reader, &b)
+            || !mc_reader_finish(reader)) {
+            return false;
+        }
+        mc777_border_set_center(border, a, b);
+        return true;
+    case MC777_WORLD_PKT_SET_BORDER_LERP_SIZE:
+        if (!mc_reader_double(reader, &a) || !mc_reader_double(reader, &b)
+            || !mc_reader_varlong(reader, &ticks) || !mc_reader_finish(reader)) {
+            return false;
+        }
+        mc777_border_lerp(border, a, b, ticks, world->game_time);
+        return true;
+    case MC777_WORLD_PKT_SET_BORDER_SIZE:
+        if (!mc_reader_double(reader, &a) || !mc_reader_finish(reader)) return false;
+        mc777_border_make_static(border, a);
+        return true;
+    case MC777_WORLD_PKT_SET_BORDER_WARNING_DELAY:
+        if (!mc_reader_varint(reader, &warning_time) || !mc_reader_finish(reader)) return false;
+        border->warning_time = warning_time;
+        return true;
+    default:
+        if (!mc_reader_varint(reader, &warning_blocks) || !mc_reader_finish(reader)) return false;
+        border->warning_blocks = warning_blocks;
+        return true;
+    }
+}
+
+/* ClientboundAddEntityPacket: ClientLevel.addEntity after Entity.recreateFromPacket */
+static bool mc777_world_handle_add_entity(McWorld *world, McReader *reader, McError *error)
+{
+    McClientboundEntitySpawn spawn;
+    memset(&spawn, 0, sizeof(spawn));
+    if (!mc_reader_clientbound_entity_spawn(reader, MC777_PROTOCOL, &spawn)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    /* ClientLevel.addEntity removes the previous entity with the same id */
+    size_t previous = mc777_world_entity_find(world, spawn.entity_id);
+    if (previous != SIZE_MAX) mc777_world_entity_remove_at(world, previous);
+    const Mc777EntityTypeInfo *info = mc777_entity_type_info(spawn.entity_type);
+    if (info == NULL || (info->kind != (uint8_t)MC777_ENTITY_KIND_BOAT
+            && info->kind != (uint8_t)MC777_ENTITY_KIND_SHULKER)) {
+        return true;
+    }
+    if (!mc777_world_entity_reserve(world)) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return true;
+    }
+    struct Mc777ChunkStore *store = world->chunks;
+    size_t index = world->entity_count++;
+    Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &store->extras[index];
+    memset(entity, 0, sizeof(*entity));
+    memset(extra, 0, sizeof(*extra));
+    /* Entity.<init>: position zero, Shulker DATA_ATTACH_FACE_ID DOWN, DATA_PEEK_ID 0 */
+    entity->entity_id = spawn.entity_id;
+    entity->type_id = spawn.entity_type;
+    entity->kind = info->kind;
+    entity->alive = true;
+    entity->dimensions = info->dimensions;
+    entity->attach_face = (uint8_t)MC777_DIRECTION_DOWN;
+    entity->attached_entity_id = -1;
+    extra->health = 30.0F;           /* LivingEntity: setHealth(getMaxHealth()), Shulker 30 */
+    extra->section_key = mc777_world_section_key(0, 0, 0);
+    extra->section_seq = store->next_section_seq++;
+    entity->bb = mc777_world_entity_make_bounding_box(entity, extra, entity->position);
+    float y_rot = mc777_world_unpack_degrees((int8_t)spawn.yaw_raw);
+    float x_rot = mc777_world_unpack_degrees((int8_t)spawn.pitch_raw);
+    Mc777Vec3 position = mc777_vec3(spawn.x, spawn.y, spawn.z);
+    extra->codec_base = position;
+    if (entity->kind == (uint8_t)MC777_ENTITY_KIND_SHULKER) {
+        mc777_world_entity_abs_snap_to(world, index, position, y_rot, x_rot);
+    } else {
+        mc777_world_entity_snap_to(world, index, position, y_rot, x_rot);
+    }
+    entity = &world->entities[index];
+    mc777_world_entity_set_delta_movement(entity,
+        mc777_vec3(spawn.velocity_x, spawn.velocity_y, spawn.velocity_z));
+    /* TransientEntitySectionManager.addEntity: section of blockPosition, ticking if the chunk ticks */
+    Mc777BlockPos block = extra->block_position;
+    extra->section_key = mc777_world_section_key(mc777_world_section_coord(block.x),
+        mc777_world_section_coord(block.y), mc777_world_section_coord(block.z));
+    extra->section_seq = store->next_section_seq++;
+    extra->ticking = mc777_world_chunk_ticking(world, mc777_world_section_coord(block.x),
+        mc777_world_section_coord(block.z));
+    if (extra->ticking) extra->tick_seq = store->next_tick_seq++;
+    return true;
+}
+
+/* ClientboundRemoveEntitiesPacket */
+static bool mc777_world_handle_remove_entities(McWorld *world, McReader *reader)
+{
+    int32_t count = -1;
+    if (!mc_reader_varint(reader, &count)) return false;
+    if (count < 0) return typed_invalid(reader);
+    size_t start = reader->offset;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0;
+        if (!mc_reader_varint(reader, &id)) return false;
+    }
+    if (!mc_reader_finish(reader)) return false;
+    McReader again;
+    mc_reader_init_mode(&again, reader->data + start, reader->size - start,
+        MC_DECODE_VANILLA_COMPAT, NULL);
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0;
+        (void)mc_reader_varint(&again, &id);
+        size_t index = mc777_world_entity_find(world, id);
+        if (index != SIZE_MAX) mc777_world_entity_remove_at(world, index);
+    }
+    return true;
+}
+
+/* VecDeltaCodec.decode */
+static Mc777Vec3 mc777_world_codec_decode(Mc777Vec3 base, int64_t xa, int64_t ya, int64_t za)
+{
+    if (xa == 0 && ya == 0 && za == 0) return base;
+    double x = xa == 0 ? base.x
+        : (double)(int64_t)((uint64_t)mc777_world_java_round(base.x * 4096.0) + (uint64_t)xa) / 4096.0;
+    double y = ya == 0 ? base.y
+        : (double)(int64_t)((uint64_t)mc777_world_java_round(base.y * 4096.0) + (uint64_t)ya) / 4096.0;
+    double z = za == 0 ? base.z
+        : (double)(int64_t)((uint64_t)mc777_world_java_round(base.z * 4096.0) + (uint64_t)za) / 4096.0;
+    return mc777_vec3(x, y, z);
+}
+
+/* VecDelta.read + VecDelta.decode: the end position of the path from base */
+static bool mc777_world_read_vec_delta(McReader *reader, uint32_t step_count, Mc777Vec3 base,
+    Mc777Vec3 *end)
+{
+    if (step_count == 0U) {
+        int16_t xa = 0;
+        int16_t ya = 0;
+        int16_t za = 0;
+        if (!mc_reader_i16(reader, &xa) || !mc_reader_i16(reader, &ya)
+            || !mc_reader_i16(reader, &za)) {
+            return false;
+        }
+        *end = mc777_world_codec_decode(base, xa, ya, za);
+        return true;
+    }
+    if (step_count > mc_reader_remaining(reader) / 7U) return typed_invalid(reader);
+    Mc777Vec3 current = base;
+    for (uint32_t i = 0; i < step_count; i++) {
+        int32_t ticks = 0;
+        int16_t xa = 0;
+        int16_t ya = 0;
+        int16_t za = 0;
+        if (!mc_reader_varint(reader, &ticks) || !mc_reader_i16(reader, &xa)
+            || !mc_reader_i16(reader, &ya) || !mc_reader_i16(reader, &za)) {
+            return false;
+        }
+        current = mc777_world_codec_decode(current, xa, ya, za);
+    }
+    *end = current;
+    return true;
+}
+
+/* ClientboundMoveEntityPacket.Pos / PosRot / Rot: ClientPacketListener.handleMoveEntity */
+static bool mc777_world_handle_move_entity(McWorld *world, int32_t packet_id, McReader *reader)
+{
+    int32_t id = 0;
+    int32_t properties = 0;
+    int8_t y_byte = 0;
+    int8_t x_byte = 0;
+    uint8_t on_ground = 0U;
+    bool has_position = packet_id != MC777_WORLD_PKT_MOVE_ENTITY_ROT;
+    bool has_rotation = packet_id != MC777_WORLD_PKT_MOVE_ENTITY_POS;
+    Mc777Vec3 end = {0.0, 0.0, 0.0};
+    if (!mc_reader_varint(reader, &id)) return false;
+    size_t index = mc777_world_entity_find(world, id);
+    Mc777Vec3 base = index != SIZE_MAX ? world->chunks->extras[index].codec_base : end;
+    if (has_position) {
+        if (!mc_reader_varint(reader, &properties)
+            || !mc777_world_read_vec_delta(reader, (uint32_t)properties >> 1, base, &end)) {
+            return false;
+        }
+    } else if (!mc_reader_u8(reader, &on_ground)) {
+        return false;
+    }
+    if (has_rotation && (!mc_reader_i8(reader, &y_byte) || !mc_reader_i8(reader, &x_byte))) {
+        return false;
+    }
+    if (!mc_reader_finish(reader)) return false;
+    if (index == SIZE_MAX) return true;
+    float y_rot = mc777_world_unpack_degrees(y_byte);
+    float x_rot = mc777_world_unpack_degrees(x_byte);
+    if (has_position) {
+        world->chunks->extras[index].codec_base = end;
+        mc777_world_entity_move_or_interpolate_to(world, index, &end,
+            has_rotation ? y_rot : 0.0F, has_rotation ? x_rot : 0.0F, has_rotation);
+    } else {
+        mc777_world_entity_move_or_interpolate_to(world, index, NULL, y_rot, x_rot, true);
+    }
+    return true;
+}
+
+/* ClientboundEntityPositionSyncPacket: ClientPacketListener.handleEntityPositionSync */
+static bool mc777_world_handle_position_sync(McWorld *world, McReader *reader)
+{
+    int32_t id = 0;
+    int32_t type = 0;
+    Mc777Vec3 end = {0.0, 0.0, 0.0};
+    float y_rot = 0.0F;
+    float x_rot = 0.0F;
+    uint8_t on_ground = 0U;
+    if (!mc_reader_varint(reader, &id) || !mc_reader_varint(reader, &type)) return false;
+    if (type == 1) {
+        /* PositionPath.Stepped: a non-empty list of (Vec3, tickOffset) */
+        int32_t count = -1;
+        if (!mc_reader_varint(reader, &count)) return false;
+        if (count <= 0 || (size_t)count > mc_reader_remaining(reader) / 25U) {
+            return typed_invalid(reader);
+        }
+        for (int32_t i = 0; i < count; i++) {
+            int32_t ticks = 0;
+            if (!mc_reader_double(reader, &end.x) || !mc_reader_double(reader, &end.y)
+                || !mc_reader_double(reader, &end.z) || !mc_reader_varint(reader, &ticks)) {
+                return false;
+            }
+        }
+    } else if (!mc_reader_double(reader, &end.x) || !mc_reader_double(reader, &end.y)
+        || !mc_reader_double(reader, &end.z)) {
+        /* PositionPath.Linear (ids outside the enum map to LINEAR) */
+        return false;
+    }
+    if (!mc_reader_float(reader, &y_rot) || !mc_reader_float(reader, &x_rot)
+        || !mc_reader_u8(reader, &on_ground) || !mc_reader_finish(reader)) {
+        return false;
+    }
+    size_t index = mc777_world_entity_find(world, id);
+    if (index == SIZE_MAX) return true;
+    Mc777TrackedEntity *entity = &world->entities[index];
+    world->chunks->extras[index].codec_base = end;
+    bool too_big = mc777_vec3_distance_to_sqr(entity->position, end) > MC777_WORLD_FAR_TELEPORT_SQR;
+    if (world->chunks->extras[index].ticking && !too_big) {
+        mc777_world_entity_move_or_interpolate_to(world, index, &end, y_rot, x_rot, true);
+    } else {
+        mc777_world_entity_snap_to(world, index, end, y_rot, x_rot);
+    }
+    return true;
+}
+
+/* ClientboundTeleportEntityPacket: ClientPacketListener.setValuesFromPositionPacket (remote entity) */
+static bool mc777_world_handle_teleport_entity(McWorld *world, McReader *reader)
+{
+    int32_t id = 0;
+    int32_t relatives = 0;
+    uint8_t on_ground = 0U;
+    Mc777WorldMoveRotation change;
+    memset(&change, 0, sizeof(change));
+    if (!mc_reader_varint(reader, &id)
+        || !mc_reader_double(reader, &change.position.x)
+        || !mc_reader_double(reader, &change.position.y)
+        || !mc_reader_double(reader, &change.position.z)
+        || !mc_reader_double(reader, &change.delta.x)
+        || !mc_reader_double(reader, &change.delta.y)
+        || !mc_reader_double(reader, &change.delta.z)
+        || !mc_reader_float(reader, &change.y_rot) || !mc_reader_float(reader, &change.x_rot)
+        || !mc_reader_i32(reader, &relatives) || !mc_reader_u8(reader, &on_ground)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    size_t index = mc777_world_entity_find(world, id);
+    if (index == SIZE_MAX) return true;
+    uint32_t mask = (uint32_t)relatives;
+    Mc777TrackedEntity *entity = &world->entities[index];
+    Mc777WorldMoveRotation current = mc777_world_entity_move_rotation(entity);
+    Mc777WorldMoveRotation target = mc777_world_calculate_absolute(current, change, mask);
+    bool too_big = mc777_vec3_distance_to_sqr(current.position, target.position)
+        > MC777_WORLD_FAR_TELEPORT_SQR;
+    if (!too_big) {
+        mc777_world_entity_move_or_interpolate_to(world, index, &target.position,
+            target.y_rot, target.x_rot, true);
+        mc777_world_entity_set_delta_movement(&world->entities[index], target.delta);
+        return true;
+    }
+    mc777_world_entity_set_pos(world, index, target.position.x, target.position.y,
+        target.position.z);
+    entity = &world->entities[index];
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    mc777_world_entity_set_delta_movement(entity, target.delta);
+    mc777_world_entity_set_y_rot(entity, target.y_rot);
+    mc777_world_entity_set_x_rot(entity, target.x_rot);
+    Mc777WorldMoveRotation old;
+    old.position = extra->old_position;
+    old.delta = mc777_vec3(0.0, 0.0, 0.0);
+    old.y_rot = extra->y_rot_o;
+    old.x_rot = extra->x_rot_o;
+    old = mc777_world_calculate_absolute(old, change, mask);
+    extra->old_position = old.position;
+    extra->y_rot_o = old.y_rot;
+    extra->x_rot_o = old.x_rot;
+    return true;
+}
+
+/* ClientboundSetEntityDataPacket: SynchedEntityData.assignValues for the tracked Shulker fields */
+static bool mc777_world_handle_entity_data(McWorld *world, McReader *reader)
+{
+    int32_t id = 0;
+    if (!mc_reader_varint(reader, &id)) return false;
+    size_t index = mc777_world_entity_find(world, id);
+    if (index == SIZE_MAX || world->entities[index].kind != (uint8_t)MC777_ENTITY_KIND_SHULKER) {
+        return true;
+    }
+    McEntityMetadataPacket packet;
+    McEntityMetadataIterator it;
+    McEntityMetadataEntry entry;
+    memset(&packet, 0, sizeof(packet));
+    reader->offset = 0U;
+    if (!typed_decode_metadata(reader, MC777_PROTOCOL, &packet) || !mc_reader_finish(reader)) {
+        return false;
+    }
+    if (packet.entry_count == 0U) return true;
+    if (!mc_entity_metadata_iterator(&packet, MC777_PROTOCOL, &it)) return typed_invalid(reader);
+    /* first pass validates every entry, the second applies them in order */
+    for (uint32_t i = 0; i < packet.entry_count; i++) {
+        if (!mc_entity_metadata_iterator_next(&it, &entry)) return typed_invalid(reader);
+    }
+    if (!mc_entity_metadata_iterator(&packet, MC777_PROTOCOL, &it)) return typed_invalid(reader);
+    while (mc_entity_metadata_iterator_next(&it, &entry)) {
+        Mc777TrackedEntity *entity = &world->entities[index];
+        McReader value;
+        mc_reader_init_mode(&value, entry.value.data, entry.value.size,
+            MC_DECODE_VANILLA_COMPAT, NULL);
+        if (entry.index == MC777_WORLD_DATA_ATTACH_FACE
+            && entry.serializer == MC777_WORLD_SERIALIZER_DIRECTION) {
+            int32_t face = 0;
+            if (mc_reader_varint(&value, &face)) {
+                /* Direction.BY_ID (WRAP) then Shulker.onSyncedDataUpdated */
+                entity->attach_face = (uint8_t)mc777_world_positive_modulo(face, 6);
+                entity->bb = mc777_world_entity_make_bounding_box(entity,
+                    &world->chunks->extras[index], entity->position);
+            }
+        } else if (entry.index == MC777_WORLD_DATA_PEEK
+            && entry.serializer == MC777_WORLD_SERIALIZER_BYTE) {
+            uint8_t peek = 0U;
+            if (mc_reader_u8(&value, &peek)) entity->peek = peek;
+        } else if (entry.index == MC777_WORLD_DATA_HEALTH
+            && entry.serializer == MC777_WORLD_SERIALIZER_FLOAT) {
+            float health = 0.0F;
+            if (mc_reader_float(&value, &health)) {
+                world->chunks->extras[index].health = health;
+                entity->alive = health > 0.0F;
+            }
+        }
+    }
+    return true;
+}
+
+/* ClientPacketListener.handle* for world packets (chunks, blocks, border, entities) */
+static bool mc777_world_apply_packet(McWorld *world, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    if (world == NULL || world->chunks == NULL || (payload == NULL && size != 0U)) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    McError local;
+    McReader reader;
+    McTimeUpdatePacket time;
+    bool ok = true;
+    mc_reader_init_mode(&reader, payload, size, MC_DECODE_VANILLA_COMPAT, &local);
+    switch (packet_id) {
+    case MC777_WORLD_PKT_LEVEL_CHUNK:
+        ok = mc777_world_handle_level_chunk(world, &reader, error);
+        break;
+    case MC777_WORLD_PKT_FORGET_LEVEL_CHUNK:
+        ok = mc777_world_handle_forget_chunk(world, &reader, error);
+        break;
+    case MC777_WORLD_PKT_BLOCK_UPDATE:
+        ok = mc777_world_handle_block_update(world, &reader, error);
+        break;
+    case MC777_WORLD_PKT_SECTION_BLOCKS_UPDATE:
+        ok = mc777_world_handle_section_update(world, &reader, error);
+        break;
+    case MC777_WORLD_PKT_INITIALIZE_BORDER:
+    case MC777_WORLD_PKT_SET_BORDER_CENTER:
+    case MC777_WORLD_PKT_SET_BORDER_LERP_SIZE:
+    case MC777_WORLD_PKT_SET_BORDER_SIZE:
+    case MC777_WORLD_PKT_SET_BORDER_WARNING_DELAY:
+    case MC777_WORLD_PKT_SET_BORDER_WARNING_DISTANCE:
+        ok = mc777_world_handle_border(world, packet_id, &reader);
+        break;
+    case MC777_WORLD_PKT_SET_TIME:
+        memset(&time, 0, sizeof(time));
+        ok = mc_reader_clientbound_time_update(&reader, MC777_PROTOCOL, &time)
+            && mc_reader_finish(&reader);
+        if (ok) world->game_time = time.age;
+        break;
+    case MC777_WORLD_PKT_ADD_ENTITY:
+        ok = mc777_world_handle_add_entity(world, &reader, error);
+        break;
+    case MC777_WORLD_PKT_REMOVE_ENTITIES:
+        ok = mc777_world_handle_remove_entities(world, &reader);
+        break;
+    case MC777_WORLD_PKT_MOVE_ENTITY_POS:
+    case MC777_WORLD_PKT_MOVE_ENTITY_POS_ROT:
+    case MC777_WORLD_PKT_MOVE_ENTITY_ROT:
+        ok = mc777_world_handle_move_entity(world, packet_id, &reader);
+        break;
+    case MC777_WORLD_PKT_ENTITY_POSITION_SYNC:
+        ok = mc777_world_handle_position_sync(world, &reader);
+        break;
+    case MC777_WORLD_PKT_TELEPORT_ENTITY:
+        ok = mc777_world_handle_teleport_entity(world, &reader);
+        break;
+    case MC777_WORLD_PKT_SET_ENTITY_DATA:
+        ok = mc777_world_handle_entity_data(world, &reader);
+        break;
+    default:
+        return true;
+    }
+    if (!ok) return mc777_world_packet_fail(error, &local, packet_id);
+    if (error != NULL && error->code != MC_ERROR_NONE) {
+        /* an allocation failed after the payload was accepted */
+        error->direction = MC_PACKET_CLIENTBOUND;
+        error->packet_id = packet_id;
+        return false;
+    }
+    return true;
 }
 
 /* ===== MEDIUM WORLD END ===== */
