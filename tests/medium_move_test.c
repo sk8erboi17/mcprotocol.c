@@ -228,6 +228,7 @@
 #define mc_session_destroy                        movetest_mc_session_destroy
 #define mc_session_player                         movetest_mc_session_player
 #define mc_session_poll                           movetest_mc_session_poll
+#define mc_session_set_callbacks                  movetest_mc_session_set_callbacks
 #define mc_session_tick                           movetest_mc_session_tick
 #define mc_session_world                          movetest_mc_session_world
 #define mc_uuid_iterator_next                     movetest_mc_uuid_iterator_next

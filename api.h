@@ -2697,6 +2697,15 @@ int mc_session_tick(McSession *session, const McPlayerInput *input,
 McClient *mc_session_client(McSession *session);
 McWorld *mc_session_world(McSession *session);
 McLocalPlayer *mc_session_player(McSession *session);
+/* Application callbacks for the session client. on_packet sees every
+ * received packet, in every state, right after the session applied it to
+ * its world and player (so mc_local_player_state already reflects it);
+ * on_state sees each connection state change. The payload is valid only
+ * during the call. The callbacks may read the world and the player
+ * (mc_local_player_state, mc_world_get_block) but must not poll, tick,
+ * send through or destroy the session. NULL removes them. */
+void mc_session_set_callbacks(McSession *session, const McCallbacks *callbacks,
+    void *userdata);
 void mc_session_destroy(McSession *session);
 
 #endif /* MC_MEDIUM_AVAILABLE */

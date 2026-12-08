@@ -222,6 +222,7 @@
 #define mc_session_destroy                        fluidtest_mc_session_destroy
 #define mc_session_player                         fluidtest_mc_session_player
 #define mc_session_poll                           fluidtest_mc_session_poll
+#define mc_session_set_callbacks                  fluidtest_mc_session_set_callbacks
 #define mc_session_tick                           fluidtest_mc_session_tick
 #define mc_session_world                          fluidtest_mc_session_world
 #define mc_uuid_iterator_next                     fluidtest_mc_uuid_iterator_next

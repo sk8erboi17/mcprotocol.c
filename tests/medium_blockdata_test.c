@@ -225,6 +225,7 @@
 #define mc_session_destroy blockdata_shadow_mc_session_destroy
 #define mc_session_player blockdata_shadow_mc_session_player
 #define mc_session_poll blockdata_shadow_mc_session_poll
+#define mc_session_set_callbacks blockdata_shadow_mc_session_set_callbacks
 #define mc_session_tick blockdata_shadow_mc_session_tick
 #define mc_session_world blockdata_shadow_mc_session_world
 #define mc_uuid_iterator_next blockdata_shadow_mc_uuid_iterator_next

@@ -38,7 +38,7 @@ MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
-	test-medium test-medium-traces \
+	test-medium test-medium-traces live-physics \
 	fuzz-build fuzz-smoke check
 
 all: libmcprotocol.a
@@ -161,6 +161,23 @@ test-medium: $(MEDIUM_TEST_BINARIES)
 
 test-medium-traces: tests/medium_trace_test
 	./tests/medium_trace_test
+
+# Live MEDIUM check: a bot on McSession plays the physics scenarios on a
+# fresh local vanilla 26.3 server (tools/live/local_server.py: Java 25 and
+# ../mcprotocol-ref/26.3/server.jar). Needs no network beyond loopback but
+# takes minutes, so it is not part of `test`. LIVE_ARGS="--only a,b" runs a
+# subset.
+LIVE_ARGS ?=
+
+build/physics_live: tools/live/physics_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/physics_live.c api.c -lz -lm -o $@
+
+live-physics: build/physics_live
+	$(PYTHON) tools/live/local_server.py start --fresh
+	@./build/physics_live $(LIVE_ARGS); status=$$?; \
+		$(PYTHON) tools/live/local_server.py stop; exit $$status
 
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py

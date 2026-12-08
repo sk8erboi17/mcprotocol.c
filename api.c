@@ -33632,6 +33632,9 @@ static McWorld *mc777_session_world(McSession *session) MC777_UNUSED;
 static McLocalPlayer *mc777_session_player(McSession *session) MC777_UNUSED;
 /* [T10 LOCAL-PLAYER] releases the session, its client, world and player */
 static void mc777_session_destroy(McSession *session) MC777_UNUSED;
+/* [T12] application callbacks called after MEDIUM handled each packet */
+static void mc777_session_set_callbacks(McSession *session,
+    const McCallbacks *callbacks, void *userdata) MC777_UNUSED;
 
 /* ===== MEDIUM PROTOTYPES END ===== */
 
@@ -57562,6 +57565,8 @@ struct McSession {
     McWorld *world;
     McLocalPlayer *player;
     McCallbacks callbacks;
+    McCallbacks app_callbacks;       /* mc_session_set_callbacks */
+    void *app_userdata;
     Mc777SessionDimension dimensions[MC777_SESSION_MAX_DIMENSIONS];
     size_t dimension_count;
     char dimension_key[MC777_SESSION_NAME_SIZE]; /* current ClientLevel dimension */
@@ -57802,11 +57807,10 @@ static void mc777_session_flush(McSession *session)
     player->local.out_userdata = NULL;
 }
 
-/* McCallbacks.on_packet of the session client */
-static void mc777_session_on_packet(void *userdata, McState state,
+/* feeds one received packet to the world and local player */
+static void mc777_session_handle_packet(McSession *session, McState state,
     int32_t packet_id, const unsigned char *payload, size_t payload_size)
 {
-    McSession *session = userdata;
     if (session->failed) return;
     if (state == MC_STATE_CONFIGURATION && packet_id == MC777_CFG_REGISTRY_DATA) {
         mc777_session_on_registry_data(session, payload, payload_size);
@@ -57834,6 +57838,31 @@ static void mc777_session_on_packet(void *userdata, McState state,
     }
 }
 
+/* McCallbacks.on_packet of the session client: MEDIUM first, then the
+ * application callback (mc_session_set_callbacks) */
+static void mc777_session_on_packet(void *userdata, McState state,
+    int32_t packet_id, const unsigned char *payload, size_t payload_size)
+{
+    McSession *session = userdata;
+    mc777_session_handle_packet(session, state, packet_id, payload,
+        payload_size);
+    if (session->app_callbacks.on_packet != NULL) {
+        session->app_callbacks.on_packet(session->app_userdata, state,
+            packet_id, payload, payload_size);
+    }
+}
+
+/* McCallbacks.on_state of the session client: forwarded to the application */
+static void mc777_session_on_state(void *userdata, McState previous,
+    McState current)
+{
+    McSession *session = userdata;
+    if (session->app_callbacks.on_state != NULL) {
+        session->app_callbacks.on_state(session->app_userdata, previous,
+            current);
+    }
+}
+
 /* reports and clears a recorded failure */
 static int mc777_session_report(McSession *session, char *error,
     size_t error_size)
@@ -57852,7 +57881,7 @@ static McSession *mc777_session_create(char *error, size_t error_size)
         set_error(error, error_size, "%s", "Out of memory creating the MEDIUM session");
         return NULL;
     }
-    session->callbacks.on_state = NULL;
+    session->callbacks.on_state = mc777_session_on_state;
     session->callbacks.on_packet = mc777_session_on_packet;
     session->client = mc_client_create(MC777_PROTOCOL, &session->callbacks,
         session, error, error_size);
@@ -57965,6 +57994,18 @@ static McWorld *mc777_session_world(McSession *session)
 static McLocalPlayer *mc777_session_player(McSession *session)
 {
     return session->player;
+}
+
+/* application callbacks: see every packet after MEDIUM applied it */
+static void mc777_session_set_callbacks(McSession *session,
+    const McCallbacks *callbacks, void *userdata)
+{
+    if (callbacks != NULL) {
+        session->app_callbacks = *callbacks;
+    } else {
+        memset(&session->app_callbacks, 0, sizeof(session->app_callbacks));
+    }
+    session->app_userdata = userdata;
 }
 
 /* releases the session, its client, world and player */
@@ -58254,6 +58295,13 @@ McWorld *mc_session_world(McSession *session)
 McLocalPlayer *mc_session_player(McSession *session)
 {
     return session == NULL ? NULL : mc777_session_player(session);
+}
+
+void mc_session_set_callbacks(McSession *session, const McCallbacks *callbacks,
+    void *userdata)
+{
+    if (session == NULL) return;
+    mc777_session_set_callbacks(session, callbacks, userdata);
 }
 
 void mc_session_destroy(McSession *session)

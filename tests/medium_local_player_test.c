@@ -206,6 +206,7 @@
 #define mc_session_destroy t10_mc_session_destroy
 #define mc_session_player t10_mc_session_player
 #define mc_session_poll t10_mc_session_poll
+#define mc_session_set_callbacks t10_mc_session_set_callbacks
 #define mc_session_tick t10_mc_session_tick
 #define mc_session_world t10_mc_session_world
 #define mc_uuid_iterator_next t10_mc_uuid_iterator_next
@@ -1566,6 +1567,42 @@ static int t10_run_server(McServer *server, int fd)
     return ok && written == (ssize_t)sizeof(log) ? 0 : 1;
 }
 
+typedef struct {                     /* mc_session_set_callbacks observer */
+    McSession *session;
+    int32_t play_ids[16];
+    size_t play_count;
+    int states;
+    bool reached_play;
+    bool position_applied;           /* player state already moved at 73 */
+} T10SessionObserver;
+
+static void t10_session_observe_packet(void *userdata, McState state,
+    int32_t packet_id, const unsigned char *payload, size_t size)
+{
+    T10SessionObserver *observer = userdata;
+    (void)payload;
+    (void)size;
+    if (state != MC_STATE_PLAY) return;
+    if (observer->play_count < 16U) {
+        observer->play_ids[observer->play_count++] = packet_id;
+    }
+    if (packet_id == 73) {
+        McPlayerState current;
+        mc_local_player_state(mc_session_player(observer->session), &current);
+        observer->position_applied = current.x == 0.5 && current.y == 10.0
+            && current.z == -4.0;
+    }
+}
+
+static void t10_session_observe_state(void *userdata, McState previous,
+    McState current)
+{
+    T10SessionObserver *observer = userdata;
+    (void)previous;
+    observer->states++;
+    if (current == MC_STATE_PLAY) observer->reached_play = true;
+}
+
 static void t10_test_session(bool move_live)
 {
     char error[256] = {0};
@@ -1590,6 +1627,14 @@ static void t10_test_session(bool move_live)
     CHECK(mc_session_client(session) != NULL && mc_session_world(session) != NULL);
     McLocalPlayer *player = mc_session_player(session);
     CHECK(player != NULL);
+    T10SessionObserver observer;
+    memset(&observer, 0, sizeof(observer));
+    observer.session = session;
+    McCallbacks observe;
+    memset(&observe, 0, sizeof(observe));
+    observe.on_packet = t10_session_observe_packet;
+    observe.on_state = t10_session_observe_state;
+    mc_session_set_callbacks(session, &observe, &observer);
     McPlayerInput input;
     memset(&input, 0, sizeof(input));
     CHECK(mc_session_tick(session, &input, error, sizeof(error)) == -1);
@@ -1620,6 +1665,13 @@ static void t10_test_session(bool move_live)
     t10_put_float(&rot, player->entity.x_rot);
     t10_put_u8(&rot, 0U);
     CHECK(mc_session_poll(session, 5000U, error, sizeof(error)) == 1); /* game_event */
+    /* the application callbacks saw the PLAY packets in order, after the
+     * session applied them, and the state changes up to PLAY */
+    CHECK(observer.reached_play && observer.states >= 3);
+    CHECK(observer.play_count == 4U && observer.play_ids[0] == 50
+        && observer.play_ids[1] == 73 && observer.play_ids[2] == 74
+        && observer.play_ids[3] == 39);
+    if (move_live) CHECK(observer.position_applied);
     for (int i = 0; i < 3; i++) {
         input.yaw = player->entity.y_rot;
         input.pitch = player->entity.x_rot;

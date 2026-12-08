@@ -231,6 +231,7 @@
 #define mc_session_destroy                         worldtest_mc_session_destroy
 #define mc_session_player                          worldtest_mc_session_player
 #define mc_session_poll                            worldtest_mc_session_poll
+#define mc_session_set_callbacks                   worldtest_mc_session_set_callbacks
 #define mc_session_tick                            worldtest_mc_session_tick
 #define mc_session_world                           worldtest_mc_session_world
 #define mc_uuid_iterator_next                      worldtest_mc_uuid_iterator_next

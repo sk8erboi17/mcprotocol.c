@@ -200,6 +200,7 @@ mc_session_create
 mc_session_destroy
 mc_session_player
 mc_session_poll
+mc_session_set_callbacks
 mc_session_tick
 mc_session_world
 mc_uuid_iterator_next

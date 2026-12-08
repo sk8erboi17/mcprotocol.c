@@ -7,8 +7,13 @@ protocol tools and raw servers.
 wire codecs. The application decides which packets to send and what their
 contents mean.
 
-It is not Mineflayer: gameplay behaviours such as pathfinding, movement,
-crafting and combat belong to the application.
+The API has levels. The LOW level, which is everything up to the
+[MEDIUM level](#medium-level-the-263-local-player) section of this README,
+is protocol only and covers every supported release. The MEDIUM level is for
+Minecraft 26.3 (protocol 777) only. It simulates the vanilla client's own
+player, with the same physics as the real 26.3 client, bit for bit. A HIGH
+level (pathfinding and other behaviours) is reserved and not written yet.
+Crafting, combat and other gameplay stay with the application.
 
 ## Features
 
@@ -638,6 +643,236 @@ failure is returned to the caller. Automatic mode retains safe fallbacks. The
 active backend is available through `mc_client_backend` and
 `mc_backend_name`.
 
+## MEDIUM level: the 26.3 local player
+
+`api.h` has three sections, each under its own banner. `LOW LEVEL` is
+everything described above. `MEDIUM LEVEL` is for protocol 777
+(Minecraft 26.3) only. `HIGH LEVEL` is reserved. MEDIUM is built on LOW and
+adds three objects:
+
+- `McWorld` is the client's copy of the level. It holds the 26.3 chunk
+  sections (palette and packed bits, as in vanilla), block changes, the
+  world border, the block-state prediction sequence, and the entities the
+  player can collide with (boats, shulkers).
+- `McLocalPlayer` is a C port of Mojang's `LocalPlayer`, `Player`,
+  `LivingEntity` and `Entity` movement code. It covers:
+  - collision with `VoxelShape`s, stepping up, stopping at edges while
+    sneaking;
+  - friction and block effects: ice, soul sand, honey, slime, cobweb,
+    sweet berries, powder snow, beds, scaffolding, ladders and vines;
+  - water and lava (flow, swimming, bubble columns, waterlogged blocks);
+  - effects and attributes;
+  - creative and spectator flight, elytra and firework rockets, riptide,
+    and the slowdown while an item is in use.
+
+  Above that it ports the client layer: keyboard input; the sprint, sneak
+  and auto-jump rules; `moveTowardsClosestSpace`; the client options
+  (`autoJump`, `toggleCrouch`, `toggleSprint`, `sprintWindow`, with the
+  vanilla defaults); and every serverbound packet vanilla sends in a tick
+  (`player_input`, `player_command`, `move_player_*`, `use_item`,
+  `client_tick_end`, ...).
+- `McSession` is an `McClient` on protocol 777. It feeds every PLAY packet
+  to its world and player, answers teleports and sends what the player
+  produces.
+
+### What it guarantees
+
+Give MEDIUM the same world, the same start state and the same input for each
+tick as the vanilla 26.3 client. It then computes the same values, bit for
+bit: position and motion (`double`), rotation (`float`), fall distance, pose
+and the movement flags. It also sends the same serverbound packets, with the
+same bytes, in the same order. Two kinds of reference traces, committed
+under `tests/fixtures/physics/`, show this:
+
+- **O1, 45 traces.** Mojang's own 26.3 `Player` code produced them, run
+  headless by `tools/physics_oracle`.
+- **O2, 16 traces.** The unmodified 26.3 client recorded them, through a
+  small Fabric mod in `tools/physics_recorder`.
+
+`make test-medium-traces` replays all 61 traces and compares every field
+and every packet of every tick exactly. It needs no Java. `make
+live-physics` plays the same scenarios against a real vanilla 26.3 server
+and checks three things: the server never corrects the player, it never
+logs "moved wrongly" or "moved too quickly", and where an O2 trace exists,
+the live states equal the recorded ones.
+
+The live comparison with O2 holds while the server's own packets reach the
+bot on the same client ticks as they reached the recording client. Some of
+those packets land on a tick that depends on how the server's 50 ms clock
+lines up with the client's. Examples are the end of a glide, the server's
+answer to an item use, and the block placed by a console command. When
+those ticks differ and the states part, the bot plays the scenario again,
+up to five times. Before each new attempt it shifts its tick clock against
+the server's and moves each console command so that the command's first
+packet can arrive on the recorded tick. A firework rocket's flight time is
+random on the server, so the bot sets the rocket's `LifeTime` to the
+recorded one.
+
+Not covered: other protocol versions (they stay LOW only), riding vehicles,
+moving pistons, shulker box lids, and simulating other entities beyond the
+collision the player needs.
+
+### Using a session
+
+The application drives the clock, 20 ticks per second, as the vanilla
+client does. The library creates no thread. Each tick has two steps. First,
+poll until the 50 ms boundary: arriving packets update the world and the
+player. Then call `mc_session_tick` once with the keys held during that
+tick and the camera rotation.
+
+```c
+#define _POSIX_C_SOURCE 200809L
+#include "api.h"
+
+#include <stdio.h>
+#include <time.h>
+
+static long long now_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int main(void)
+{
+    char error[256] = "";
+    McSession *session = mc_session_create(error, sizeof(error));
+    if (session == NULL
+        || mc_session_connect(session, "127.0.0.1", 25565, "CClient",
+            error, sizeof(error)) != 0) {
+        fprintf(stderr, "%s\n", error);
+        mc_session_destroy(session);
+        return 1;
+    }
+    long long next = now_ms();
+    for (int tick = 0; tick < 200; tick++) {
+        /* Minecraft.runTick: handle the packets that arrived, then tick. */
+        next += 50;
+        for (long long now = now_ms(); now < next; now = now_ms()) {
+            if (mc_session_poll(session, (uint32_t)(next - now), error,
+                    sizeof(error)) < 0) {
+                goto done;
+            }
+        }
+        McPlayerState state;
+        mc_local_player_state(mc_session_player(session), &state);
+        McPlayerInput input = {0};
+        input.forward = tick >= 40;        /* walk after two seconds */
+        input.sprint = tick >= 60;         /* then sprint */
+        input.yaw = state.yaw;             /* keep the camera still */
+        input.pitch = state.pitch;
+        if (mc_session_tick(session, &input, error, sizeof(error)) != 0) {
+            break;
+        }
+    }
+done:
+    mc_session_destroy(session);
+    return 0;
+}
+```
+
+The example reads the rotation after polling, so the rotation of a server
+teleport is kept. `mc_session_set_callbacks` lets the application see every
+received packet (chat, entities, kicks) right after the session has applied
+it. `mc_session_client` returns the underlying `McClient` for anything
+else, such as `mc_client_send_client_information` to ask for a larger view
+distance than LOW's default of 2 chunks.
+
+### Simulating without a server
+
+`McWorld` and `McLocalPlayer` also work without a network. This is how the
+trace tests run.
+
+```c
+McError error;
+McWorld *world = mc_world_create(-64, 384, &error);       /* overworld */
+McLocalPlayer *player = mc_local_player_create(world, &error);
+mc_world_set_block(world, 0, -61, 0, 1, &error);          /* 1 = minecraft:stone */
+McPlayerState start = {.x = 0.5, .y = -60.0, .z = 0.5,
+    .motion_y = -0.0784000015258789,                      /* standing still */
+    .flags = MC_PLAYER_FLAG_ON_GROUND};
+mc_local_player_reset(player, &start);
+McPlayerInput input = {.forward = true};
+mc_local_player_tick(player, &input, on_serverbound_packet, NULL, &error);
+mc_local_player_state(player, &start);
+```
+
+`mc_local_player_tick` runs one client tick, with input applied as in
+`LocalPlayer`. `mc_local_player_tick_move` runs one `Player.tick` from
+Player-level input (`xxa`, `zza`, jumping, sprinting), the level that O1
+checks. Packets update the player and its world:
+`mc_local_player_apply_packet` and `mc_world_apply_packet` take protocol 777
+PLAY payloads. The setters cover game mode, abilities, attributes, effects
+and client options.
+
+```text
+mc_world_create/destroy             standalone world (every column loaded, air)
+mc_world_set_block/get_block        26.3 block state ids (0 <= id < 35723)
+mc_world_apply_packet               chunks, block changes, border, entities
+mc_world_set_border                 world border centre and size
+mc_world_set_prediction_sequence    sequence the next use_item carries
+mc_local_player_create/destroy      player in a world (the world outlives it)
+mc_local_player_reset               place the player, clear transient state
+mc_local_player_apply_packet        player packets; world packets forwarded
+mc_local_player_set_*               attribute base, abilities, game mode, option
+mc_local_player_add_effect          minecraft:speed, minecraft:jump_boost, ...
+mc_local_player_tick                one LocalPlayer client tick, packets out
+mc_local_player_tick_move           one Player.tick from Player-level input
+mc_local_player_state               McPlayerState snapshot
+mc_session_create/destroy           McClient + McWorld + McLocalPlayer
+mc_session_connect/poll/tick        connect, feed packets, run one tick
+mc_session_set_callbacks            observe every packet after MEDIUM
+mc_session_client/world/player      the owned objects
+```
+
+### Floating-point build requirements
+
+Java rounds every `float` and `double` operation on its own and never fuses
+operations. MEDIUM matches it only when C does the same:
+
+- **No excess precision.** `FLT_EVAL_METHOD` must be `0`. This holds on
+  x86-64 (SSE2) and arm64. On 32-bit x87 builds `MC_MEDIUM_AVAILABLE` is
+  `0`: the MEDIUM declarations disappear and LOW still builds.
+  `MC_REQUIRE_MEDIUM` turns that case into a build error.
+  `MC_DISABLE_MEDIUM` leaves MEDIUM out on purpose.
+- **No fast-math.** Do not use `-ffast-math`, `-Ofast` or
+  `-ffinite-math-only`. With them MEDIUM is compiled out, and `api.c`
+  stops with `#error` if it is forced on.
+- **No contraction into FMA.** For clang, `api.c` sets `#pragma STDC
+  FP_CONTRACT OFF` and `#pragma clang fp contract(off)`, so any flags work.
+  For GCC, ISO modes (`-std=c11`, which the Makefile uses) already imply
+  `-ffp-contract=off`. GNU modes (`-std=gnu11`, or no `-std` at all) default
+  to `-ffp-contract=fast`, so compile `api.c` with `-ffp-contract=off`.
+  `api.c` also sets `#pragma GCC optimize ("fp-contract=off")` in GNU mode,
+  but the flag is the supported way. With any other compiler, make sure it
+  does not contract, then confirm with `make test-medium-traces`.
+
+MEDIUM calls no libm function: `api.c` and `api.h` with `-lz` stay the
+whole build. `Mth.sin` and `Mth.cos` use Mojang's 65,536-entry table.
+
+### Regenerating data and traces
+
+Nothing from Minecraft is committed, neither jars nor decompiled code. The
+tools read a reference tree next to the checkout,
+`../mcprotocol-ref/26.3/`. It holds `client.jar`, `server.jar` and
+`classpath.txt` (the client jar and its libraries). The tools need Java 25.
+
+| What | How | Check without Java |
+| --- | --- | --- |
+| Block physics table (`schema/derived/777-block-physics.json` and the `GENERATED-777` region of `api.c`) | `tools/physics_extractor/run.sh` | `make generate-check` |
+| O1 traces (`tests/fixtures/physics/o1/`) | `tools/physics_oracle/run.sh [names]`; `--check` runs everything twice and compares with the committed files | `make test-medium-traces` |
+| O2 traces (`tests/fixtures/physics/o2/`) | `python3 tools/physics_recorder/recorder.py fetch`, then `build`, then `record [names]`. This needs a desktop session, because the real client opens a window. | `make test-medium-traces` |
+| Live check | `make live-physics`, or `make live-physics LIVE_ARGS="--only ice,sprint_key"` | — |
+
+`make live-physics` builds `tools/live/physics_live.c`, a bot on
+`McSession`. It starts a fresh local vanilla 26.3 server with
+`tools/live/local_server.py` (port 25567, offline, flat world), runs every
+O2 scenario at the coordinates where it was recorded and every O1 scenario
+on its own arena, then stops the server. Running the vanilla server means
+accepting the Minecraft EULA; `local_server.py` writes `eula=true` into its
+own work directory.
+
 ## Verification
 
 The local verification gates are:
@@ -652,7 +887,13 @@ make fuzz-smoke
 make coverage
 make benchmark-codec
 make check
+make live-physics      # MEDIUM on a local vanilla 26.3 server; not in `make test`
 ```
+
+`make test` includes two groups of MEDIUM checks. `test-medium` runs the
+per-area unit tests: math, world, block data, movement, fluids and the local
+player. `test-medium-traces` replays the 61 O1/O2 physics traces bit for
+bit.
 
 The amalgamation test copies only `api.c` and `api.h` to an isolated temporary
 directory and compiles a consumer with zlib. The export test compares every

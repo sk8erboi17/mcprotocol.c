@@ -217,6 +217,7 @@
 #define mc_session_destroy mc_math_test_mc_session_destroy
 #define mc_session_player mc_math_test_mc_session_player
 #define mc_session_poll mc_math_test_mc_session_poll
+#define mc_session_set_callbacks mc_math_test_mc_session_set_callbacks
 #define mc_session_tick mc_math_test_mc_session_tick
 #define mc_session_world mc_math_test_mc_session_world
 #define mc_uuid_iterator_next mc_math_test_mc_uuid_iterator_next
