@@ -50126,6 +50126,11 @@ typedef struct {                   /* synced names and tags of one registry */
     size_t tag_count;
 } Mc777Registry;
 
+typedef struct {                   /* Identifier as a view into its text */
+    McBytes ns;                      /* empty: Identifier.DEFAULT_NAMESPACE */
+    McBytes path;
+} Mc777InvId;
+
 typedef struct {                   /* ItemCooldowns.CooldownInstance */
     char *group;                     /* cooldown group identifier (owned) */
     int32_t start_time, end_time;
@@ -50384,6 +50389,12 @@ static bool mc777_inv_item_enabled(const McInventory *inventory,
 /* [INVENTORY INVENTORY] ItemCooldowns.isOnCooldown */
 static bool mc777_inv_on_cooldown(const McInventory *inventory,
     const McItemStack *stack) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemCooldowns.getCooldownGroup: USE_COOLDOWN.cooldownGroup, else the item key */
+static bool mc777_inv_cooldown_group(const McItemStack *stack,
+    Mc777InvId *group) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemCooldowns.addCooldown(Identifier, int) */
+static bool mc777_inv_add_cooldown(McInventory *inventory,
+    const Mc777InvId *group, int32_t time, McError *error) MC777_UNUSED;
 /* [INVENTORY INVENTORY] ItemCooldowns.tick (the Player.tick step; called by INV-INT) */
 static void mc777_inv_player_tick(McInventory *inventory) MC777_UNUSED;
 /* [INVENTORY INVENTORY] Connection.send of one serverbound packet to the current sink */
@@ -70708,11 +70719,6 @@ static bool mc777_hashed_stack_write(const McInventory *inventory,
 #define MC777_INV_DISPLAY_WITH_REMAINDER 9
 #define MC777_INV_DISPLAY_COMPOSITE 10
 
-typedef struct {                   /* Identifier as a view into its text */
-    McBytes ns;                      /* empty: Identifier.DEFAULT_NAMESPACE */
-    McBytes path;
-} Mc777InvId;
-
 typedef struct {                   /* one entry of a decoded DataComponentPatch */
     int32_t type;
     McBytes value;                   /* the 777 value bytes; empty for a removal */
@@ -73552,7 +73558,7 @@ static bool mc777_ma_container_remove_item(McInventory *inventory,
     }
 }
 
-/* ---- Inventory.add (not in INV-PROTOTYPES; see missing prototypes) ---- */
+/* ---- Inventory.add (prototype in INV-PROTOTYPES) ---- */
 
 /* Inventory.hasRemainingSpaceForItem */
 static bool mc777_ma_inventory_has_space(const McItemStack *slot_item,
@@ -80486,15 +80492,6 @@ static bool mc777_gm_equip_swap(McInventory *inventory, int32_t hand,
     mc777_stack_clear(&in_equipment);
     return ok;
 }
-
-/* ---- ItemCooldowns of INVENTORY (not in INV-PROTOTYPES; see missing prototypes) ---- */
-
-/* ItemCooldowns.getCooldownGroup: USE_COOLDOWN.cooldownGroup, else the item key */
-static bool mc777_inv_cooldown_group(const McItemStack *stack,
-    Mc777InvId *group);
-/* ItemCooldowns.addCooldown(Identifier, int) */
-static bool mc777_inv_add_cooldown(McInventory *inventory,
-    const Mc777InvId *group, int32_t time, McError *error);
 
 /* UseCooldown.apply: ItemCooldowns.addCooldown(stack, ticks()), ticks() = (int)(seconds * 20.0F) */
 static bool mc777_gm_apply_use_cooldown(McInventory *inventory,
