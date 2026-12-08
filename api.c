@@ -32007,6 +32007,7 @@ typedef enum {                     /* BlockBehaviour.OffsetType */
 #define MC777_BP_STEP_ON (1U << 23)                   /* stepOn has movement effects */
 #define MC777_BP_FALL_ON (1U << 24)                   /* fallOn overrides the default */
 #define MC777_BP_REPLACEABLE (1U << 25)               /* BlockState.canBeReplaced() */
+#define MC777_BP_OUTLINE_OFFSET (1U << 26)            /* getShape is SHAPE.move(state.getOffset(pos)) (FlowerBlock, BambooStalkBlock, ...); other outlines are not moved */
 
 /* Every per-state value the 26.3 physics reads. Shapes are ids into the
  * generated table (mc777_shape_from_id); 0 is Shapes.empty() and 1 is
@@ -32514,6 +32515,8 @@ static uint32_t mc777_shape_table_size(void) MC777_UNUSED;
 static const char *mc777_block_name(int32_t state_id) MC777_UNUSED;
 /* [T2 GENERATED-777] Item prototype components (BuiltInRegistries.ITEM), NULL if invalid */
 static const Mc777ItemPhys *mc777_item_phys(int32_t item_id) MC777_UNUSED;
+/* [T2 GENERATED-777] UseEffects.canSprint of the item's default DataComponents.USE_EFFECTS (LocalPlayer: isUsingItem && !canSprint) */
+static bool mc777_item_use_can_sprint(int32_t item_id) MC777_UNUSED;
 /* [T2 GENERATED-777] EntityType (BuiltInRegistries.ENTITY_TYPE), NULL if invalid */
 static const Mc777EntityTypeInfo *mc777_entity_type_info(int32_t entity_type_id) MC777_UNUSED;
 /* [T2 GENERATED-777] Attributes.* definition (name, registry id, default, range) */
@@ -33522,10 +33525,19 @@ static void mc777_entity_on_inside_bubble_column(McLocalPlayer *player,
 /* [T9 FLUID] BubbleColumnBlock.entityInside, LiquidBlock/FlowingFluid.entityInside */
 static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
     int32_t state_id, Mc777BlockPos pos, bool is_precise) MC777_UNUSED;
+/* [T9 FLUID] Fluid.getAABB (false = null) */
+static bool mc777_fluid_get_aabb(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos, Mc777Aabb *out) MC777_UNUSED;
+/* [T9 FLUID] FluidState.entityInside as InsideBlockEffectType bits (1U << ordinal) */
+static uint32_t mc777_fluid_state_entity_inside_effects(int32_t state_id) MC777_UNUSED;
+/* [T9 FLUID] Player.updateIsUnderwater body (the super call of LocalPlayer.updateIsUnderwater) */
+static bool mc777_player_update_is_underwater_base(McLocalPlayer *player) MC777_UNUSED;
 
 /* --- LOCAL-PLAYER: LocalPlayer --- */
 /* [T10 LOCAL-PLAYER] LocalPlayer.<init> and Options defaults */
 static void mc777_local_player_init(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] forgets the client side state of player (pending answers, LevelLoadTracker) */
+static void mc777_lp_side_purge(const McLocalPlayer *player) MC777_UNUSED;
 /* [T10 LOCAL-PLAYER] client bookkeeping after a reset (xLast/yLast/zLast, rotations, lastSentInput, positionReminder) */
 static void mc777_local_player_reset_client(McLocalPlayer *player) MC777_UNUSED;
 /* [T10 LOCAL-PLAYER] Options (options.txt keys) */
@@ -33614,9 +33626,6 @@ static void mc777_session_destroy(McSession *session) MC777_UNUSED;
  * which tools/physics_extractor/run.sh extracts from Minecraft 26.3.
  * Do not edit by hand: change the extractor or the generator and rerun them;
  * make generate-check fails when this slot differs from the JSON. */
-
-/* Mc777BlockPhys.flags bits the PROTOTYPES contract does not define yet. */
-#define MC777_BP_OUTLINE_OFFSET (1U << 26) /* getShape is SHAPE.move(state.getOffset(pos)) (FlowerBlock, BambooStalkBlock, ...); other outlines are not moved */
 
 #define MC777_GEN_BLOCK_COUNT 1286
 #define MC777_GEN_RECORD_COUNT 24977
@@ -43517,7 +43526,6 @@ static const Mc777ItemPhys *mc777_item_phys(int32_t item_id)
 }
 
 /* UseEffects.canSprint of the item's default DataComponents.USE_EFFECTS (LocalPlayer item-use sprint check) */
-static bool mc777_item_use_can_sprint(int32_t item_id) MC777_UNUSED;
 static bool mc777_item_use_can_sprint(int32_t item_id)
 {
     size_t index;
@@ -54060,8 +54068,6 @@ static bool mc777_fluid_get_shape(const McWorld *world, int32_t state_id,
 
 /* Fluid.getAABB (false = null). maxY is pos.getY() + height in float, as in Java. */
 static bool mc777_fluid_get_aabb(const McWorld *world, int32_t state_id,
-    Mc777BlockPos pos, Mc777Aabb *out) MC777_UNUSED;
-static bool mc777_fluid_get_aabb(const McWorld *world, int32_t state_id,
     Mc777BlockPos pos, Mc777Aabb *out)
 {
     if (mc777_fluid_type_of(mc777_block_phys(state_id)) == MC777_FLUID_EMPTY) {
@@ -54078,7 +54084,6 @@ static bool mc777_fluid_get_aabb(const McWorld *world, int32_t state_id,
 
 /* FluidState.entityInside (WaterFluid: EXTINGUISH; LavaFluid: CLEAR_FREEZE, LAVA_IGNITE and a
  * server-only lavaHurt): InsideBlockEffectType bits (1U << ordinal) to apply in the current step */
-static uint32_t mc777_fluid_state_entity_inside_effects(int32_t state_id) MC777_UNUSED;
 static uint32_t mc777_fluid_state_entity_inside_effects(int32_t state_id)
 {
     const Mc777FluidType type = mc777_fluid_type_of(mc777_block_phys(state_id));
@@ -54476,7 +54481,6 @@ static void mc777_entity_update_swimming(McLocalPlayer *player)
 }
 
 /* Player.updateIsUnderwater body (the super call of LocalPlayer.updateIsUnderwater) */
-static bool mc777_player_update_is_underwater_base(McLocalPlayer *player) MC777_UNUSED;
 static bool mc777_player_update_is_underwater_base(McLocalPlayer *player)
 {
     if (player == NULL) return false;
@@ -55173,11 +55177,9 @@ static bool mc777_local_player_is_under_water(const McLocalPlayer *player)
 /* LocalPlayer.updateIsUnderwater */
 static bool mc777_local_player_update_is_underwater(McLocalPlayer *player)
 {
-    /* super.updateIsUnderwater() (Player): wasUnderwater = isEyeInFluid(WATER);
-     * the enter/exit sounds are presentation. */
-    player->player.was_underwater = mc777_entity_is_eye_in_fluid(player,
-        MC777_FLUID_TAG_WATER);
-    return player->player.was_underwater;
+    /* super.updateIsUnderwater() (Player, FLUID); the enter/exit sounds
+     * are presentation. */
+    return mc777_player_update_is_underwater_base(player);
 }
 
 /* LocalPlayer.isUsingItem */
@@ -57448,6 +57450,8 @@ McLocalPlayer *mc_local_player_create(McWorld *world, McError *error)
 void mc_local_player_destroy(McLocalPlayer *player)
 {
     if (player == NULL) return;
+    /* the side-table entry must not outlive the player (its address may be reused) */
+    mc777_lp_side_purge(player);
     mc777_entity_free(player);
     free(player);
 }

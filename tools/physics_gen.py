@@ -41,14 +41,9 @@ FORMAT_VERSION = 1
 PROTOCOL = 777
 
 # Flags the extractor emits that the PROTOTYPES contract does not define yet.
-# The slot defines them itself, above the tables.
-EXTRA_BLOCK_FLAGS = {
-    "outline_offset": (
-        26,
-        "getShape is SHAPE.move(state.getOffset(pos)) (FlowerBlock, "
-        "BambooStalkBlock, ...); other outlines are not moved",
-    ),
-}
+# The slot defines them itself, above the tables. Empty since Task 11 moved
+# outline_offset (bit 26) into PROTOTYPES as MC777_BP_OUTLINE_OFFSET.
+EXTRA_BLOCK_FLAGS: dict[str, tuple[int, str]] = {}
 
 ITEM_FIELDS = ["name", "flags", "max_damage", "equippable_slot",
                "use_speed_multiplier", "use_can_sprint"]
@@ -525,10 +520,11 @@ def generate_slot(data: dict[str, Any], contract: Contract) -> str:
     emit(" * Do not edit by hand: change the extractor or the generator and rerun them;")
     emit(" * make generate-check fails when this slot differs from the JSON. */")
     emit("")
-    emit("/* Mc777BlockPhys.flags bits the PROTOTYPES contract does not define yet. */")
-    for name, (bit, comment) in EXTRA_BLOCK_FLAGS.items():
-        emit(f"#define MC777_BP_{name.upper()} (1U << {bit}) /* {comment} */")
-    emit("")
+    if EXTRA_BLOCK_FLAGS:
+        emit("/* Mc777BlockPhys.flags bits the PROTOTYPES contract does not define yet. */")
+        for name, (bit, comment) in EXTRA_BLOCK_FLAGS.items():
+            emit(f"#define MC777_BP_{name.upper()} (1U << {bit}) /* {comment} */")
+        emit("")
     emit(f"#define MC777_GEN_BLOCK_COUNT {len(blocks)}")
     emit(f"#define MC777_GEN_RECORD_COUNT {len(records)}")
     emit(f"#define MC777_GEN_SHAPE_COUNT {len(shapes)}")
@@ -700,7 +696,6 @@ static const Mc777ItemPhys *mc777_item_phys(int32_t item_id)
 }
 
 /* UseEffects.canSprint of the item's default DataComponents.USE_EFFECTS (LocalPlayer item-use sprint check) */
-static bool mc777_item_use_can_sprint(int32_t item_id) MC777_UNUSED;
 static bool mc777_item_use_can_sprint(int32_t item_id)
 {
     size_t index;
