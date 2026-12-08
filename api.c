@@ -44606,6 +44606,22 @@ static double mc777_math_fma(double a, double b, double c)
 
 /* ---- fdlibm (StrictMath) building blocks ---- */
 
+/*
+ * The code from here to the end of Math.atan2 (argument reduction,
+ * kernels, Math.sin, Math.cos, Math.asin, Math.acos, Math.atan and
+ * Math.atan2) is derived from fdlibm (e_rem_pio2.c, k_rem_pio2.c,
+ * k_sin.c, k_cos.c, s_sin.c, s_cos.c, e_asin.c, e_acos.c, s_atan.c,
+ * e_atan2.c, s_scalbn.c), whose notice follows:
+ *
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunSoft, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
 
 static const double mc777_math_s1 = -0x1.5555555555549p-3;
 static const double mc777_math_s2 = 0x1.111111110f8a6p-7;
@@ -45155,6 +45171,8 @@ static double mc777_java_atan2(double y, double x)
     default: return (z - pi_lo) - mc777_math_pi;
     }
 }
+
+/* ---- end of the fdlibm-derived code ---- */
 
 /* ---- Mth ---- */
 

@@ -905,6 +905,20 @@ operations. MEDIUM matches it only when C does the same:
 MEDIUM calls no libm function: `api.c` and `api.h` with `-lz` stay the
 whole build. `Mth.sin` and `Mth.cos` use Mojang's 65,536-entry table.
 
+`java.lang.Math.sin` and `Math.cos` are not exactly specified, and the
+client's JVM (HotSpot) runs them through a platform stub. MEDIUM reproduces
+the **HotSpot aarch64 stub**, the one macOS and Linux arm64 clients run: it
+matched the 26.3 launcher's runtime (OpenJDK 25.0.1, macOS arm64) bit for
+bit on 11 million arguments. The x86-64 HotSpot stub is a different
+algorithm and can differ in the last bit. Vanilla uses `Math.cos` for the
+elytra lift, and fills Mojang's `Mth` sine table and the cosine table of
+`Mth.atan2` with `Math.sin` and `Math.cos` when the class loads. So MEDIUM
+is proven bit-exact against arm64 clients; with an x86-64 client a value
+that goes through `Math.sin` or `Math.cos` can differ in the last bit.
+`Math.asin`, `Math.acos`, `Math.atan` and `Math.atan2` have no HotSpot stub
+and follow fdlibm (`StrictMath`) on every platform. The `Math` code in
+`api.c` is derived from fdlibm and keeps its permission notice.
+
 ### Regenerating data and traces
 
 Nothing from Minecraft is committed, neither jars nor decompiled code. The
