@@ -32,6 +32,16 @@ FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
 	medium_fluid medium_local_player medium_blockdata
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
+# These tests `#include "api.c"` to reach its static internals. Each one is a
+# single translation unit: linking api.c again would define every public
+# symbol twice.
+MEDIUM_INTERNAL_TESTS = medium_math medium_world medium_move \
+	medium_fluid medium_local_player medium_blockdata
+MEDIUM_INTERNAL_BINARIES = \
+	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INTERNAL_TESTS)))
+MEDIUM_LINKED_BINARIES = \
+	$(filter-out $(MEDIUM_INTERNAL_BINARIES),$(MEDIUM_TEST_BINARIES)) \
+	tests/medium_trace_test
 
 .PHONY: all clean shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
@@ -257,9 +267,13 @@ tests/connect_profile_test: tests/connect_profile_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/connect_profile_test.c api.c -lz -o $@
 
-$(MEDIUM_TEST_BINARIES) tests/medium_trace_test: tests/%: tests/%.c api.c api.h
+$(MEDIUM_LINKED_BINARIES): tests/%: tests/%.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. $< api.c -lz -o $@
+
+$(MEDIUM_INTERNAL_BINARIES): tests/%: tests/%.c api.c api.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+		-I. $< -lz -o $@
 
 build/fuzz/%: tests/fuzz/%_fuzz.c tests/fuzz/fuzz_common.h api.c api.h
 	@mkdir -p build/fuzz
