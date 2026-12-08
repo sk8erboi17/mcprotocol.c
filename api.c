@@ -35479,313 +35479,661 @@ static double mc777_border_distance_to_border(const McWorld *world, double x,
 /* ===== MEDIUM MOVE BEGIN ===== */
 /* Owner: Task 7 (Entity.move, collisions, block interactions). */
 
+/*
+ * Entity movement as the 26.3 client runs it for its own player
+ * (Entity.move and the Player/LivingEntity/LocalPlayer overrides it
+ * reaches), plus the block interactions of a tick: checkInsideBlocks and the
+ * per-block entityInside/stepOn/fallOn hooks.
+ *
+ * Interfaces with other slots:
+ * - mc777_entity_move_base is Entity.move itself; mc777_entity_move is the
+ *   virtual entry point (LocalPlayer.move calls the base as super.move).
+ * - Block entityInside of a bubble column goes to FLUID
+ *   (mc777_fluid_block_entity_inside). LiquidBlock has no entityInside; the
+ *   fluid-state hooks (WaterFluid/LavaFluid.entityInside) only queue
+ *   InsideBlockEffectType values, so this slot applies them through its own
+ *   collector.
+ * - InsideBlockEffectApplier.StepBasedCollector: the pending types of the
+ *   current step live in entity.inside_effects; each flush applies them at
+ *   once in APPLY_ORDER. Mojang queues them and applies the queue after
+ *   checkInsideBlocks returns, but no entityInside hook reads or writes the
+ *   state the effects change (fire ticks, frozen ticks, isInPowderSnow), so
+ *   the results are the same. runBefore/runAfter callbacks are server-only.
+ * - Server-only, sound, particle and game-event side effects are left out;
+ *   so are portals (setAsInsidePortal), the client-side lit change of
+ *   RedStoneOreBlock.stepOn (no physics effect), weather (isInRain) and
+ *   piston movement limits (Entity.limitPistonMovement).
+ */
+
+#define MC777_MOVE_TICKS_REQUIRED_TO_FREEZE 140 /* Entity.getTicksRequiredToFreeze */
+#define MC777_MOVE_VISITED_INITIAL 32U
+
+/* InsideBlockEffectType ordinals; flushes visit them in this order (APPLY_ORDER). */
+enum {
+    MC777_MOVE_EFFECT_FREEZE = 0,
+    MC777_MOVE_EFFECT_CLEAR_FREEZE = 1,
+    MC777_MOVE_EFFECT_FIRE_IGNITE = 2,
+    MC777_MOVE_EFFECT_LAVA_IGNITE = 3,
+    MC777_MOVE_EFFECT_EXTINGUISH = 4,
+    MC777_MOVE_EFFECT_COUNT = 5
+};
+
+/* Registry ids of protocol 777 (26.3) the block and item hooks test for. */
+static const int32_t mc777_move_freeze_immune_wearables[] = {
+    1068, 1069, 1070, 1071, /* leather helmet, chestplate, leggings, boots */
+    1411                    /* leather horse armor (ItemTags.FREEZE_IMMUNE_WEARABLES) */
+};
+/* pointed_dripstone[thickness=tip,vertical_direction=up,waterlogged=true|false] */
+#define MC777_MOVE_DRIPSTONE_TIP_UP_WET 33570
+#define MC777_MOVE_DRIPSTONE_TIP_UP_DRY 33571
+
+/* Java float remainder (x % y): IEEE fmod semantics, exact, without libm */
+static float mc777_move_java_frem(float x, float y)
+{
+    uint32_t ux, uy, sx, i;
+    int32_t ex, ey;
+
+    memcpy(&ux, &x, sizeof(ux));
+    memcpy(&uy, &y, sizeof(uy));
+    ex = (int32_t)((ux >> 23) & 0xFFU);
+    ey = (int32_t)((uy >> 23) & 0xFFU);
+    sx = ux & 0x80000000U;
+    if ((uy << 1) == 0U || isnan(y) || ex == 0xFF) return (x * y) / (x * y);
+    if ((ux << 1) <= (uy << 1)) {
+        if ((ux << 1) == (uy << 1)) return 0.0F * x;
+        return x;
+    }
+    if (ex == 0) {
+        for (i = ux << 9; (i >> 31) == 0U; ex--, i <<= 1) {
+        }
+        ux <<= (uint32_t)(1 - ex);
+    } else {
+        ux &= 0xFFFFFFFFU >> 9;
+        ux |= 1U << 23;
+    }
+    if (ey == 0) {
+        for (i = uy << 9; (i >> 31) == 0U; ey--, i <<= 1) {
+        }
+        uy <<= (uint32_t)(1 - ey);
+    } else {
+        uy &= 0xFFFFFFFFU >> 9;
+        uy |= 1U << 23;
+    }
+    for (; ex > ey; ex--) {
+        i = ux - uy;
+        if ((i >> 31) == 0U) {
+            if (i == 0U) return 0.0F * x;
+            ux = i;
+        }
+        ux <<= 1;
+    }
+    i = ux - uy;
+    if ((i >> 31) == 0U) {
+        if (i == 0U) return 0.0F * x;
+        ux = i;
+    }
+    for (; (ux >> 23) == 0U; ux <<= 1, ex--) {
+    }
+    if (ex > 0) {
+        ux -= 1U << 23;
+        ux |= (uint32_t)ex << 23;
+    } else {
+        ux >>= (uint32_t)(1 - ex);
+    }
+    ux |= sx;
+    memcpy(&x, &ux, sizeof(x));
+    return x;
+}
+
+/* Math.clamp(float, float, float) for min < max (NaN-free: min(max, max(value, min))) */
+static float mc777_move_java_clampf(float value, float min, float max)
+{
+    float result = value;
+    if (result < min) result = min;
+    if (result > max) result = max;
+    return result;
+}
+
+/* new Vec3(x, y, z) */
+static Mc777Vec3 mc777_move_vec3(double x, double y, double z)
+{
+    Mc777Vec3 v;
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
+}
+
+/* Vec3.relative(axis.getPositive(), distance): x + distance * normal.x, ... */
+static Mc777Vec3 mc777_move_vec3_relative_positive(Mc777Vec3 pos, Mc777Axis axis,
+    double distance)
+{
+    double nx = axis == MC777_AXIS_X ? 1.0 : 0.0;
+    double ny = axis == MC777_AXIS_Y ? 1.0 : 0.0;
+    double nz = axis == MC777_AXIS_Z ? 1.0 : 0.0;
+    return mc777_move_vec3(pos.x + distance * nx, pos.y + distance * ny,
+        pos.z + distance * nz);
+}
+
+/* new Entity.Movement(from, to) */
+static Mc777Movement mc777_move_movement(Mc777Vec3 from, Mc777Vec3 to)
+{
+    Mc777Movement movement;
+    memset(&movement, 0, sizeof(movement));
+    movement.from = from;
+    movement.to = to;
+    movement.has_axis_dependent_original_movement = false;
+    return movement;
+}
+
 /* Entity.<init> field defaults (allocates visitedBlocks) */
 static bool mc777_entity_init(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777EntityFields *e = &player->entity;
+    e->position = mc777_move_vec3(0.0, 0.0, 0.0);
+    e->block_position = mc777_block_pos(0, 0, 0);
+    e->delta_movement = mc777_move_vec3(0.0, 0.0, 0.0);
+    e->y_rot = 0.0F;
+    e->x_rot = 0.0F;
+    e->y_rot_o = 0.0F;
+    e->x_rot_o = 0.0F;
+    e->on_ground = false;
+    e->horizontal_collision = false;
+    e->vertical_collision = false;
+    e->vertical_collision_below = false;
+    e->minor_horizontal_collision = false;
+    e->stuck_speed_multiplier = mc777_move_vec3(0.0, 0.0, 0.0);
+    e->move_dist = 0.0F;
+    e->fly_dist = 0.0F;
+    e->walk_dist = 0.0F;
+    e->walk_dist_o = 0.0F;
+    e->fall_distance = 0.0;
+    e->next_step = 1.0F;
+    e->xo = e->yo = e->zo = 0.0;
+    e->x_old = e->y_old = e->z_old = 0.0;
+    e->no_physics = false;
+    e->tick_count = 0;
+    e->remaining_fire_ticks = 0;
+    e->has_visual_fire = false;
+    e->was_touching_water = false;
+    e->was_eye_in_water = false;
+    e->invulnerable_time = 0;
+    e->first_tick = true;
+    e->shared_flags = 0U;
+    e->no_gravity = false;
+    e->pose = (int32_t)MC777_POSE_STANDING;
+    e->ticks_frozen = 0;
+    /* EntityTypes.PLAYER: sized(0.6F, 1.8F).eyeHeight(1.62F) */
+    e->dimensions.width = 0.6F;
+    e->dimensions.height = 1.8F;
+    e->dimensions.eye_height = 1.62F;
+    e->dimensions.fixed = false;
+    e->eye_height = e->dimensions.eye_height;
+    e->is_in_powder_snow = false;
+    e->was_in_powder_snow = false;
+    e->has_main_supporting_block = false;
+    e->main_supporting_block_pos = mc777_block_pos(0, 0, 0);
+    e->on_ground_no_blocks = false;
+    e->last_known_speed = mc777_move_vec3(0.0, 0.0, 0.0);
+    e->has_last_known_position = false;
+    e->last_known_position = mc777_move_vec3(0.0, 0.0, 0.0);
+    e->in_block_state = -1;
+    e->movement_this_tick_head = 0U;
+    e->movement_this_tick_count = 0U;
+    e->final_movements_this_tick_count = 0U;
+    e->inside_effects = 0U;
+    e->is_passenger = false;
+    e->removed = false;
+    /* setPos(0, 0, 0): the position is unchanged, only the box is rebuilt */
+    e->bb = mc777_entity_make_bounding_box(player, e->position);
+    e->visited_blocks_count = 0U;
+    if (e->visited_blocks == NULL) {
+        e->visited_blocks = (int64_t *)malloc(MC777_MOVE_VISITED_INITIAL * sizeof(int64_t));
+        if (e->visited_blocks == NULL) {
+            e->visited_blocks_capacity = 0U;
+            return false;
+        }
+        e->visited_blocks_capacity = MC777_MOVE_VISITED_INITIAL;
+    }
     return true;
 }
 
 /* releases visitedBlocks storage */
 static void mc777_entity_free(McLocalPlayer *player)
 {
-    (void)player;
+    free(player->entity.visited_blocks);
+    player->entity.visited_blocks = NULL;
+    player->entity.visited_blocks_count = 0U;
+    player->entity.visited_blocks_capacity = 0U;
+}
+
+/* LongOpenHashSet.add(BlockPos.asLong) on visitedBlocks: true when newly added */
+static bool mc777_move_visited_add(McLocalPlayer *player, int64_t key)
+{
+    Mc777EntityFields *e = &player->entity;
+    size_t i;
+    for (i = 0; i < e->visited_blocks_count; i++) {
+        if (e->visited_blocks[i] == key) return false;
+    }
+    if (e->visited_blocks_count == e->visited_blocks_capacity) {
+        size_t capacity = e->visited_blocks_capacity == 0U
+            ? (size_t)MC777_MOVE_VISITED_INITIAL : e->visited_blocks_capacity * 2U;
+        int64_t *grown = (int64_t *)realloc(e->visited_blocks, capacity * sizeof(int64_t));
+        if (grown == NULL) return true; /* cannot record it; still report it as new */
+        e->visited_blocks = grown;
+        e->visited_blocks_capacity = capacity;
+    }
+    e->visited_blocks[e->visited_blocks_count++] = key;
+    return true;
 }
 
 /* Entity.setPos(Vec3) */
 static void mc777_entity_set_pos(McLocalPlayer *player, Mc777Vec3 position)
 {
-    (void)player;
-    (void)position;
+    mc777_entity_set_pos_raw(player, position.x, position.y, position.z);
+    mc777_entity_set_bounding_box(player,
+        mc777_entity_make_bounding_box(player, player->entity.position));
 }
 
 /* Entity.setPosRaw */
 static void mc777_entity_set_pos_raw(McLocalPlayer *player, double x, double y,
     double z)
 {
-    (void)player;
-    (void)x;
-    (void)y;
-    (void)z;
+    Mc777EntityFields *e = &player->entity;
+    if (e->position.x != x || e->position.y != y || e->position.z != z) {
+        int32_t fx, fy, fz;
+        e->position = mc777_move_vec3(x, y, z);
+        fx = mc777_mth_floor(x);
+        fy = mc777_mth_floor(y);
+        fz = mc777_mth_floor(z);
+        if (fx != e->block_position.x || fy != e->block_position.y
+            || fz != e->block_position.z) {
+            e->block_position = mc777_block_pos(fx, fy, fz);
+            e->in_block_state = -1;
+        }
+    }
 }
 
 /* Entity.makeBoundingBox(Vec3) */
 static Mc777Aabb mc777_entity_make_bounding_box(const McLocalPlayer *player,
     Mc777Vec3 position)
 {
-    (void)player;
-    (void)position;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_dimensions_make_bounding_box(&player->entity.dimensions, position);
 }
 
 /* Entity.setBoundingBox */
 static void mc777_entity_set_bounding_box(McLocalPlayer *player, Mc777Aabb box)
 {
-    (void)player;
-    (void)box;
+    player->entity.bb = box;
 }
 
 /* Entity.reapplyPosition */
 static void mc777_entity_reapply_position(McLocalPlayer *player)
 {
-    (void)player;
+    player->entity.has_last_known_position = false;
+    mc777_entity_set_pos(player, player->entity.position);
 }
 
 /* Entity.setDeltaMovement(Vec3) */
 static void mc777_entity_set_delta_movement(McLocalPlayer *player,
     Mc777Vec3 delta)
 {
-    (void)player;
-    (void)delta;
+    if (isfinite(delta.x) && isfinite(delta.y) && isfinite(delta.z)) {
+        player->entity.delta_movement = delta;
+    }
 }
 
 /* Entity.addDeltaMovement */
 static void mc777_entity_add_delta_movement(McLocalPlayer *player,
     Mc777Vec3 delta)
 {
-    (void)player;
-    (void)delta;
+    if (isfinite(delta.x) && isfinite(delta.y) && isfinite(delta.z)) {
+        Mc777Vec3 current = player->entity.delta_movement;
+        mc777_entity_set_delta_movement(player, mc777_move_vec3(current.x + delta.x,
+            current.y + delta.y, current.z + delta.z));
+    }
 }
 
 /* Entity.push(double, double, double) */
 static void mc777_entity_push(McLocalPlayer *player, double x, double y,
     double z)
 {
-    (void)player;
-    (void)x;
-    (void)y;
-    (void)z;
+    if (isfinite(x) && isfinite(y) && isfinite(z)) {
+        Mc777Vec3 current = player->entity.delta_movement;
+        mc777_entity_set_delta_movement(player, mc777_move_vec3(current.x + x,
+            current.y + y, current.z + z));
+    }
 }
 
 /* Entity.setYRot */
 static void mc777_entity_set_y_rot(McLocalPlayer *player, float y_rot)
 {
-    (void)player;
-    (void)y_rot;
+    if (isfinite(y_rot)) player->entity.y_rot = y_rot;
 }
 
 /* Entity.setXRot */
 static void mc777_entity_set_x_rot(McLocalPlayer *player, float x_rot)
 {
-    (void)player;
-    (void)x_rot;
+    if (isfinite(x_rot)) {
+        player->entity.x_rot = mc777_move_java_clampf(
+            mc777_move_java_frem(x_rot, 360.0F), -90.0F, 90.0F);
+    }
 }
 
 /* Entity.setOldPosAndRot() */
 static void mc777_entity_set_old_pos_and_rot(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777EntityFields *e = &player->entity;
+    e->xo = e->x_old = e->position.x;
+    e->yo = e->y_old = e->position.y;
+    e->zo = e->z_old = e->position.z;
+    e->y_rot_o = e->y_rot;
+    e->x_rot_o = e->x_rot;
 }
 
 /* Entity.commonTick */
 static void mc777_entity_common_tick(McLocalPlayer *player)
 {
-    (void)player;
+    if (player->entity.invulnerable_time > 0) player->entity.invulnerable_time--;
+    mc777_entity_set_old_pos_and_rot(player);
+    /* getInterpolation().interpolate(): the local player never has an
+     * interpolation target (positions come from the server as teleports) */
+    player->entity.tick_count++;
 }
 
 /* Entity.snapTo(double, double, double, float, float) */
 static void mc777_entity_snap_to(McLocalPlayer *player, double x, double y,
     double z, float y_rot, float x_rot)
 {
-    (void)player;
-    (void)x;
-    (void)y;
-    (void)z;
-    (void)y_rot;
-    (void)x_rot;
+    mc777_entity_set_pos_raw(player, x, y, z);
+    mc777_entity_set_y_rot(player, y_rot);
+    mc777_entity_set_x_rot(player, x_rot);
+    mc777_entity_set_old_pos_and_rot(player);
+    mc777_entity_reapply_position(player);
 }
 
 /* Entity.absSnapTo(double, double, double, float, float) */
 static void mc777_entity_abs_snap_to(McLocalPlayer *player, double x, double y,
     double z, float y_rot, float x_rot)
 {
-    (void)player;
-    (void)x;
-    (void)y;
-    (void)z;
-    (void)y_rot;
-    (void)x_rot;
+    /* Entity.absSnapTo(double, double, double) */
+    double cx = mc777_mth_clamp(x, -3.0E7, 3.0E7);
+    double cz = mc777_mth_clamp(z, -3.0E7, 3.0E7);
+    player->entity.xo = cx;
+    player->entity.yo = y;
+    player->entity.zo = cz;
+    mc777_entity_set_pos(player, mc777_move_vec3(cx, y, cz));
+    /* Entity.absSnapRotationTo */
+    mc777_entity_set_y_rot(player, mc777_move_java_frem(y_rot, 360.0F));
+    mc777_entity_set_x_rot(player,
+        mc777_move_java_frem(mc777_mth_clampf(x_rot, -90.0F, 90.0F), 360.0F));
+    player->entity.y_rot_o = player->entity.y_rot;
+    player->entity.x_rot_o = player->entity.x_rot;
 }
 
 /* Entity.setOnGround */
 static void mc777_entity_set_on_ground(McLocalPlayer *player, bool on_ground)
 {
-    (void)player;
-    (void)on_ground;
+    player->entity.on_ground = on_ground;
+    mc777_entity_check_supporting_block(player, on_ground, NULL);
 }
 
 /* Entity.setOnGroundWithMovement(boolean, boolean, Vec3) */
 static void mc777_entity_set_on_ground_with_movement(McLocalPlayer *player,
     bool on_ground, bool horizontal_collision, Mc777Vec3 movement)
 {
-    (void)player;
-    (void)on_ground;
-    (void)horizontal_collision;
-    (void)movement;
+    player->entity.on_ground = on_ground;
+    player->entity.horizontal_collision = horizontal_collision;
+    mc777_entity_check_supporting_block(player, on_ground, &movement);
 }
 
 /* Entity.checkSupportingBlock (movement may be NULL) */
 static void mc777_entity_check_supporting_block(McLocalPlayer *player,
     bool on_ground, const Mc777Vec3 *movement)
 {
-    (void)player;
-    (void)on_ground;
-    (void)movement;
+    Mc777EntityFields *e = &player->entity;
+    if (on_ground) {
+        Mc777Aabb box = e->bb;
+        Mc777Aabb test_area = mc777_aabb(box.min_x, box.min_y - 1.0E-6, box.min_z,
+            box.max_x, box.min_y, box.max_z);
+        Mc777BlockPos found_pos;
+        bool found = mc777_world_find_supporting_block(player->world, player,
+            test_area, &found_pos);
+        if (found || e->on_ground_no_blocks) {
+            e->has_main_supporting_block = found;
+            if (found) e->main_supporting_block_pos = found_pos;
+        } else if (movement != NULL) {
+            Mc777Aabb moved_area = mc777_aabb_move(test_area, -movement->x, 0.0,
+                -movement->z);
+            found = mc777_world_find_supporting_block(player->world, player,
+                moved_area, &found_pos);
+            e->has_main_supporting_block = found;
+            if (found) e->main_supporting_block_pos = found_pos;
+        }
+        e->on_ground_no_blocks = !found;
+    } else {
+        e->on_ground_no_blocks = false;
+        e->has_main_supporting_block = false;
+    }
 }
 
 /* Entity.resetFallDistance */
 static void mc777_entity_reset_fall_distance(McLocalPlayer *player)
 {
-    (void)player;
+    player->entity.fall_distance = 0.0;
 }
 
 /* Entity.getSharedFlag */
 static bool mc777_entity_get_shared_flag(const McLocalPlayer *player,
     int32_t flag)
 {
-    (void)player;
-    (void)flag;
-    return false;
+    if (flag < 0 || flag > 7) return false;
+    return (player->entity.shared_flags & (1U << (uint32_t)flag)) != 0U;
 }
 
 /* Entity.setSharedFlag */
 static void mc777_entity_set_shared_flag(McLocalPlayer *player, int32_t flag,
     bool value)
 {
-    (void)player;
-    (void)flag;
-    (void)value;
+    uint32_t bit;
+    if (flag < 0 || flag > 7) return;
+    bit = 1U << (uint32_t)flag;
+    if (value) {
+        player->entity.shared_flags = (uint8_t)(player->entity.shared_flags | bit);
+    } else {
+        player->entity.shared_flags = (uint8_t)(player->entity.shared_flags & ~bit);
+    }
 }
 
 /* Entity.isShiftKeyDown (virtual: LocalPlayer.isShiftKeyDown) */
 static bool mc777_entity_is_shift_key_down(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        return mc777_local_player_is_shift_key_down(player);
+    }
+    return mc777_entity_get_shared_flag(player, MC777_FLAG_SHIFT_KEY_DOWN);
 }
 
 /* Entity.setShiftKeyDown */
 static void mc777_entity_set_shift_key_down(McLocalPlayer *player, bool down)
 {
-    (void)player;
-    (void)down;
+    mc777_entity_set_shared_flag(player, MC777_FLAG_SHIFT_KEY_DOWN, down);
 }
 
 /* Entity.isSteppingCarefully */
 static bool mc777_entity_is_stepping_carefully(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return mc777_entity_is_shift_key_down(player);
 }
 
 /* Entity.isSuppressingBounce (Player override) */
 static bool mc777_entity_is_suppressing_bounce(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return mc777_entity_is_shift_key_down(player);
 }
 
 /* Entity.isCrouching (virtual: LocalPlayer.isCrouching) */
 static bool mc777_entity_is_crouching(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        return mc777_local_player_is_crouching(player);
+    }
+    return mc777_entity_has_pose(player, (int32_t)MC777_POSE_CROUCHING);
 }
 
 /* Entity.isSprinting */
 static bool mc777_entity_is_sprinting(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return mc777_entity_get_shared_flag(player, MC777_FLAG_SPRINTING);
 }
 
 /* Entity.setPose */
 static void mc777_entity_set_pose(McLocalPlayer *player, int32_t pose)
 {
-    (void)player;
-    (void)pose;
+    /* SynchedEntityData.set only notifies onSyncedDataUpdated on a change;
+     * Entity.onSyncedDataUpdated(DATA_POSE) refreshes the dimensions. */
+    if (player->entity.pose != pose) {
+        player->entity.pose = pose;
+        mc777_entity_refresh_dimensions(player);
+    }
 }
 
 /* Entity.hasPose */
 static bool mc777_entity_has_pose(const McLocalPlayer *player, int32_t pose)
 {
-    (void)player;
-    (void)pose;
-    return false;
+    return player->entity.pose == pose;
 }
 
 /* Entity.refreshDimensions */
 static void mc777_entity_refresh_dimensions(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777EntityDimensions dims = mc777_player_get_dimensions(player,
+        player->entity.pose);
+    player->entity.dimensions = dims;
+    player->entity.eye_height = dims.eye_height;
+    mc777_entity_reapply_position(player);
+    /* fudgePositionAfterSizeChange runs only on the server and never for players */
 }
 
 /* Entity.getEyeY */
 static double mc777_entity_get_eye_y(const McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0;
+    return player->entity.position.y + (double)player->entity.eye_height;
 }
 
 /* Entity.getLookAngle */
 static Mc777Vec3 mc777_entity_get_look_angle(const McLocalPlayer *player)
 {
-    (void)player;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_calculate_view_vector(player->entity.x_rot, player->entity.y_rot);
+}
+
+/* LevelReader.containsAnyLiquid (BlockScanUtils.findBlocks over the box) */
+static bool mc777_move_contains_any_liquid(const McWorld *world, Mc777Aabb box)
+{
+    Mc777BlockPos from = mc777_block_pos_containing(box.min_x, box.min_y, box.min_z);
+    Mc777BlockPos to = mc777_block_pos_containing(box.max_x, box.max_y, box.max_z);
+    int32_t min_y = from.y < to.y ? from.y : to.y;
+    int32_t max_y = from.y < to.y ? to.y : from.y;
+    int32_t min_x = from.x < to.x ? from.x : to.x;
+    int32_t max_x = from.x < to.x ? to.x : from.x;
+    int32_t min_z = from.z < to.z ? from.z : to.z;
+    int32_t max_z = from.z < to.z ? to.z : from.z;
+    int64_t x, y, z;
+    /* positions outside the build height and in unloaded columns read as air */
+    if (min_y < mc777_world_min_y(world)) min_y = mc777_world_min_y(world);
+    if (max_y > mc777_world_max_y(world)) max_y = mc777_world_max_y(world);
+    for (y = min_y; y <= max_y; y++) {
+        for (z = min_z; z <= max_z; z++) {
+            for (x = min_x; x <= max_x; x++) {
+                const Mc777BlockPhys *phys = mc777_world_get_block_phys(world,
+                    mc777_block_pos((int32_t)x, (int32_t)y, (int32_t)z));
+                if (phys != NULL && phys->fluid != (uint8_t)MC777_FLUID_EMPTY) return true;
+            }
+        }
+    }
+    return false;
 }
 
 /* Entity.isFree(double, double, double) */
 static bool mc777_entity_is_free(McLocalPlayer *player, double dx, double dy,
     double dz)
 {
-    (void)player;
-    (void)dx;
-    (void)dy;
-    (void)dz;
-    return false;
+    /* Entity.isFree(AABB) */
+    Mc777Aabb box = mc777_aabb_move(player->entity.bb, dx, dy, dz);
+    return mc777_world_no_collision(player->world, player, box, false)
+        && !mc777_move_contains_any_liquid(player->world, box);
 }
 
 /* Entity.canSimulateMovement */
 static bool mc777_entity_can_simulate_movement(const McLocalPlayer *player)
 {
+    /* Player.isLocalPlayer() holds for both simulated classes */
     (void)player;
-    return false;
+    return true;
 }
 
 /* Entity.isLocalInstanceAuthoritative */
 static bool mc777_entity_is_local_instance_authoritative(const McLocalPlayer *player)
 {
+    /* Player.isLocalInstanceAuthoritative: the local player on its own client */
     (void)player;
-    return false;
+    return true;
 }
 
 /* Entity.isAffectedByBlocks */
 static bool mc777_entity_is_affected_by_blocks(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return !player->entity.removed && !player->entity.no_physics;
 }
 
 /* Entity.getInBlockState (cached) */
 static int32_t mc777_entity_get_in_block_state(McLocalPlayer *player)
 {
-    (void)player;
-    return MC777_STATE_AIR;
+    if (player->entity.in_block_state < 0) {
+        player->entity.in_block_state = mc777_world_get_block_state(player->world,
+            player->entity.block_position);
+    }
+    return player->entity.in_block_state;
+}
+
+/* Entity.computeSpeed */
+static void mc777_move_compute_speed(McLocalPlayer *player)
+{
+    Mc777EntityFields *e = &player->entity;
+    if (!e->has_last_known_position) {
+        e->last_known_position = e->position;
+        e->has_last_known_position = true;
+    }
+    e->last_known_speed = mc777_move_vec3(e->position.x - e->last_known_position.x,
+        e->position.y - e->last_known_position.y,
+        e->position.z - e->last_known_position.z);
+    e->last_known_position = e->position;
 }
 
 /* Entity.baseTick */
 static void mc777_entity_base_tick(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777EntityFields *e = &player->entity;
+    mc777_move_compute_speed(player);
+    e->in_block_state = -1;
+    /* passengers, boarding cooldown, portals and sprint particles: none for the local player physics */
+    e->was_in_powder_snow = e->is_in_powder_snow;
+    e->is_in_powder_snow = false;
+    e->was_eye_in_water = mc777_entity_is_eye_in_fluid(player, MC777_FLUID_TAG_WATER);
+    (void)mc777_entity_update_fluid_interaction(player);
+    mc777_entity_update_swimming(player);
+    /* client side: clearFire() */
+    if (e->remaining_fire_ticks > 0) e->remaining_fire_ticks = 0;
+    if (mc777_entity_is_in_lava(player)) e->fall_distance *= 0.5;
+    mc777_entity_check_below_world(player);
+    e->first_tick = false;
 }
 
 /* Entity.checkBelowWorld */
 static void mc777_entity_check_below_world(McLocalPlayer *player)
 {
+    /* getY() < getMinY() - 64 calls onBelowWorld: LivingEntity.onBelowWorld
+     * only hurts the entity, which the client ignores, so nothing changes */
     (void)player;
 }
 
@@ -35793,66 +36141,167 @@ static void mc777_entity_check_below_world(McLocalPlayer *player)
 static Mc777Vec3 mc777_entity_get_input_vector(Mc777Vec3 input, float speed,
     float y_rot)
 {
-    (void)input;
-    (void)speed;
-    (void)y_rot;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    double length = mc777_vec3_length_sqr(input);
+    Mc777Vec3 movement;
+    float sin_value, cos_value;
+    if (length < 1.0E-7) return mc777_move_vec3(0.0, 0.0, 0.0);
+    movement = mc777_vec3_scale(length > 1.0 ? mc777_vec3_normalize(input) : input,
+        (double)speed);
+    sin_value = mc777_mth_sin((double)(y_rot * (float)(3.141592653589793 / 180.0)));
+    cos_value = mc777_mth_cos((double)(y_rot * (float)(3.141592653589793 / 180.0)));
+    return mc777_move_vec3(movement.x * (double)cos_value - movement.z * (double)sin_value,
+        movement.y, movement.z * (double)cos_value + movement.x * (double)sin_value);
 }
 
 /* Entity.moveRelative */
 static void mc777_entity_move_relative(McLocalPlayer *player, float speed,
     Mc777Vec3 input)
 {
-    (void)player;
-    (void)speed;
-    (void)input;
+    Mc777Vec3 delta = mc777_entity_get_input_vector(input, speed, player->entity.y_rot);
+    Mc777Vec3 current = player->entity.delta_movement;
+    mc777_entity_set_delta_movement(player, mc777_move_vec3(current.x + delta.x,
+        current.y + delta.y, current.z + delta.z));
 }
 
-/* Entity.move (virtual: LocalPlayer.move) */
-static void mc777_entity_move(McLocalPlayer *player, Mc777MoverType mover_type,
-    Mc777Vec3 movement)
+/* ---- InsideBlockEffectApplier.StepBasedCollector ---- */
+
+/* LivingEntity.canFreeze */
+static bool mc777_move_can_freeze(const McLocalPlayer *player)
 {
-    (void)player;
-    (void)mover_type;
-    (void)movement;
+    static const Mc777EquipmentSlot armor[] = {
+        MC777_SLOT_FEET, MC777_SLOT_LEGS, MC777_SLOT_CHEST, MC777_SLOT_HEAD, MC777_SLOT_BODY
+    };
+    size_t s, i;
+    if (mc777_player_is_spectator(player)) return false;
+    for (s = 0; s < sizeof(armor) / sizeof(armor[0]); s++) {
+        int32_t item = player->living.equipment[armor[s]].item_id;
+        if (player->living.equipment[armor[s]].count <= 0) continue; /* empty stack is air */
+        for (i = 0; i < sizeof(mc777_move_freeze_immune_wearables)
+            / sizeof(mc777_move_freeze_immune_wearables[0]); i++) {
+            if (item == mc777_move_freeze_immune_wearables[i]) return false;
+        }
+    }
+    return true;
 }
 
-/* Entity.collide */
-static Mc777Vec3 mc777_entity_collide(McLocalPlayer *player, Mc777Vec3 movement)
+/* Entity.igniteForTicks (LivingEntity override with BURNING_TIME 1.0) */
+static void mc777_move_ignite_for_ticks(McLocalPlayer *player, int32_t ticks)
 {
-    (void)player;
-    (void)movement;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    /* LivingEntity.igniteForTicks scales by the BURNING_TIME attribute, which
+     * the MEDIUM attribute set does not model (default 1.0). */
+    if (player->entity.remaining_fire_ticks < ticks) player->entity.remaining_fire_ticks = ticks;
+    player->entity.ticks_frozen = 0; /* clearFreeze */
 }
 
-/* Entity.collideBoundingBox */
-static Mc777Vec3 mc777_entity_collide_bounding_box(const McLocalPlayer *player,
-    Mc777Vec3 movement, Mc777Aabb box, const Mc777ShapeList *entity_colliders)
+/* InsideBlockEffectType.effect (Player: never fire immune) */
+static void mc777_move_apply_inside_effect(McLocalPlayer *player, uint32_t type)
 {
-    (void)player;
-    (void)movement;
-    (void)box;
-    (void)entity_colliders;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    Mc777EntityFields *e = &player->entity;
+    switch (type) {
+    case MC777_MOVE_EFFECT_FREEZE:
+        e->is_in_powder_snow = true;
+        if (mc777_move_can_freeze(player)) {
+            int32_t frozen = e->ticks_frozen + 1;
+            e->ticks_frozen = frozen < MC777_MOVE_TICKS_REQUIRED_TO_FREEZE
+                ? frozen : MC777_MOVE_TICKS_REQUIRED_TO_FREEZE;
+        }
+        break;
+    case MC777_MOVE_EFFECT_CLEAR_FREEZE:
+        e->ticks_frozen = 0;
+        break;
+    case MC777_MOVE_EFFECT_FIRE_IGNITE:
+        /* BaseFireBlock.fireIgnite */
+        if (e->remaining_fire_ticks < 0) e->remaining_fire_ticks++;
+        if (e->remaining_fire_ticks >= 0) {
+            mc777_move_ignite_for_ticks(player, mc777_mth_floorf(8.0F * 20.0F));
+        }
+        break;
+    case MC777_MOVE_EFFECT_LAVA_IGNITE:
+        /* Entity.lavaIgnite */
+        mc777_move_ignite_for_ticks(player, mc777_mth_floorf(15.0F * 20.0F));
+        break;
+    case MC777_MOVE_EFFECT_EXTINGUISH:
+        /* Entity.clearFire */
+        if (e->remaining_fire_ticks > 0) e->remaining_fire_ticks = 0;
+        break;
+    default:
+        break;
+    }
 }
 
-/* Entity.collectColliders / collectCollidersIgnoringWorldBorder */
+/* StepBasedCollector.flushStep (+ applyAndClear of the flushed effects) */
+static void mc777_move_flush_inside_effects(McLocalPlayer *player)
+{
+    uint32_t type;
+    for (type = 0; type < (uint32_t)MC777_MOVE_EFFECT_COUNT; type++) {
+        uint32_t bit = 1U << type;
+        if ((player->entity.inside_effects & bit) != 0U) {
+            player->entity.inside_effects &= ~bit;
+            if (!mc777_living_is_alive(player)) continue;
+            mc777_move_apply_inside_effect(player, type);
+        }
+    }
+}
+
+/* StepBasedCollector.apply */
+static void mc777_move_queue_inside_effect(McLocalPlayer *player, uint32_t type)
+{
+    player->entity.inside_effects |= 1U << type;
+}
+
+/* StepBasedCollector.advanceStep */
+static void mc777_move_advance_step(McLocalPlayer *player, int32_t *last_step,
+    int32_t step)
+{
+    if (*last_step != step) {
+        *last_step = step;
+        mc777_move_flush_inside_effects(player);
+    }
+}
+
+/* ---- Entity.move ---- */
+
+/* Entity.collectCollidersIgnoringWorldBorder: appends to out (entity
+ * colliders, then the border shape when close to it, then block shapes) */
 static bool mc777_entity_collect_colliders(const McLocalPlayer *player,
     const Mc777ShapeList *entity_colliders, Mc777Aabb box,
     bool ignore_world_border, Mc777ShapeList *out)
 {
-    (void)player;
-    (void)entity_colliders;
-    (void)box;
-    (void)ignore_world_border;
-    (void)out;
-    return false;
+    bool ok = true;
+    Mc777CollisionContext context;
+    size_t i;
+    if (entity_colliders != NULL) {
+        for (i = 0; i < entity_colliders->count; i++) {
+            if (!mc777_shape_list_push(out, &entity_colliders->items[i])) ok = false;
+        }
+    }
+    if (!ignore_world_border && player != NULL
+        && mc777_border_is_inside_close_to_border(player->world, player, box)) {
+        Mc777Shape border;
+        if (!mc777_border_collision_shape(player->world, &border)
+            || !mc777_shape_list_push(out, &border)) {
+            ok = false;
+        }
+    }
+    if (player != NULL) {
+        context = mc777_collision_context_of(player);
+        if (!mc777_world_get_block_collisions(player->world, &context, box, out)) ok = false;
+    }
+    return ok && !out->failed;
+}
+
+/* Float.compare ordering (-0.0F before 0.0F, NaN last) */
+static int mc777_move_float_compare(float a, float b)
+{
+    uint32_t ba, bb;
+    if (a < b) return -1;
+    if (a > b) return 1;
+    memcpy(&ba, &a, sizeof(ba));
+    memcpy(&bb, &b, sizeof(bb));
+    if (isnan(a)) ba = 0x7FC00000U;
+    if (isnan(b)) bb = 0x7FC00000U;
+    if (ba == bb) return 0;
+    return (int32_t)ba < (int32_t)bb ? -1 : 1;
 }
 
 /* Entity.collectCandidateStepUpHeights (sorted) */
@@ -35860,84 +36309,347 @@ static size_t mc777_entity_collect_candidate_step_up_heights(Mc777Aabb box,
     const Mc777ShapeList *colliders, float max_step, float step_height_to_skip,
     float *out, size_t capacity)
 {
-    (void)box;
-    (void)colliders;
-    (void)max_step;
-    (void)step_height_to_skip;
-    (void)out;
-    (void)capacity;
-    return 0;
+    size_t count = 0, s, i, j;
+    if (colliders == NULL || out == NULL) return 0;
+    for (s = 0; s < colliders->count; s++) {
+        const Mc777Shape *collider = &colliders->items[s];
+        int32_t coords = mc777_shape_coord_count(collider, MC777_AXIS_Y);
+        int32_t c;
+        for (c = 0; c < coords; c++) {
+            double coord = mc777_shape_get_coord(collider, MC777_AXIS_Y, c);
+            float relative = (float)(coord - box.min_y);
+            bool present = false;
+            uint32_t bits;
+            if (relative < 0.0F || relative == step_height_to_skip) continue;
+            if (relative > max_step) break;
+            /* FloatArraySet.add: equality of Float.floatToIntBits */
+            memcpy(&bits, &relative, sizeof(bits));
+            if (isnan(relative)) bits = 0x7FC00000U;
+            for (i = 0; i < count; i++) {
+                uint32_t other;
+                memcpy(&other, &out[i], sizeof(other));
+                if (isnan(out[i])) other = 0x7FC00000U;
+                if (other == bits) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present && count < capacity) out[count++] = relative;
+        }
+    }
+    /* FloatArrays.unstableSort: ascending by Float.compare */
+    for (i = 1; i < count; i++) {
+        float value = out[i];
+        j = i;
+        while (j > 0 && mc777_move_float_compare(out[j - 1], value) > 0) {
+            out[j] = out[j - 1];
+            j--;
+        }
+        out[j] = value;
+    }
+    return count;
 }
 
 /* Entity.collideWithShapes */
 static Mc777Vec3 mc777_entity_collide_with_shapes(Mc777Vec3 movement,
     Mc777Aabb box, const Mc777ShapeList *shapes)
 {
-    (void)movement;
-    (void)box;
-    (void)shapes;
+    Mc777Vec3 resolved;
+    Mc777Axis order[3];
+    int a;
+    if (shapes == NULL || shapes->count == 0U) return movement;
+    resolved = mc777_move_vec3(0.0, 0.0, 0.0);
+    mc777_direction_axis_step_order(movement, order);
+    for (a = 0; a < 3; a++) {
+        double axis_movement = mc777_vec3_get(movement, order[a]);
+        if (axis_movement != 0.0) {
+            double collision = mc777_shapes_collide(order[a],
+                mc777_aabb_move_vec(box, resolved), shapes, axis_movement);
+            resolved = mc777_vec3_with(resolved, order[a], collision);
+        }
+    }
+    return resolved;
+}
+
+/* Entity.collideBoundingBox */
+static Mc777Vec3 mc777_entity_collide_bounding_box(const McLocalPlayer *player,
+    Mc777Vec3 movement, Mc777Aabb box, const Mc777ShapeList *entity_colliders)
+{
+    Mc777ShapeList colliders;
     Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
+    memset(&colliders, 0, sizeof(colliders));
+    (void)mc777_entity_collect_colliders(player, entity_colliders,
+        mc777_aabb_expand_towards(box, movement), false, &colliders);
+    result = mc777_entity_collide_with_shapes(movement, box, &colliders);
+    mc777_shape_list_free(&colliders);
     return result;
 }
 
-/* Entity.maybeBackOffFromEdge (Player override) */
-static Mc777Vec3 mc777_entity_maybe_back_off_from_edge(McLocalPlayer *player,
-    Mc777Vec3 delta, Mc777MoverType mover_type)
+/* Entity.collide */
+static Mc777Vec3 mc777_entity_collide(McLocalPlayer *player, Mc777Vec3 movement)
 {
-    (void)player;
-    (void)delta;
-    (void)mover_type;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    Mc777Aabb aabb = player->entity.bb;
+    float max_up_step = mc777_entity_max_up_step(player);
+    Mc777ShapeList entity_colliders;
+    Mc777Vec3 movement_step;
+    bool x_collision, y_collision, z_collision, on_ground_after_collision;
+
+    memset(&entity_colliders, 0, sizeof(entity_colliders));
+    (void)mc777_world_get_entity_collisions(player->world, player,
+        mc777_aabb_expand_towards(mc777_aabb_expand_towards(aabb, movement),
+            mc777_move_vec3(0.0, (double)max_up_step, 0.0)),
+        &entity_colliders);
+    movement_step = mc777_vec3_length_sqr(movement) == 0.0 ? movement
+        : mc777_entity_collide_bounding_box(player, movement, aabb, &entity_colliders);
+    x_collision = movement.x != movement_step.x;
+    y_collision = movement.y != movement_step.y;
+    z_collision = movement.z != movement_step.z;
+    on_ground_after_collision = y_collision && movement.y < 0.0;
+    if (max_up_step > 0.0F && (on_ground_after_collision || player->entity.on_ground)
+        && (x_collision || z_collision)) {
+        Mc777Aabb grounded = on_ground_after_collision
+            ? mc777_aabb_move(aabb, 0.0, movement_step.y, 0.0) : aabb;
+        Mc777Aabb step_up = mc777_aabb_expand_towards(grounded,
+            mc777_move_vec3(movement.x, (double)max_up_step, movement.z));
+        Mc777ShapeList colliders;
+        float stack_candidates[MC777_MAX_STEP_UP_CANDIDATES];
+        float *candidates = stack_candidates;
+        size_t capacity = MC777_MAX_STEP_UP_CANDIDATES, needed = 0, count, i;
+        float step_height_to_skip;
+
+        if (!on_ground_after_collision) {
+            step_up = mc777_aabb_expand_towards(step_up,
+                mc777_move_vec3(0.0, (double)-1.0E-5F, 0.0));
+        }
+        memset(&colliders, 0, sizeof(colliders));
+        (void)mc777_entity_collect_colliders(player, &entity_colliders, step_up,
+            false, &colliders);
+        step_height_to_skip = (float)movement_step.y;
+        for (i = 0; i < colliders.count; i++) {
+            int32_t coords = mc777_shape_coord_count(&colliders.items[i], MC777_AXIS_Y);
+            if (coords > 0) needed += (size_t)coords;
+        }
+        if (needed > capacity) {
+            float *heap = (float *)malloc(needed * sizeof(float));
+            if (heap != NULL) {
+                candidates = heap;
+                capacity = needed;
+            }
+        }
+        count = mc777_entity_collect_candidate_step_up_heights(grounded, &colliders,
+            max_up_step, step_height_to_skip, candidates, capacity);
+        for (i = 0; i < count; i++) {
+            Mc777Vec3 step_from_ground = mc777_entity_collide_with_shapes(
+                mc777_move_vec3(movement.x, (double)candidates[i], movement.z),
+                grounded, &colliders);
+            if (mc777_vec3_horizontal_distance_sqr(step_from_ground)
+                > mc777_vec3_horizontal_distance_sqr(movement_step)) {
+                double distance_to_ground = aabb.min_y - grounded.min_y;
+                movement_step = mc777_move_vec3(step_from_ground.x,
+                    step_from_ground.y - distance_to_ground, step_from_ground.z);
+                break;
+            }
+        }
+        if (candidates != stack_candidates) free(candidates);
+        mc777_shape_list_free(&colliders);
+    }
+    mc777_shape_list_free(&entity_colliders);
+    return movement_step;
 }
 
 /* Player.canFallAtLeast */
 static bool mc777_player_can_fall_at_least(const McLocalPlayer *player,
     double dx, double dz, double min_height)
 {
-    (void)player;
-    (void)dx;
-    (void)dz;
-    (void)min_height;
-    return false;
+    Mc777Aabb box = player->entity.bb;
+    return mc777_world_no_collision(player->world, player,
+        mc777_aabb(box.min_x + 1.0E-7 + dx, box.min_y - min_height - 1.0E-7,
+            box.min_z + 1.0E-7 + dz, box.max_x - 1.0E-7 + dx, box.min_y,
+            box.max_z - 1.0E-7 + dz),
+        false);
 }
 
 /* Player.isAboveGround */
 static bool mc777_player_is_above_ground(const McLocalPlayer *player,
     float max_up_step)
 {
-    (void)player;
-    (void)max_up_step;
-    return false;
+    double fall = player->entity.fall_distance;
+    return player->entity.on_ground
+        || (fall < (double)max_up_step
+            && !mc777_player_can_fall_at_least(player, 0.0, 0.0,
+                (double)max_up_step - fall));
 }
 
 /* Player.isStayingOnGroundSurface */
 static bool mc777_player_is_staying_on_ground_surface(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return mc777_entity_is_shift_key_down(player);
+}
+
+/* Entity.maybeBackOffFromEdge (Player override) */
+static Mc777Vec3 mc777_entity_maybe_back_off_from_edge(McLocalPlayer *player,
+    Mc777Vec3 delta, Mc777MoverType mover_type)
+{
+    float max_down_step = mc777_entity_max_up_step(player);
+    double delta_x, delta_z, step_x, step_z;
+    if (player->player.abilities.flying || delta.y > 0.0
+        || (mover_type != MC777_MOVER_SELF && mover_type != MC777_MOVER_PLAYER)
+        || !mc777_player_is_staying_on_ground_surface(player)
+        || !mc777_player_is_above_ground(player, max_down_step)) {
+        return delta;
+    }
+    delta_x = delta.x;
+    delta_z = delta.z;
+    step_x = mc777_java_signum(delta_x) * 0.05;
+    step_z = mc777_java_signum(delta_z) * 0.05;
+    while (delta_x != 0.0
+        && mc777_player_can_fall_at_least(player, delta_x, 0.0, (double)max_down_step)) {
+        if (mc777_java_abs(delta_x) <= 0.05) {
+            delta_x = 0.0;
+            break;
+        }
+        delta_x -= step_x;
+    }
+    while (delta_z != 0.0
+        && mc777_player_can_fall_at_least(player, 0.0, delta_z, (double)max_down_step)) {
+        if (mc777_java_abs(delta_z) <= 0.05) {
+            delta_z = 0.0;
+            break;
+        }
+        delta_z -= step_z;
+    }
+    while (delta_x != 0.0 && delta_z != 0.0
+        && mc777_player_can_fall_at_least(player, delta_x, delta_z, (double)max_down_step)) {
+        if (mc777_java_abs(delta_x) <= 0.05) {
+            delta_x = 0.0;
+        } else {
+            delta_x -= step_x;
+        }
+        if (mc777_java_abs(delta_z) <= 0.05) {
+            delta_z = 0.0;
+        } else {
+            delta_z -= step_z;
+        }
+    }
+    return mc777_move_vec3(delta_x, delta.y, delta_z);
 }
 
 /* Entity.isHorizontalCollisionMinor (virtual: LocalPlayer override) */
 static bool mc777_entity_is_horizontal_collision_minor(const McLocalPlayer *player,
     Mc777Vec3 movement)
 {
-    (void)player;
-    (void)movement;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        return mc777_local_player_is_horizontal_collision_minor(player, movement);
+    }
     return false;
+}
+
+/* LivingEntity.resetCurrentImpulseContext */
+static void mc777_move_reset_current_impulse_context(McLocalPlayer *player)
+{
+    player->living.current_impulse_context_reset_grace_time = 0;
+    player->living.has_current_impulse_impact_pos = false;
+}
+
+/* LivingEntity.tryResetCurrentImpulseContext */
+static void mc777_move_try_reset_current_impulse_context(McLocalPlayer *player)
+{
+    if (player->living.current_impulse_context_reset_grace_time == 0) {
+        mc777_move_reset_current_impulse_context(player);
+    }
+}
+
+/* Player.causeFallDamage -> LivingEntity.causeFallDamage (client side) */
+static void mc777_move_cause_fall_damage(McLocalPlayer *player, double fall_distance,
+    float damage_modifier)
+{
+    double effective;
+    double power;
+    int32_t damage;
+    if (player->player.abilities.mayfly) return;
+    if (player->living.has_current_impulse_impact_pos) {
+        effective = mc777_java_min(fall_distance,
+            player->living.current_impulse_impact_pos.y - player->entity.position.y);
+        if (effective <= 0.0) {
+            mc777_move_reset_current_impulse_context(player);
+        } else {
+            mc777_move_try_reset_current_impulse_context(player);
+        }
+    } else {
+        effective = fall_distance;
+    }
+    /* LivingEntity.calculateFallDamage / calculateFallPower */
+    power = effective + 1.0E-6
+        - mc777_living_get_attribute_value(player, MC777_ATTR_SAFE_FALL_DISTANCE);
+    damage = mc777_mth_floor(power * (double)damage_modifier
+        * mc777_living_get_attribute_value(player, MC777_ATTR_FALL_DAMAGE_MULTIPLIER));
+    if (damage > 0) {
+        mc777_move_reset_current_impulse_context(player);
+        /* playSound and hurt: the client applies no damage */
+    }
+}
+
+/* Block.fallOn dispatch */
+static void mc777_block_fall_on(McLocalPlayer *player, int32_t state_id,
+    Mc777BlockPos pos, double fall_distance)
+{
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    const char *name;
+    (void)pos;
+    if (phys == NULL) return;
+    switch ((Mc777BlockKind)phys->kind) {
+    case MC777_BLOCK_KIND_SLIME:
+        /* SlimeBlock.fallOn */
+        if (!mc777_entity_is_suppressing_bounce(player)) {
+            mc777_move_cause_fall_damage(player, fall_distance, 0.0F);
+        }
+        return;
+    case MC777_BLOCK_KIND_HONEY:
+        /* HoneyBlock.fallOn */
+        mc777_move_cause_fall_damage(player, fall_distance, 0.2F);
+        return;
+    case MC777_BLOCK_KIND_POWDER_SNOW:
+        /* PowderSnowBlock.fallOn: fall sounds only */
+        return;
+    default:
+        break;
+    }
+    if (state_id == MC777_MOVE_DRIPSTONE_TIP_UP_WET || state_id == MC777_MOVE_DRIPSTONE_TIP_UP_DRY) {
+        /* PointedDripstoneBlock.fallOn */
+        mc777_move_cause_fall_damage(player, fall_distance + 2.5, 2.0F);
+        return;
+    }
+    name = mc777_block_name(state_id);
+    if (name != NULL && strcmp(name, "minecraft:hay_block") == 0) {
+        /* HayBlock.fallOn */
+        mc777_move_cause_fall_damage(player, fall_distance, 0.2F);
+        return;
+    }
+    /* Block.fallOn (FarmlandBlock and TurtleEggBlock add server-only effects) */
+    mc777_move_cause_fall_damage(player,
+        fall_distance * (double)(1.0F - phys->fall_distance_reduction), 1.0F);
 }
 
 /* Entity.checkFallDamage (LivingEntity/Player overrides) */
 static void mc777_entity_check_fall_damage(McLocalPlayer *player, double ya,
     bool on_ground, int32_t on_state, Mc777BlockPos pos)
 {
-    (void)player;
-    (void)ya;
-    (void)on_ground;
-    (void)on_state;
-    (void)pos;
+    /* LivingEntity.checkFallDamage */
+    if (!mc777_entity_is_in_water(player)) {
+        (void)mc777_entity_update_fluid_interaction(player);
+    }
+    /* Entity.checkFallDamage */
+    if (!mc777_entity_is_in_water(player) && ya < 0.0) {
+        player->entity.fall_distance -= (double)(float)ya;
+    }
+    if (on_ground) {
+        if (player->entity.fall_distance > 0.0) {
+            mc777_block_fall_on(player, on_state, pos, player->entity.fall_distance);
+        }
+        mc777_entity_reset_fall_distance(player);
+    }
+    /* LivingEntity.checkFallDamage */
+    if (on_ground) player->living.has_last_climbable_pos = false;
 }
 
 /* Entity.restituteMovementAfterCollisions */
@@ -35945,114 +36657,164 @@ static void mc777_entity_restitute_movement_after_collisions(McLocalPlayer *play
     int32_t effect_state, bool x_collision, bool z_collision,
     Mc777Vec3 movement)
 {
-    (void)player;
-    (void)effect_state;
-    (void)x_collision;
-    (void)z_collision;
-    (void)movement;
+    double restitution = mc777_entity_is_suppressing_bounce(player) ? 0.0
+        : mc777_living_get_attribute_value(player, MC777_ATTR_BOUNCINESS);
+    Mc777Vec3 current = player->entity.delta_movement;
+    Mc777Vec3 after = current;
+    if (x_collision) after = mc777_vec3_with(current, MC777_AXIS_X, -current.x * restitution);
+    if (z_collision) after = mc777_vec3_with(after, MC777_AXIS_Z, -current.z * restitution);
+    if (player->entity.vertical_collision) {
+        double gravity_compensation, effective_drag;
+        if (player->entity.vertical_collision_below) {
+            const Mc777BlockPhys *phys = mc777_block_phys(effect_state);
+            if (!(-current.y <= mc777_living_get_effective_gravity(player))
+                && !mc777_entity_is_suppressing_bounce(player)
+                && phys != NULL && (phys->flags & MC777_BP_TAG_SUPPRESSES_BOUNCE) == 0U) {
+                /* getBlockBounciness: no 0.8F factor for a LivingEntity */
+                restitution = mc777_java_max(restitution, (double)phys->bounce_restitution);
+            } else {
+                restitution = 0.0;
+            }
+        }
+        if (restitution > 0.0) {
+            double portion = movement.y / current.y;
+            gravity_compensation = portion * mc777_living_get_effective_gravity(player);
+            effective_drag = mc777_mth_lerp(portion, 1.0,
+                (double)mc777_entity_get_air_drag(player));
+        } else {
+            gravity_compensation = 0.0;
+            effective_drag = 1.0;
+        }
+        after = mc777_vec3_with(after, MC777_AXIS_Y,
+            (gravity_compensation - current.y) * effective_drag * restitution);
+    }
+    /* bounceOn, the BOUNCE game event and syncPosition have no client physics effect */
+    mc777_entity_set_delta_movement(player, after);
 }
 
 /* Entity.getOnPos(float) */
 static Mc777BlockPos mc777_entity_get_on_pos(const McLocalPlayer *player,
     float offset)
 {
-    (void)player;
-    (void)offset;
-    Mc777BlockPos result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    const Mc777EntityFields *e = &player->entity;
+    if (e->has_main_supporting_block) {
+        Mc777BlockPos pos = e->main_supporting_block_pos;
+        const Mc777BlockPhys *below;
+        if (!(offset > 1.0E-5F)) return pos;
+        below = mc777_world_get_block_phys(player->world, pos);
+        if ((!((double)offset <= 0.5) || (below->flags & MC777_BP_TAG_FENCES) == 0U)
+            && (below->flags & MC777_BP_TAG_WALLS) == 0U
+            && below->kind != (uint8_t)MC777_BLOCK_KIND_FENCE_GATE) {
+            pos.y = mc777_mth_floor(e->position.y - (double)offset);
+        }
+        return pos;
+    }
+    return mc777_block_pos(mc777_mth_floor(e->position.x),
+        mc777_mth_floor(e->position.y - (double)offset), mc777_mth_floor(e->position.z));
 }
 
 /* Entity.getOnPosLegacy */
 static Mc777BlockPos mc777_entity_get_on_pos_legacy(const McLocalPlayer *player)
 {
-    (void)player;
-    Mc777BlockPos result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_entity_get_on_pos(player, 0.2F);
 }
 
 /* Entity.getBlockPosBelowThatAffectsMyMovement */
 static Mc777BlockPos mc777_entity_get_block_pos_below_that_affects_my_movement(const McLocalPlayer *player)
 {
-    (void)player;
-    Mc777BlockPos result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_entity_get_on_pos(player, 0.500001F);
 }
 
 /* Entity.getBlockSpeedFactor (LivingEntity/Player overrides) */
 static float mc777_entity_get_block_speed_factor(const McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    const Mc777BlockPhys *here;
+    float speed_factor;
+    /* Player.getBlockSpeedFactor */
+    if (player->player.abilities.flying || mc777_living_is_fall_flying(player)) return 1.0F;
+    /* Entity.getBlockSpeedFactor */
+    here = mc777_world_get_block_phys(player->world, player->entity.block_position);
+    speed_factor = here->speed_factor;
+    if (here->kind != (uint8_t)MC777_BLOCK_KIND_WATER
+        && here->kind != (uint8_t)MC777_BLOCK_KIND_BUBBLE_COLUMN
+        && (double)speed_factor == 1.0) {
+        speed_factor = mc777_world_get_block_phys(player->world,
+            mc777_entity_get_block_pos_below_that_affects_my_movement(player))->speed_factor;
+    }
+    /* LivingEntity.getBlockSpeedFactor */
+    return mc777_mth_lerpf((float)mc777_living_get_attribute_value((McLocalPlayer *)player,
+        MC777_ATTR_MOVEMENT_EFFICIENCY), speed_factor, 1.0F);
 }
 
 /* Entity.getBlockJumpFactor */
 static float mc777_entity_get_block_jump_factor(const McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    float here = mc777_world_get_block_phys(player->world,
+        player->entity.block_position)->jump_factor;
+    float below = mc777_world_get_block_phys(player->world,
+        mc777_entity_get_block_pos_below_that_affects_my_movement(player))->jump_factor;
+    return (double)here == 1.0 ? below : here;
 }
 
 /* Entity.addMovementThisTick */
 static void mc777_entity_add_movement_this_tick(McLocalPlayer *player,
     Mc777Movement movement)
 {
-    (void)player;
-    (void)movement;
+    Mc777EntityFields *e = &player->entity;
+    const uint32_t capacity = MC777_MAX_MOVEMENTS_THIS_TICK;
+    if (e->movement_this_tick_count >= capacity) {
+        Mc777Movement first = e->movement_this_tick[e->movement_this_tick_head];
+        Mc777Movement second;
+        e->movement_this_tick_head = (e->movement_this_tick_head + 1U) % capacity;
+        second = e->movement_this_tick[e->movement_this_tick_head];
+        e->movement_this_tick_head = (e->movement_this_tick_head + 1U) % capacity;
+        e->movement_this_tick_count -= 2U;
+        e->movement_this_tick_head = (e->movement_this_tick_head + capacity - 1U) % capacity;
+        e->movement_this_tick[e->movement_this_tick_head] = mc777_move_movement(first.from,
+            second.to);
+        e->movement_this_tick_count++;
+    }
+    e->movement_this_tick[(e->movement_this_tick_head + e->movement_this_tick_count)
+        % capacity] = movement;
+    e->movement_this_tick_count++;
 }
 
 /* Entity.removeLatestMovementRecording */
 static void mc777_entity_remove_latest_movement_recording(McLocalPlayer *player)
 {
-    (void)player;
+    if (player->entity.movement_this_tick_count > 0U) player->entity.movement_this_tick_count--;
 }
 
 /* Entity.clearMovementThisTick */
 static void mc777_entity_clear_movement_this_tick(McLocalPlayer *player)
 {
-    (void)player;
-}
-
-/* Entity.applyEffectsFromBlocks() */
-static void mc777_entity_apply_effects_from_blocks(McLocalPlayer *player)
-{
-    (void)player;
-}
-
-/* Entity.applyEffectsFromBlocksForLastMovements */
-static void mc777_entity_apply_effects_from_blocks_for_last_movements(McLocalPlayer *player)
-{
-    (void)player;
-}
-
-/* Entity.applyEffectsFromBlocks(Vec3, Vec3) */
-static void mc777_entity_apply_effects_from_blocks_between(McLocalPlayer *player,
-    Mc777Vec3 from, Mc777Vec3 to)
-{
-    (void)player;
-    (void)from;
-    (void)to;
-}
-
-/* Entity.checkInsideBlocks */
-static void mc777_entity_check_inside_blocks(McLocalPlayer *player,
-    const Mc777Movement *movements, size_t count)
-{
-    (void)player;
-    (void)movements;
-    (void)count;
+    player->entity.movement_this_tick_head = 0U;
+    player->entity.movement_this_tick_count = 0U;
 }
 
 /* Entity.collidedWithShapeMovingFrom */
 static bool mc777_entity_collided_with_shape_moving_from(const McLocalPlayer *player,
     Mc777Vec3 from, Mc777Vec3 to, const Mc777AabbList *boxes)
 {
-    (void)player;
-    (void)from;
-    (void)to;
-    (void)boxes;
+    Mc777Aabb from_box = mc777_entity_make_bounding_box(player, from);
+    Mc777Vec3 travel = mc777_move_vec3(to.x - from.x, to.y - from.y, to.z - from.z);
+    /* AABB.collidedAlongVector */
+    Mc777Vec3 start = mc777_aabb_get_center(from_box);
+    Mc777Vec3 end = mc777_move_vec3(start.x + travel.x, start.y + travel.y,
+        start.z + travel.z);
+    double half_x = mc777_aabb_get_xsize(from_box) * 0.5 - 1.0E-7;
+    double half_y = mc777_aabb_get_ysize(from_box) * 0.5 - 1.0E-7;
+    double half_z = mc777_aabb_get_zsize(from_box) * 0.5 - 1.0E-7;
+    size_t i;
+    if (boxes == NULL) return false;
+    for (i = 0; i < boxes->count; i++) {
+        Mc777Aabb inflated = mc777_aabb_inflate(boxes->items[i], half_x, half_y, half_z);
+        Mc777Vec3 hit;
+        if (mc777_aabb_contains(inflated, end) || mc777_aabb_contains(inflated, start)) {
+            return true;
+        }
+        if (mc777_aabb_clip(inflated, start, end, &hit)) return true;
+    }
     return false;
 }
 
@@ -36060,38 +36822,499 @@ static bool mc777_entity_collided_with_shape_moving_from(const McLocalPlayer *pl
 static void mc777_entity_make_stuck_in_block(McLocalPlayer *player,
     int32_t state_id, Mc777Vec3 speed_multiplier)
 {
-    (void)player;
     (void)state_id;
-    (void)speed_multiplier;
+    if (!player->player.abilities.flying) {
+        mc777_entity_reset_fall_distance(player);
+        player->entity.stuck_speed_multiplier = speed_multiplier;
+    }
+    mc777_move_try_reset_current_impulse_context(player);
+}
+
+/* HoneyBlock.getOldDeltaY */
+static double mc777_move_honey_old_delta_y(double delta_y)
+{
+    return delta_y / (double)0.98F + 0.08;
+}
+
+/* HoneyBlock.getNewDeltaY */
+static double mc777_move_honey_new_delta_y(double delta_y)
+{
+    return (delta_y - 0.08) * (double)0.98F;
+}
+
+/* HoneyBlock.entityInside (isSlidingDown, doSlideMovement) */
+static void mc777_move_honey_entity_inside(McLocalPlayer *player, Mc777BlockPos pos)
+{
+    Mc777EntityFields *e = &player->entity;
+    double dx, dz, overlap;
+    Mc777Vec3 delta;
+    /* HoneyBlock.isSlidingDown */
+    if (e->on_ground) return;
+    if (e->position.y > (double)pos.y + 0.9375 - 1.0E-7) return;
+    if (mc777_move_honey_old_delta_y(e->delta_movement.y) >= -0.08) return;
+    dx = mc777_java_abs((double)pos.x + 0.5 - e->position.x);
+    dz = mc777_java_abs((double)pos.z + 0.5 - e->position.z);
+    overlap = 0.4375 + (double)(e->dimensions.width / 2.0F);
+    if (!(dx + 1.0E-7 > overlap || dz + 1.0E-7 > overlap)) return;
+    /* HoneyBlock.doSlideMovement */
+    delta = e->delta_movement;
+    if (mc777_move_honey_old_delta_y(e->delta_movement.y) < -0.13) {
+        double factor = -0.05 / mc777_move_honey_old_delta_y(e->delta_movement.y);
+        mc777_entity_set_delta_movement(player, mc777_move_vec3(delta.x * factor,
+            mc777_move_honey_new_delta_y(-0.05), delta.z * factor));
+    } else {
+        mc777_entity_set_delta_movement(player, mc777_move_vec3(delta.x,
+            mc777_move_honey_new_delta_y(-0.05), delta.z));
+    }
+    mc777_entity_reset_fall_distance(player);
 }
 
 /* Block.entityInside dispatch (WebBlock, SweetBerryBushBlock, PowderSnowBlock, HoneyBlock; fluids/bubble columns -> FLUID) */
 static void mc777_block_entity_inside(McLocalPlayer *player, int32_t state_id,
     Mc777BlockPos pos, bool is_precise)
 {
-    (void)player;
-    (void)state_id;
-    (void)pos;
-    (void)is_precise;
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    const char *name;
+    if (phys == NULL) return;
+    switch ((Mc777BlockKind)phys->kind) {
+    case MC777_BLOCK_KIND_COBWEB:
+        /* WebBlock.entityInside */
+        if (mc777_living_has_effect(player, MC777_EFFECT_WEAVING)) {
+            mc777_entity_make_stuck_in_block(player, state_id, mc777_move_vec3(0.5, 0.25, 0.5));
+        } else {
+            mc777_entity_make_stuck_in_block(player, state_id,
+                mc777_move_vec3(0.25, (double)0.05F, 0.25));
+        }
+        return;
+    case MC777_BLOCK_KIND_SWEET_BERRY_BUSH:
+        /* SweetBerryBushBlock.entityInside */
+        mc777_entity_make_stuck_in_block(player, state_id,
+            mc777_move_vec3((double)0.8F, 0.75, (double)0.8F));
+        return;
+    case MC777_BLOCK_KIND_POWDER_SNOW: {
+        /* PowderSnowBlock.entityInside */
+        const Mc777BlockPhys *in = mc777_block_phys(mc777_entity_get_in_block_state(player));
+        if (in != NULL && in->kind == (uint8_t)MC777_BLOCK_KIND_POWDER_SNOW) {
+            mc777_entity_make_stuck_in_block(player, state_id,
+                mc777_move_vec3((double)0.9F, 1.5, (double)0.9F));
+        }
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_FREEZE);
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_EXTINGUISH);
+        return;
+    }
+    case MC777_BLOCK_KIND_HONEY:
+        mc777_move_honey_entity_inside(player, pos);
+        return;
+    case MC777_BLOCK_KIND_BUBBLE_COLUMN:
+        /* BubbleColumnBlock.entityInside */
+        mc777_fluid_block_entity_inside(player, state_id, pos, is_precise);
+        return;
+    default:
+        break;
+    }
+    name = mc777_block_name(state_id);
+    if (name == NULL) return;
+    if (strcmp(name, "minecraft:fire") == 0 || strcmp(name, "minecraft:soul_fire") == 0) {
+        /* BaseFireBlock.entityInside */
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_CLEAR_FREEZE);
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_FIRE_IGNITE);
+    } else if (strcmp(name, "minecraft:lava_cauldron") == 0) {
+        /* LavaCauldronBlock.entityInside */
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_CLEAR_FREEZE);
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_LAVA_IGNITE);
+    } else if (strcmp(name, "minecraft:water_cauldron") == 0
+        || strcmp(name, "minecraft:powder_snow_cauldron") == 0) {
+        /* LayeredCauldronBlock.entityInside */
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_EXTINGUISH);
+    }
+}
+
+/* FluidState.entityInside (WaterFluid/LavaFluid.entityInside) */
+static void mc777_move_fluid_state_entity_inside(McLocalPlayer *player, uint8_t fluid)
+{
+    if (fluid == (uint8_t)MC777_FLUID_WATER || fluid == (uint8_t)MC777_FLUID_FLOWING_WATER) {
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_EXTINGUISH);
+    } else if (fluid == (uint8_t)MC777_FLUID_LAVA || fluid == (uint8_t)MC777_FLUID_FLOWING_LAVA) {
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_CLEAR_FREEZE);
+        mc777_move_queue_inside_effect(player, MC777_MOVE_EFFECT_LAVA_IGNITE);
+    }
 }
 
 /* Block.stepOn dispatch (SlimeBlock) */
 static void mc777_block_step_on(McLocalPlayer *player, int32_t state_id,
     Mc777BlockPos pos)
 {
-    (void)player;
-    (void)state_id;
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
     (void)pos;
+    if (phys == NULL) return;
+    if (phys->kind == (uint8_t)MC777_BLOCK_KIND_SLIME) {
+        /* SlimeBlock.stepOn */
+        double abs_delta_y = mc777_java_abs(player->entity.delta_movement.y);
+        if (abs_delta_y < 0.1 && !mc777_entity_is_stepping_carefully(player)) {
+            double scale = 0.4 + abs_delta_y * 0.2;
+            Mc777Vec3 delta = player->entity.delta_movement;
+            mc777_entity_set_delta_movement(player, mc777_move_vec3(delta.x * scale,
+                delta.y * 1.0, delta.z * scale));
+        }
+    }
+    /* MagmaBlock hurts (server only); RedStoneOreBlock lights up, sculk and turtle eggs are server only */
 }
 
-/* Block.fallOn dispatch */
-static void mc777_block_fall_on(McLocalPlayer *player, int32_t state_id,
-    Mc777BlockPos pos, double fall_distance)
+/* state of one Entity.checkInsideBlocks(from, to, ...) walk */
+typedef struct {
+    McLocalPlayer *player;
+    Mc777Vec3 from, to;
+    Mc777Aabb deflated;
+    bool moved_far;
+    int32_t max_iterations;
+    int32_t iterations;
+    int32_t *last_step;
+    Mc777AabbList boxes;
+} Mc777MoveInsideWalk;
+
+/* Entity.checkInsideBlocks lambda (forEachBlockIntersectedBetween visitor) */
+static bool mc777_move_inside_visit(void *userdata, Mc777BlockPos pos, int32_t iteration)
 {
-    (void)player;
-    (void)state_id;
-    (void)pos;
-    (void)fall_distance;
+    Mc777MoveInsideWalk *walk = (Mc777MoveInsideWalk *)userdata;
+    McLocalPlayer *player = walk->player;
+    int32_t state;
+    const Mc777BlockPhys *phys;
+    Mc777Shape shape;
+    bool inside_block = false, inside_fluid = false;
+
+    if (!mc777_living_is_alive(player)) return false;
+    if (iteration >= walk->max_iterations) return false;
+    walk->iterations = iteration;
+    state = mc777_world_get_block_state(player->world, pos);
+    phys = mc777_block_phys(state);
+    if (phys == NULL || (phys->flags & MC777_BP_AIR) != 0U) return true;
+
+    if (mc777_block_entity_inside_shape(player->world, state, pos, player, &shape)) {
+        if (mc777_shape_is_block_singleton(&shape)) {
+            inside_block = true;
+        } else {
+            size_t i;
+            /* intersectShape.move(pos).toAabbs(): the boxes of the moved shape are
+             * the shape's boxes moved by the same offsets */
+            mc777_aabb_list_clear(&walk->boxes);
+            (void)mc777_shape_to_aabbs(&shape, &walk->boxes);
+            for (i = 0; i < walk->boxes.count; i++) {
+                walk->boxes.items[i] = mc777_aabb_move(walk->boxes.items[i],
+                    (double)pos.x, (double)pos.y, (double)pos.z);
+            }
+            inside_block = mc777_entity_collided_with_shape_moving_from(player,
+                walk->from, walk->to, &walk->boxes);
+        }
+    }
+    /* Entity.collidedWithFluid (Fluid.getAABB) */
+    if (phys->fluid != (uint8_t)MC777_FLUID_EMPTY) {
+        float height = mc777_fluid_get_height(player->world, state, pos);
+        mc777_aabb_list_clear(&walk->boxes);
+        /* pos.getY() + height is a float addition */
+        if (mc777_aabb_list_push(&walk->boxes, mc777_aabb((double)pos.x, (double)pos.y,
+                (double)pos.z, (double)pos.x + 1.0, (double)((float)pos.y + height),
+                (double)pos.z + 1.0))) {
+            inside_fluid = mc777_entity_collided_with_shape_moving_from(player,
+                walk->from, walk->to, &walk->boxes);
+        }
+    }
+    if ((inside_block || inside_fluid)
+        && mc777_move_visited_add(player, mc777_block_pos_as_long(pos))) {
+        if (inside_block) {
+            bool is_precise = walk->moved_far
+                || mc777_aabb_intersects_xyz(walk->deflated, (double)pos.x, (double)pos.y,
+                    (double)pos.z, (double)pos.x + 1.0, (double)pos.y + 1.0,
+                    (double)pos.z + 1.0);
+            mc777_move_advance_step(player, walk->last_step, iteration);
+            mc777_block_entity_inside(player, state, pos, is_precise);
+        }
+        if (inside_fluid) {
+            mc777_move_advance_step(player, walk->last_step, iteration);
+            mc777_move_fluid_state_entity_inside(player, phys->fluid);
+        }
+    }
+    return true;
+}
+
+/* Entity.checkInsideBlocks(Vec3, Vec3, StepBasedCollector, LongSet, int) */
+static int32_t mc777_move_check_inside_blocks_between(McLocalPlayer *player,
+    Mc777Vec3 from, Mc777Vec3 to, int32_t *last_step, int32_t max_iterations)
+{
+    Mc777MoveInsideWalk walk;
+    memset(&walk, 0, sizeof(walk));
+    walk.player = player;
+    walk.from = from;
+    walk.to = to;
+    walk.deflated = mc777_aabb_deflate_all(mc777_entity_make_bounding_box(player, to),
+        (double)1.0E-5F);
+    walk.moved_far = mc777_vec3_distance_to_sqr(from, to)
+        > mc777_mth_square(0.9999900000002526);
+    walk.max_iterations = max_iterations;
+    walk.iterations = 0;
+    walk.last_step = last_step;
+    (void)mc777_world_for_each_block_intersected_between(from, to, walk.deflated,
+        mc777_move_inside_visit, &walk);
+    mc777_aabb_list_free(&walk.boxes);
+    return walk.iterations + 1;
+}
+
+/* Entity.checkInsideBlocks */
+static void mc777_entity_check_inside_blocks(McLocalPlayer *player,
+    const Mc777Movement *movements, size_t count)
+{
+    int32_t last_step = -1;
+    size_t m;
+    if (!mc777_entity_is_affected_by_blocks(player)) return;
+    for (m = 0; m < count; m++) {
+        const Mc777Movement *movement = &movements[m];
+        Mc777Vec3 pos = movement->from;
+        Mc777Vec3 delta = mc777_move_vec3(movement->to.x - movement->from.x,
+            movement->to.y - movement->from.y, movement->to.z - movement->from.z);
+        int32_t max_iterations = 16;
+        if (movement->has_axis_dependent_original_movement
+            && mc777_vec3_length_sqr(delta) > 0.0) {
+            Mc777Axis order[3];
+            int a;
+            mc777_direction_axis_step_order(movement->axis_dependent_original_movement, order);
+            for (a = 0; a < 3; a++) {
+                double axis_move = mc777_vec3_get(delta, order[a]);
+                if (axis_move != 0.0) {
+                    Mc777Vec3 to = mc777_move_vec3_relative_positive(pos, order[a], axis_move);
+                    max_iterations -= mc777_move_check_inside_blocks_between(player, pos, to,
+                        &last_step, max_iterations);
+                    pos = to;
+                }
+            }
+        } else {
+            max_iterations -= mc777_move_check_inside_blocks_between(player, movement->from,
+                movement->to, &last_step, 16);
+        }
+        if (max_iterations <= 0) {
+            (void)mc777_move_check_inside_blocks_between(player, movement->to, movement->to,
+                &last_step, 1);
+        }
+    }
+    player->entity.visited_blocks_count = 0U;
+}
+
+/* Entity.applyEffectsFromBlocks(List<Movement>) */
+static void mc777_move_apply_effects_from_blocks_list(McLocalPlayer *player,
+    const Mc777Movement *movements, size_t count)
+{
+    if (!mc777_entity_is_affected_by_blocks(player)) return;
+    if (player->entity.on_ground) {
+        Mc777BlockPos effect_pos = mc777_entity_get_on_pos_legacy(player);
+        mc777_block_step_on(player, mc777_world_get_block_state(player->world, effect_pos),
+            effect_pos);
+    }
+    mc777_entity_check_inside_blocks(player, movements, count);
+    /* StepBasedCollector.applyAndClear */
+    mc777_move_flush_inside_effects(player);
+    /* isInRain() -> clearFire(): weather is not modelled; the rest is server only */
+}
+
+/* Entity.applyEffectsFromBlocks() */
+static void mc777_entity_apply_effects_from_blocks(McLocalPlayer *player)
+{
+    Mc777EntityFields *e = &player->entity;
+    Mc777Vec3 old_position = mc777_move_vec3(e->x_old, e->y_old, e->z_old);
+    uint32_t i;
+    e->final_movements_this_tick_count = 0U;
+    for (i = 0; i < e->movement_this_tick_count; i++) {
+        e->final_movements_this_tick[i] = e->movement_this_tick[
+            (e->movement_this_tick_head + i) % MC777_MAX_MOVEMENTS_THIS_TICK];
+    }
+    e->final_movements_this_tick_count = e->movement_this_tick_count;
+    mc777_entity_clear_movement_this_tick(player);
+    if (e->final_movements_this_tick_count == 0U) {
+        e->final_movements_this_tick[0] = mc777_move_movement(old_position, e->position);
+        e->final_movements_this_tick_count = 1U;
+    } else {
+        Mc777Vec3 last_to = e->final_movements_this_tick[e->final_movements_this_tick_count - 1U].to;
+        if (mc777_vec3_distance_to_sqr(last_to, e->position) > (double)9.9999994E-11F) {
+            e->final_movements_this_tick[e->final_movements_this_tick_count] =
+                mc777_move_movement(last_to, e->position);
+            e->final_movements_this_tick_count++;
+        }
+    }
+    mc777_move_apply_effects_from_blocks_list(player, e->final_movements_this_tick,
+        e->final_movements_this_tick_count);
+}
+
+/* Entity.applyEffectsFromBlocksForLastMovements */
+static void mc777_entity_apply_effects_from_blocks_for_last_movements(McLocalPlayer *player)
+{
+    mc777_move_apply_effects_from_blocks_list(player, player->entity.final_movements_this_tick,
+        player->entity.final_movements_this_tick_count);
+}
+
+/* Entity.applyEffectsFromBlocks(Vec3, Vec3) */
+static void mc777_entity_apply_effects_from_blocks_between(McLocalPlayer *player,
+    Mc777Vec3 from, Mc777Vec3 to)
+{
+    Mc777Movement movement = mc777_move_movement(from, to);
+    mc777_move_apply_effects_from_blocks_list(player, &movement, 1U);
+}
+
+/* Entity.isStateClimbable */
+static bool mc777_move_is_state_climbable(const Mc777BlockPhys *phys)
+{
+    return (phys->flags & MC777_BP_TAG_CLIMBABLE) != 0U
+        || phys->kind == (uint8_t)MC777_BLOCK_KIND_POWDER_SNOW;
+}
+
+/* Entity.vibrationAndSoundEffectsFromBlock (whether a step was produced) */
+static bool mc777_move_step_effects_from_block(const McLocalPlayer *player,
+    const Mc777BlockPhys *phys, Mc777Vec3 movement)
+{
+    bool climbable;
+    if ((phys->flags & MC777_BP_AIR) != 0U) return false;
+    climbable = mc777_move_is_state_climbable(phys);
+    /* isOnRails() is false for players */
+    return (player->entity.on_ground || climbable
+               || (mc777_entity_is_crouching(player) && movement.y == 0.0))
+        && !mc777_entity_is_swimming(player);
+}
+
+/* Entity.applyMovementEmissionAndPlaySound (distance bookkeeping; sounds and events left out) */
+static void mc777_move_apply_movement_emission(McLocalPlayer *player, Mc777Vec3 movement,
+    Mc777BlockPos effect_pos, int32_t effect_state)
+{
+    Mc777EntityFields *e = &player->entity;
+    float moved = (float)(mc777_vec3_length(movement) * (double)0.6F);
+    float horizontal_moved = (float)(mc777_vec3_horizontal_distance(movement) * (double)0.6F);
+    Mc777BlockPos supporting_pos = mc777_entity_get_on_pos(player, 1.0E-5F);
+    const Mc777BlockPhys *supporting = mc777_world_get_block_phys(player->world, supporting_pos);
+    bool climbing = mc777_move_is_state_climbable(supporting);
+    e->move_dist += climbing ? moved : horizontal_moved;
+    e->fly_dist += moved;
+    if (e->move_dist > e->next_step && (supporting->flags & MC777_BP_AIR) == 0U) {
+        bool only_effect_state = mc777_block_pos_equal(supporting_pos, effect_pos);
+        const Mc777BlockPhys *effect = mc777_block_phys(effect_state);
+        bool produced = effect != NULL
+            && mc777_move_step_effects_from_block(player, effect, movement);
+        if (!only_effect_state) {
+            produced = mc777_move_step_effects_from_block(player, supporting, movement)
+                || produced;
+        }
+        if (produced || mc777_entity_is_in_water(player)) {
+            /* Entity.nextStep */
+            e->next_step = (float)(mc777_java_f2i(e->move_dist) + 1);
+        }
+    }
+    /* processFlappingMovement: players do not flap */
+}
+
+/* Entity.move (non-virtual body; LocalPlayer.move calls it as super.move) */
+static void mc777_entity_move_base(McLocalPlayer *player, Mc777MoverType mover_type,
+    Mc777Vec3 delta)
+{
+    Mc777EntityFields *e = &player->entity;
+    Mc777Vec3 movement;
+    double movement_length;
+    bool x_collision, z_collision, moved_vertically;
+    Mc777BlockPos effect_pos;
+    int32_t effect_state;
+    float block_speed_factor;
+
+    if (e->no_physics) {
+        mc777_entity_set_pos(player, mc777_move_vec3(e->position.x + delta.x,
+            e->position.y + delta.y, e->position.z + delta.z));
+        /* recordMovement: the local player has no interpolation to adjust */
+        e->horizontal_collision = false;
+        e->vertical_collision = false;
+        e->vertical_collision_below = false;
+        e->minor_horizontal_collision = false;
+        return;
+    }
+    /* MoverType.PISTON: limitPistonMovement is out of scope (moving pistons do not collide) */
+    if (mc777_vec3_length_sqr(e->stuck_speed_multiplier) > 1.0E-7) {
+        if (mover_type != MC777_MOVER_PISTON) {
+            delta = mc777_vec3_multiply(delta, e->stuck_speed_multiplier);
+        }
+        e->stuck_speed_multiplier = mc777_move_vec3(0.0, 0.0, 0.0);
+        mc777_entity_set_delta_movement(player, mc777_move_vec3(0.0, 0.0, 0.0));
+    }
+    delta = mc777_entity_maybe_back_off_from_edge(player, delta, mover_type);
+    movement = mc777_entity_collide(player, delta);
+    movement_length = mc777_vec3_length_sqr(movement);
+    if (movement_length > 1.0E-7 || mc777_vec3_length_sqr(delta) - movement_length < 1.0E-7) {
+        Mc777Vec3 pos, new_position;
+        Mc777Movement record;
+        if (e->fall_distance != 0.0 && movement_length >= 1.0) {
+            double check_distance = mc777_java_min(mc777_vec3_length(movement), 8.0);
+            Mc777Vec3 check_to = mc777_vec3_add(e->position,
+                mc777_vec3_scale(mc777_vec3_normalize(movement), check_distance));
+            Mc777ClipContext clip;
+            Mc777BlockHitResult hit;
+            memset(&clip, 0, sizeof(clip));
+            memset(&hit, 0, sizeof(hit));
+            clip.from = e->position;
+            clip.to = check_to;
+            clip.block = (uint8_t)MC777_CLIP_BLOCK_FALLDAMAGE_RESETTING;
+            clip.fluid = (uint8_t)MC777_CLIP_FLUID_WATER;
+            clip.entity_is_player = true;
+            clip.collision = mc777_collision_context_of(player);
+            hit.miss = true;
+            (void)mc777_world_clip(player->world, &clip, &hit);
+            if (!hit.miss) mc777_entity_reset_fall_distance(player);
+        }
+        pos = e->position;
+        new_position = mc777_vec3_add(pos, movement);
+        record = mc777_move_movement(pos, new_position);
+        record.has_axis_dependent_original_movement = true;
+        record.axis_dependent_original_movement = delta;
+        mc777_entity_add_movement_this_tick(player, record);
+        mc777_entity_set_pos(player, new_position);
+        /* recordMovement: no interpolation for the local player */
+    }
+    x_collision = !mc777_mth_equal(delta.x, movement.x);
+    z_collision = !mc777_mth_equal(delta.z, movement.z);
+    e->horizontal_collision = x_collision || z_collision;
+    moved_vertically = mc777_java_abs(delta.y) > 0.0;
+    if (moved_vertically || mc777_entity_is_local_instance_authoritative(player)) {
+        e->vertical_collision = delta.y != movement.y;
+        e->vertical_collision_below = e->vertical_collision && delta.y < 0.0;
+        mc777_entity_set_on_ground_with_movement(player, e->vertical_collision_below,
+            e->horizontal_collision, movement);
+    }
+    if (e->horizontal_collision) {
+        e->minor_horizontal_collision = mc777_entity_is_horizontal_collision_minor(player,
+            movement);
+    } else {
+        e->minor_horizontal_collision = false;
+    }
+    effect_pos = mc777_entity_get_on_pos_legacy(player);
+    effect_state = mc777_world_get_block_state(player->world, effect_pos);
+    if (mc777_entity_is_local_instance_authoritative(player)) {
+        mc777_entity_check_fall_damage(player, movement.y, e->on_ground, effect_state,
+            effect_pos);
+    }
+    if (e->removed) return;
+    if (mc777_entity_can_simulate_movement(player)
+        && ((moved_vertically && e->vertical_collision) || e->horizontal_collision)) {
+        mc777_entity_restitute_movement_after_collisions(player, effect_state, x_collision,
+            z_collision, movement);
+    }
+    /* Player.getMovementEmission: NONE when flying or sneaking on the ground */
+    if (!player->player.abilities.flying
+        && !(e->on_ground && mc777_entity_is_shift_key_down(player)) && !e->is_passenger) {
+        mc777_move_apply_movement_emission(player, movement, effect_pos, effect_state);
+    }
+    block_speed_factor = mc777_entity_get_block_speed_factor(player);
+    mc777_entity_set_delta_movement(player, mc777_vec3_multiply_xyz(e->delta_movement,
+        (double)block_speed_factor, 1.0, (double)block_speed_factor));
+}
+
+/* Entity.move (virtual: LocalPlayer.move) */
+static void mc777_entity_move(McLocalPlayer *player, Mc777MoverType mover_type,
+    Mc777Vec3 movement)
+{
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        mc777_local_player_move(player, mover_type, movement);
+        return;
+    }
+    mc777_entity_move_base(player, mover_type, movement);
 }
 
 /* ===== MEDIUM MOVE END ===== */
