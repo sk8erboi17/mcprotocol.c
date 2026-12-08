@@ -43600,1327 +43600,3342 @@ static int mc777_effect_from_name(const char *name)
 /* ===== MEDIUM MATH BEGIN ===== */
 /* Owner: Task 5 (Mth, Vec3, AABB, VoxelShape core). */
 
+/*
+ * Java arithmetic in portable C. The reference is the vanilla client JVM
+ * (HotSpot). Most of java.lang.Math is exactly specified (floor, ceil,
+ * sqrt, round, %, min, max) and is reproduced here in integer/IEEE code
+ * without libm. Math.sin and Math.cos are not: HotSpot replaces them with a
+ * platform stub. mc777_java_sin/cos reproduce the aarch64 stub, which runs
+ * the fdlibm algorithm with fused multiply-adds in the kernels and takes
+ * the kernel branch from the unreduced argument; this matched the 26.3
+ * launcher runtime (OpenJDK 25.0.1, macOS arm64) bit for bit on 11 million
+ * arguments, branch thresholds included. The x86-64 HotSpot stub is a
+ * different algorithm and can differ in the last bit. The fused operations
+ * use mc777_math_fma, an exact software fused multiply-add, so the result
+ * does not depend on the build machine. Math.asin/acos/atan/atan2 have no
+ * HotSpot stub and are fdlibm (StrictMath) as written.
+ */
+
+/* ---- bit access ---- */
+
+static uint64_t mc777_math_dbits(double value)
+{
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+/* Double.longBitsToDouble */
+static double mc777_math_bitsd(uint64_t bits)
+{
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+/* Float.floatToRawIntBits */
+static uint32_t mc777_math_fbits(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+/* Float.intBitsToFloat */
+static float mc777_math_bitsf(uint32_t bits)
+{
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+/* two's complement reinterpretation (Java int/long narrowing) */
+static int32_t mc777_math_u32_to_i32(uint32_t value)
+{
+    if (value <= (uint32_t)INT32_MAX) return (int32_t)value;
+    return (int32_t)(value - 2147483648U) - INT32_MAX - 1;
+}
+
+/* a 64-bit pattern read as a Java long */
+static int64_t mc777_math_u64_to_i64(uint64_t value)
+{
+    if (value <= (uint64_t)INT64_MAX) return (int64_t)value;
+    return (int64_t)(value - 9223372036854775808ULL) - INT64_MAX - 1;
+}
+
+/* Java int + - * (wrapping) */
+static int32_t mc777_math_iadd(int32_t a, int32_t b)
+{
+    return mc777_math_u32_to_i32((uint32_t)a + (uint32_t)b);
+}
+
+/* Java int subtraction (wraps) */
+static int32_t mc777_math_isub(int32_t a, int32_t b)
+{
+    return mc777_math_u32_to_i32((uint32_t)a - (uint32_t)b);
+}
+
+/* Java int multiplication (wraps) */
+static int32_t mc777_math_imul(int32_t a, int32_t b)
+{
+    return mc777_math_u32_to_i32((uint32_t)a * (uint32_t)b);
+}
+
+/* Java long >> (arithmetic shift, 0 <= shift < 64) */
+static int64_t mc777_math_asr64(int64_t value, int shift)
+{
+    if (value >= 0) return value >> shift;
+    return -1 - ((-1 - value) >> shift);
+}
+
+/* Java int >> (arithmetic shift, 0 <= shift < 32) */
+static int32_t mc777_math_asr32(int32_t value, int shift)
+{
+    if (value >= 0) return value >> shift;
+    return -1 - ((-1 - value) >> shift);
+}
+
+/* high and low 32-bit words of a double (fdlibm __HI/__LO) */
+static int32_t mc777_math_hi(double value)
+{
+    return mc777_math_u32_to_i32((uint32_t)(mc777_math_dbits(value) >> 32));
+}
+
+/* fdlibm __LO: low word of a double */
+static uint32_t mc777_math_lo(double value)
+{
+    return (uint32_t)(mc777_math_dbits(value) & 0xFFFFFFFFU);
+}
+
+/* fdlibm INSERT_WORDS */
+static double mc777_math_words(uint32_t high, uint32_t low)
+{
+    return mc777_math_bitsd(((uint64_t)high << 32) | low);
+}
+
+#define MC777_MATH_NAN_BITS 0x7FF8000000000000ULL /* Double.NaN */
+
+/* ---- Java narrowing casts (JLS 5.1.3) ---- */
+
 /* Java (int) cast of a double (saturating, NaN -> 0) */
 static int32_t mc777_java_d2i(double value)
 {
-    (void)value;
-    return 0;
+    if (isnan(value)) return 0;
+    if (value >= 2147483647.0) return INT32_MAX;
+    if (value <= -2147483648.0) return INT32_MIN;
+    return (int32_t)value;
 }
 
 /* Java (long) cast of a double */
 static int64_t mc777_java_d2l(double value)
 {
-    (void)value;
-    return 0;
+    if (isnan(value)) return 0;
+    if (value >= 0x1p63) return INT64_MAX;
+    if (value <= -0x1p63) return INT64_MIN;
+    return (int64_t)value;
 }
 
 /* Java (int) cast of a float */
 static int32_t mc777_java_f2i(float value)
 {
-    (void)value;
-    return 0;
+    if (isnan(value)) return 0;
+    if (value >= 0x1p31F) return INT32_MAX;
+    if (value <= -0x1p31F) return INT32_MIN;
+    return (int32_t)value;
 }
 
 /* Java (long) cast of a float */
 static int64_t mc777_java_f2l(float value)
 {
-    (void)value;
-    return 0;
+    if (isnan(value)) return 0;
+    if (value >= 0x1p63F) return INT64_MAX;
+    if (value <= -0x1p63F) return INT64_MIN;
+    return (int64_t)value;
 }
+
+/* ---- java.lang.Math, exactly specified operations ---- */
 
 /* Math.floor */
 static double mc777_java_floor(double value)
 {
-    (void)value;
-    return 0.0;
+    uint64_t bits = mc777_math_dbits(value);
+    int exponent = (int)((bits >> 52) & 0x7FFU) - 1023;
+    uint64_t mask;
+    if (exponent < 0) {
+        if (value == 0.0) return value;
+        return (bits >> 63) != 0U ? -1.0 : 0.0;
+    }
+    if (exponent >= 52) return value;
+    mask = 0x000FFFFFFFFFFFFFULL >> exponent;
+    if ((bits & mask) == 0U) return value;
+    if ((bits >> 63) != 0U) bits += mask;
+    return mc777_math_bitsd(bits & ~mask);
 }
 
 /* Math.ceil */
 static double mc777_java_ceil(double value)
 {
-    (void)value;
-    return 0.0;
+    uint64_t bits = mc777_math_dbits(value);
+    int exponent = (int)((bits >> 52) & 0x7FFU) - 1023;
+    uint64_t mask;
+    if (exponent < 0) {
+        if (value == 0.0) return value;
+        return (bits >> 63) != 0U ? -0.0 : 1.0;
+    }
+    if (exponent >= 52) return value;
+    mask = 0x000FFFFFFFFFFFFFULL >> exponent;
+    if ((bits & mask) == 0U) return value;
+    if ((bits >> 63) == 0U) bits += mask;
+    return mc777_math_bitsd(bits & ~mask);
+}
+
+/* Math.round(double) */
+static int64_t mc777_math_round(double value)
+{
+    uint64_t bits = mc777_math_dbits(value);
+    int64_t biased_exponent = (int64_t)((bits >> 52) & 0x7FFU);
+    int64_t shift = 1074 - biased_exponent;
+    if (shift >= 0 && shift < 64) {
+        int64_t r = (int64_t)((bits & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL);
+        if ((bits >> 63) != 0U) r = -r;
+        return mc777_math_asr64(mc777_math_asr64(r, (int)shift) + 1, 1);
+    }
+    return mc777_java_d2l(value);
+}
+
+/* the double % operator (exact IEEE remainder of truncating division) */
+static double mc777_math_fmod(double x, double y)
+{
+    uint64_t ux = mc777_math_dbits(x);
+    uint64_t uy = mc777_math_dbits(y);
+    int ex = (int)((ux >> 52) & 0x7FFU);
+    int ey = (int)((uy >> 52) & 0x7FFU);
+    uint64_t sign = ux & 0x8000000000000000ULL;
+    uint64_t i;
+    if (isnan(x)) return x;
+    if (isnan(y)) return y;
+    if ((uy << 1) == 0U || ex == 0x7FF) return mc777_math_bitsd(MC777_MATH_NAN_BITS);
+    if ((ux << 1) <= (uy << 1)) {
+        if ((ux << 1) == (uy << 1)) return mc777_math_bitsd(sign);
+        return x;
+    }
+    if (ex == 0) {
+        for (i = ux << 12; (i >> 63) == 0U; ex--, i <<= 1) {
+        }
+        ux <<= -ex + 1;
+    } else {
+        ux &= 0x000FFFFFFFFFFFFFULL;
+        ux |= 0x0010000000000000ULL;
+    }
+    if (ey == 0) {
+        for (i = uy << 12; (i >> 63) == 0U; ey--, i <<= 1) {
+        }
+        uy <<= -ey + 1;
+    } else {
+        uy &= 0x000FFFFFFFFFFFFFULL;
+        uy |= 0x0010000000000000ULL;
+    }
+    for (; ex > ey; ex--) {
+        i = ux - uy;
+        if ((i >> 63) == 0U) {
+            if (i == 0U) return mc777_math_bitsd(sign);
+            ux = i;
+        }
+        ux <<= 1;
+    }
+    i = ux - uy;
+    if ((i >> 63) == 0U) {
+        if (i == 0U) return mc777_math_bitsd(sign);
+        ux = i;
+    }
+    for (; (ux >> 52) == 0U; ux <<= 1, ex--) {
+    }
+    if (ex > 0) {
+        ux -= 0x0010000000000000ULL;
+        ux |= (uint64_t)ex << 52;
+    } else {
+        ux >>= -ex + 1;
+    }
+    return mc777_math_bitsd(ux | sign);
+}
+
+/* the float % operator; the exact remainder of two floats is a float */
+static float mc777_math_fmodf(float x, float y)
+{
+    return (float)mc777_math_fmod((double)x, (double)y);
 }
 
 /* Math.sqrt (correctly rounded) */
 static double mc777_java_sqrt(double value)
 {
-    (void)value;
-    return 0.0;
-}
-
-/* Math.sin (StrictMath/fdlibm results) */
-static double mc777_java_sin(double value)
-{
-    (void)value;
-    return 0.0;
-}
-
-/* Math.cos */
-static double mc777_java_cos(double value)
-{
-    (void)value;
-    return 0.0;
-}
-
-/* Math.asin */
-static double mc777_java_asin(double value)
-{
-    (void)value;
-    return 0.0;
-}
-
-/* Math.acos */
-static double mc777_java_acos(double value)
-{
-    (void)value;
-    return 0.0;
-}
-
-/* Math.atan */
-static double mc777_java_atan(double value)
-{
-    (void)value;
-    return 0.0;
-}
-
-/* Math.atan2 */
-static double mc777_java_atan2(double y, double x)
-{
-    (void)y;
-    (void)x;
-    return 0.0;
+    uint64_t bits = mc777_math_dbits(value);
+    uint64_t mantissa = bits & 0x000FFFFFFFFFFFFFULL;
+    int exponent = (int)((bits >> 52) & 0x7FFU);
+    int scale;
+    uint64_t root = 0U;
+    uint64_t rest = 0U;
+    int i;
+    if (isnan(value) || value == 0.0) return value;
+    if ((bits >> 63) != 0U) return mc777_math_bitsd(MC777_MATH_NAN_BITS);
+    if (exponent == 0x7FF) return value;
+    if (exponent == 0) {
+        scale = -1074;
+        while (mantissa < 0x0010000000000000ULL) {
+            mantissa <<= 1;
+            scale--;
+        }
+    } else {
+        mantissa |= 0x0010000000000000ULL;
+        scale = exponent - 1075;
+    }
+    /* value = mantissa * 2^scale with mantissa in [2^52, 2^53); make the
+     * exponent of mantissa * 2^-52 even, then take the 53-bit integer root
+     * of mantissa * 2^52 two input bits at a time. */
+    scale += 52;
+    if (scale % 2 != 0) {
+        mantissa <<= 1;
+        scale -= 1;
+    }
+    for (i = 52; i >= 0; i--) {
+        uint64_t pair = 2 * i >= 52 ? (mantissa >> (2 * i - 52)) & 3U : 0U;
+        uint64_t trial;
+        rest = (rest << 2) | pair;
+        trial = (root << 2) | 1U;
+        root <<= 1;
+        if (rest >= trial) {
+            rest -= trial;
+            root |= 1U;
+        }
+    }
+    if (rest > root) root++;
+    return mc777_math_bitsd(((uint64_t)(scale / 2 + 1023) << 52) + (root - 0x0010000000000000ULL));
 }
 
 /* Math.abs(double) */
 static double mc777_java_abs(double value)
 {
-    (void)value;
-    return 0.0;
+    return mc777_math_bitsd(mc777_math_dbits(value) & 0x7FFFFFFFFFFFFFFFULL);
 }
 
 /* Math.abs(float) */
 static float mc777_java_absf(float value)
 {
-    (void)value;
-    return 0.0F;
+    return mc777_math_bitsf(mc777_math_fbits(value) & 0x7FFFFFFFU);
 }
 
 /* Math.signum(double) */
 static double mc777_java_signum(double value)
 {
-    (void)value;
-    return 0.0;
+    if (value == 0.0 || isnan(value)) return value;
+    return value < 0.0 ? -1.0 : 1.0;
 }
 
-/* Math.max(double, double) (NaN and signed zero rules) */
+/* Math.max(double, double) */
 static double mc777_java_max(double a, double b)
 {
-    (void)a;
-    (void)b;
-    return 0.0;
+    if (isnan(a)) return a;
+    if (a == 0.0 && b == 0.0 && mc777_math_dbits(a) == 0x8000000000000000ULL) return b;
+    return a >= b ? a : b;
 }
 
 /* Math.min(double, double) */
 static double mc777_java_min(double a, double b)
 {
-    (void)a;
-    (void)b;
-    return 0.0;
+    if (isnan(a)) return a;
+    if (a == 0.0 && b == 0.0 && mc777_math_dbits(b) == 0x8000000000000000ULL) return b;
+    return a <= b ? a : b;
 }
 
 /* Math.max(float, float) */
 static float mc777_java_maxf(float a, float b)
 {
-    (void)a;
-    (void)b;
-    return 0.0F;
+    if (isnan(a)) return a;
+    if (a == 0.0F && b == 0.0F && mc777_math_fbits(a) == 0x80000000U) return b;
+    return a >= b ? a : b;
 }
 
 /* Math.min(float, float) */
 static float mc777_java_minf(float a, float b)
 {
-    (void)a;
-    (void)b;
-    return 0.0F;
+    if (isnan(a)) return a;
+    if (a == 0.0F && b == 0.0F && mc777_math_fbits(b) == 0x80000000U) return b;
+    return a <= b ? a : b;
 }
 
 /* Math.toRadians */
 static double mc777_java_to_radians(double degrees)
 {
-    (void)degrees;
-    return 0.0;
+    return degrees * 0.017453292519943295;
+}
+
+/* ---- exact fused multiply-add (round(a * b + c) with one rounding) ---- */
+
+/* Two-product and two-sum are exact here; the low-order sum is rounded to
+ * odd so that the final rounding to nearest is not a double rounding
+ * (Boldo and Melquiond, "Emulation of FMA and correctly rounded sums").
+ * Operands outside [2^-400, 2^400] fall back to the unfused expression; the
+ * trig kernels, the only callers, never produce them. */
+static int mc777_math_fma_exponent(double value)
+{
+    return (int)((mc777_math_dbits(value) >> 52) & 0x7FFU) - 1023;
+}
+
+/* Math.fma(double, double, double): a * b + c rounded once */
+static double mc777_math_fma(double a, double b, double c)
+{
+    const double split = 134217729.0; /* 2^27 + 1 */
+    double product = a * b;
+    double a_scaled, a_high, a_low, b_scaled, b_high, b_low, product_low;
+    double sum_high, sum_low, partial, rest, low, back;
+    int ea, eb, ec;
+    if (a == 0.0 || b == 0.0 || c == 0.0 || !isfinite(a) || !isfinite(b)
+        || !isfinite(c)) {
+        return product + c;
+    }
+    ea = mc777_math_fma_exponent(a);
+    eb = mc777_math_fma_exponent(b);
+    ec = mc777_math_fma_exponent(c);
+    if (ea < -400 || ea > 400 || eb < -400 || eb > 400 || ec < -400 || ec > 400) return product + c;
+    a_scaled = split * a;
+    a_high = a_scaled - (a_scaled - a);
+    a_low = a - a_high;
+    b_scaled = split * b;
+    b_high = b_scaled - (b_scaled - b);
+    b_low = b - b_high;
+    product_low = ((a_high * b_high - product) + a_high * b_low + a_low * b_high) + a_low * b_low;
+    sum_high = c + product;
+    back = sum_high - c;
+    sum_low = (c - (sum_high - back)) + (product - back);
+    partial = sum_low + product_low;
+    back = partial - sum_low;
+    rest = (sum_low - (partial - back)) + (product_low - back);
+    low = partial;
+    if (rest != 0.0) {
+        uint64_t bits = mc777_math_dbits(partial);
+        if ((bits & 1U) == 0U) {
+            if ((rest > 0.0) == (partial > 0.0)) bits++;
+            else bits--;
+            low = mc777_math_bitsd(bits);
+        }
+    }
+    return sum_high + low;
+}
+
+/* ---- fdlibm (StrictMath) building blocks ---- */
+
+static const double mc777_math_s1 = -0x1.5555555555549p-3;
+static const double mc777_math_s2 = 0x1.111111110f8a6p-7;
+static const double mc777_math_s3 = -0x1.a01a019c161d5p-13;
+static const double mc777_math_s4 = 0x1.71de357b1fe7dp-19;
+static const double mc777_math_s5 = -0x1.ae5e68a2b9cebp-26;
+static const double mc777_math_s6 = 0x1.5d93a5acfd57cp-33;
+static const double mc777_math_c1 = 0x1.555555555554cp-5;
+static const double mc777_math_c2 = -0x1.6c16c16c15177p-10;
+static const double mc777_math_c3 = 0x1.a01a019cb1590p-16;
+static const double mc777_math_c4 = -0x1.27e4f809c52adp-22;
+static const double mc777_math_c5 = 0x1.1ee9ebdb4b1c4p-29;
+static const double mc777_math_c6 = -0x1.8fae9be8838d4p-37;
+
+/* fdlibm __kernel_sin as the HotSpot aarch64 Math.sin stub evaluates it:
+ * fused multiply-adds, and no tiny-argument shortcut after reduction */
+static double mc777_math_kernel_sin(double x, double y, int reduced)
+{
+    double z, v, r;
+    if (!reduced) {
+        int32_t ix = mc777_math_hi(x) & 0x7FFFFFFF;
+        if (ix < 0x3E400000 && mc777_java_d2i(x) == 0) return x;
+    }
+    z = x * x;
+    v = z * x;
+    r = mc777_math_fma(z, mc777_math_s6, mc777_math_s5);
+    r = mc777_math_fma(z, r, mc777_math_s4);
+    r = mc777_math_fma(z, r, mc777_math_s3);
+    r = mc777_math_fma(z, r, mc777_math_s2);
+    if (!reduced) return mc777_math_fma(v, mc777_math_fma(z, r, mc777_math_s1), x);
+    return x - mc777_math_fma(-v, mc777_math_s1,
+        mc777_math_fma(z, mc777_math_fma(-v, r, 0.5 * y), -y));
+}
+
+/* fdlibm __kernel_cos as the HotSpot aarch64 stub evaluates it; ix is the
+ * high word of the unreduced |argument|, and unlike fdlibm the stub takes
+ * the small-|x| branch for ix == 0x3FD33333 too (measured on 26.3's JVM) */
+static double mc777_math_kernel_cos(double x, double y, int32_t ix)
+{
+    double z = x * x;
+    double p, t, qx, hz, a;
+    p = mc777_math_fma(z, mc777_math_c6, mc777_math_c5);
+    p = mc777_math_fma(z, p, mc777_math_c4);
+    p = mc777_math_fma(z, p, mc777_math_c3);
+    p = mc777_math_fma(z, p, mc777_math_c2);
+    p = mc777_math_fma(z, p, mc777_math_c1);
+    t = mc777_math_fma(z * z, p, -(x * y));
+    if (ix <= 0x3FD33333) return 1.0 - (0.5 * z - t);
+    if (ix > 0x3FE90000) qx = 0.28125;
+    else qx = mc777_math_words((uint32_t)(ix - 0x00200000), 0U);
+    hz = 0.5 * z - qx;
+    a = 1.0 - qx;
+    return a - (hz - t);
+}
+
+static const int32_t mc777_math_two_over_pi[66] = {
+    0xA2F983, 0x6E4E44, 0x1529FC, 0x2757D1, 0xF534DD, 0xC0DB62, 0x95993C,
+    0x439041, 0xFE5163, 0xABDEBB, 0xC561B7, 0x246E3A, 0x424DD2, 0xE00649,
+    0x2EEA09, 0xD1921C, 0xFE1DEB, 0x1CB129, 0xA73EE8, 0x8235F5, 0x2EBB44,
+    0x84E99C, 0x7026B4, 0x5F7E41, 0x3991D6, 0x398353, 0x39F49C, 0x845F8B,
+    0xBDF928, 0x3B1FF8, 0x97FFDE, 0x05980F, 0xEF2F11, 0x8B5A0A, 0x6D1F6D,
+    0x367ECF, 0x27CB09, 0xB74F46, 0x3F669E, 0x5FEA2D, 0x7527BA, 0xC7EBE5,
+    0xF17B3D, 0x0739F7, 0x8A5292, 0xEA6BFB, 0x5FB11F, 0x8D5D08, 0x560330,
+    0x46FC7B, 0x6BABF0, 0xCFBC20, 0x9AF436, 0x1DA9E3, 0x91615E, 0xE61B08,
+    0x659985, 0x5F14A0, 0x68408D, 0xFFD880, 0x4D7327, 0x310606, 0x1556CA,
+    0x73A8C9, 0x60E27B, 0xC08C6B
+};
+
+static const double mc777_math_pio2_parts[8] = {
+    0x1.921fb40000000p+0, 0x1.4442d00000000p-24, 0x1.8469880000000p-48,
+    0x1.8cc5160000000p-72, 0x1.01b8380000000p-96, 0x1.a252040000000p-120,
+    0x1.3822280000000p-145, 0x1.9f31d00000000p-169
+};
+
+static const int32_t mc777_math_npio2_hw[32] = {
+    0x3FF921FB, 0x400921FB, 0x4012D97C, 0x401921FB, 0x401F6A7A, 0x4022D97C,
+    0x4025FDBB, 0x402921FB, 0x402C463A, 0x402F6A7A, 0x4031475C, 0x4032D97C,
+    0x40346B9C, 0x4035FDBB, 0x40378FDB, 0x403921FB, 0x403AB41B, 0x403C463A,
+    0x403DD85A, 0x403F6A7A, 0x40407E4C, 0x4041475C, 0x4042106C, 0x4042D97C,
+    0x4043A28C, 0x40446B9C, 0x404534AC, 0x4045FDBB, 0x4046C6CB, 0x40478FDB,
+    0x404858EB, 0x404921FB
+};
+
+/* fdlibm scalbn for the normal range the reductions use */
+static double mc777_math_scalbn(double value, int n)
+{
+    while (n > 1000) {
+        value *= 0x1p1000;
+        n -= 1000;
+    }
+    while (n < -1000) {
+        value *= 0x1p-1000;
+        n += 1000;
+    }
+    return value * mc777_math_bitsd((uint64_t)(n + 1023) << 52);
+}
+
+/* fdlibm __kernel_rem_pio2 (double precision, prec = 2) */
+static int mc777_math_kernel_rem_pio2(const double *x, double *y, int e0, int nx)
+{
+    const int jk = 4;
+    const int jp = 4;
+    const double two24 = 0x1p24;
+    const double twon24 = 0x1p-24;
+    int jz, jx, jv, carry, n, i, j, k, m, q0, ih;
+    int32_t iq[20];
+    double z, fw, f[20], fq[20], q[20];
+    jx = nx - 1;
+    jv = (e0 - 3) / 24;
+    if (jv < 0) jv = 0;
+    q0 = e0 - 24 * (jv + 1);
+    j = jv - jx;
+    m = jx + jk;
+    for (i = 0; i <= m; i++, j++) f[i] = j < 0 ? 0.0 : (double)mc777_math_two_over_pi[j];
+    for (i = 0; i <= jk; i++) {
+        for (j = 0, fw = 0.0; j <= jx; j++) fw += x[j] * f[jx + i - j];
+        q[i] = fw;
+    }
+    jz = jk;
+    for (;;) {
+        for (i = 0, j = jz, z = q[jz]; j > 0; i++, j--) {
+            fw = (double)mc777_java_d2i(twon24 * z);
+            iq[i] = mc777_java_d2i(z - two24 * fw);
+            z = q[j - 1] + fw;
+        }
+        z = mc777_math_scalbn(z, q0);
+        z -= 8.0 * mc777_java_floor(z * 0.125);
+        n = mc777_java_d2i(z);
+        z -= (double)n;
+        ih = 0;
+        if (q0 > 0) {
+            i = iq[jz - 1] >> (24 - q0);
+            n += i;
+            iq[jz - 1] -= i << (24 - q0);
+            ih = iq[jz - 1] >> (23 - q0);
+        } else if (q0 == 0) {
+            ih = iq[jz - 1] >> 23;
+        } else if (z >= 0.5) {
+            ih = 2;
+        }
+        if (ih > 0) {
+            n += 1;
+            carry = 0;
+            for (i = 0; i < jz; i++) {
+                j = iq[i];
+                if (carry == 0) {
+                    if (j != 0) {
+                        carry = 1;
+                        iq[i] = 0x1000000 - j;
+                    }
+                } else {
+                    iq[i] = 0xFFFFFF - j;
+                }
+            }
+            if (q0 == 1) iq[jz - 1] &= 0x7FFFFF;
+            else if (q0 == 2) iq[jz - 1] &= 0x3FFFFF;
+            if (ih == 2) {
+                z = 1.0 - z;
+                if (carry != 0) z -= mc777_math_scalbn(1.0, q0);
+            }
+        }
+        if (z == 0.0) {
+            j = 0;
+            for (i = jz - 1; i >= jk; i--) j |= iq[i];
+            if (j == 0) {
+                for (k = 1; iq[jk - k] == 0; k++) {
+                }
+                for (i = jz + 1; i <= jz + k; i++) {
+                    f[jx + i] = (double)mc777_math_two_over_pi[jv + i];
+                    for (j = 0, fw = 0.0; j <= jx; j++) fw += x[j] * f[jx + i - j];
+                    q[i] = fw;
+                }
+                jz += k;
+                continue;
+            }
+        }
+        break;
+    }
+    if (z == 0.0) {
+        jz -= 1;
+        q0 -= 24;
+        while (iq[jz] == 0) {
+            jz--;
+            q0 -= 24;
+        }
+    } else {
+        z = mc777_math_scalbn(z, -q0);
+        if (z >= two24) {
+            fw = (double)mc777_java_d2i(twon24 * z);
+            iq[jz] = mc777_java_d2i(z - two24 * fw);
+            jz += 1;
+            q0 += 24;
+            iq[jz] = mc777_java_d2i(fw);
+        } else {
+            iq[jz] = mc777_java_d2i(z);
+        }
+    }
+    fw = mc777_math_scalbn(1.0, q0);
+    for (i = jz; i >= 0; i--) {
+        q[i] = fw * (double)iq[i];
+        fw *= twon24;
+    }
+    for (i = jz; i >= 0; i--) {
+        for (fw = 0.0, k = 0; k <= jp && k <= jz - i; k++) fw += mc777_math_pio2_parts[k] * q[i + k];
+        fq[jz - i] = fw;
+    }
+    fw = 0.0;
+    for (i = jz; i >= 0; i--) fw += fq[i];
+    y[0] = ih == 0 ? fw : -fw;
+    fw = fq[0] - fw;
+    for (i = 1; i <= jz; i++) fw += fq[i];
+    y[1] = ih == 0 ? fw : -fw;
+    return n & 7;
+}
+
+/* fdlibm __ieee754_rem_pio2 */
+static int mc777_math_rem_pio2(double x, double *y)
+{
+    const double invpio2 = 0x1.45f306dc9c883p-1;
+    const double pio2_1 = 0x1.921fb54400000p+0;
+    const double pio2_1t = 0x1.0b4611a626331p-34;
+    const double pio2_2 = 0x1.0b4611a600000p-34;
+    const double pio2_2t = 0x1.3198a2e037073p-69;
+    const double pio2_3 = 0x1.3198a2e000000p-69;
+    const double pio2_3t = 0x1.b839a252049c1p-104;
+    int32_t hx = mc777_math_hi(x);
+    int32_t ix = hx & 0x7FFFFFFF;
+    double z, w, t, r, fn;
+    double tx[3];
+    int e0, i, j, nx, n;
+    if (ix <= 0x3FE921FB) {
+        y[0] = x;
+        y[1] = 0.0;
+        return 0;
+    }
+    if (ix < 0x4002D97C) {
+        if (hx > 0) {
+            z = x - pio2_1;
+            if (ix != 0x3FF921FB) {
+                y[0] = z - pio2_1t;
+                y[1] = (z - y[0]) - pio2_1t;
+            } else {
+                z -= pio2_2;
+                y[0] = z - pio2_2t;
+                y[1] = (z - y[0]) - pio2_2t;
+            }
+            return 1;
+        }
+        z = x + pio2_1;
+        if (ix != 0x3FF921FB) {
+            y[0] = z + pio2_1t;
+            y[1] = (z - y[0]) + pio2_1t;
+        } else {
+            z += pio2_2;
+            y[0] = z + pio2_2t;
+            y[1] = (z - y[0]) + pio2_2t;
+        }
+        return -1;
+    }
+    if (ix <= 0x413921FB) {
+        t = mc777_java_abs(x);
+        n = mc777_java_d2i(t * invpio2 + 0.5);
+        fn = (double)n;
+        r = t - fn * pio2_1;
+        w = fn * pio2_1t;
+        if (n < 32 && ix != mc777_math_npio2_hw[n - 1]) {
+            y[0] = r - w;
+        } else {
+            j = ix >> 20;
+            y[0] = r - w;
+            i = j - (int)(((uint32_t)mc777_math_hi(y[0]) >> 20) & 0x7FFU);
+            if (i > 16) {
+                t = r;
+                w = fn * pio2_2;
+                r = t - w;
+                w = fn * pio2_2t - ((t - r) - w);
+                y[0] = r - w;
+                i = j - (int)(((uint32_t)mc777_math_hi(y[0]) >> 20) & 0x7FFU);
+                if (i > 49) {
+                    t = r;
+                    w = fn * pio2_3;
+                    r = t - w;
+                    w = fn * pio2_3t - ((t - r) - w);
+                    y[0] = r - w;
+                }
+            }
+        }
+        y[1] = (r - y[0]) - w;
+        if (hx < 0) {
+            y[0] = -y[0];
+            y[1] = -y[1];
+            return -n;
+        }
+        return n;
+    }
+    if (ix >= 0x7FF00000) {
+        y[0] = y[1] = x - x;
+        return 0;
+    }
+    e0 = (ix >> 20) - 1046;
+    z = mc777_math_words((uint32_t)(ix - e0 * 0x100000), mc777_math_lo(x));
+    for (i = 0; i < 2; i++) {
+        tx[i] = (double)mc777_java_d2i(z);
+        z = (z - tx[i]) * 0x1p24;
+    }
+    tx[2] = z;
+    nx = 3;
+    while (tx[nx - 1] == 0.0) nx--;
+    n = mc777_math_kernel_rem_pio2(tx, y, e0, nx);
+    if (hx < 0) {
+        y[0] = -y[0];
+        y[1] = -y[1];
+        return -n;
+    }
+    return n;
+}
+
+/* NaN bit pattern the HotSpot aarch64 stub returns for sin/cos of NaN/inf */
+#define MC777_MATH_TRIG_NAN_BITS 0x7FF0000000000001ULL
+
+/* Math.sin (HotSpot aarch64 stub: fdlibm with fused kernels) */
+static double mc777_java_sin(double value)
+{
+    double y[2];
+    int32_t ix = mc777_math_hi(value) & 0x7FFFFFFF;
+    int n;
+    if (ix <= 0x3FE921FB) return mc777_math_kernel_sin(value, 0.0, 0);
+    if (ix >= 0x7FF00000) return mc777_math_bitsd(MC777_MATH_TRIG_NAN_BITS);
+    n = mc777_math_rem_pio2(value, y);
+    switch ((unsigned)n & 3U) {
+    case 0U: return mc777_math_kernel_sin(y[0], y[1], 1);
+    case 1U: return mc777_math_kernel_cos(y[0], y[1], ix);
+    case 2U: return -mc777_math_kernel_sin(y[0], y[1], 1);
+    default: return -mc777_math_kernel_cos(y[0], y[1], ix);
+    }
+}
+
+/* Math.cos (HotSpot aarch64 stub) */
+static double mc777_java_cos(double value)
+{
+    double y[2];
+    int32_t ix = mc777_math_hi(value) & 0x7FFFFFFF;
+    int n;
+    if (ix <= 0x3FE921FB) return mc777_math_kernel_cos(value, 0.0, ix);
+    if (ix >= 0x7FF00000) return mc777_math_bitsd(MC777_MATH_TRIG_NAN_BITS);
+    n = mc777_math_rem_pio2(value, y);
+    switch ((unsigned)n & 3U) {
+    case 0U: return mc777_math_kernel_cos(y[0], y[1], ix);
+    case 1U: return -mc777_math_kernel_sin(y[0], y[1], 1);
+    case 2U: return -mc777_math_kernel_cos(y[0], y[1], ix);
+    default: return mc777_math_kernel_sin(y[0], y[1], 1);
+    }
+}
+
+static const double mc777_math_pio2_hi = 0x1.921fb54442d18p+0;
+static const double mc777_math_pio2_lo = 0x1.1a62633145c07p-54;
+static const double mc777_math_pio4_hi = 0x1.921fb54442d18p-1;
+static const double mc777_math_pi = 0x1.921fb54442d18p+1;
+
+/* fdlibm asin/acos rational approximation R(t) = p(t) / q(t) */
+static double mc777_math_asin_ratio(double t)
+{
+    double p = t * (0x1.5555555555555p-3 + t * (-0x1.4d61203eb6f7dp-2 + t * (0x1.9c1550e884455p-3
+        + t * (-0x1.48228b5688f3bp-5 + t * (0x1.9efe07501b288p-11 + t * 0x1.23de10dfdf709p-15)))));
+    double q = 1.0 + t * (-0x1.33a271c8a2d4bp+1 + t * (0x1.02ae59c598ac8p+1
+        + t * (-0x1.6066c1b8d0159p-1 + t * 0x1.3b8c5b12e9282p-4)));
+    return p / q;
+}
+
+/* Math.asin (StrictMath/fdlibm) */
+static double mc777_java_asin(double value)
+{
+    double t, w, p, q, c, r, s;
+    int32_t hx = mc777_math_hi(value);
+    int32_t ix = hx & 0x7FFFFFFF;
+    if (ix >= 0x3FF00000) {
+        if (((uint32_t)(ix - 0x3FF00000) | mc777_math_lo(value)) == 0U) {
+            return value * mc777_math_pio2_hi + value * mc777_math_pio2_lo;
+        }
+        return (value - value) / (value - value);
+    }
+    if (ix < 0x3FE00000) {
+        if (ix < 0x3E400000) return value;
+        t = value * value;
+        return value + value * mc777_math_asin_ratio(t);
+    }
+    w = 1.0 - mc777_java_abs(value);
+    t = w * 0.5;
+    s = mc777_java_sqrt(t);
+    if (ix >= 0x3FEF3333) {
+        w = mc777_math_asin_ratio(t);
+        t = mc777_math_pio2_hi - (2.0 * (s + s * w) - mc777_math_pio2_lo);
+    } else {
+        w = mc777_math_words((uint32_t)mc777_math_hi(s), 0U);
+        c = (t - w * w) / (s + w);
+        r = mc777_math_asin_ratio(t);
+        p = 2.0 * s * r - (mc777_math_pio2_lo - 2.0 * c);
+        q = mc777_math_pio4_hi - 2.0 * w;
+        t = mc777_math_pio4_hi - (p - q);
+    }
+    return hx > 0 ? t : -t;
+}
+
+/* Math.acos (StrictMath/fdlibm) */
+static double mc777_java_acos(double value)
+{
+    double z, r, w, s, c, df;
+    int32_t hx = mc777_math_hi(value);
+    int32_t ix = hx & 0x7FFFFFFF;
+    if (ix >= 0x3FF00000) {
+        if (((uint32_t)(ix - 0x3FF00000) | mc777_math_lo(value)) == 0U) {
+            if (hx > 0) return 0.0;
+            return mc777_math_pi + 2.0 * mc777_math_pio2_lo;
+        }
+        return (value - value) / (value - value);
+    }
+    if (ix < 0x3FE00000) {
+        if (ix <= 0x3C600000) return mc777_math_pio2_hi + mc777_math_pio2_lo;
+        z = value * value;
+        r = mc777_math_asin_ratio(z);
+        return mc777_math_pio2_hi - (value - (mc777_math_pio2_lo - value * r));
+    }
+    if (hx < 0) {
+        z = (1.0 + value) * 0.5;
+        s = mc777_java_sqrt(z);
+        r = mc777_math_asin_ratio(z);
+        w = r * s - mc777_math_pio2_lo;
+        return mc777_math_pi - 2.0 * (s + w);
+    }
+    z = (1.0 - value) * 0.5;
+    s = mc777_java_sqrt(z);
+    df = mc777_math_words((uint32_t)mc777_math_hi(s), 0U);
+    c = (z - df * df) / (s + df);
+    r = mc777_math_asin_ratio(z);
+    w = r * s + c;
+    return 2.0 * (df + w);
+}
+
+/* Math.atan (StrictMath/fdlibm) */
+static double mc777_java_atan(double value)
+{
+    static const double atanhi[4] = {
+        0x1.dac670561bb4fp-2, 0x1.921fb54442d18p-1, 0x1.f730bd281f69bp-1, 0x1.921fb54442d18p+0
+    };
+    static const double atanlo[4] = {
+        0x1.a2b7f222f65e2p-56, 0x1.1a62633145c07p-55, 0x1.007887af0cbbdp-56, 0x1.1a62633145c07p-54
+    };
+    static const double at[11] = {
+        0x1.555555555550dp-2, -0x1.999999998ebc4p-3, 0x1.24924920083ffp-3,
+        -0x1.c71c6fe231671p-4, 0x1.745cdc54c206ep-4, -0x1.3b0f2af749a6dp-4,
+        0x1.10d66a0d03d51p-4, -0x1.dde2d52defd9ap-5, 0x1.97b4b24760debp-5,
+        -0x1.2b4442c6a6c2fp-5, 0x1.0ad3ae322da11p-6
+    };
+    double x = value;
+    double w, s1, s2, z;
+    int32_t hx = mc777_math_hi(x);
+    int32_t ix = hx & 0x7FFFFFFF;
+    int id;
+    if (ix >= 0x44100000) {
+        if (ix > 0x7FF00000 || (ix == 0x7FF00000 && mc777_math_lo(x) != 0U)) return x + x;
+        if (hx > 0) return atanhi[3] + atanlo[3];
+        return -atanhi[3] - atanlo[3];
+    }
+    if (ix < 0x3FDC0000) {
+        if (ix < 0x3E200000) return x;
+        id = -1;
+    } else {
+        x = mc777_java_abs(x);
+        if (ix < 0x3FF30000) {
+            if (ix < 0x3FE60000) {
+                id = 0;
+                x = (2.0 * x - 1.0) / (2.0 + x);
+            } else {
+                id = 1;
+                x = (x - 1.0) / (x + 1.0);
+            }
+        } else if (ix < 0x40038000) {
+            id = 2;
+            x = (x - 1.5) / (1.0 + 1.5 * x);
+        } else {
+            id = 3;
+            x = -1.0 / x;
+        }
+    }
+    z = x * x;
+    w = z * z;
+    s1 = z * (at[0] + w * (at[2] + w * (at[4] + w * (at[6] + w * (at[8] + w * at[10])))));
+    s2 = w * (at[1] + w * (at[3] + w * (at[5] + w * (at[7] + w * at[9]))));
+    if (id < 0) return x - x * (s1 + s2);
+    z = atanhi[id] - ((x * (s1 + s2) - atanlo[id]) - x);
+    return hx < 0 ? -z : z;
+}
+
+/* Math.atan2 (StrictMath/fdlibm) */
+static double mc777_java_atan2(double y, double x)
+{
+    const double tiny = 1.0e-300;
+    const double pi_o_4 = 0x1.921fb54442d18p-1;
+    const double pi_o_2 = 0x1.921fb54442d18p+0;
+    const double pi_lo = 0x1.1a62633145c07p-53;
+    double z;
+    int32_t hx = mc777_math_hi(x);
+    int32_t hy = mc777_math_hi(y);
+    int32_t ix = hx & 0x7FFFFFFF;
+    int32_t iy = hy & 0x7FFFFFFF;
+    uint32_t lx = mc777_math_lo(x);
+    uint32_t ly = mc777_math_lo(y);
+    int32_t k;
+    unsigned m;
+    if (isnan(x) || isnan(y)) return x + y;
+    if ((((uint32_t)hx - 0x3FF00000U) | lx) == 0U) return mc777_java_atan(y);
+    m = (((uint32_t)hy >> 31) & 1U) | (((uint32_t)hx >> 30) & 2U);
+    if ((iy | (int32_t)(ly != 0U)) == 0) {
+        switch (m) {
+        case 0U:
+        case 1U: return y;
+        case 2U: return mc777_math_pi + tiny;
+        default: return -mc777_math_pi - tiny;
+        }
+    }
+    if ((ix | (int32_t)(lx != 0U)) == 0) return hy < 0 ? -pi_o_2 - tiny : pi_o_2 + tiny;
+    if (ix == 0x7FF00000) {
+        if (iy == 0x7FF00000) {
+            switch (m) {
+            case 0U: return pi_o_4 + tiny;
+            case 1U: return -pi_o_4 - tiny;
+            case 2U: return 3.0 * pi_o_4 + tiny;
+            default: return -3.0 * pi_o_4 - tiny;
+            }
+        }
+        switch (m) {
+        case 0U: return 0.0;
+        case 1U: return -0.0;
+        case 2U: return mc777_math_pi + tiny;
+        default: return -mc777_math_pi - tiny;
+        }
+    }
+    if (iy == 0x7FF00000) return hy < 0 ? -pi_o_2 - tiny : pi_o_2 + tiny;
+    k = mc777_math_asr32(iy - ix, 20);
+    if (k > 60) z = pi_o_2 + 0.5 * pi_lo;
+    else if (hx < 0 && k < -60) z = 0.0;
+    else z = mc777_java_atan(mc777_java_abs(y / x));
+    switch (m) {
+    case 0U: return z;
+    case 1U: return -z;
+    case 2U: return mc777_math_pi - (z - pi_lo);
+    default: return (z - pi_lo) - mc777_math_pi;
+    }
+}
+
+/* ---- Mth ---- */
+
+/* Mth.SIN[index] = (float)Math.sin(index / 10430.378350470453), computed
+ * on demand: the same value as Mojang's table and nothing to initialise */
+static float mc777_math_sin_table(int32_t index)
+{
+    return (float)mc777_java_sin((double)index / 10430.378350470453);
 }
 
 /* Mth.sin (65536-entry table) */
 static float mc777_mth_sin(double radians)
 {
-    (void)radians;
-    return 0.0F;
+    uint64_t step = (uint64_t)mc777_java_d2l(radians * 10430.378350470453);
+    return mc777_math_sin_table((int32_t)(step & 65535U));
 }
 
-/* Mth.cos (65536-entry table) */
+/* Mth.cos */
 static float mc777_mth_cos(double radians)
 {
-    (void)radians;
-    return 0.0F;
+    uint64_t step = (uint64_t)mc777_java_d2l(radians * 10430.378350470453 + 16384.0);
+    return mc777_math_sin_table((int32_t)(step & 65535U));
 }
 
 /* Mth.sqrt(float) */
 static float mc777_mth_sqrt(float value)
 {
-    (void)value;
-    return 0.0F;
+    return (float)mc777_java_sqrt((double)value);
 }
 
 /* Mth.floor(double) */
 static int32_t mc777_mth_floor(double value)
 {
-    (void)value;
-    return 0;
+    return mc777_java_d2i(mc777_java_floor(value));
 }
 
 /* Mth.floor(float) */
 static int32_t mc777_mth_floorf(float value)
 {
-    (void)value;
-    return 0;
+    return mc777_java_d2i(mc777_java_floor((double)value));
 }
 
 /* Mth.lfloor */
 static int64_t mc777_mth_lfloor(double value)
 {
-    (void)value;
-    return 0;
+    return mc777_java_d2l(mc777_java_floor(value));
 }
 
 /* Mth.ceil(double) */
 static int32_t mc777_mth_ceil(double value)
 {
-    (void)value;
-    return 0;
+    return mc777_java_d2i(mc777_java_ceil(value));
 }
 
 /* Mth.ceil(float) */
 static int32_t mc777_mth_ceilf(float value)
 {
-    (void)value;
-    return 0;
+    return mc777_java_d2i(mc777_java_ceil((double)value));
 }
 
 /* Mth.clamp(double, double, double) */
 static double mc777_mth_clamp(double value, double min, double max)
 {
-    (void)value;
-    (void)min;
-    (void)max;
-    return 0.0;
+    return value < min ? min : mc777_java_min(value, max);
 }
 
 /* Mth.clamp(float, float, float) */
 static float mc777_mth_clampf(float value, float min, float max)
 {
-    (void)value;
-    (void)min;
-    (void)max;
-    return 0.0F;
+    return value < min ? min : mc777_java_minf(value, max);
 }
 
 /* Mth.clamp(int, int, int) */
 static int32_t mc777_mth_clampi(int32_t value, int32_t min, int32_t max)
 {
-    (void)value;
-    (void)min;
-    (void)max;
-    return 0;
+    int32_t low = value > min ? value : min;
+    return low < max ? low : max;
 }
 
 /* Mth.lerp(double, double, double) */
 static double mc777_mth_lerp(double alpha, double a, double b)
 {
-    (void)alpha;
-    (void)a;
-    (void)b;
-    return 0.0;
+    return a + alpha * (b - a);
 }
 
 /* Mth.lerp(float, float, float) */
 static float mc777_mth_lerpf(float alpha, float a, float b)
 {
-    (void)alpha;
-    (void)a;
-    (void)b;
-    return 0.0F;
+    return a + alpha * (b - a);
 }
 
 /* Mth.wrapDegrees(float) */
 static float mc777_mth_wrap_degrees(float degrees)
 {
-    (void)degrees;
-    return 0.0F;
+    float normalized = mc777_math_fmodf(degrees, 360.0F);
+    if (normalized >= 180.0F) normalized -= 360.0F;
+    if (normalized < -180.0F) normalized += 360.0F;
+    return normalized;
 }
 
 /* Mth.wrapDegrees(double) */
 static double mc777_mth_wrap_degrees_d(double degrees)
 {
-    (void)degrees;
-    return 0.0;
+    double normalized = mc777_math_fmod(degrees, 360.0);
+    if (normalized >= 180.0) normalized -= 360.0;
+    if (normalized < -180.0) normalized += 360.0;
+    return normalized;
 }
 
 /* Mth.degreesDifference */
 static float mc777_mth_degrees_difference(float from, float to)
 {
-    (void)from;
-    (void)to;
-    return 0.0F;
+    return mc777_mth_wrap_degrees(to - from);
+}
+
+/* Mth.approach */
+static float mc777_math_approach(float current, float target, float increment)
+{
+    float step = mc777_java_absf(increment);
+    return current < target ? mc777_mth_clampf(current + step, current, target)
+                            : mc777_mth_clampf(current - step, target, current);
 }
 
 /* Mth.approachDegrees */
 static float mc777_mth_approach_degrees(float current, float target,
     float speed)
 {
-    (void)current;
-    (void)target;
-    (void)speed;
-    return 0.0F;
+    float difference = mc777_mth_degrees_difference(current, target);
+    return mc777_math_approach(current, current + difference, speed);
 }
 
-/* Mth.absMax */
+/* Mth.absMax(double, double) */
 static double mc777_mth_abs_max(double a, double b)
 {
-    (void)a;
-    (void)b;
-    return 0.0;
+    return mc777_java_max(mc777_java_abs(a), mc777_java_abs(b));
 }
 
 /* Mth.equal(double, double) */
 static bool mc777_mth_equal(double a, double b)
 {
-    (void)a;
-    (void)b;
-    return false;
+    return mc777_java_abs(b - a) < (double)1.0E-5F;
 }
 
 /* Mth.equal(float, float) */
 static bool mc777_mth_equalf(float a, float b)
 {
-    (void)a;
-    (void)b;
-    return false;
+    return mc777_java_absf(b - a) < 1.0E-5F;
 }
 
 /* Mth.square(double) */
 static double mc777_mth_square(double value)
 {
-    (void)value;
-    return 0.0;
+    return value * value;
 }
 
 /* Mth.square(float) */
 static float mc777_mth_squaref(float value)
 {
-    (void)value;
-    return 0.0F;
+    return value * value;
 }
 
-/* Mth.atan2 (table based) */
+/* Mth.fastInvSqrt */
+static double mc777_math_fast_inv_sqrt(double value)
+{
+    double half = 0.5 * value;
+    uint64_t bits = mc777_math_dbits(value);
+    double guess;
+    bits = 6910469410427058090ULL - (uint64_t)mc777_math_asr64(mc777_math_u64_to_i64(bits), 1);
+    guess = mc777_math_bitsd(bits);
+    return guess * (1.5 - half * guess * guess);
+}
+
+/* Mth.atan2 (ASIN_TAB/COS_TAB entries computed on demand) */
 static double mc777_mth_atan2(double y, double x)
 {
-    (void)y;
-    (void)x;
-    return 0.0;
+    const double frac_bias = 0x1p44; /* Double.longBitsToDouble(4805340802404319232L) */
+    double d2 = x * x + y * y;
+    double rinv, yp, phi, cos_phi, sin_phi, sd, d, theta, swap, entry;
+    bool neg_y, neg_x, steep;
+    int32_t index;
+    if (isnan(d2)) return mc777_math_bitsd(MC777_MATH_NAN_BITS);
+    neg_y = y < 0.0;
+    if (neg_y) y = -y;
+    neg_x = x < 0.0;
+    if (neg_x) x = -x;
+    steep = y > x;
+    if (steep) {
+        swap = x;
+        x = y;
+        y = swap;
+    }
+    rinv = mc777_math_fast_inv_sqrt(d2);
+    x *= rinv;
+    y *= rinv;
+    yp = frac_bias + y;
+    index = mc777_math_u32_to_i32((uint32_t)(mc777_math_dbits(yp) & 0xFFFFFFFFU));
+    if (index < 0 || index > 256) return mc777_math_bitsd(MC777_MATH_NAN_BITS); /* Java: out of bounds */
+    entry = (double)index / 256.0;
+    phi = mc777_java_asin(entry);
+    cos_phi = mc777_java_cos(phi);
+    sin_phi = yp - frac_bias;
+    sd = y * cos_phi - x * sin_phi;
+    d = (6.0 + sd * sd) * sd * 0.16666666666666666;
+    theta = phi + d;
+    if (steep) theta = 1.5707963267948966 - theta;
+    if (neg_x) theta = 3.141592653589793 - theta;
+    if (neg_y) theta = -theta;
+    return theta;
 }
 
 /* Mth.lengthSquared(double, double, double) */
 static double mc777_mth_length_squared(double x, double y, double z)
 {
-    (void)x;
-    (void)y;
-    (void)z;
-    return 0.0;
+    return x * x + y * y + z * z;
 }
 
 /* Mth.lengthSquared(double, double) */
 static double mc777_mth_length_squared2(double x, double y)
 {
-    (void)x;
-    (void)y;
-    return 0.0;
+    return x * x + y * y;
 }
 
 /* Mth.length(double, double, double) */
 static double mc777_mth_length(double x, double y, double z)
 {
-    (void)x;
-    (void)y;
-    (void)z;
-    return 0.0;
+    return mc777_java_sqrt(mc777_mth_length_squared(x, y, z));
 }
 
 /* Mth.frac(double) */
 static double mc777_mth_frac(double value)
 {
-    (void)value;
-    return 0.0;
+    return value - (double)mc777_mth_lfloor(value);
 }
 
-/* Mth.sign */
+/* Mth.sign(double) */
 static int32_t mc777_mth_sign(double value)
 {
-    (void)value;
-    return 0;
+    if (value == 0.0) return 0;
+    return value > 0.0 ? 1 : -1;
 }
 
 /* Mth.getSeed(int, int, int) */
 static int64_t mc777_mth_get_seed(int32_t x, int32_t y, int32_t z)
 {
-    (void)x;
-    (void)y;
-    (void)z;
-    return 0;
+    uint64_t seed = (uint64_t)(int64_t)mc777_math_imul(x, 3129871)
+        ^ ((uint64_t)(int64_t)z * 116129781U) ^ (uint64_t)(int64_t)y;
+    seed = seed * seed * 42317861U + seed * 11U;
+    return mc777_math_asr64(mc777_math_u64_to_i64(seed), 16);
 }
+
+/* ---- Vec3 / Vec2 ---- */
 
 /* new Vec3(x, y, z) */
 static Mc777Vec3 mc777_vec3(double x, double y, double z)
 {
-    (void)x;
-    (void)y;
-    (void)z;
     Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
+    result.x = x;
+    result.y = y;
+    result.z = z;
     return result;
 }
 
 /* Vec3.add(Vec3) */
 static Mc777Vec3 mc777_vec3_add(Mc777Vec3 a, Mc777Vec3 b)
 {
-    (void)a;
-    (void)b;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(a.x + b.x, a.y + b.y, a.z + b.z);
 }
 
 /* Vec3.add(double, double, double) */
 static Mc777Vec3 mc777_vec3_add_xyz(Mc777Vec3 a, double x, double y, double z)
 {
-    (void)a;
-    (void)x;
-    (void)y;
-    (void)z;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(a.x + x, a.y + y, a.z + z);
 }
 
-/* Vec3.subtract(Vec3) */
+/* Vec3.subtract(Vec3): add(-x, -y, -z) */
 static Mc777Vec3 mc777_vec3_subtract(Mc777Vec3 a, Mc777Vec3 b)
 {
-    (void)a;
-    (void)b;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3_add_xyz(a, -b.x, -b.y, -b.z);
 }
 
 /* Vec3.scale */
 static Mc777Vec3 mc777_vec3_scale(Mc777Vec3 a, double factor)
 {
-    (void)a;
-    (void)factor;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(a.x * factor, a.y * factor, a.z * factor);
 }
 
 /* Vec3.multiply(Vec3) */
 static Mc777Vec3 mc777_vec3_multiply(Mc777Vec3 a, Mc777Vec3 b)
 {
-    (void)a;
-    (void)b;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(a.x * b.x, a.y * b.y, a.z * b.z);
 }
 
 /* Vec3.multiply(double, double, double) */
 static Mc777Vec3 mc777_vec3_multiply_xyz(Mc777Vec3 a, double x, double y,
     double z)
 {
-    (void)a;
-    (void)x;
-    (void)y;
-    (void)z;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(a.x * x, a.y * y, a.z * z);
 }
 
 /* Vec3.normalize */
 static Mc777Vec3 mc777_vec3_normalize(Mc777Vec3 a)
 {
-    (void)a;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    double dist = mc777_java_sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+    if (dist < (double)1.0E-5F) return mc777_vec3(0.0, 0.0, 0.0);
+    return mc777_vec3(a.x / dist, a.y / dist, a.z / dist);
 }
 
-/* Vec3.reverse */
+/* Vec3.reverse: scale(-1.0) */
 static Mc777Vec3 mc777_vec3_reverse(Mc777Vec3 a)
 {
-    (void)a;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3_scale(a, -1.0);
 }
 
 /* Vec3.cross */
 static Mc777Vec3 mc777_vec3_cross(Mc777Vec3 a, Mc777Vec3 b)
 {
-    (void)a;
-    (void)b;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
 }
 
 /* Vec3.horizontal */
 static Mc777Vec3 mc777_vec3_horizontal(Mc777Vec3 a)
 {
-    (void)a;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(a.x, 0.0, a.z);
 }
 
 /* Vec3.dot */
 static double mc777_vec3_dot(Mc777Vec3 a, Mc777Vec3 b)
 {
-    (void)a;
-    (void)b;
-    return 0.0;
+    return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
 /* Vec3.length */
 static double mc777_vec3_length(Mc777Vec3 a)
 {
-    (void)a;
-    return 0.0;
+    return mc777_java_sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
 }
 
 /* Vec3.lengthSqr */
 static double mc777_vec3_length_sqr(Mc777Vec3 a)
 {
-    (void)a;
-    return 0.0;
+    return a.x * a.x + a.y * a.y + a.z * a.z;
 }
 
 /* Vec3.horizontalDistance */
 static double mc777_vec3_horizontal_distance(Mc777Vec3 a)
 {
-    (void)a;
-    return 0.0;
+    return mc777_java_sqrt(a.x * a.x + a.z * a.z);
 }
 
 /* Vec3.horizontalDistanceSqr */
 static double mc777_vec3_horizontal_distance_sqr(Mc777Vec3 a)
 {
-    (void)a;
-    return 0.0;
+    return a.x * a.x + a.z * a.z;
 }
 
 /* Vec3.distanceToSqr(Vec3) */
 static double mc777_vec3_distance_to_sqr(Mc777Vec3 a, Mc777Vec3 b)
 {
-    (void)a;
-    (void)b;
-    return 0.0;
+    double xd = b.x - a.x;
+    double yd = b.y - a.y;
+    double zd = b.z - a.z;
+    return xd * xd + yd * yd + zd * zd;
+}
+
+/* Direction.Axis.choose(double, double, double) */
+static double mc777_axis_choose(Mc777Axis axis, double x, double y, double z)
+{
+    switch (axis) {
+    case MC777_AXIS_X: return x;
+    case MC777_AXIS_Y: return y;
+    default: return z;
+    }
 }
 
 /* Vec3.get(Direction.Axis) */
 static double mc777_vec3_get(Mc777Vec3 a, Mc777Axis axis)
 {
-    (void)a;
-    (void)axis;
-    return 0.0;
+    return mc777_axis_choose(axis, a.x, a.y, a.z);
 }
 
 /* Vec3.with(Direction.Axis, double) */
 static Mc777Vec3 mc777_vec3_with(Mc777Vec3 a, Mc777Axis axis, double value)
 {
-    (void)a;
-    (void)axis;
-    (void)value;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(axis == MC777_AXIS_X ? value : a.x, axis == MC777_AXIS_Y ? value : a.y,
+        axis == MC777_AXIS_Z ? value : a.z);
 }
 
 /* Vec3.isFinite */
 static bool mc777_vec3_is_finite(Mc777Vec3 a)
 {
-    (void)a;
-    return false;
+    return isfinite(a.x) && isfinite(a.y) && isfinite(a.z);
 }
 
-/* Vec3.xRot */
+/* Vec3.xRot(float) */
 static Mc777Vec3 mc777_vec3_x_rot(Mc777Vec3 a, float radians)
 {
-    (void)a;
-    (void)radians;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    float cos_value = mc777_mth_cos((double)radians);
+    float sin_value = mc777_mth_sin((double)radians);
+    double yy = a.y * (double)cos_value + a.z * (double)sin_value;
+    double zz = a.z * (double)cos_value - a.y * (double)sin_value;
+    return mc777_vec3(a.x, yy, zz);
 }
 
-/* Vec3.yRot */
+/* Vec3.yRot(float) */
 static Mc777Vec3 mc777_vec3_y_rot(Mc777Vec3 a, float radians)
 {
-    (void)a;
-    (void)radians;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    float cos_value = mc777_mth_cos((double)radians);
+    float sin_value = mc777_mth_sin((double)radians);
+    double xx = a.x * (double)cos_value + a.z * (double)sin_value;
+    double zz = a.z * (double)cos_value - a.x * (double)sin_value;
+    return mc777_vec3(xx, a.y, zz);
 }
 
-/* Vec3.atLowerCornerOf */
+/* Vec3.atLowerCornerOf(Vec3i) */
 static Mc777Vec3 mc777_vec3_at_lower_corner_of(Mc777BlockPos pos)
 {
-    (void)pos;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3((double)pos.x, (double)pos.y, (double)pos.z);
 }
 
-/* Vec3.atCenterOf */
+/* Vec3.atCenterOf(Vec3i) */
 static Mc777Vec3 mc777_vec3_at_center_of(Mc777BlockPos pos)
 {
-    (void)pos;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3((double)pos.x + 0.5, (double)pos.y + 0.5, (double)pos.z + 0.5);
 }
 
-/* Vec3.atBottomCenterOf */
+/* Vec3.atBottomCenterOf(Vec3i) */
 static Mc777Vec3 mc777_vec3_at_bottom_center_of(Mc777BlockPos pos)
 {
-    (void)pos;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3((double)pos.x + 0.5, (double)pos.y + 0.0, (double)pos.z + 0.5);
 }
 
-/* Entity.calculateViewVector (pure math) */
+/* Entity.calculateViewVector(float, float) */
 static Mc777Vec3 mc777_calculate_view_vector(float x_rot, float y_rot)
 {
-    (void)x_rot;
-    (void)y_rot;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    const float deg_to_rad = (float)(3.141592653589793 / 180.0);
+    float real_x_rot = x_rot * deg_to_rad;
+    float real_y_rot = -y_rot * deg_to_rad;
+    float y_cos = mc777_mth_cos((double)real_y_rot);
+    float y_sin = mc777_mth_sin((double)real_y_rot);
+    float x_cos = mc777_mth_cos((double)real_x_rot);
+    float x_sin = mc777_mth_sin((double)real_x_rot);
+    return mc777_vec3((double)(y_sin * x_cos), (double)(-x_sin), (double)(y_cos * x_cos));
 }
 
 /* new Vec2(x, y) */
 static Mc777Vec2 mc777_vec2(float x, float y)
 {
-    (void)x;
-    (void)y;
     Mc777Vec2 result;
-    memset(&result, 0, sizeof(result));
+    result.x = x;
+    result.y = y;
     return result;
 }
 
 /* Vec2.scale */
 static Mc777Vec2 mc777_vec2_scale(Mc777Vec2 v, float factor)
 {
-    (void)v;
-    (void)factor;
-    Mc777Vec2 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec2(v.x * factor, v.y * factor);
 }
 
 /* Vec2.normalized */
 static Mc777Vec2 mc777_vec2_normalized(Mc777Vec2 v)
 {
-    (void)v;
-    Mc777Vec2 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    float dist = mc777_mth_sqrt(v.x * v.x + v.y * v.y);
+    if (dist < 1.0E-4F) return mc777_vec2(0.0F, 0.0F);
+    return mc777_vec2(v.x / dist, v.y / dist);
 }
 
 /* Vec2.lengthSquared */
 static float mc777_vec2_length_squared(Mc777Vec2 v)
 {
-    (void)v;
-    return 0.0F;
+    return v.x * v.x + v.y * v.y;
 }
 
 /* Vec2.length */
 static float mc777_vec2_length(Mc777Vec2 v)
 {
-    (void)v;
-    return 0.0F;
+    return mc777_mth_sqrt(v.x * v.x + v.y * v.y);
 }
+
+/* ---- BlockPos / Direction ---- */
 
 /* new BlockPos(x, y, z) */
 static Mc777BlockPos mc777_block_pos(int32_t x, int32_t y, int32_t z)
 {
-    (void)x;
-    (void)y;
-    (void)z;
     Mc777BlockPos result;
-    memset(&result, 0, sizeof(result));
+    result.x = x;
+    result.y = y;
+    result.z = z;
     return result;
 }
 
 /* BlockPos.containing(double, double, double) */
 static Mc777BlockPos mc777_block_pos_containing(double x, double y, double z)
 {
-    (void)x;
-    (void)y;
-    (void)z;
-    Mc777BlockPos result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_block_pos(mc777_mth_floor(x), mc777_mth_floor(y), mc777_mth_floor(z));
+}
+
+/* Direction.getStepX */
+static int32_t mc777_direction_step_x(Mc777Direction direction)
+{
+    if (direction == MC777_DIRECTION_WEST) return -1;
+    return direction == MC777_DIRECTION_EAST ? 1 : 0;
+}
+
+/* Direction.getStepY */
+static int32_t mc777_direction_step_y(Mc777Direction direction)
+{
+    if (direction == MC777_DIRECTION_DOWN) return -1;
+    return direction == MC777_DIRECTION_UP ? 1 : 0;
+}
+
+/* Direction.getStepZ */
+static int32_t mc777_direction_step_z(Mc777Direction direction)
+{
+    if (direction == MC777_DIRECTION_NORTH) return -1;
+    return direction == MC777_DIRECTION_SOUTH ? 1 : 0;
 }
 
 /* BlockPos.relative(Direction, int) */
 static Mc777BlockPos mc777_block_pos_relative(Mc777BlockPos pos,
     Mc777Direction direction, int32_t steps)
 {
-    (void)pos;
-    (void)direction;
-    (void)steps;
-    Mc777BlockPos result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    if (steps == 0) return pos;
+    return mc777_block_pos(mc777_math_iadd(pos.x, mc777_math_imul(mc777_direction_step_x(direction), steps)),
+        mc777_math_iadd(pos.y, mc777_math_imul(mc777_direction_step_y(direction), steps)),
+        mc777_math_iadd(pos.z, mc777_math_imul(mc777_direction_step_z(direction), steps)));
 }
 
 /* BlockPos.offset(int, int, int) */
 static Mc777BlockPos mc777_block_pos_offset(Mc777BlockPos pos, int32_t dx,
     int32_t dy, int32_t dz)
 {
-    (void)pos;
-    (void)dx;
-    (void)dy;
-    (void)dz;
-    Mc777BlockPos result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_block_pos(mc777_math_iadd(pos.x, dx), mc777_math_iadd(pos.y, dy), mc777_math_iadd(pos.z, dz));
 }
 
 /* BlockPos.asLong */
 static int64_t mc777_block_pos_as_long(Mc777BlockPos pos)
 {
-    (void)pos;
-    return 0;
+    uint64_t node = ((uint64_t)(int64_t)pos.x & 0x3FFFFFFU) << 38;
+    node |= (uint64_t)(int64_t)pos.y & 0xFFFU;
+    node |= ((uint64_t)(int64_t)pos.z & 0x3FFFFFFU) << 12;
+    return mc777_math_u64_to_i64(node);
 }
 
 /* Vec3i.distToCenterSqr(Position) */
 static double mc777_block_pos_dist_to_center_sqr(Mc777BlockPos pos,
     Mc777Vec3 point)
 {
-    (void)pos;
-    (void)point;
-    return 0.0;
+    double dx = (double)pos.x + 0.5 - point.x;
+    double dy = (double)pos.y + 0.5 - point.y;
+    double dz = (double)pos.z + 0.5 - point.z;
+    return dx * dx + dy * dy + dz * dz;
 }
 
 /* Vec3i.compareTo */
 static int mc777_block_pos_compare(Mc777BlockPos a, Mc777BlockPos b)
 {
-    (void)a;
-    (void)b;
-    return 0;
+    if (a.y == b.y) return a.z == b.z ? mc777_math_isub(a.x, b.x) : mc777_math_isub(a.z, b.z);
+    return mc777_math_isub(a.y, b.y);
 }
 
 /* Vec3i.equals */
 static bool mc777_block_pos_equal(Mc777BlockPos a, Mc777BlockPos b)
 {
-    (void)a;
-    (void)b;
-    return false;
+    return a.x == b.x && a.y == b.y && a.z == b.z;
 }
 
 /* Direction.getAxis */
 static Mc777Axis mc777_direction_axis(Mc777Direction direction)
 {
-    (void)direction;
-    return MC777_AXIS_X;
-}
-
-/* Direction.getStepX */
-static int32_t mc777_direction_step_x(Mc777Direction direction)
-{
-    (void)direction;
-    return 0;
-}
-
-/* Direction.getStepY */
-static int32_t mc777_direction_step_y(Mc777Direction direction)
-{
-    (void)direction;
-    return 0;
-}
-
-/* Direction.getStepZ */
-static int32_t mc777_direction_step_z(Mc777Direction direction)
-{
-    (void)direction;
-    return 0;
+    switch (direction) {
+    case MC777_DIRECTION_DOWN:
+    case MC777_DIRECTION_UP: return MC777_AXIS_Y;
+    case MC777_DIRECTION_NORTH:
+    case MC777_DIRECTION_SOUTH: return MC777_AXIS_Z;
+    default: return MC777_AXIS_X;
+    }
 }
 
 /* Direction.getOpposite */
 static Mc777Direction mc777_direction_opposite(Mc777Direction direction)
 {
-    (void)direction;
-    return MC777_DIRECTION_DOWN;
+    switch (direction) {
+    case MC777_DIRECTION_DOWN: return MC777_DIRECTION_UP;
+    case MC777_DIRECTION_UP: return MC777_DIRECTION_DOWN;
+    case MC777_DIRECTION_NORTH: return MC777_DIRECTION_SOUTH;
+    case MC777_DIRECTION_SOUTH: return MC777_DIRECTION_NORTH;
+    case MC777_DIRECTION_WEST: return MC777_DIRECTION_EAST;
+    default: return MC777_DIRECTION_WEST;
+    }
 }
 
 /* Direction.fromAxisAndDirection */
 static Mc777Direction mc777_direction_from_axis_and_direction(Mc777Axis axis,
     bool positive)
 {
-    (void)axis;
-    (void)positive;
-    return MC777_DIRECTION_DOWN;
+    switch (axis) {
+    case MC777_AXIS_X: return positive ? MC777_DIRECTION_EAST : MC777_DIRECTION_WEST;
+    case MC777_AXIS_Y: return positive ? MC777_DIRECTION_UP : MC777_DIRECTION_DOWN;
+    default: return positive ? MC777_DIRECTION_SOUTH : MC777_DIRECTION_NORTH;
+    }
 }
 
 /* Direction.axisStepOrder */
 static void mc777_direction_axis_step_order(Mc777Vec3 movement,
     Mc777Axis out[3])
 {
-    (void)movement;
-    (void)out;
+    out[0] = MC777_AXIS_Y;
+    if (mc777_java_abs(movement.x) < mc777_java_abs(movement.z)) {
+        out[1] = MC777_AXIS_Z;
+        out[2] = MC777_AXIS_X;
+    } else {
+        out[1] = MC777_AXIS_X;
+        out[2] = MC777_AXIS_Z;
+    }
 }
 
-/* Direction.Axis.choose(double, double, double) */
-static double mc777_axis_choose(Mc777Axis axis, double x, double y, double z)
-{
-    (void)axis;
-    (void)x;
-    (void)y;
-    (void)z;
-    return 0.0;
-}
+/* ---- AABB / EntityDimensions ---- */
 
 /* new AABB(double...) (min/max normalised) */
 static Mc777Aabb mc777_aabb(double x1, double y1, double z1, double x2,
     double y2, double z2)
 {
-    (void)x1;
-    (void)y1;
-    (void)z1;
-    (void)x2;
-    (void)y2;
-    (void)z2;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    Mc777Aabb box;
+    box.min_x = mc777_java_min(x1, x2);
+    box.min_y = mc777_java_min(y1, y2);
+    box.min_z = mc777_java_min(z1, z2);
+    box.max_x = mc777_java_max(x1, x2);
+    box.max_y = mc777_java_max(y1, y2);
+    box.max_z = mc777_java_max(z1, z2);
+    return box;
 }
 
 /* new AABB(BlockPos) */
 static Mc777Aabb mc777_aabb_of_block(Mc777BlockPos pos)
 {
-    (void)pos;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb((double)pos.x, (double)pos.y, (double)pos.z, (double)mc777_math_iadd(pos.x, 1),
+        (double)mc777_math_iadd(pos.y, 1), (double)mc777_math_iadd(pos.z, 1));
 }
 
 /* AABB.ofSize */
 static Mc777Aabb mc777_aabb_of_size(Mc777Vec3 center, double width,
     double height, double depth)
 {
-    (void)center;
-    (void)width;
-    (void)height;
-    (void)depth;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb(center.x - width / 2.0, center.y - height / 2.0, center.z - depth / 2.0,
+        center.x + width / 2.0, center.y + height / 2.0, center.z + depth / 2.0);
 }
 
 /* AABB.encapsulatingFullBlocks */
 static Mc777Aabb mc777_aabb_encapsulating_full_blocks(Mc777BlockPos a,
     Mc777BlockPos b)
 {
-    (void)a;
-    (void)b;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb((double)(a.x < b.x ? a.x : b.x), (double)(a.y < b.y ? a.y : b.y),
+        (double)(a.z < b.z ? a.z : b.z), (double)mc777_math_iadd(a.x > b.x ? a.x : b.x, 1),
+        (double)mc777_math_iadd(a.y > b.y ? a.y : b.y, 1), (double)mc777_math_iadd(a.z > b.z ? a.z : b.z, 1));
 }
 
 /* AABB.move(double, double, double) */
 static Mc777Aabb mc777_aabb_move(Mc777Aabb box, double dx, double dy, double dz)
 {
-    (void)box;
-    (void)dx;
-    (void)dy;
-    (void)dz;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb(box.min_x + dx, box.min_y + dy, box.min_z + dz, box.max_x + dx, box.max_y + dy,
+        box.max_z + dz);
 }
 
 /* AABB.move(Vec3) */
 static Mc777Aabb mc777_aabb_move_vec(Mc777Aabb box, Mc777Vec3 delta)
 {
-    (void)box;
-    (void)delta;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb_move(box, delta.x, delta.y, delta.z);
 }
 
 /* AABB.inflate(double, double, double) */
 static Mc777Aabb mc777_aabb_inflate(Mc777Aabb box, double x, double y, double z)
 {
-    (void)box;
-    (void)x;
-    (void)y;
-    (void)z;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb(box.min_x - x, box.min_y - y, box.min_z - z, box.max_x + x, box.max_y + y, box.max_z + z);
 }
 
 /* AABB.inflate(double) */
 static Mc777Aabb mc777_aabb_inflate_all(Mc777Aabb box, double amount)
 {
-    (void)box;
-    (void)amount;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb_inflate(box, amount, amount, amount);
 }
 
 /* AABB.deflate(double, double, double) */
 static Mc777Aabb mc777_aabb_deflate(Mc777Aabb box, double x, double y, double z)
 {
-    (void)box;
-    (void)x;
-    (void)y;
-    (void)z;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb_inflate(box, -x, -y, -z);
 }
 
 /* AABB.deflate(double) */
 static Mc777Aabb mc777_aabb_deflate_all(Mc777Aabb box, double amount)
 {
-    (void)box;
-    (void)amount;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb_inflate_all(box, -amount);
 }
 
 /* AABB.expandTowards(Vec3) */
 static Mc777Aabb mc777_aabb_expand_towards(Mc777Aabb box, Mc777Vec3 delta)
 {
-    (void)box;
-    (void)delta;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    double min_x = box.min_x, min_y = box.min_y, min_z = box.min_z;
+    double max_x = box.max_x, max_y = box.max_y, max_z = box.max_z;
+    if (delta.x < 0.0) min_x += delta.x;
+    else if (delta.x > 0.0) max_x += delta.x;
+    if (delta.y < 0.0) min_y += delta.y;
+    else if (delta.y > 0.0) max_y += delta.y;
+    if (delta.z < 0.0) min_z += delta.z;
+    else if (delta.z > 0.0) max_z += delta.z;
+    return mc777_aabb(min_x, min_y, min_z, max_x, max_y, max_z);
 }
 
 /* AABB.contract */
 static Mc777Aabb mc777_aabb_contract(Mc777Aabb box, double x, double y,
     double z)
 {
-    (void)box;
-    (void)x;
-    (void)y;
-    (void)z;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    double min_x = box.min_x, min_y = box.min_y, min_z = box.min_z;
+    double max_x = box.max_x, max_y = box.max_y, max_z = box.max_z;
+    if (x < 0.0) min_x -= x;
+    else if (x > 0.0) max_x -= x;
+    if (y < 0.0) min_y -= y;
+    else if (y > 0.0) max_y -= y;
+    if (z < 0.0) min_z -= z;
+    else if (z > 0.0) max_z -= z;
+    return mc777_aabb(min_x, min_y, min_z, max_x, max_y, max_z);
 }
 
 /* AABB.intersect */
 static Mc777Aabb mc777_aabb_intersect(Mc777Aabb a, Mc777Aabb b)
 {
-    (void)a;
-    (void)b;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_aabb(mc777_java_max(a.min_x, b.min_x), mc777_java_max(a.min_y, b.min_y),
+        mc777_java_max(a.min_z, b.min_z), mc777_java_min(a.max_x, b.max_x), mc777_java_min(a.max_y, b.max_y),
+        mc777_java_min(a.max_z, b.max_z));
 }
 
 /* AABB.minmax */
 static Mc777Aabb mc777_aabb_minmax(Mc777Aabb a, Mc777Aabb b)
 {
-    (void)a;
-    (void)b;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
-}
-
-/* AABB.intersects(AABB) */
-static bool mc777_aabb_intersects(Mc777Aabb a, Mc777Aabb b)
-{
-    (void)a;
-    (void)b;
-    return false;
+    return mc777_aabb(mc777_java_min(a.min_x, b.min_x), mc777_java_min(a.min_y, b.min_y),
+        mc777_java_min(a.min_z, b.min_z), mc777_java_max(a.max_x, b.max_x), mc777_java_max(a.max_y, b.max_y),
+        mc777_java_max(a.max_z, b.max_z));
 }
 
 /* AABB.intersects(double...) */
 static bool mc777_aabb_intersects_xyz(Mc777Aabb box, double x0, double y0,
     double z0, double x1, double y1, double z1)
 {
-    (void)box;
-    (void)x0;
-    (void)y0;
-    (void)z0;
-    (void)x1;
-    (void)y1;
-    (void)z1;
-    return false;
+    return box.min_x < x1 && box.max_x > x0 && box.min_y < y1 && box.max_y > y0 && box.min_z < z1
+        && box.max_z > z0;
+}
+
+/* AABB.intersects(AABB) */
+static bool mc777_aabb_intersects(Mc777Aabb a, Mc777Aabb b)
+{
+    return mc777_aabb_intersects_xyz(a, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z);
 }
 
 /* AABB.contains(Vec3) */
 static bool mc777_aabb_contains(Mc777Aabb box, Mc777Vec3 point)
 {
-    (void)box;
-    (void)point;
-    return false;
-}
-
-/* AABB.getSize */
-static double mc777_aabb_get_size(Mc777Aabb box)
-{
-    (void)box;
-    return 0.0;
+    return point.x >= box.min_x && point.x < box.max_x && point.y >= box.min_y && point.y < box.max_y
+        && point.z >= box.min_z && point.z < box.max_z;
 }
 
 /* AABB.getXsize */
 static double mc777_aabb_get_xsize(Mc777Aabb box)
 {
-    (void)box;
-    return 0.0;
+    return box.max_x - box.min_x;
 }
 
 /* AABB.getYsize */
 static double mc777_aabb_get_ysize(Mc777Aabb box)
 {
-    (void)box;
-    return 0.0;
+    return box.max_y - box.min_y;
 }
 
 /* AABB.getZsize */
 static double mc777_aabb_get_zsize(Mc777Aabb box)
 {
-    (void)box;
-    return 0.0;
+    return box.max_z - box.min_z;
+}
+
+/* AABB.getSize */
+static double mc777_aabb_get_size(Mc777Aabb box)
+{
+    double xs = mc777_aabb_get_xsize(box);
+    double ys = mc777_aabb_get_ysize(box);
+    double zs = mc777_aabb_get_zsize(box);
+    return (xs + ys + zs) / 3.0;
 }
 
 /* AABB.min(Direction.Axis) */
 static double mc777_aabb_min(Mc777Aabb box, Mc777Axis axis)
 {
-    (void)box;
-    (void)axis;
-    return 0.0;
+    return mc777_axis_choose(axis, box.min_x, box.min_y, box.min_z);
 }
 
 /* AABB.max(Direction.Axis) */
 static double mc777_aabb_max(Mc777Aabb box, Mc777Axis axis)
 {
-    (void)box;
-    (void)axis;
-    return 0.0;
+    return mc777_axis_choose(axis, box.max_x, box.max_y, box.max_z);
 }
 
 /* AABB.getCenter */
 static Mc777Vec3 mc777_aabb_get_center(Mc777Aabb box)
 {
-    (void)box;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(mc777_mth_lerp(0.5, box.min_x, box.max_x), mc777_mth_lerp(0.5, box.min_y, box.max_y),
+        mc777_mth_lerp(0.5, box.min_z, box.max_z));
 }
 
 /* AABB.getBottomCenter */
 static Mc777Vec3 mc777_aabb_get_bottom_center(Mc777Aabb box)
 {
-    (void)box;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    return mc777_vec3(mc777_mth_lerp(0.5, box.min_x, box.max_x), box.min_y, mc777_mth_lerp(0.5, box.min_z, box.max_z));
 }
 
 /* AABB.distanceToSqr(Vec3) */
-static double mc777_aabb_distance_to_sqr(Mc777Aabb box, Mc777Vec3 point)
+static double mc777_aabb_distance_to_sqr(Mc777Aabb box,
+    Mc777Vec3 point)
 {
-    (void)box;
-    (void)point;
-    return 0.0;
+    double dx = mc777_java_max(mc777_java_max(box.min_x - point.x, point.x - box.max_x), 0.0);
+    double dy = mc777_java_max(mc777_java_max(box.min_y - point.y, point.y - box.max_y), 0.0);
+    double dz = mc777_java_max(mc777_java_max(box.min_z - point.z, point.z - box.max_z), 0.0);
+    return mc777_mth_length_squared(dx, dy, dz);
+}
+
+/* AABB.clipPoint */
+static bool mc777_math_clip_point(double *scale, double da, double db, double dc, double point,
+    double min_b, double max_b, double min_c, double max_c, double from_a, double from_b, double from_c)
+{
+    double s = (point - from_a) / da;
+    double pb = from_b + s * db;
+    double pc = from_c + s * dc;
+    if (0.0 < s && s < *scale && min_b - 1.0E-7 < pb && pb < max_b + 1.0E-7 && min_c - 1.0E-7 < pc
+        && pc < max_c + 1.0E-7) {
+        *scale = s;
+        return true;
+    }
+    return false;
 }
 
 /* AABB.clip(Vec3, Vec3): true and *hit when it hits */
 static bool mc777_aabb_clip(Mc777Aabb box, Mc777Vec3 from, Mc777Vec3 to,
     Mc777Vec3 *hit)
 {
-    (void)box;
-    (void)from;
-    (void)to;
-    (void)hit;
-    return false;
+    double scale = 1.0;
+    double dx = to.x - from.x;
+    double dy = to.y - from.y;
+    double dz = to.z - from.z;
+    bool found = false;
+    if (dx > 1.0E-7) {
+        if (mc777_math_clip_point(&scale, dx, dy, dz, box.min_x, box.min_y, box.max_y, box.min_z, box.max_z,
+            from.x, from.y, from.z)) found = true;
+    } else if (dx < -1.0E-7) {
+        if (mc777_math_clip_point(&scale, dx, dy, dz, box.max_x, box.min_y, box.max_y, box.min_z, box.max_z,
+            from.x, from.y, from.z)) found = true;
+    }
+    if (dy > 1.0E-7) {
+        if (mc777_math_clip_point(&scale, dy, dz, dx, box.min_y, box.min_z, box.max_z, box.min_x, box.max_x,
+            from.y, from.z, from.x)) found = true;
+    } else if (dy < -1.0E-7) {
+        if (mc777_math_clip_point(&scale, dy, dz, dx, box.max_y, box.min_z, box.max_z, box.min_x, box.max_x,
+            from.y, from.z, from.x)) found = true;
+    }
+    if (dz > 1.0E-7) {
+        if (mc777_math_clip_point(&scale, dz, dx, dy, box.min_z, box.min_x, box.max_x, box.min_y, box.max_y,
+            from.z, from.x, from.y)) found = true;
+    } else if (dz < -1.0E-7) {
+        if (mc777_math_clip_point(&scale, dz, dx, dy, box.max_z, box.min_x, box.max_x, box.min_y, box.max_y,
+            from.z, from.x, from.y)) found = true;
+    }
+    if (!found) return false;
+    if (hit != NULL) *hit = mc777_vec3_add_xyz(from, scale * dx, scale * dy, scale * dz);
+    return true;
 }
 
 /* EntityDimensions.makeBoundingBox(Vec3) */
 static Mc777Aabb mc777_dimensions_make_bounding_box(const Mc777EntityDimensions *dimensions,
     Mc777Vec3 position)
 {
-    (void)dimensions;
-    (void)position;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    float w = dimensions->width / 2.0F;
+    float h = dimensions->height;
+    return mc777_aabb(position.x - (double)w, position.y, position.z - (double)w, position.x + (double)w,
+        position.y + (double)h, position.z + (double)w);
 }
 
 /* EntityDimensions.scale(float) */
 static Mc777EntityDimensions mc777_dimensions_scale(const Mc777EntityDimensions *dimensions,
     float factor)
 {
-    (void)dimensions;
-    (void)factor;
-    Mc777EntityDimensions result;
-    memset(&result, 0, sizeof(result));
+    Mc777EntityDimensions result = *dimensions;
+    if (!dimensions->fixed && factor != 1.0F) { /* scale(factor, factor) */
+        result.width = dimensions->width * factor;
+        result.height = dimensions->height * factor;
+        result.eye_height = dimensions->eye_height * factor;
+        result.fixed = false;
+    }
     return result;
 }
 
-/* Shapes.empty() */
-static void mc777_shape_empty(Mc777Shape *out)
+/* ---- VoxelShape / Shapes ---- */
+
+/* Mc777DiscreteShape.bits value meaning "every cell inside the discrete
+ * bounds is full" (BitSetDiscreteVoxelShape.withFilledBounds). It stands in
+ * for storage that does not fit inline_bits when the filled cells are
+ * exactly the bounds box: a Shapes.create grid of more than 64 cells. */
+static const uint64_t mc777_math_filled_box_marker[1] = { 0U };
+
+/* DiscreteVoxelShape.getSize */
+static int32_t mc777_math_shape_size(const Mc777Shape *shape, Mc777Axis axis)
 {
-    (void)out;
+    switch (axis) {
+    case MC777_AXIS_X: return shape->discrete.x_size;
+    case MC777_AXIS_Y: return shape->discrete.y_size;
+    default: return shape->discrete.z_size;
+    }
 }
 
-/* Shapes.block() */
+/* read-only view of a BitSetDiscreteVoxelShape */
+typedef struct {
+    int32_t size[3];
+    int32_t lo[3];                   /* firstFull */
+    int32_t hi[3];                   /* lastFull */
+    const uint64_t *words;           /* BitSet words; NULL: filled bounds box */
+} Mc777MathCells;
+
+/* view of VoxelShape.shape (BitSetDiscreteVoxelShape) */
+static void mc777_math_cells_of_shape(const Mc777Shape *shape, Mc777MathCells *cells)
+{
+    const Mc777DiscreteShape *discrete = &shape->discrete;
+    cells->size[0] = discrete->x_size;
+    cells->size[1] = discrete->y_size;
+    cells->size[2] = discrete->z_size;
+    cells->lo[0] = discrete->x_min;
+    cells->lo[1] = discrete->y_min;
+    cells->lo[2] = discrete->z_min;
+    cells->hi[0] = discrete->x_max;
+    cells->hi[1] = discrete->y_max;
+    cells->hi[2] = discrete->z_max;
+    if (discrete->bits == mc777_math_filled_box_marker) cells->words = NULL;
+    else cells->words = discrete->bits != NULL ? discrete->bits : &discrete->inline_bits;
+}
+
+/* xSize * ySize * zSize */
+static int64_t mc777_math_cells_count(const Mc777MathCells *cells)
+{
+    return (int64_t)cells->size[0] * (int64_t)cells->size[1] * (int64_t)cells->size[2];
+}
+
+/* BitSetDiscreteVoxelShape.isFull for a cell inside the grid */
+static bool mc777_math_cells_full(const Mc777MathCells *cells, int32_t x, int32_t y, int32_t z)
+{
+    int64_t index;
+    if (cells->words == NULL) {
+        return x >= cells->lo[0] && x < cells->hi[0] && y >= cells->lo[1] && y < cells->hi[1]
+            && z >= cells->lo[2] && z < cells->hi[2];
+    }
+    index = ((int64_t)x * cells->size[1] + y) * cells->size[2] + z;
+    return ((cells->words[(uint64_t)index >> 6] >> ((uint64_t)index & 63U)) & 1U) != 0U;
+}
+
+/* DiscreteVoxelShape.isFullWide */
+static bool mc777_math_cells_full_wide(const Mc777MathCells *cells, int32_t x, int32_t y, int32_t z)
+{
+    if (x < 0 || y < 0 || z < 0) return false;
+    if (x >= cells->size[0] || y >= cells->size[1] || z >= cells->size[2]) return false;
+    return mc777_math_cells_full(cells, x, y, z);
+}
+
+/* BitSetDiscreteVoxelShape.isEmpty: storage.isEmpty() */
+static bool mc777_math_cells_empty(const Mc777MathCells *cells)
+{
+    int64_t count = mc777_math_cells_count(cells);
+    int64_t words, i;
+    if (count <= 0) return true;
+    if (cells->words == NULL) {
+        return cells->lo[0] >= cells->hi[0] || cells->lo[1] >= cells->hi[1] || cells->lo[2] >= cells->hi[2];
+    }
+    words = (count + 63) / 64;
+    for (i = 0; i < words; i++) {
+        if (cells->words[i] != 0U) return false;
+    }
+    return true;
+}
+
+/* VoxelShape.isEmpty */
+static bool mc777_shape_is_empty(const Mc777Shape *shape)
+{
+    Mc777MathCells cells;
+    mc777_math_cells_of_shape(shape, &cells);
+    return mc777_math_cells_empty(&cells);
+}
+
+/* identity test shape == Shapes.block() */
+static bool mc777_shape_is_block_singleton(const Mc777Shape *shape)
+{
+    return shape->id == MC777_SHAPE_ID_BLOCK;
+}
+
+/* first == second for two VoxelShape references: generated ids name one
+ * object each; a runtime shape is only itself */
+static bool mc777_math_same_shape(const Mc777Shape *first, const Mc777Shape *second)
+{
+    return first == second || (first->id != MC777_SHAPE_ID_RUNTIME && first->id == second->id);
+}
+
+/* VoxelShape.getCoords(Axis).size() */
+static int32_t mc777_shape_coord_count(const Mc777Shape *shape, Mc777Axis axis)
+{
+    return mc777_math_shape_size(shape, axis) + 1;
+}
+
+/* VoxelShape.get(Axis, int): CubePointRange, DoubleArrayList and nested
+ * OffsetDoubleList.getDouble */
+static double mc777_shape_get_coord(const Mc777Shape *shape, Mc777Axis axis,
+    int32_t index)
+{
+    const Mc777ShapeAxis *list = &shape->axes[axis];
+    double value;
+    uint8_t i;
+    if (shape->kind == MC777_SHAPE_KIND_CUBE) {
+        return (double)index / (double)mc777_math_shape_size(shape, axis);
+    }
+    if (list->parts > 0) {
+        value = (double)index / (double)list->parts;
+    } else {
+        if (index < 0 || index > mc777_math_shape_size(shape, axis)) {
+            return mc777_math_bitsd(MC777_MATH_NAN_BITS); /* Java: IndexOutOfBoundsException */
+        }
+        value = (list->values != NULL ? list->values : list->inline_values)[index];
+    }
+    for (i = 0; i < list->offset_count && i < MC777_SHAPE_MAX_OFFSETS; i++) value = value + list->offsets[i];
+    return value;
+}
+
+/* VoxelShape.findIndex (Mth.binarySearch) / CubeVoxelShape.findIndex */
+static int32_t mc777_shape_find_index(const Mc777Shape *shape, Mc777Axis axis,
+    double coord)
+{
+    int32_t size = mc777_math_shape_size(shape, axis);
+    int32_t from = 0;
+    int32_t length = size + 1;
+    if (shape->kind == MC777_SHAPE_KIND_CUBE) {
+        return mc777_mth_floor(mc777_mth_clamp(coord * (double)size, -1.0, (double)size));
+    }
+    while (length > 0) {
+        int32_t half = length / 2;
+        int32_t middle = from + half;
+        if (coord < mc777_shape_get_coord(shape, axis, middle)) {
+            length = half;
+        } else {
+            from = middle + 1;
+            length -= half + 1;
+        }
+    }
+    return from - 1;
+}
+
+/* DiscreteVoxelShape.isFull (BitSetDiscreteVoxelShape: the storage bit at
+ * getIndex(x, y, z), so out-of-range coordinates alias other cells) */
+static bool mc777_shape_is_full(const Mc777Shape *shape, int32_t x, int32_t y,
+    int32_t z)
+{
+    Mc777MathCells cells;
+    int32_t index;
+    int64_t plane;
+    mc777_math_cells_of_shape(shape, &cells);
+    index = mc777_math_iadd(mc777_math_imul(mc777_math_iadd(mc777_math_imul(x, cells.size[1]), y), cells.size[2]), z);
+    if (index < 0 || (int64_t)index >= mc777_math_cells_count(&cells)) return false;
+    plane = (int64_t)cells.size[1] * cells.size[2];
+    return mc777_math_cells_full(&cells, (int32_t)(index / plane), (int32_t)((index / cells.size[2]) % cells.size[1]),
+        (int32_t)(index % cells.size[2]));
+}
+
+/* VoxelShape.min(Axis) */
+static double mc777_shape_min(const Mc777Shape *shape, Mc777Axis axis)
+{
+    Mc777MathCells cells;
+    int32_t first;
+    mc777_math_cells_of_shape(shape, &cells);
+    first = cells.lo[axis];
+    return first >= cells.size[axis] ? (double)INFINITY : mc777_shape_get_coord(shape, axis, first);
+}
+
+/* VoxelShape.max(Axis) */
+static double mc777_shape_max(const Mc777Shape *shape, Mc777Axis axis)
+{
+    Mc777MathCells cells;
+    int32_t last;
+    mc777_math_cells_of_shape(shape, &cells);
+    last = cells.hi[axis];
+    return last <= 0 ? -(double)INFINITY : mc777_shape_get_coord(shape, axis, last);
+}
+
+/* VoxelShape.bounds (Mojang throws for an empty shape; callers check first) */
+static Mc777Aabb mc777_shape_bounds(const Mc777Shape *shape)
+{
+    return mc777_aabb(mc777_shape_min(shape, MC777_AXIS_X), mc777_shape_min(shape, MC777_AXIS_Y),
+        mc777_shape_min(shape, MC777_AXIS_Z), mc777_shape_max(shape, MC777_AXIS_X),
+        mc777_shape_max(shape, MC777_AXIS_Y), mc777_shape_max(shape, MC777_AXIS_Z));
+}
+
+/* Shapes.empty(): ArrayVoxelShape over BitSetDiscreteVoxelShape(0, 0, 0) */
+static void mc777_shape_empty(Mc777Shape *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->kind = MC777_SHAPE_KIND_ARRAY;
+    out->id = MC777_SHAPE_ID_EMPTY;
+}
+
+/* Shapes.block(): CubeVoxelShape over one full cell */
 static void mc777_shape_block(Mc777Shape *out)
 {
-    (void)out;
+    int axis;
+    memset(out, 0, sizeof(*out));
+    out->kind = MC777_SHAPE_KIND_CUBE;
+    out->id = MC777_SHAPE_ID_BLOCK;
+    out->discrete.x_size = out->discrete.y_size = out->discrete.z_size = 1;
+    out->discrete.x_max = out->discrete.y_max = out->discrete.z_max = 1;
+    out->discrete.inline_bits = 1U;
+    for (axis = 0; axis < 3; axis++) out->axes[axis].parts = 1;
+}
+
+/* ArrayVoxelShape(BLOCK.shape, {min, max} x3), Shapes.create off the grid */
+static void mc777_math_array_box(double min_x, double min_y, double min_z, double max_x,
+    double max_y, double max_z, Mc777Shape *out)
+{
+    int axis;
+    mc777_shape_block(out);
+    out->kind = MC777_SHAPE_KIND_ARRAY;
+    out->id = MC777_SHAPE_ID_RUNTIME;
+    for (axis = 0; axis < 3; axis++) out->axes[axis].parts = 0;
+    out->axes[MC777_AXIS_X].inline_values[0] = min_x;
+    out->axes[MC777_AXIS_X].inline_values[1] = max_x;
+    out->axes[MC777_AXIS_Y].inline_values[0] = min_y;
+    out->axes[MC777_AXIS_Y].inline_values[1] = max_y;
+    out->axes[MC777_AXIS_Z].inline_values[0] = min_z;
+    out->axes[MC777_AXIS_Z].inline_values[1] = max_z;
 }
 
 /* Shapes.INFINITY */
 static void mc777_shape_infinity(Mc777Shape *out)
 {
-    (void)out;
+    mc777_math_array_box(-(double)INFINITY, -(double)INFINITY, -(double)INFINITY, (double)INFINITY,
+        (double)INFINITY, (double)INFINITY, out);
+}
+
+/* Shapes.findBits */
+static int32_t mc777_math_find_bits(double min, double max)
+{
+    int32_t bits;
+    if (min < -1.0E-7 || max > 1.0000001) return -1;
+    for (bits = 0; bits <= 3; bits++) {
+        int32_t intervals = 1 << bits;
+        double sh_min = min * (double)intervals;
+        double sh_max = max * (double)intervals;
+        bool found_min = mc777_java_abs(sh_min - (double)mc777_math_round(sh_min)) < 1.0E-7 * (double)intervals;
+        bool found_max = mc777_java_abs(sh_max - (double)mc777_math_round(sh_max)) < 1.0E-7 * (double)intervals;
+        if (found_min && found_max) return bits;
+    }
+    return -1;
+}
+
+/* (int)Math.round(value * size) */
+static int32_t mc777_math_round_index(double value, int32_t size)
+{
+    return mc777_math_u32_to_i32((uint32_t)((uint64_t)mc777_math_round(value * (double)size) & 0xFFFFFFFFU));
+}
+
+/* Shapes.create(double...) */
+static void mc777_math_create(double min_x, double min_y, double min_z, double max_x, double max_y,
+    double max_z, Mc777Shape *out)
+{
+    int32_t x_bits, y_bits, z_bits, x, y, z;
+    Mc777DiscreteShape *discrete;
+    int axis;
+    if (max_x - min_x < 1.0E-7 || max_y - min_y < 1.0E-7 || max_z - min_z < 1.0E-7) {
+        mc777_shape_empty(out);
+        return;
+    }
+    x_bits = mc777_math_find_bits(min_x, max_x);
+    y_bits = mc777_math_find_bits(min_y, max_y);
+    z_bits = mc777_math_find_bits(min_z, max_z);
+    if (x_bits < 0 || y_bits < 0 || z_bits < 0) {
+        mc777_math_array_box(min_x, min_y, min_z, max_x, max_y, max_z, out);
+        return;
+    }
+    if (x_bits == 0 && y_bits == 0 && z_bits == 0) {
+        mc777_shape_block(out);
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->kind = MC777_SHAPE_KIND_CUBE;
+    out->id = MC777_SHAPE_ID_RUNTIME;
+    discrete = &out->discrete;
+    discrete->x_size = 1 << x_bits;
+    discrete->y_size = 1 << y_bits;
+    discrete->z_size = 1 << z_bits;
+    discrete->x_min = mc777_math_round_index(min_x, discrete->x_size);
+    discrete->y_min = mc777_math_round_index(min_y, discrete->y_size);
+    discrete->z_min = mc777_math_round_index(min_z, discrete->z_size);
+    discrete->x_max = mc777_math_round_index(max_x, discrete->x_size);
+    discrete->y_max = mc777_math_round_index(max_y, discrete->y_size);
+    discrete->z_max = mc777_math_round_index(max_z, discrete->z_size);
+    for (axis = 0; axis < 3; axis++) out->axes[axis].parts = mc777_math_shape_size(out, (Mc777Axis)axis);
+    if (discrete->x_size * discrete->y_size * discrete->z_size > 64) {
+        discrete->bits = mc777_math_filled_box_marker;
+        return;
+    }
+    for (x = discrete->x_min; x < discrete->x_max; x++) {
+        for (y = discrete->y_min; y < discrete->y_max; y++) {
+            for (z = discrete->z_min; z < discrete->z_max; z++) {
+                int32_t index = (x * discrete->y_size + y) * discrete->z_size + z;
+                discrete->inline_bits |= (uint64_t)1U << index;
+            }
+        }
+    }
+}
+
+/* Shapes.create(AABB) */
+static void mc777_shapes_create(Mc777Aabb box, Mc777Shape *out)
+{
+    mc777_math_create(box.min_x, box.min_y, box.min_z, box.max_x, box.max_y, box.max_z, out);
 }
 
 /* Shapes.box (false where Mojang throws) */
 static bool mc777_shapes_box(double min_x, double min_y, double min_z,
     double max_x, double max_y, double max_z, Mc777Shape *out)
 {
-    (void)min_x;
-    (void)min_y;
-    (void)min_z;
-    (void)max_x;
-    (void)max_y;
-    (void)max_z;
-    (void)out;
-    return false;
-}
-
-/* Shapes.create(AABB) */
-static void mc777_shapes_create(Mc777Aabb box, Mc777Shape *out)
-{
-    (void)box;
-    (void)out;
-}
-
-/* Shapes.join (optimised); false when the result exceeds inline storage */
-static bool mc777_shapes_join(const Mc777Shape *first, const Mc777Shape *second,
-    Mc777BooleanOp op, Mc777Shape *out)
-{
-    (void)first;
-    (void)second;
-    (void)op;
-    (void)out;
-    return false;
-}
-
-/* Shapes.joinIsNotEmpty */
-static bool mc777_shapes_join_is_not_empty(const Mc777Shape *first,
-    const Mc777Shape *second, Mc777BooleanOp op)
-{
-    (void)first;
-    (void)second;
-    (void)op;
-    return false;
-}
-
-/* Shapes.collide(Axis, AABB, Iterable, double) */
-static double mc777_shapes_collide(Mc777Axis axis, Mc777Aabb moving,
-    const Mc777ShapeList *shapes, double distance)
-{
-    (void)axis;
-    (void)moving;
-    (void)shapes;
-    (void)distance;
-    return 0.0;
+    if (min_x > max_x || min_y > max_y || min_z > max_z) return false;
+    mc777_math_create(min_x, min_y, min_z, max_x, max_y, max_z, out);
+    return true;
 }
 
 /* BooleanOp.apply */
 static bool mc777_boolean_op_apply(Mc777BooleanOp op, bool first, bool second)
 {
-    (void)op;
-    (void)first;
-    (void)second;
-    return false;
-}
-
-/* VoxelShape.isEmpty */
-static bool mc777_shape_is_empty(const Mc777Shape *shape)
-{
-    (void)shape;
-    return false;
-}
-
-/* identity test shape == Shapes.block() */
-static bool mc777_shape_is_block_singleton(const Mc777Shape *shape)
-{
-    (void)shape;
-    return false;
-}
-
-/* VoxelShape.min(Axis) */
-static double mc777_shape_min(const Mc777Shape *shape, Mc777Axis axis)
-{
-    (void)shape;
-    (void)axis;
-    return 0.0;
-}
-
-/* VoxelShape.max(Axis) */
-static double mc777_shape_max(const Mc777Shape *shape, Mc777Axis axis)
-{
-    (void)shape;
-    (void)axis;
-    return 0.0;
-}
-
-/* VoxelShape.bounds */
-static Mc777Aabb mc777_shape_bounds(const Mc777Shape *shape)
-{
-    (void)shape;
-    Mc777Aabb result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    switch (op) {
+    case MC777_OP_FALSE: return false;
+    case MC777_OP_NOT_OR: return !first && !second;
+    case MC777_OP_ONLY_SECOND: return second && !first;
+    case MC777_OP_NOT_FIRST: return !first;
+    case MC777_OP_ONLY_FIRST: return first && !second;
+    case MC777_OP_NOT_SECOND: return !second;
+    case MC777_OP_NOT_SAME: return first != second;
+    case MC777_OP_NOT_AND: return !first || !second;
+    case MC777_OP_AND: return first && second;
+    case MC777_OP_SAME: return first == second;
+    case MC777_OP_SECOND: return second;
+    case MC777_OP_CAUSES: return !first || second;
+    case MC777_OP_FIRST: return first;
+    case MC777_OP_CAUSED_BY: return first || !second;
+    case MC777_OP_OR: return first || second;
+    case MC777_OP_TRUE: return true;
+    default: return false;
+    }
 }
 
 /* VoxelShape.move(double, double, double); false past MC777_SHAPE_MAX_OFFSETS */
 static bool mc777_shape_move(const Mc777Shape *shape, double dx, double dy,
     double dz, Mc777Shape *out)
 {
-    (void)shape;
-    (void)dx;
-    (void)dy;
-    (void)dz;
-    (void)out;
-    return false;
+    Mc777Shape result;
+    double delta[3];
+    int axis;
+    if (mc777_shape_is_empty(shape)) {
+        mc777_shape_empty(out);
+        return true;
+    }
+    delta[0] = dx;
+    delta[1] = dy;
+    delta[2] = dz;
+    result = *shape;
+    result.kind = MC777_SHAPE_KIND_ARRAY;
+    result.id = MC777_SHAPE_ID_RUNTIME;
+    for (axis = 0; axis < 3; axis++) {
+        Mc777ShapeAxis *list = &result.axes[axis];
+        int32_t size = mc777_math_shape_size(shape, (Mc777Axis)axis);
+        if (shape->kind == MC777_SHAPE_KIND_CUBE) {
+            list->parts = size;
+            list->values = NULL;
+            list->offset_count = 0;
+        }
+        if (list->offset_count >= MC777_SHAPE_MAX_OFFSETS) {
+            /* OffsetDoubleList(OffsetDoubleList(...)) reads the same values
+             * as one explicit list shifted once */
+            int32_t i;
+            if (size + 1 > MC777_SHAPE_INLINE_COORDS) return false;
+            for (i = 0; i <= size; i++) {
+                list->inline_values[i] = mc777_shape_get_coord(shape, (Mc777Axis)axis, i);
+            }
+            list->parts = 0;
+            list->values = NULL;
+            list->offset_count = 0;
+        }
+        list->offsets[list->offset_count] = delta[axis];
+        list->offset_count++;
+    }
+    *out = result;
+    return true;
 }
 
-/* VoxelShape.collide */
+/* VoxelShape.collide -> VoxelShape.collideX(AxisCycle.between(axis, X)) */
 static double mc777_shape_collide(const Mc777Shape *shape, Mc777Axis axis,
     Mc777Aabb moving, double distance)
 {
-    (void)shape;
-    (void)axis;
-    (void)moving;
-    (void)distance;
-    return 0.0;
+    Mc777MathCells cells;
+    Mc777Axis a_axis = axis;
+    Mc777Axis b_axis = (Mc777Axis)(((int)axis + 1) % 3);
+    Mc777Axis c_axis = (Mc777Axis)(((int)axis + 2) % 3);
+    double max_a, min_a;
+    int32_t a_min, a_max, b_min, b_max, c_min, c_max, a_size, a, b, c;
+    int32_t cell[3];
+    mc777_math_cells_of_shape(shape, &cells);
+    if (mc777_math_cells_empty(&cells)) return distance;
+    if (mc777_java_abs(distance) < 1.0E-7) return 0.0;
+    max_a = mc777_aabb_max(moving, a_axis);
+    min_a = mc777_aabb_min(moving, a_axis);
+    a_min = mc777_shape_find_index(shape, a_axis, min_a + 1.0E-7);
+    a_max = mc777_shape_find_index(shape, a_axis, max_a - 1.0E-7);
+    b_min = mc777_shape_find_index(shape, b_axis, mc777_aabb_min(moving, b_axis) + 1.0E-7);
+    if (b_min < 0) b_min = 0;
+    b_max = mc777_shape_find_index(shape, b_axis, mc777_aabb_max(moving, b_axis) - 1.0E-7) + 1;
+    if (b_max > cells.size[b_axis]) b_max = cells.size[b_axis];
+    c_min = mc777_shape_find_index(shape, c_axis, mc777_aabb_min(moving, c_axis) + 1.0E-7);
+    if (c_min < 0) c_min = 0;
+    c_max = mc777_shape_find_index(shape, c_axis, mc777_aabb_max(moving, c_axis) - 1.0E-7) + 1;
+    if (c_max > cells.size[c_axis]) c_max = cells.size[c_axis];
+    a_size = cells.size[a_axis];
+    if (distance > 0.0) {
+        for (a = a_max + 1; a < a_size; a++) {
+            for (b = b_min; b < b_max; b++) {
+                for (c = c_min; c < c_max; c++) {
+                    cell[a_axis] = a;
+                    cell[b_axis] = b;
+                    cell[c_axis] = c;
+                    if (mc777_math_cells_full_wide(&cells, cell[0], cell[1], cell[2])) {
+                        double new_distance = mc777_shape_get_coord(shape, a_axis, a) - max_a;
+                        if (new_distance >= -1.0E-7) distance = mc777_java_min(distance, new_distance);
+                        return distance;
+                    }
+                }
+            }
+        }
+    } else if (distance < 0.0) {
+        for (a = a_min - 1; a >= 0; a--) {
+            for (b = b_min; b < b_max; b++) {
+                for (c = c_min; c < c_max; c++) {
+                    cell[a_axis] = a;
+                    cell[b_axis] = b;
+                    cell[c_axis] = c;
+                    if (mc777_math_cells_full_wide(&cells, cell[0], cell[1], cell[2])) {
+                        double new_distance = mc777_shape_get_coord(shape, a_axis, a + 1) - min_a;
+                        if (new_distance <= 1.0E-7) distance = mc777_java_max(distance, new_distance);
+                        return distance;
+                    }
+                }
+            }
+        }
+    }
+    return distance;
+}
+
+/* Shapes.collide(Axis, AABB, Iterable, double) */
+static double mc777_shapes_collide(Mc777Axis axis, Mc777Aabb moving,
+    const Mc777ShapeList *shapes, double distance)
+{
+    size_t i;
+    if (shapes == NULL) return distance;
+    for (i = 0; i < shapes->count; i++) {
+        if (mc777_java_abs(distance) < 1.0E-7) return 0.0;
+        distance = mc777_shape_collide(&shapes->items[i], axis, moving, distance);
+    }
+    return distance;
+}
+
+/* ---- coordinate lists and IndexMerger ---- */
+
+/* one DoubleList: the coordinates of a shape axis, or explicit values */
+typedef struct {
+    const Mc777Shape *shape;
+    Mc777Axis axis;
+    const double *values;
+    int32_t count;                   /* DoubleList.size() */
+    int32_t cube_parts;              /* > 0: the list is a CubePointRange */
+} Mc777MathList;
+
+/* DoubleList.getDouble */
+static double mc777_math_list_get(const Mc777MathList *list, int32_t index)
+{
+    if (list->shape != NULL) return mc777_shape_get_coord(list->shape, list->axis, index);
+    return list->values[index];
+}
+
+/* VoxelShape.getCoords(axis) */
+static void mc777_math_list_of_shape(const Mc777Shape *shape, Mc777Axis axis, Mc777MathList *list)
+{
+    const Mc777ShapeAxis *coords = &shape->axes[axis];
+    int32_t size = mc777_math_shape_size(shape, axis);
+    list->shape = shape;
+    list->axis = axis;
+    list->values = NULL;
+    list->count = size + 1;
+    if (shape->kind == MC777_SHAPE_KIND_CUBE) list->cube_parts = size;
+    else list->cube_parts = coords->parts > 0 && coords->offset_count == 0 ? coords->parts : 0;
+}
+
+/* Objects.equals of two DoubleLists (element-wise ==) */
+static bool mc777_math_list_equal(const Mc777MathList *first, const Mc777MathList *second)
+{
+    int32_t i;
+    if (first->count != second->count) return false;
+    for (i = 0; i < first->count; i++) {
+        if (mc777_math_list_get(first, i) != mc777_math_list_get(second, i)) return false;
+    }
+    return true;
+}
+
+#define MC777_MATH_MERGE_CUBE 0          /* DiscreteCubeMerger */
+#define MC777_MATH_MERGE_SEPARATE 1      /* NonOverlappingMerger */
+#define MC777_MATH_MERGE_IDENTICAL 2     /* IdenticalMerger */
+#define MC777_MATH_MERGE_INDIRECT 3      /* IndirectMerger */
+#define MC777_MATH_MERGE_INLINE 128
+
+typedef struct {
+    int kind;
+    int32_t size;                    /* IndexMerger.size() */
+    int32_t first_div, second_div;   /* DiscreteCubeMerger */
+    int32_t lower_size;              /* NonOverlappingMerger: lower.size() */
+    bool swap;
+    const Mc777MathList *lower;
+    const Mc777MathList *upper;
+    const Mc777MathList *identical;
+    double *result;                  /* IndirectMerger */
+    int32_t *first_indices;
+    int32_t *second_indices;
+    void *heap;
+    double result_inline[MC777_MATH_MERGE_INLINE];
+    int32_t first_inline[MC777_MATH_MERGE_INLINE];
+    int32_t second_inline[MC777_MATH_MERGE_INLINE];
+} Mc777MathMerger;
+
+/* IntMath.gcd (positive arguments) */
+static int32_t mc777_math_gcd(int32_t a, int32_t b)
+{
+    while (b != 0) {
+        int32_t rest = a % b;
+        a = b;
+        b = rest;
+    }
+    return a;
+}
+
+/* IndirectMerger(first, second, firstOnlyMatters, secondOnlyMatters) */
+static bool mc777_math_merger_indirect(Mc777MathMerger *merger, const Mc777MathList *first,
+    const Mc777MathList *second, bool first_only_matters, bool second_only_matters)
+{
+    double last_value = mc777_math_bitsd(MC777_MATH_NAN_BITS);
+    int32_t first_size = first->count;
+    int32_t second_size = second->count;
+    int64_t capacity = (int64_t)first_size + second_size;
+    bool can_skip_first = !first_only_matters;
+    bool can_skip_second = !second_only_matters;
+    int32_t result_index = 0;
+    int32_t first_index = 0;
+    int32_t second_index = 0;
+    merger->kind = MC777_MATH_MERGE_INDIRECT;
+    if (capacity <= MC777_MATH_MERGE_INLINE) {
+        merger->result = merger->result_inline;
+        merger->first_indices = merger->first_inline;
+        merger->second_indices = merger->second_inline;
+    } else {
+        unsigned char *block;
+        if (capacity > 1000000) return false;
+        block = (unsigned char *)malloc((size_t)capacity * (sizeof(double) + 2U * sizeof(int32_t)));
+        if (block == NULL) return false;
+        merger->heap = block;
+        merger->result = (double *)(void *)block;
+        merger->first_indices = (int32_t *)(void *)(block + (size_t)capacity * sizeof(double));
+        merger->second_indices = merger->first_indices + capacity;
+    }
+    for (;;) {
+        bool ran_out_of_first = first_index >= first_size;
+        bool ran_out_of_second = second_index >= second_size;
+        bool chose_first;
+        int32_t current_first, current_second;
+        double next_value;
+        if (ran_out_of_first && ran_out_of_second) {
+            merger->size = result_index > 1 ? result_index : 1;
+            return true;
+        }
+        chose_first = !ran_out_of_first && (ran_out_of_second
+            || mc777_math_list_get(first, first_index) < mc777_math_list_get(second, second_index) + 1.0E-7);
+        if (chose_first) {
+            first_index++;
+            if (can_skip_first && (second_index == 0 || ran_out_of_second)) continue;
+        } else {
+            second_index++;
+            if (can_skip_second && (first_index == 0 || ran_out_of_first)) continue;
+        }
+        current_first = first_index - 1;
+        current_second = second_index - 1;
+        next_value = chose_first ? mc777_math_list_get(first, current_first)
+                                 : mc777_math_list_get(second, current_second);
+        if (!(last_value >= next_value - 1.0E-7)) {
+            merger->first_indices[result_index] = current_first;
+            merger->second_indices[result_index] = current_second;
+            merger->result[result_index] = next_value;
+            result_index++;
+            last_value = next_value;
+        } else {
+            merger->first_indices[result_index - 1] = current_first;
+            merger->second_indices[result_index - 1] = current_second;
+        }
+    }
+}
+
+/* Shapes.createIndexMerger; false only when memory runs out */
+static bool mc777_math_merger_init(Mc777MathMerger *merger, int32_t cost, const Mc777MathList *first,
+    const Mc777MathList *second, bool first_only_matters, bool second_only_matters)
+{
+    int32_t first_size = first->count - 1;
+    int32_t second_size = second->count - 1;
+    merger->heap = NULL;
+    merger->lower = merger->upper = merger->identical = NULL;
+    merger->swap = false;
+    if (first->cube_parts > 0 && second->cube_parts > 0) {
+        int32_t gcd = mc777_math_gcd(first_size, second_size);
+        int64_t lcm = (int64_t)first_size * (second_size / gcd);
+        if ((int64_t)cost * lcm <= 256) {
+            merger->kind = MC777_MATH_MERGE_CUBE;
+            merger->size = (int32_t)lcm + 1;
+            merger->first_div = first_size / gcd;
+            merger->second_div = second_size / gcd;
+            return true;
+        }
+    }
+    if (mc777_math_list_get(first, first_size) < mc777_math_list_get(second, 0) - 1.0E-7) {
+        merger->kind = MC777_MATH_MERGE_SEPARATE;
+        merger->lower = first;
+        merger->upper = second;
+        merger->lower_size = first->count;
+        merger->size = first->count + second->count;
+        return true;
+    }
+    if (mc777_math_list_get(second, second_size) < mc777_math_list_get(first, 0) - 1.0E-7) {
+        merger->kind = MC777_MATH_MERGE_SEPARATE;
+        merger->lower = second;
+        merger->upper = first;
+        merger->lower_size = second->count;
+        merger->size = first->count + second->count;
+        merger->swap = true;
+        return true;
+    }
+    if (first_size == second_size && mc777_math_list_equal(first, second)) {
+        merger->kind = MC777_MATH_MERGE_IDENTICAL;
+        merger->identical = first;
+        merger->size = first->count;
+        return true;
+    }
+    return mc777_math_merger_indirect(merger, first, second, first_only_matters, second_only_matters);
+}
+
+/* releases IndirectMerger storage */
+static void mc777_math_merger_free(Mc777MathMerger *merger)
+{
+    free(merger->heap);
+    merger->heap = NULL;
+}
+
+/* IndexMerger.forMergedIndexes: the (first, second) indexes merged into
+ * result index r, 0 <= r < size() - 1 */
+static void mc777_math_merger_at(const Mc777MathMerger *merger, int32_t r, int32_t *first, int32_t *second)
+{
+    int32_t lower, upper;
+    switch (merger->kind) {
+    case MC777_MATH_MERGE_CUBE:
+        *first = r / merger->second_div;
+        *second = r / merger->first_div;
+        return;
+    case MC777_MATH_MERGE_SEPARATE:
+        if (r < merger->lower_size) {
+            lower = r;
+            upper = -1;
+        } else {
+            lower = merger->lower_size - 1;
+            upper = r - merger->lower_size;
+        }
+        *first = merger->swap ? upper : lower;
+        *second = merger->swap ? lower : upper;
+        return;
+    case MC777_MATH_MERGE_IDENTICAL:
+        *first = r;
+        *second = r;
+        return;
+    default:
+        *first = merger->first_indices[r];
+        *second = merger->second_indices[r];
+        return;
+    }
+}
+
+/* IndexMerger.getList().getDouble(index) */
+static double mc777_math_merger_coord(const Mc777MathMerger *merger, int32_t index)
+{
+    switch (merger->kind) {
+    case MC777_MATH_MERGE_CUBE:
+        return (double)index / (double)(merger->size - 1);
+    case MC777_MATH_MERGE_SEPARATE:
+        return index < merger->lower->count ? mc777_math_list_get(merger->lower, index)
+                                            : mc777_math_list_get(merger->upper, index - merger->lower->count);
+    case MC777_MATH_MERGE_IDENTICAL:
+        return mc777_math_list_get(merger->identical, index);
+    default:
+        return merger->size <= 1 ? 0.0 : merger->result[index];
+    }
+}
+
+/* IndexMerger.getList() instanceof CubePointRange: its parts, else 0 */
+static int32_t mc777_math_merger_cube_parts(const Mc777MathMerger *merger)
+{
+    if (merger->kind == MC777_MATH_MERGE_CUBE) return merger->size - 1;
+    if (merger->kind == MC777_MATH_MERGE_IDENTICAL) return merger->identical->cube_parts;
+    return 0;
+}
+
+/* the x, y and z mergers of joinUnoptimized/joinIsNotEmpty */
+static bool mc777_math_mergers_init(Mc777MathMerger mergers[3], const Mc777MathList first[3],
+    const Mc777MathList second[3], bool first_only_matters, bool second_only_matters)
+{
+    int32_t cost;
+    if (!mc777_math_merger_init(&mergers[0], 1, &first[0], &second[0], first_only_matters, second_only_matters)) {
+        return false;
+    }
+    cost = mergers[0].size - 1;
+    if (!mc777_math_merger_init(&mergers[1], cost, &first[1], &second[1], first_only_matters, second_only_matters)) {
+        mc777_math_merger_free(&mergers[0]);
+        return false;
+    }
+    cost = mc777_math_imul(mergers[0].size - 1, mergers[1].size - 1);
+    if (!mc777_math_merger_init(&mergers[2], cost, &first[2], &second[2], first_only_matters, second_only_matters)) {
+        mc777_math_merger_free(&mergers[0]);
+        mc777_math_merger_free(&mergers[1]);
+        return false;
+    }
+    return true;
+}
+
+/* releases the three mergers */
+static void mc777_math_mergers_free(Mc777MathMerger mergers[3])
+{
+    mc777_math_merger_free(&mergers[0]);
+    mc777_math_merger_free(&mergers[1]);
+    mc777_math_merger_free(&mergers[2]);
+}
+
+/* Shapes.joinIsNotEmpty (Mojang throws when op.apply(false, false); this
+ * returns false, as it does when memory runs out) */
+static bool mc777_shapes_join_is_not_empty(const Mc777Shape *first,
+    const Mc777Shape *second, Mc777BooleanOp op)
+{
+    Mc777MathList first_lists[3], second_lists[3];
+    Mc777MathMerger mergers[3];
+    Mc777MathCells first_cells, second_cells;
+    bool first_empty, second_empty, first_only_matters, second_only_matters;
+    bool found = false;
+    int32_t xr, yr, zr, x1, x2, y1, y2, z1, z2;
+    int axis;
+    if (mc777_boolean_op_apply(op, false, false)) return false;
+    mc777_math_cells_of_shape(first, &first_cells);
+    mc777_math_cells_of_shape(second, &second_cells);
+    first_empty = mc777_math_cells_empty(&first_cells);
+    second_empty = mc777_math_cells_empty(&second_cells);
+    if (first_empty || second_empty) return mc777_boolean_op_apply(op, !first_empty, !second_empty);
+    if (mc777_math_same_shape(first, second)) return mc777_boolean_op_apply(op, true, true);
+    first_only_matters = mc777_boolean_op_apply(op, true, false);
+    second_only_matters = mc777_boolean_op_apply(op, false, true);
+    for (axis = 0; axis < 3; axis++) {
+        if (mc777_shape_max(first, (Mc777Axis)axis) < mc777_shape_min(second, (Mc777Axis)axis) - 1.0E-7) {
+            return first_only_matters || second_only_matters;
+        }
+        if (mc777_shape_max(second, (Mc777Axis)axis) < mc777_shape_min(first, (Mc777Axis)axis) - 1.0E-7) {
+            return first_only_matters || second_only_matters;
+        }
+    }
+    for (axis = 0; axis < 3; axis++) {
+        mc777_math_list_of_shape(first, (Mc777Axis)axis, &first_lists[axis]);
+        mc777_math_list_of_shape(second, (Mc777Axis)axis, &second_lists[axis]);
+    }
+    if (!mc777_math_mergers_init(mergers, first_lists, second_lists, first_only_matters, second_only_matters)) {
+        return false;
+    }
+    for (xr = 0; xr < mergers[0].size - 1 && !found; xr++) {
+        mc777_math_merger_at(&mergers[0], xr, &x1, &x2);
+        for (yr = 0; yr < mergers[1].size - 1 && !found; yr++) {
+            mc777_math_merger_at(&mergers[1], yr, &y1, &y2);
+            for (zr = 0; zr < mergers[2].size - 1; zr++) {
+                mc777_math_merger_at(&mergers[2], zr, &z1, &z2);
+                if (mc777_boolean_op_apply(op, mc777_math_cells_full_wide(&first_cells, x1, y1, z1),
+                        mc777_math_cells_full_wide(&second_cells, x2, y2, z2))) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    mc777_math_mergers_free(mergers);
+    return found;
+}
+
+/* ---- BitSet storage and forAllBoxes ---- */
+
+static bool mc777_math_bit_get(const uint64_t *words, int64_t index)
+{
+    return ((words[(uint64_t)index >> 6] >> ((uint64_t)index & 63U)) & 1U) != 0U;
+}
+
+/* BitSet.set(int) */
+static void mc777_math_bit_set(uint64_t *words, int64_t index)
+{
+    words[(uint64_t)index >> 6] |= (uint64_t)1U << ((uint64_t)index & 63U);
+}
+
+/* BitSet.clear(from, to) */
+static void mc777_math_bit_clear_range(uint64_t *words, int64_t from, int64_t to)
+{
+    int64_t i;
+    for (i = from; i < to; i++) words[(uint64_t)i >> 6] &= ~((uint64_t)1U << ((uint64_t)i & 63U));
+}
+
+/* BitSet.nextClearBit (every bit past the stored words is clear) */
+static int64_t mc777_math_next_clear_bit(const uint64_t *words, int64_t word_count, int64_t from)
+{
+    int64_t word = from >> 6;
+    uint64_t bits;
+    if (word >= word_count) return from;
+    bits = ~words[word] & (~(uint64_t)0U << ((uint64_t)from & 63U));
+    for (;;) {
+        if (bits != 0U) {
+            int64_t index = word * 64;
+            while ((bits & 1U) == 0U) {
+                bits >>= 1;
+                index++;
+            }
+            return index;
+        }
+        word++;
+        if (word >= word_count) return word * 64;
+        bits = ~words[word];
+    }
+}
+
+/* a mutable BitSet copy of a discrete shape (new BitSetDiscreteVoxelShape(shape)) */
+typedef struct {
+    int32_t size[3];
+    uint64_t *words;
+    int64_t word_count;
+    uint64_t *heap;
+    uint64_t inline_words[64];
+} Mc777MathBitGrid;
+
+/* new BitSetDiscreteVoxelShape(DiscreteVoxelShape): a mutable copy */
+static bool mc777_math_grid_of_cells(Mc777MathBitGrid *grid, const Mc777MathCells *cells)
+{
+    int64_t count = mc777_math_cells_count(cells);
+    int32_t x, y, z;
+    grid->size[0] = cells->size[0];
+    grid->size[1] = cells->size[1];
+    grid->size[2] = cells->size[2];
+    grid->heap = NULL;
+    grid->word_count = count > 0 ? (count + 63) / 64 : 0;
+    if (grid->word_count <= 64) {
+        grid->words = grid->inline_words;
+    } else {
+        if (grid->word_count > (int64_t)1 << 24) return false;
+        grid->heap = (uint64_t *)calloc((size_t)grid->word_count, sizeof(uint64_t));
+        if (grid->heap == NULL) return false;
+        grid->words = grid->heap;
+    }
+    if (grid->word_count == 0) return true;
+    if (cells->words != NULL) {
+        memcpy(grid->words, cells->words, (size_t)grid->word_count * sizeof(uint64_t));
+        return true;
+    }
+    memset(grid->words, 0, (size_t)grid->word_count * sizeof(uint64_t));
+    for (x = cells->lo[0]; x < cells->hi[0]; x++) {
+        for (y = cells->lo[1]; y < cells->hi[1]; y++) {
+            for (z = cells->lo[2]; z < cells->hi[2]; z++) {
+                mc777_math_bit_set(grid->words, ((int64_t)x * cells->size[1] + y) * cells->size[2] + z);
+            }
+        }
+    }
+    return true;
+}
+
+/* releases a grid copy */
+static void mc777_math_grid_free(Mc777MathBitGrid *grid)
+{
+    free(grid->heap);
+    grid->heap = NULL;
+}
+
+/* BitSetDiscreteVoxelShape.getIndex */
+static int64_t mc777_math_grid_index(const Mc777MathBitGrid *grid, int32_t x, int32_t y, int32_t z)
+{
+    return ((int64_t)x * grid->size[1] + y) * grid->size[2] + z;
+}
+
+/* BitSetDiscreteVoxelShape.isZStripFull */
+static bool mc777_math_grid_z_strip_full(const Mc777MathBitGrid *grid, int32_t start_z, int32_t end_z, int32_t x,
+    int32_t y)
+{
+    if (x >= grid->size[0] || y >= grid->size[1]) return false;
+    return mc777_math_next_clear_bit(grid->words, grid->word_count, mc777_math_grid_index(grid, x, y, start_z))
+        >= mc777_math_grid_index(grid, x, y, end_z);
+}
+
+/* BitSetDiscreteVoxelShape.isXZRectangleFull */
+static bool mc777_math_grid_xz_rectangle_full(const Mc777MathBitGrid *grid, int32_t start_x, int32_t end_x,
+    int32_t start_z, int32_t end_z, int32_t y)
+{
+    int32_t x;
+    for (x = start_x; x < end_x; x++) {
+        if (!mc777_math_grid_z_strip_full(grid, start_z, end_z, x, y)) return false;
+    }
+    return true;
+}
+
+/* BitSetDiscreteVoxelShape.clearZStrip */
+static void mc777_math_grid_clear_z_strip(Mc777MathBitGrid *grid, int32_t start_z, int32_t end_z, int32_t x,
+    int32_t y)
+{
+    mc777_math_bit_clear_range(grid->words, mc777_math_grid_index(grid, x, y, start_z),
+        mc777_math_grid_index(grid, x, y, end_z));
+}
+
+typedef bool (*Mc777MathBoxVisitor)(void *context, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2,
+    int32_t z2);
+
+/* BitSetDiscreteVoxelShape.forAllBoxes(mergeNeighbors = true), consuming
+ * the grid; stops early when visit returns false */
+static bool mc777_math_grid_for_all_boxes(Mc777MathBitGrid *grid, Mc777MathBoxVisitor visit, void *context)
+{
+    int32_t x, y, z;
+    for (y = 0; y < grid->size[1]; y++) {
+        for (x = 0; x < grid->size[0]; x++) {
+            int32_t last_start_z = -1;
+            for (z = 0; z <= grid->size[2]; z++) {
+                bool full = z < grid->size[2] && mc777_math_bit_get(grid->words, mc777_math_grid_index(grid, x, y, z));
+                if (full) {
+                    if (last_start_z == -1) last_start_z = z;
+                } else if (last_start_z != -1) {
+                    int32_t end_x = x;
+                    int32_t end_y = y;
+                    int32_t cx;
+                    mc777_math_grid_clear_z_strip(grid, last_start_z, z, x, y);
+                    while (mc777_math_grid_z_strip_full(grid, last_start_z, z, end_x + 1, y)) {
+                        mc777_math_grid_clear_z_strip(grid, last_start_z, z, end_x + 1, y);
+                        end_x++;
+                    }
+                    while (mc777_math_grid_xz_rectangle_full(grid, x, end_x + 1, last_start_z, z, end_y + 1)) {
+                        for (cx = x; cx <= end_x; cx++) mc777_math_grid_clear_z_strip(grid, last_start_z, z, cx, end_y + 1);
+                        end_y++;
+                    }
+                    if (!visit(context, x, y, last_start_z, end_x + 1, end_y + 1, z)) return false;
+                    last_start_z = -1;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    const Mc777Shape *shape;
+    Mc777AabbList *out;
+} Mc777MathAabbVisit;
+
+/* the VoxelShape.toAabbs consumer: new AABB(get(X, x1), ...) */
+static bool mc777_math_visit_aabb(void *context, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2,
+    int32_t z2)
+{
+    const Mc777MathAabbVisit *visit = (const Mc777MathAabbVisit *)context;
+    const Mc777Shape *shape = visit->shape;
+    return mc777_aabb_list_push(visit->out,
+        mc777_aabb(mc777_shape_get_coord(shape, MC777_AXIS_X, x1), mc777_shape_get_coord(shape, MC777_AXIS_Y, y1),
+            mc777_shape_get_coord(shape, MC777_AXIS_Z, z1), mc777_shape_get_coord(shape, MC777_AXIS_X, x2),
+            mc777_shape_get_coord(shape, MC777_AXIS_Y, y2), mc777_shape_get_coord(shape, MC777_AXIS_Z, z2)));
 }
 
 /* VoxelShape.toAabbs (appends) */
 static bool mc777_shape_to_aabbs(const Mc777Shape *shape, Mc777AabbList *out)
 {
-    (void)shape;
-    (void)out;
-    return false;
+    Mc777MathCells cells;
+    Mc777MathBitGrid grid;
+    Mc777MathAabbVisit visit;
+    bool ok;
+    mc777_math_cells_of_shape(shape, &cells);
+    if (!mc777_math_grid_of_cells(&grid, &cells)) {
+        out->failed = true;
+        return false;
+    }
+    visit.shape = shape;
+    visit.out = out;
+    ok = mc777_math_grid_for_all_boxes(&grid, mc777_math_visit_aabb, &visit);
+    mc777_math_grid_free(&grid);
+    return ok;
 }
 
-/* VoxelShape.get(Axis, int) */
-static double mc777_shape_get_coord(const Mc777Shape *shape, Mc777Axis axis,
-    int32_t index)
+/* ---- Shapes.join: joinUnoptimized + VoxelShape.optimize ---- */
+
+/* a VoxelShape under construction, without the inline storage limits */
+typedef struct {
+    uint32_t identity;               /* equal values: the same Java object */
+    uint16_t id;                     /* MC777_SHAPE_ID_* */
+    bool cube;                       /* CubeVoxelShape */
+    int32_t size[3];
+    int32_t lo[3];
+    int32_t hi[3];
+    int32_t parts[3];                /* > 0: getCoords(axis) is a CubePointRange */
+    double *coords[3];               /* size[axis] + 1 values */
+    uint64_t *bits;
+    int64_t word_count;
+} Mc777MathWork;
+
+/* releases a work shape */
+static void mc777_math_work_free(Mc777MathWork *work)
 {
-    (void)shape;
-    (void)axis;
-    (void)index;
-    return 0.0;
+    int axis;
+    for (axis = 0; axis < 3; axis++) {
+        free(work->coords[axis]);
+        work->coords[axis] = NULL;
+    }
+    free(work->bits);
+    work->bits = NULL;
 }
 
-/* VoxelShape.getCoords(Axis).size() */
-static int32_t mc777_shape_coord_count(const Mc777Shape *shape, Mc777Axis axis)
+/* new BitSetDiscreteVoxelShape(xSize, ySize, zSize) with coordinate storage */
+static bool mc777_math_work_alloc(Mc777MathWork *work, int32_t x_size, int32_t y_size, int32_t z_size)
 {
-    (void)shape;
-    (void)axis;
-    return 0;
+    int64_t count;
+    int axis;
+    memset(work, 0, sizeof(*work));
+    if (x_size < 0 || y_size < 0 || z_size < 0) return false;
+    count = (int64_t)x_size * y_size * z_size;
+    if (count > (int64_t)1 << 30) return false;
+    work->size[0] = x_size;
+    work->size[1] = y_size;
+    work->size[2] = z_size;
+    for (axis = 0; axis < 3; axis++) {
+        work->coords[axis] = (double *)malloc(((size_t)work->size[axis] + 1U) * sizeof(double));
+        if (work->coords[axis] == NULL) {
+            mc777_math_work_free(work);
+            return false;
+        }
+    }
+    work->word_count = (count + 63) / 64;
+    work->bits = (uint64_t *)calloc(work->word_count > 0 ? (size_t)work->word_count : 1U, sizeof(uint64_t));
+    if (work->bits == NULL) {
+        mc777_math_work_free(work);
+        return false;
+    }
+    return true;
 }
 
-/* VoxelShape.findIndex / CubeVoxelShape.findIndex */
-static int32_t mc777_shape_find_index(const Mc777Shape *shape, Mc777Axis axis,
-    double coord)
+/* view of a work shape's BitSetDiscreteVoxelShape */
+static void mc777_math_work_cells(const Mc777MathWork *work, Mc777MathCells *cells)
 {
-    (void)shape;
-    (void)axis;
-    (void)coord;
-    return 0;
+    int axis;
+    for (axis = 0; axis < 3; axis++) {
+        cells->size[axis] = work->size[axis];
+        cells->lo[axis] = work->lo[axis];
+        cells->hi[axis] = work->hi[axis];
+    }
+    cells->words = work->bits;
 }
 
-/* DiscreteVoxelShape.isFull */
-static bool mc777_shape_is_full(const Mc777Shape *shape, int32_t x, int32_t y,
-    int32_t z)
+/* VoxelShape.getCoords(axis) of a work shape */
+static void mc777_math_work_list(const Mc777MathWork *work, Mc777Axis axis, Mc777MathList *list)
 {
-    (void)shape;
-    (void)x;
-    (void)y;
-    (void)z;
-    return false;
+    list->shape = NULL;
+    list->axis = axis;
+    list->values = work->coords[axis];
+    list->count = work->size[axis] + 1;
+    list->cube_parts = work->parts[axis];
 }
+
+/* identity token of a shape reference */
+static uint32_t mc777_math_identity(const Mc777Shape *shape, uint32_t *next_identity)
+{
+    if (shape->id != MC777_SHAPE_ID_RUNTIME) return (uint32_t)shape->id + 1U;
+    return (*next_identity)++;
+}
+
+/* a work copy of a VoxelShape reference */
+static bool mc777_math_work_from_shape(Mc777MathWork *work, const Mc777Shape *shape, uint32_t identity)
+{
+    Mc777MathCells cells;
+    Mc777MathList list;
+    int32_t i, x, y, z;
+    int axis;
+    mc777_math_cells_of_shape(shape, &cells);
+    if (!mc777_math_work_alloc(work, cells.size[0], cells.size[1], cells.size[2])) return false;
+    work->identity = identity;
+    work->id = shape->id;
+    work->cube = shape->kind == MC777_SHAPE_KIND_CUBE;
+    for (axis = 0; axis < 3; axis++) {
+        work->lo[axis] = cells.lo[axis];
+        work->hi[axis] = cells.hi[axis];
+        mc777_math_list_of_shape(shape, (Mc777Axis)axis, &list);
+        work->parts[axis] = list.cube_parts;
+        for (i = 0; i <= cells.size[axis]; i++) work->coords[axis][i] = mc777_shape_get_coord(shape, (Mc777Axis)axis, i);
+    }
+    if (work->word_count == 0) return true;
+    if (cells.words != NULL) {
+        memcpy(work->bits, cells.words, (size_t)work->word_count * sizeof(uint64_t));
+        return true;
+    }
+    for (x = cells.lo[0]; x < cells.hi[0]; x++) {
+        for (y = cells.lo[1]; y < cells.hi[1]; y++) {
+            for (z = cells.lo[2]; z < cells.hi[2]; z++) {
+                mc777_math_bit_set(work->bits, ((int64_t)x * cells.size[1] + y) * cells.size[2] + z);
+            }
+        }
+    }
+    return true;
+}
+
+/* Shapes.empty() as a work shape */
+static bool mc777_math_work_empty_shape(Mc777MathWork *work)
+{
+    Mc777Shape empty;
+    mc777_shape_empty(&empty);
+    return mc777_math_work_from_shape(work, &empty, (uint32_t)MC777_SHAPE_ID_EMPTY + 1U);
+}
+
+/* a second reference to the same work shape */
+static bool mc777_math_work_copy(Mc777MathWork *dst, const Mc777MathWork *src)
+{
+    int axis;
+    if (!mc777_math_work_alloc(dst, src->size[0], src->size[1], src->size[2])) return false;
+    dst->identity = src->identity;
+    dst->id = src->id;
+    dst->cube = src->cube;
+    for (axis = 0; axis < 3; axis++) {
+        dst->lo[axis] = src->lo[axis];
+        dst->hi[axis] = src->hi[axis];
+        dst->parts[axis] = src->parts[axis];
+        memcpy(dst->coords[axis], src->coords[axis], ((size_t)src->size[axis] + 1U) * sizeof(double));
+    }
+    if (src->word_count > 0) memcpy(dst->bits, src->bits, (size_t)src->word_count * sizeof(uint64_t));
+    return true;
+}
+
+/* BitSetDiscreteVoxelShape.isEmpty (storage.isEmpty()) */
+static bool mc777_math_work_is_empty(const Mc777MathWork *work)
+{
+    int64_t i;
+    for (i = 0; i < work->word_count; i++) {
+        if (work->bits[i] != 0U) return false;
+    }
+    return true;
+}
+
+/* Shapes.joinUnoptimized (op.apply(false, false) is false) */
+static bool mc777_math_work_join_unoptimized(Mc777MathWork *out, const Mc777MathWork *first,
+    const Mc777MathWork *second, Mc777BooleanOp op, uint32_t *next_identity)
+{
+    Mc777MathList first_lists[3], second_lists[3];
+    Mc777MathMerger mergers[3];
+    Mc777MathCells first_cells, second_cells;
+    bool first_only_matters, second_only_matters;
+    int32_t bounds[6];
+    int32_t xr, yr, zr, x1, x2, y1, y2, z1, z2, i;
+    int axis;
+    if (first->identity == second->identity) {
+        return mc777_boolean_op_apply(op, true, true) ? mc777_math_work_copy(out, first)
+                                                      : mc777_math_work_empty_shape(out);
+    }
+    first_only_matters = mc777_boolean_op_apply(op, true, false);
+    second_only_matters = mc777_boolean_op_apply(op, false, true);
+    if (mc777_math_work_is_empty(first)) {
+        return second_only_matters ? mc777_math_work_copy(out, second) : mc777_math_work_empty_shape(out);
+    }
+    if (mc777_math_work_is_empty(second)) {
+        return first_only_matters ? mc777_math_work_copy(out, first) : mc777_math_work_empty_shape(out);
+    }
+    for (axis = 0; axis < 3; axis++) {
+        mc777_math_work_list(first, (Mc777Axis)axis, &first_lists[axis]);
+        mc777_math_work_list(second, (Mc777Axis)axis, &second_lists[axis]);
+    }
+    if (!mc777_math_mergers_init(mergers, first_lists, second_lists, first_only_matters, second_only_matters)) {
+        return false;
+    }
+    if (!mc777_math_work_alloc(out, mergers[0].size - 1, mergers[1].size - 1, mergers[2].size - 1)) {
+        mc777_math_mergers_free(mergers);
+        return false;
+    }
+    mc777_math_work_cells(first, &first_cells);
+    mc777_math_work_cells(second, &second_cells);
+    /* BitSetDiscreteVoxelShape.join */
+    bounds[0] = bounds[1] = bounds[2] = INT32_MAX;
+    bounds[3] = bounds[4] = bounds[5] = INT32_MIN;
+    for (xr = 0; xr < mergers[0].size - 1; xr++) {
+        bool updated_slice = false;
+        mc777_math_merger_at(&mergers[0], xr, &x1, &x2);
+        for (yr = 0; yr < mergers[1].size - 1; yr++) {
+            bool updated_column = false;
+            mc777_math_merger_at(&mergers[1], yr, &y1, &y2);
+            for (zr = 0; zr < mergers[2].size - 1; zr++) {
+                mc777_math_merger_at(&mergers[2], zr, &z1, &z2);
+                if (mc777_boolean_op_apply(op, mc777_math_cells_full_wide(&first_cells, x1, y1, z1),
+                        mc777_math_cells_full_wide(&second_cells, x2, y2, z2))) {
+                    mc777_math_bit_set(out->bits, ((int64_t)xr * out->size[1] + yr) * out->size[2] + zr);
+                    if (zr < bounds[2]) bounds[2] = zr;
+                    if (zr > bounds[5]) bounds[5] = zr;
+                    updated_column = true;
+                }
+            }
+            if (updated_column) {
+                if (yr < bounds[1]) bounds[1] = yr;
+                if (yr > bounds[4]) bounds[4] = yr;
+                updated_slice = true;
+            }
+        }
+        if (updated_slice) {
+            if (xr < bounds[0]) bounds[0] = xr;
+            if (xr > bounds[3]) bounds[3] = xr;
+        }
+    }
+    out->identity = (*next_identity)++;
+    out->id = MC777_SHAPE_ID_RUNTIME;
+    out->cube = mergers[0].kind == MC777_MATH_MERGE_CUBE && mergers[1].kind == MC777_MATH_MERGE_CUBE
+        && mergers[2].kind == MC777_MATH_MERGE_CUBE;
+    for (axis = 0; axis < 3; axis++) {
+        out->lo[axis] = bounds[axis];
+        out->hi[axis] = bounds[axis + 3] + 1;
+        if (out->cube) {
+            out->parts[axis] = out->size[axis];
+            for (i = 0; i <= out->size[axis]; i++) out->coords[axis][i] = (double)i / (double)out->size[axis];
+        } else {
+            out->parts[axis] = mc777_math_merger_cube_parts(&mergers[axis]);
+            for (i = 0; i <= out->size[axis]; i++) out->coords[axis][i] = mc777_math_merger_coord(&mergers[axis], i);
+        }
+    }
+    mc777_math_mergers_free(mergers);
+    return true;
+}
+
+typedef struct {
+    const Mc777MathWork *source;
+    Mc777MathWork result;
+    uint32_t *next_identity;
+    bool ok;
+} Mc777MathOptimize;
+
+/* the VoxelShape.optimize consumer: result = joinUnoptimized(result, Shapes.box(...), OR) */
+static bool mc777_math_visit_optimize(void *context, int32_t x1, int32_t y1, int32_t z1, int32_t x2, int32_t y2,
+    int32_t z2)
+{
+    Mc777MathOptimize *state = (Mc777MathOptimize *)context;
+    const Mc777MathWork *source = state->source;
+    Mc777Shape box;
+    Mc777MathWork box_work, joined;
+    if (!mc777_shapes_box(source->coords[0][x1], source->coords[1][y1], source->coords[2][z1],
+            source->coords[0][x2], source->coords[1][y2], source->coords[2][z2], &box)) {
+        state->ok = false;
+        return false;
+    }
+    if (!mc777_math_work_from_shape(&box_work, &box, mc777_math_identity(&box, state->next_identity))) {
+        state->ok = false;
+        return false;
+    }
+    if (!mc777_math_work_join_unoptimized(&joined, &state->result, &box_work, MC777_OP_OR, state->next_identity)) {
+        mc777_math_work_free(&box_work);
+        state->ok = false;
+        return false;
+    }
+    mc777_math_work_free(&box_work);
+    mc777_math_work_free(&state->result);
+    state->result = joined;
+    return true;
+}
+
+/* VoxelShape.optimize */
+static bool mc777_math_work_optimize(Mc777MathWork *out, const Mc777MathWork *shape, uint32_t *next_identity)
+{
+    Mc777MathCells cells;
+    Mc777MathBitGrid grid;
+    Mc777MathOptimize state;
+    mc777_math_work_cells(shape, &cells);
+    if (!mc777_math_grid_of_cells(&grid, &cells)) return false;
+    state.source = shape;
+    state.next_identity = next_identity;
+    state.ok = mc777_math_work_empty_shape(&state.result);
+    if (state.ok) mc777_math_grid_for_all_boxes(&grid, mc777_math_visit_optimize, &state);
+    mc777_math_grid_free(&grid);
+    if (!state.ok) {
+        mc777_math_work_free(&state.result);
+        return false;
+    }
+    *out = state.result;
+    return true;
+}
+
+/* store a finished shape in the value representation */
+static bool mc777_math_work_to_shape(const Mc777MathWork *work, Mc777Shape *out)
+{
+    Mc777MathCells cells;
+    int64_t count;
+    int32_t x, y, z, i;
+    int axis;
+    if (work->id == MC777_SHAPE_ID_EMPTY) {
+        mc777_shape_empty(out);
+        return true;
+    }
+    if (work->id == MC777_SHAPE_ID_BLOCK) {
+        mc777_shape_block(out);
+        return true;
+    }
+    memset(out, 0, sizeof(*out));
+    out->kind = work->cube ? MC777_SHAPE_KIND_CUBE : MC777_SHAPE_KIND_ARRAY;
+    out->id = MC777_SHAPE_ID_RUNTIME;
+    out->discrete.x_size = work->size[0];
+    out->discrete.y_size = work->size[1];
+    out->discrete.z_size = work->size[2];
+    out->discrete.x_min = work->lo[0];
+    out->discrete.y_min = work->lo[1];
+    out->discrete.z_min = work->lo[2];
+    out->discrete.x_max = work->hi[0];
+    out->discrete.y_max = work->hi[1];
+    out->discrete.z_max = work->hi[2];
+    mc777_math_work_cells(work, &cells);
+    count = mc777_math_cells_count(&cells);
+    if (count <= 64) {
+        out->discrete.inline_bits = count > 0 ? work->bits[0] : 0U;
+    } else {
+        for (x = 0; x < work->size[0]; x++) {
+            for (y = 0; y < work->size[1]; y++) {
+                for (z = 0; z < work->size[2]; z++) {
+                    bool inside = x >= work->lo[0] && x < work->hi[0] && y >= work->lo[1] && y < work->hi[1]
+                        && z >= work->lo[2] && z < work->hi[2];
+                    if (mc777_math_cells_full(&cells, x, y, z) != inside) return false;
+                }
+            }
+        }
+        out->discrete.bits = mc777_math_filled_box_marker;
+    }
+    for (axis = 0; axis < 3; axis++) {
+        Mc777ShapeAxis *list = &out->axes[axis];
+        if (work->cube || work->parts[axis] > 0) {
+            list->parts = work->parts[axis];
+            continue;
+        }
+        if (work->size[axis] + 1 > MC777_SHAPE_INLINE_COORDS) return false;
+        for (i = 0; i <= work->size[axis]; i++) list->inline_values[i] = work->coords[axis][i];
+    }
+    return true;
+}
+
+/* Shapes.join (optimised); false when the result exceeds inline storage */
+static bool mc777_shapes_join(const Mc777Shape *first, const Mc777Shape *second,
+    Mc777BooleanOp op, Mc777Shape *out)
+{
+    uint32_t next_identity = 0x10000U;
+    Mc777MathWork first_work, second_work, unoptimized, optimized;
+    uint32_t first_identity, second_identity;
+    bool ok;
+    if (mc777_boolean_op_apply(op, false, false)) return false; /* Mojang throws */
+    first_identity = mc777_math_identity(first, &next_identity);
+    second_identity = mc777_math_same_shape(first, second) ? first_identity
+                                                            : mc777_math_identity(second, &next_identity);
+    if (!mc777_math_work_from_shape(&first_work, first, first_identity)) return false;
+    if (!mc777_math_work_from_shape(&second_work, second, second_identity)) {
+        mc777_math_work_free(&first_work);
+        return false;
+    }
+    ok = mc777_math_work_join_unoptimized(&unoptimized, &first_work, &second_work, op, &next_identity);
+    mc777_math_work_free(&first_work);
+    mc777_math_work_free(&second_work);
+    if (!ok) return false;
+    ok = mc777_math_work_optimize(&optimized, &unoptimized, &next_identity);
+    mc777_math_work_free(&unoptimized);
+    if (!ok) return false;
+    ok = mc777_math_work_to_shape(&optimized, out);
+    mc777_math_work_free(&optimized);
+    return ok;
+}
+
+/* ---- growable lists ---- */
 
 /* List.add (sets list->failed on allocation failure) */
 static bool mc777_shape_list_push(Mc777ShapeList *list, const Mc777Shape *shape)
 {
-    (void)list;
-    (void)shape;
-    return false;
+    if (list->count == list->capacity) {
+        size_t capacity = list->capacity == 0U ? 8U : list->capacity * 2U;
+        Mc777Shape *items;
+        if (capacity > SIZE_MAX / sizeof(Mc777Shape)) {
+            list->failed = true;
+            return false;
+        }
+        items = (Mc777Shape *)realloc(list->items, capacity * sizeof(Mc777Shape));
+        if (items == NULL) {
+            list->failed = true;
+            return false;
+        }
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count] = *shape;
+    list->count++;
+    return true;
 }
 
 /* List.clear (keeps capacity) */
 static void mc777_shape_list_clear(Mc777ShapeList *list)
 {
-    (void)list;
+    list->count = 0U;
+    list->failed = false;
 }
 
 /* releases list storage */
 static void mc777_shape_list_free(Mc777ShapeList *list)
 {
-    (void)list;
+    free(list->items);
+    list->items = NULL;
+    list->count = 0U;
+    list->capacity = 0U;
+    list->failed = false;
 }
 
 /* List.add */
 static bool mc777_aabb_list_push(Mc777AabbList *list, Mc777Aabb box)
 {
-    (void)list;
-    (void)box;
-    return false;
+    if (list->count == list->capacity) {
+        size_t capacity = list->capacity == 0U ? 8U : list->capacity * 2U;
+        Mc777Aabb *items;
+        if (capacity > SIZE_MAX / sizeof(Mc777Aabb)) {
+            list->failed = true;
+            return false;
+        }
+        items = (Mc777Aabb *)realloc(list->items, capacity * sizeof(Mc777Aabb));
+        if (items == NULL) {
+            list->failed = true;
+            return false;
+        }
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count] = box;
+    list->count++;
+    return true;
 }
 
 /* List.clear (keeps capacity) */
 static void mc777_aabb_list_clear(Mc777AabbList *list)
 {
-    (void)list;
+    list->count = 0U;
+    list->failed = false;
 }
 
 /* releases list storage */
 static void mc777_aabb_list_free(Mc777AabbList *list)
 {
-    (void)list;
+    free(list->items);
+    list->items = NULL;
+    list->count = 0U;
+    list->capacity = 0U;
+    list->failed = false;
 }
 
 /* ===== MEDIUM MATH END ===== */
