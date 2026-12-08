@@ -10,7 +10,8 @@
  * classes (LocalPlayer, PositionMoveRotation, LpVec3, the serverbound packet
  * STREAM_CODECs) on the client classpath; see the Task 10 report. Checks
  * that need another slot's implementation are gated on a probe of that slot
- * and print SKIP while it is still a stub. */
+ * and print SKIP while it is still a stub.
+ * MC_LOCAL_PLAYER_REQUIRE_PHYSICS=1 turns every SKIP into a failure. */
 
 #define CHECK(cond) \
     do { \
@@ -21,9 +22,15 @@
     } while (0)
 
 static int t10_skipped;
+static bool t10_require_physics;
 
 static void t10_skip(const char *what)
 {
+    if (t10_require_physics) {
+        fprintf(stderr, "FAIL %s: needs another slot, which is a stub "
+            "(MC_LOCAL_PLAYER_REQUIRE_PHYSICS=1)\n", what);
+        exit(1);
+    }
     printf("SKIP %s (needs another slot)\n", what);
     t10_skipped++;
 }
@@ -1472,6 +1479,8 @@ static void t10_test_session(bool move_live)
 
 int main(void)
 {
+    const char *require = getenv("MC_LOCAL_PLAYER_REQUIRE_PHYSICS");
+    t10_require_physics = require != NULL && strcmp(require, "1") == 0;
     const bool math_live = t10_math_live();
     const bool move_live = t10_move_live();
     const bool world_live = t10_world_live();
@@ -1484,6 +1493,9 @@ int main(void)
     printf("slots: math %s, move %s, world %s, travel %s\n",
         math_live ? "live" : "stub", move_live ? "live" : "stub",
         world_live ? "live" : "stub", travel_live ? "live" : "stub");
+    if (!(math_live && move_live && world_live && travel_live)) {
+        t10_skip("slot probes");
+    }
 
     t10_test_send_position();
     t10_test_send_changes();

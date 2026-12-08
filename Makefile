@@ -165,9 +165,16 @@ test-schema:
 	$(PYTHON) tests/schema_compiler_test.py
 
 # MEDIUM (protocol 777 physics): per-area unit tests and the O1/O2 trace
-# replay. Both are part of `test`.
+# replay. Both are part of `test`. Every slot is implemented, so a probe
+# that finds a stub fails instead of printing SKIP.
+MEDIUM_REQUIRE_PHYSICS = MC_WORLD_REQUIRE_PHYSICS=1 MC_MOVE_REQUIRE_PHYSICS=1 \
+	MC_TRAVEL_REQUIRE_PHYSICS=1 MC_FLUID_REQUIRE_PHYSICS=1 \
+	MC_LOCAL_PLAYER_REQUIRE_PHYSICS=1
+
 test-medium: $(MEDIUM_TEST_BINARIES)
-	@for test in $(MEDIUM_TEST_BINARIES); do ./$$test || exit 1; done
+	@for test in $(MEDIUM_TEST_BINARIES); do \
+		$(MEDIUM_REQUIRE_PHYSICS) ./$$test || exit 1; \
+	done
 
 test-medium-traces: tests/medium_trace_test
 	./tests/medium_trace_test

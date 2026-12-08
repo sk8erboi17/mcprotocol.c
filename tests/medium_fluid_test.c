@@ -17,7 +17,8 @@
  *
  * Groups that need other MEDIUM slots (MATH, WORLD, MOVE, TRAVEL,
  * GENERATED-777) first probe them and print SKIP while those slots are still
- * stubs; the pure FLUID checks always run. */
+ * stubs; the pure FLUID checks always run.
+ * MC_FLUID_REQUIRE_PHYSICS=1 turns every SKIP into a failure. */
 
 #include "api.c"
 
@@ -950,8 +951,16 @@ static void check_float(float got, uint32_t expected, const char *what,
     }
 }
 
+static bool require_physics;
+
 static void skip_group(const char *group, const char *reason)
 {
+    if (require_physics) {
+        failures++;
+        fprintf(stderr, "FAIL medium fluid %s: %s (MC_FLUID_REQUIRE_PHYSICS=1)\n",
+            group, reason);
+        return;
+    }
     skipped_groups++;
     printf("SKIP medium fluid %s (%s)\n", group, reason);
 }
@@ -1538,6 +1547,8 @@ static void test_entity_cases(void)
 
 int main(void)
 {
+    const char *require = getenv("MC_FLUID_REQUIRE_PHYSICS");
+    require_physics = require != NULL && strcmp(require, "1") == 0;
     test_fluid_types();
     test_interaction_state();
     test_entity_predicates();
