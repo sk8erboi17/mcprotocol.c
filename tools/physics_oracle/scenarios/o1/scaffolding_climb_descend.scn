@@ -1,0 +1,11 @@
+# Stand inside a 4-high scaffolding tower, climb it holding jump, stand on
+# its top (the stable shape collides from above), then hold shift:
+# isDescending removes the shape and the player sinks down through the tower.
+name scaffolding_climb_descend
+ticks 90
+fill -3 63 -3 3 63 3 minecraft:stone
+fill 0 64 0 0 67 0 minecraft:scaffolding[distance=0,bottom=false,waterlogged=false]
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 38 0 0 1 0 0 0 0
+input 39 50 0 0 0 0 0 0 0
+input 51 90 0 0 0 0 1 0 0

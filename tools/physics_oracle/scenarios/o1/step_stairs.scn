@@ -1,0 +1,16 @@
+# Walk up a straight oak staircase that rises towards +z (stairs facing
+# south, solid blocks underneath each step).
+name step_stairs
+ticks 60
+fill -3 63 -4 3 63 14 minecraft:stone
+fill -3 64 3 3 64 3 minecraft:oak_stairs[facing=south,half=bottom,shape=straight]
+fill -3 64 4 3 64 14 minecraft:stone
+fill -3 65 4 3 65 4 minecraft:oak_stairs[facing=south,half=bottom,shape=straight]
+fill -3 65 5 3 65 14 minecraft:stone
+fill -3 66 5 3 66 5 minecraft:oak_stairs[facing=south,half=bottom,shape=straight]
+fill -3 66 6 3 66 14 minecraft:stone
+fill -3 67 6 3 67 6 minecraft:oak_stairs[facing=south,half=bottom,shape=straight]
+fill -3 67 7 3 67 14 minecraft:stone
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 50 0 1 0 0 0 0 0
+input 51 60 0 0 0 0 0 0 0

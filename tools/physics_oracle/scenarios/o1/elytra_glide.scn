@@ -1,0 +1,10 @@
+# Glide with an elytra: the chest slot gets an elytra (container_set_slot)
+# and the fall-flying shared flag is set (set_entity_data) before tick 1,
+# as after a successful start; then a shallow glide with a slow turn.
+name elytra_glide
+ticks 80
+equip chest minecraft:elytra
+fall_flying
+start 0.5 120 0.5 0 -0.5 0.3 0 10 0
+input 1 40 0 0 0 0 0 0 10
+input 41 80 0 0 0 0 0 -30 5

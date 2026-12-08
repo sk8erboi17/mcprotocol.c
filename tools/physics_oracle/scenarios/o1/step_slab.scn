@@ -1,0 +1,10 @@
+# Walk up a bottom slab (+0.5) and then a full block (another +0.5) by
+# step-up.
+name step_slab
+ticks 45
+fill -3 63 -4 3 63 12 minecraft:stone
+fill -3 64 3 3 64 4 minecraft:oak_slab[type=bottom]
+fill -3 64 5 3 64 12 minecraft:stone
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 40 0 1 0 0 0 0 0
+input 41 45 0 0 0 0 0 0 0

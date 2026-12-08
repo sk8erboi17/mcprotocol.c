@@ -1,0 +1,13 @@
+# Speed II and Jump Boost II as the client receives them (update_mob_effect
+# only): jump boost raises every jump; speed changes nothing by itself on a
+# client level, because its movement_speed modifier comes from the server
+# in update_attributes, which this trace does not send.
+name effect_speed_jump
+ticks 50
+fill -4 63 -4 4 63 40 minecraft:stone
+effect minecraft:speed 1 1000
+effect minecraft:jump_boost 1 1000
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 10 0 1 0 0 0 0 0
+input 11 40 0 1 1 0 0 0 0
+input 41 50 0 0 0 0 0 0 0

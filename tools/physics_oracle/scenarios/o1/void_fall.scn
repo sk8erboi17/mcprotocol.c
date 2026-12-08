@@ -1,0 +1,6 @@
+# Fall from y = -60 through the bottom of the world (min_y = -64) and past
+# y = -128 (Entity.checkBelowWorld); the client keeps simulating the fall.
+name void_fall
+ticks 60
+start 0.5 -60 0.5 0 0 0 0 0 0
+input 1 60 0 1 0 0 0 0 0

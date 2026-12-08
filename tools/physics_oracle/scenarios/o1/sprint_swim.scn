@@ -1,0 +1,11 @@
+# Sprint under water: Entity.updateSwimming starts swimming, the pose turns
+# to SWIMMING and Player.travel steers by the look pitch; then stop
+# sprinting and swim normally.
+name sprint_swim
+ticks 70
+fill -9 54 -9 9 63 33 minecraft:stone
+fill -8 55 -8 8 63 32 minecraft:water
+start 0.5 58 0.5 0 0 0 0 20 0
+input 1 40 0 1 0 1 0 0 20
+input 41 55 0 1 0 1 0 0 -30
+input 56 70 0 1 0 0 0 0 0
