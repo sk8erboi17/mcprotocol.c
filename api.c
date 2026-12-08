@@ -36626,325 +36626,710 @@ static bool mc777_living_can_glide_using(const Mc777ItemStack *item,
 /* ===== MEDIUM FLUID BEGIN ===== */
 /* Owner: Task 9 (fluids and swimming). */
 
-/* Fluid.isSame */
+/*
+ * Fluids, fluid currents, swimming and travel in fluids.
+ *
+ * Level.getFluidState(pos) is getBlockState(pos).getFluidState() wherever
+ * the level has a block state (EMPTY outside the build height and in
+ * unloaded columns, where the WORLD slot reads air), so every FluidState
+ * method below takes the block state id that holds the fluid and reads
+ * Mc777BlockPhys.fluid, fluid_amount and MC777_BP_FLUID_FALLING.
+ *
+ * Deliberate deviation: FlowingFluid.getShape caches the first shape it
+ * builds for each FluidState in a JVM-wide identity map, although the
+ * height it uses depends on the block above the position asked first.
+ * That history is not reproducible here; mc777_fluid_get_shape builds the
+ * shape for the position asked (what an empty cache returns). Only
+ * ClipContext.Fluid users see the difference (the fall-damage reset clip
+ * of Entity.move).
+ *
+ * Fluid.entityInside effects (extinguish, clear freeze, lava ignite) do not
+ * change client movement; they are reported as InsideBlockEffectType bits
+ * by mc777_fluid_state_entity_inside_effects so the MOVE slot can queue
+ * them on its InsideBlockEffectApplier.StepBasedCollector, while
+ * mc777_fluid_block_entity_inside ports the block part
+ * (BubbleColumnBlock.entityInside; LiquidBlock does not override it).
+ */
+
+/* InsideBlockEffectType ordinals, as bits (1U << ordinal). */
+#define MC777_FLUID_EFFECT_CLEAR_FREEZE (1U << 1)
+#define MC777_FLUID_EFFECT_LAVA_IGNITE (1U << 3)
+#define MC777_FLUID_EFFECT_EXTINGUISH (1U << 4)
+
+/* Direction.Plane.HORIZONTAL iteration order. */
+static const Mc777Direction mc777_fluid_horizontal[4] = {
+    MC777_DIRECTION_NORTH, MC777_DIRECTION_EAST, MC777_DIRECTION_SOUTH,
+    MC777_DIRECTION_WEST
+};
+
+/* Java int addition (two's complement wrap-around, no undefined overflow). */
+static int32_t mc777_fluid_int_add(int32_t value, int32_t delta)
+{
+    return (int32_t)((uint32_t)value + (uint32_t)delta);
+}
+
+/* SectionPos.blockToSectionCoord (an arithmetic >> 4, written as an exact
+ * floor division so it does not rely on signed shifts) */
+static int32_t mc777_fluid_section_coord(int32_t block_coord)
+{
+    return (block_coord - (block_coord & 15)) / 16;
+}
+
+/* BlockState.getFluidState().getType(); an unknown state reads as Fluids.EMPTY */
+static Mc777FluidType mc777_fluid_type_of(const Mc777BlockPhys *phys)
+{
+    if (phys == NULL || phys->fluid >= (uint8_t)MC777_FLUID_TYPE_COUNT) {
+        return MC777_FLUID_EMPTY;
+    }
+    return (Mc777FluidType)phys->fluid;
+}
+
+/* Fluid.isSame (WaterFluid.isSame, LavaFluid.isSame; Fluid.isSame for EmptyFluid) */
 static bool mc777_fluid_is_same(Mc777FluidType a, Mc777FluidType b)
 {
-    (void)a;
-    (void)b;
-    return false;
+    switch (a) {
+    case MC777_FLUID_FLOWING_WATER:
+    case MC777_FLUID_WATER:
+        return b == MC777_FLUID_WATER || b == MC777_FLUID_FLOWING_WATER;
+    case MC777_FLUID_FLOWING_LAVA:
+    case MC777_FLUID_LAVA:
+        return b == MC777_FLUID_LAVA || b == MC777_FLUID_FLOWING_LAVA;
+    case MC777_FLUID_EMPTY:
+    default:
+        return a == b;
+    }
 }
 
-/* FluidState.is(TagKey) */
+/* FluidState.is(TagKey): FluidTags.WATER = {water, flowing_water}, FluidTags.LAVA = {lava, flowing_lava} */
 static bool mc777_fluid_is_tag(Mc777FluidType fluid, Mc777FluidTag tag)
 {
-    (void)fluid;
-    (void)tag;
-    return false;
+    switch (tag) {
+    case MC777_FLUID_TAG_WATER:
+        return fluid == MC777_FLUID_WATER || fluid == MC777_FLUID_FLOWING_WATER;
+    case MC777_FLUID_TAG_LAVA:
+        return fluid == MC777_FLUID_LAVA || fluid == MC777_FLUID_FLOWING_LAVA;
+    case MC777_FLUID_TAG_COUNT:
+    default:
+        return false;
+    }
 }
 
-/* FluidState.getHeight (FlowingFluid.getHeight) */
+/* FluidState.isSource (WaterFluid.Source/LavaFluid.Source true, Flowing and EmptyFluid false) */
+static bool mc777_fluid_is_source_type(Mc777FluidType fluid)
+{
+    return fluid == MC777_FLUID_WATER || fluid == MC777_FLUID_LAVA;
+}
+
+/* FluidState.getOwnHeight (FlowingFluid.getOwnHeight: getAmount() / 9.0F; EmptyFluid 0) */
+static float mc777_fluid_own_height(const Mc777BlockPhys *phys)
+{
+    if (mc777_fluid_type_of(phys) == MC777_FLUID_EMPTY) return 0.0F;
+    return (float)phys->fluid_amount / 9.0F;
+}
+
+/* Level.getFluidState(pos) as the block physics record holding it (never NULL for a sane WORLD slot) */
+static const Mc777BlockPhys *mc777_fluid_phys_at(const McWorld *world,
+    Mc777BlockPos pos)
+{
+    return mc777_world_get_block_phys(world, pos);
+}
+
+/* FlowingFluid.hasSameAbove */
+static bool mc777_fluid_has_same_above(const McWorld *world,
+    Mc777FluidType type, Mc777BlockPos pos)
+{
+    const Mc777BlockPhys *above = mc777_fluid_phys_at(world,
+        mc777_block_pos_relative(pos, MC777_DIRECTION_UP, 1));
+    return mc777_fluid_is_same(type, mc777_fluid_type_of(above));
+}
+
+/* FluidState.getHeight (FlowingFluid.getHeight; EmptyFluid.getHeight is 0) */
 static float mc777_fluid_get_height(const McWorld *world, int32_t state_id,
     Mc777BlockPos pos)
 {
-    (void)world;
-    (void)state_id;
-    (void)pos;
-    return 0.0F;
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    const Mc777FluidType type = mc777_fluid_type_of(phys);
+    if (type == MC777_FLUID_EMPTY) return 0.0F;
+    return mc777_fluid_has_same_above(world, type, pos)
+        ? 1.0F : mc777_fluid_own_height(phys);
 }
 
 /* FluidState.getHeightForCamera */
 static float mc777_fluid_get_height_for_camera(const McWorld *world,
     int32_t state_id, Mc777BlockPos pos)
 {
-    (void)world;
-    (void)state_id;
-    (void)pos;
-    return 0.0F;
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    if (mc777_fluid_is_source_type(mc777_fluid_type_of(phys))) {
+        const Mc777BlockPhys *above = mc777_fluid_phys_at(world,
+            mc777_block_pos_relative(pos, MC777_DIRECTION_UP, 1));
+        if (above != NULL
+            && mc777_block_is_face_sturdy(above, MC777_DIRECTION_DOWN)) {
+            return 1.0F;
+        }
+    }
+    return mc777_fluid_get_height(world, state_id, pos);
 }
 
-/* FluidState.getFlow (FlowingFluid.getFlow) */
+/* FlowingFluid.affectsFlow */
+static bool mc777_fluid_affects_flow(Mc777FluidType self,
+    Mc777FluidType neighbour)
+{
+    return neighbour == MC777_FLUID_EMPTY
+        || mc777_fluid_is_same(neighbour, self);
+}
+
+/* FlowingFluid.isSolidFace */
+static bool mc777_fluid_is_solid_face(const McWorld *world,
+    Mc777FluidType self, Mc777BlockPos pos, Mc777Direction direction)
+{
+    const Mc777BlockPhys *phys = mc777_fluid_phys_at(world, pos);
+    if (mc777_fluid_is_same(mc777_fluid_type_of(phys), self)) return false;
+    if (direction == MC777_DIRECTION_UP) return true;
+    if (phys == NULL || phys->kind == (uint8_t)MC777_BLOCK_KIND_ICE) {
+        return false;
+    }
+    return mc777_block_is_face_sturdy(phys, direction);
+}
+
+/* FluidState.getFlow (FlowingFluid.getFlow; EmptyFluid.getFlow is Vec3.ZERO) */
 static Mc777Vec3 mc777_fluid_get_flow(const McWorld *world, int32_t state_id,
     Mc777BlockPos pos)
 {
-    (void)world;
-    (void)state_id;
-    (void)pos;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    const Mc777FluidType self = mc777_fluid_type_of(phys);
+    if (self == MC777_FLUID_EMPTY) return mc777_vec3(0.0, 0.0, 0.0);
+    double flow_x = 0.0;
+    double flow_z = 0.0;
+    for (size_t i = 0; i < 4U; i++) {
+        const Mc777Direction direction = mc777_fluid_horizontal[i];
+        const Mc777BlockPos neighbour_pos = mc777_block_pos_relative(pos,
+            direction, 1);
+        const Mc777BlockPhys *neighbour = mc777_fluid_phys_at(world,
+            neighbour_pos);
+        if (!mc777_fluid_affects_flow(self, mc777_fluid_type_of(neighbour))) {
+            continue;
+        }
+        float neighbour_height = mc777_fluid_own_height(neighbour);
+        float distance = 0.0F;
+        if (neighbour_height == 0.0F) {
+            if (neighbour == NULL
+                || (neighbour->flags & MC777_BP_TAG_BLOCKS_FLUID_FLOW) == 0U) {
+                const Mc777BlockPhys *below = mc777_fluid_phys_at(world,
+                    mc777_block_pos_relative(neighbour_pos,
+                        MC777_DIRECTION_DOWN, 1));
+                if (mc777_fluid_affects_flow(self, mc777_fluid_type_of(below))) {
+                    neighbour_height = mc777_fluid_own_height(below);
+                    if (neighbour_height > 0.0F) {
+                        distance = mc777_fluid_own_height(phys)
+                            - (neighbour_height - 0.8888889F);
+                    }
+                }
+            }
+        } else if (neighbour_height > 0.0F) {
+            distance = mc777_fluid_own_height(phys) - neighbour_height;
+        }
+        if (distance != 0.0F) {
+            flow_x += (double)((float)mc777_direction_step_x(direction) * distance);
+            flow_z += (double)((float)mc777_direction_step_z(direction) * distance);
+        }
+    }
+    Mc777Vec3 flow = mc777_vec3(flow_x, 0.0, flow_z);
+    if ((phys->flags & MC777_BP_FLUID_FALLING) != 0U) {
+        for (size_t i = 0; i < 4U; i++) {
+            const Mc777Direction direction = mc777_fluid_horizontal[i];
+            const Mc777BlockPos side = mc777_block_pos_relative(pos, direction, 1);
+            if (mc777_fluid_is_solid_face(world, self, side, direction)
+                || mc777_fluid_is_solid_face(world, self,
+                    mc777_block_pos_relative(side, MC777_DIRECTION_UP, 1),
+                    direction)) {
+                flow = mc777_vec3_add_xyz(mc777_vec3_normalize(flow), 0.0, -6.0,
+                    0.0);
+                break;
+            }
+        }
+    }
+    return mc777_vec3_normalize(flow);
 }
 
-/* FluidState.getShape (FlowingFluid.getShape) */
+/* FluidState.getShape (FlowingFluid.getShape; EmptyFluid.getShape is Shapes.empty()) */
 static bool mc777_fluid_get_shape(const McWorld *world, int32_t state_id,
     Mc777BlockPos pos, Mc777Shape *out)
 {
-    (void)world;
-    (void)state_id;
-    (void)pos;
-    (void)out;
+    if (out == NULL) return false;
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    const Mc777FluidType type = mc777_fluid_type_of(phys);
+    if (type == MC777_FLUID_EMPTY) {
+        mc777_shape_empty(out);
+        return true;
+    }
+    if (phys->fluid_amount == 9U && mc777_fluid_has_same_above(world, type, pos)) {
+        mc777_shape_block(out);
+        return true;
+    }
+    return mc777_shapes_box(0.0, 0.0, 0.0, 1.0,
+        (double)mc777_fluid_get_height(world, state_id, pos), 1.0, out);
+}
+
+/* Fluid.getAABB (false = null). maxY is pos.getY() + height in float, as in Java. */
+static bool mc777_fluid_get_aabb(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos, Mc777Aabb *out) MC777_UNUSED;
+static bool mc777_fluid_get_aabb(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos, Mc777Aabb *out)
+{
+    if (mc777_fluid_type_of(mc777_block_phys(state_id)) == MC777_FLUID_EMPTY) {
+        return false;
+    }
+    const float height = mc777_fluid_get_height(world, state_id, pos);
+    if (out != NULL) {
+        *out = mc777_aabb((double)pos.x, (double)pos.y, (double)pos.z,
+            (double)pos.x + 1.0, (double)((float)pos.y + height),
+            (double)pos.z + 1.0);
+    }
+    return true;
+}
+
+/* FluidState.entityInside (WaterFluid: EXTINGUISH; LavaFluid: CLEAR_FREEZE, LAVA_IGNITE and a
+ * server-only lavaHurt): InsideBlockEffectType bits (1U << ordinal) to apply in the current step */
+static uint32_t mc777_fluid_state_entity_inside_effects(int32_t state_id) MC777_UNUSED;
+static uint32_t mc777_fluid_state_entity_inside_effects(int32_t state_id)
+{
+    const Mc777FluidType type = mc777_fluid_type_of(mc777_block_phys(state_id));
+    if (mc777_fluid_is_tag(type, MC777_FLUID_TAG_WATER)) {
+        return MC777_FLUID_EFFECT_EXTINGUISH;
+    }
+    if (mc777_fluid_is_tag(type, MC777_FLUID_TAG_LAVA)) {
+        return MC777_FLUID_EFFECT_CLEAR_FREEZE | MC777_FLUID_EFFECT_LAVA_IGNITE;
+    }
+    return 0U;
+}
+
+/* EntityFluidInteraction.Tracker.reset (true when the tracker is dropped) */
+static bool mc777_fluid_tracker_reset(Mc777FluidTracker *tracker)
+{
+    if (tracker->height == 0.0 && !tracker->eyes_inside) return true;
+    tracker->height = 0.0;
+    tracker->eyes_inside = false;
     return false;
 }
 
-/* EntityFluidInteraction.update */
+/* EntityFluidInteraction.CurrentAccumulator.reset */
+static void mc777_fluid_current_reset(Mc777CurrentAccumulator *current)
+{
+    current->height = 0.0;
+    current->accumulated_current = mc777_vec3(0.0, 0.0, 0.0);
+    current->current_count = 0;
+}
+
+/* EntityFluidInteraction.getOrCreateTrackerFor */
+static Mc777FluidTracker *mc777_fluid_tracker_for(Mc777FluidInteraction *interaction,
+    Mc777FluidType type)
+{
+    Mc777FluidTracker *tracker = &interaction->trackers[type];
+    if (!tracker->present
+        && interaction->tracker_count < (uint8_t)MC777_FLUID_TYPE_COUNT) {
+        tracker->present = true;
+        tracker->height = 0.0;
+        tracker->eyes_inside = false;
+        interaction->tracker_order[interaction->tracker_count] = (uint8_t)type;
+        interaction->tracker_count++;
+    }
+    return tracker;
+}
+
+/* EntityFluidInteraction.getCurrentAccumulatorFor (NULL when no accumulator matches) */
+static Mc777CurrentAccumulator *mc777_fluid_current_for(Mc777FluidInteraction *interaction,
+    Mc777FluidType type)
+{
+    for (int tag = 0; tag < (int)MC777_FLUID_TAG_COUNT; tag++) {
+        if (mc777_fluid_is_tag(type, (Mc777FluidTag)tag)) {
+            return &interaction->currents[tag];
+        }
+    }
+    return NULL;
+}
+
+/* EntityFluidInteraction.hasFluidAndLoaded. Section ys outside the chunk's
+ * section array add nothing in Java, so that range is clamped first. */
+static bool mc777_fluid_has_fluid_and_loaded(const McWorld *world, int32_t x0,
+    int32_t y0, int32_t z0, int32_t x1, int32_t y1, int32_t z1)
+{
+    const int32_t section_x0 = mc777_fluid_section_coord(x0);
+    const int32_t section_y0 = mc777_fluid_section_coord(y0);
+    const int32_t section_z0 = mc777_fluid_section_coord(z0);
+    const int32_t section_x1 = mc777_fluid_section_coord(x1);
+    const int32_t section_y1 = mc777_fluid_section_coord(y1);
+    const int32_t section_z1 = mc777_fluid_section_coord(z1);
+    const int32_t min_section = mc777_fluid_section_coord(mc777_world_min_y(world));
+    const int32_t max_section = mc777_fluid_section_coord(mc777_world_max_y(world));
+    const int64_t from_y = section_y0 > min_section ? section_y0 : min_section;
+    const int64_t to_y = section_y1 < max_section ? section_y1 : max_section;
+    bool has_fluid = false;
+    for (int64_t chunk_z = section_z0; chunk_z <= section_z1; chunk_z++) {
+        for (int64_t chunk_x = section_x0; chunk_x <= section_x1; chunk_x++) {
+            if (!mc777_world_has_chunk(world, (int32_t)chunk_x, (int32_t)chunk_z)) {
+                return false;
+            }
+            for (int64_t section_y = from_y; section_y <= to_y; section_y++) {
+                bool loaded = true;
+                if (mc777_world_section_has_fluid(world, (int32_t)chunk_x,
+                        (int32_t)section_y, (int32_t)chunk_z, &loaded)) {
+                    has_fluid = true;
+                }
+            }
+        }
+    }
+    return has_fluid;
+}
+
+/* EntityFluidInteraction.update. Positions outside the build height hold
+ * Fluids.EMPTY and are skipped by the loop body, so the y range is clamped
+ * to the build height; the visiting order of the rest is unchanged. */
 static bool mc777_fluid_interaction_update(McLocalPlayer *player,
     bool ignore_current)
 {
-    (void)player;
-    (void)ignore_current;
-    return false;
+    if (player == NULL) return false;
+    Mc777FluidInteraction *interaction = &player->entity.fluid_interaction;
+    const McWorld *world = player->world;
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < interaction->tracker_count
+        && i < (uint8_t)MC777_FLUID_TYPE_COUNT; i++) {
+        const uint8_t type = interaction->tracker_order[i];
+        if (type >= (uint8_t)MC777_FLUID_TYPE_COUNT) continue;
+        Mc777FluidTracker *tracker = &interaction->trackers[type];
+        if (mc777_fluid_tracker_reset(tracker)) {
+            tracker->present = false;
+        } else {
+            interaction->tracker_order[kept] = type;
+            kept++;
+        }
+    }
+    interaction->tracker_count = kept;
+    for (int tag = 0; tag < (int)MC777_FLUID_TAG_COUNT; tag++) {
+        mc777_fluid_current_reset(&interaction->currents[tag]);
+    }
+    Mc777Aabb box;
+    if (!mc777_entity_get_fluid_interaction_box(player, &box)) return false;
+    const int32_t x0 = mc777_mth_floor(box.min_x);
+    const int32_t y0 = mc777_mth_floor(box.min_y);
+    const int32_t z0 = mc777_mth_floor(box.min_z);
+    const int32_t x1 = mc777_fluid_int_add(mc777_mth_ceil(box.max_x), -1);
+    const int32_t y1 = mc777_fluid_int_add(mc777_mth_ceil(box.max_y), -1);
+    const int32_t z1 = mc777_fluid_int_add(mc777_mth_ceil(box.max_z), -1);
+    if (world == NULL
+        || !mc777_fluid_has_fluid_and_loaded(world, mc777_fluid_int_add(x0, -1),
+            y0, mc777_fluid_int_add(z0, -1), mc777_fluid_int_add(x1, 1), y1,
+            mc777_fluid_int_add(z1, 1))) {
+        return false;
+    }
+    const double entity_y = player->entity.bb.min_y;
+    const int32_t eye_block_x = player->entity.block_position.x;
+    const double eye_y = mc777_entity_get_eye_y(player);
+    const int32_t eye_block_z = player->entity.block_position.z;
+    const int32_t min_y = mc777_world_min_y(world);
+    const int32_t max_y = mc777_world_max_y(world);
+    const int64_t from_y = y0 > min_y ? y0 : min_y;
+    const int64_t to_y = y1 < max_y ? y1 : max_y;
+    int last_fluid_type = -1;
+    Mc777FluidTracker *tracker = NULL;
+    Mc777CurrentAccumulator *current = NULL;
+    for (int64_t x = x0; x <= x1; x++) {
+        for (int64_t y = from_y; y <= to_y; y++) {
+            for (int64_t z = z0; z <= z1; z++) {
+                const Mc777BlockPos pos = mc777_block_pos((int32_t)x, (int32_t)y,
+                    (int32_t)z);
+                const int32_t state_id = mc777_world_get_block_state(world, pos);
+                const Mc777FluidType type = mc777_fluid_type_of(
+                    mc777_block_phys(state_id));
+                if (type == MC777_FLUID_EMPTY) continue;
+                const double fluid_bottom = (double)pos.y;
+                const double fluid_top = fluid_bottom
+                    + (double)mc777_fluid_get_height(world, state_id, pos);
+                if (fluid_top < box.min_y) continue;
+                if ((int)type != last_fluid_type) {
+                    last_fluid_type = (int)type;
+                    tracker = mc777_fluid_tracker_for(interaction, type);
+                    if (!ignore_current) {
+                        current = mc777_fluid_current_for(interaction, type);
+                    }
+                }
+                if (tracker == NULL) continue;
+                if (pos.x == eye_block_x && pos.z == eye_block_z
+                    && eye_y >= fluid_bottom) {
+                    const double fluid_top_for_camera = fluid_bottom
+                        + (double)mc777_fluid_get_height_for_camera(world,
+                            state_id, pos);
+                    if (eye_y <= fluid_top_for_camera) tracker->eyes_inside = true;
+                }
+                tracker->height = mc777_java_max(fluid_top - entity_y,
+                    tracker->height);
+                if (current != NULL) {
+                    Mc777Vec3 flow = mc777_fluid_get_flow(world, state_id, pos);
+                    current->height = mc777_java_max(tracker->height,
+                        current->height);
+                    if (current->height < 0.4) {
+                        flow = mc777_vec3_scale(flow, current->height);
+                    }
+                    /* CurrentAccumulator.accumulate */
+                    current->accumulated_current = mc777_vec3_add(
+                        current->accumulated_current, flow);
+                    current->current_count++;
+                }
+            }
+        }
+    }
+    return last_fluid_type >= 0;
 }
 
 /* EntityFluidInteraction.getFluidHeight */
 static double mc777_fluid_interaction_get_height(const McLocalPlayer *player,
     Mc777FluidTag tag)
 {
-    (void)player;
-    (void)tag;
-    return 0.0;
+    if (player == NULL) return 0.0;
+    const Mc777FluidInteraction *interaction = &player->entity.fluid_interaction;
+    double height = 0.0;
+    for (uint8_t i = 0; i < interaction->tracker_count
+        && i < (uint8_t)MC777_FLUID_TYPE_COUNT; i++) {
+        const uint8_t type = interaction->tracker_order[i];
+        if (type >= (uint8_t)MC777_FLUID_TYPE_COUNT) continue;
+        const Mc777FluidTracker *tracker = &interaction->trackers[type];
+        if (tracker->height > height
+            && mc777_fluid_is_tag((Mc777FluidType)type, tag)) {
+            height = tracker->height;
+        }
+    }
+    return height;
 }
 
 /* EntityFluidInteraction.isInFluid */
 static bool mc777_fluid_interaction_is_in(const McLocalPlayer *player,
     Mc777FluidTag tag)
 {
-    (void)player;
-    (void)tag;
-    return false;
+    return mc777_fluid_interaction_get_height(player, tag) > 0.0;
 }
 
 /* EntityFluidInteraction.isEyeInFluid */
 static bool mc777_fluid_interaction_is_eye_in(const McLocalPlayer *player,
     Mc777FluidTag tag)
 {
-    (void)player;
-    (void)tag;
+    if (player == NULL) return false;
+    const Mc777FluidInteraction *interaction = &player->entity.fluid_interaction;
+    for (uint8_t i = 0; i < interaction->tracker_count
+        && i < (uint8_t)MC777_FLUID_TYPE_COUNT; i++) {
+        const uint8_t type = interaction->tracker_order[i];
+        if (type >= (uint8_t)MC777_FLUID_TYPE_COUNT) continue;
+        if (interaction->trackers[type].eyes_inside
+            && mc777_fluid_is_tag((Mc777FluidType)type, tag)) {
+            return true;
+        }
+    }
     return false;
 }
 
-/* EntityFluidInteraction.applyCurrentTo */
+/* EntityFluidInteraction.applyCurrentTo (CurrentAccumulator.applyTo, Player branch) */
 static void mc777_fluid_interaction_apply_current(McLocalPlayer *player,
     Mc777FluidTag tag, double scale)
 {
-    (void)player;
-    (void)tag;
-    (void)scale;
+    if (player == NULL || (int)tag < 0 || tag >= MC777_FLUID_TAG_COUNT) return;
+    const Mc777CurrentAccumulator *current =
+        &player->entity.fluid_interaction.currents[tag];
+    if (current->current_count == 0
+        || mc777_vec3_length_sqr(current->accumulated_current) < (double)1.0E-5F) {
+        return;
+    }
+    /* The entity is always a Player: scale by 1 / currentCount instead of normalizing. */
+    Mc777Vec3 impulse = mc777_vec3_scale(current->accumulated_current,
+        1.0 / (double)current->current_count);
+    const Mc777Vec3 old_movement = player->entity.delta_movement;
+    impulse = mc777_vec3_scale(impulse, scale);
+    if (mc777_java_abs(old_movement.x) < 0.003
+        && mc777_java_abs(old_movement.z) < 0.003
+        && mc777_vec3_length(impulse) < 0.0045000000000000005) {
+        impulse = mc777_vec3_scale(mc777_vec3_normalize(impulse),
+            0.0045000000000000005);
+    }
+    mc777_entity_add_delta_movement(player, impulse);
 }
 
-/* Entity.updateFluidInteraction */
+/* Entity.isPushedByFluid (Player override: !abilities.flying) */
+static bool mc777_entity_is_pushed_by_fluid(const McLocalPlayer *player)
+{
+    return player != NULL && !player->player.abilities.flying;
+}
+
+/* LivingEntity.isAffectedByFluids (Player override: !abilities.flying) */
+static bool mc777_living_is_affected_by_fluids(const McLocalPlayer *player)
+{
+    return player != NULL && !player->player.abilities.flying;
+}
+
+/* Entity.updateFluidInteraction (doWaterSplashEffect only plays sounds and particles) */
 static bool mc777_entity_update_fluid_interaction(McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    if (player == NULL) return false;
+    const bool in_any_fluid = mc777_fluid_interaction_update(player,
+        !mc777_entity_is_pushed_by_fluid(player));
+    const bool in_water = mc777_fluid_interaction_is_in(player,
+        MC777_FLUID_TAG_WATER);
+    const bool in_lava = mc777_fluid_interaction_is_in(player,
+        MC777_FLUID_TAG_LAVA);
+    if (in_water) mc777_entity_reset_fall_distance(player);
+    player->entity.was_touching_water = in_water;
+    if (mc777_entity_is_pushed_by_fluid(player)) {
+        if (in_water) {
+            mc777_fluid_interaction_apply_current(player, MC777_FLUID_TAG_WATER,
+                0.014);
+        }
+        if (in_lava) {
+            const bool fast_lava = player->world != NULL && player->world->fast_lava;
+            mc777_fluid_interaction_apply_current(player, MC777_FLUID_TAG_LAVA,
+                fast_lava ? 0.007 : 0.0023333333333333335);
+        }
+    }
+    return in_any_fluid;
 }
 
-/* Entity.getFluidInteractionBox (false = null) */
+/* Entity.getFluidInteractionBox (no vehicle: the bounding box deflated by 0.001) */
 static bool mc777_entity_get_fluid_interaction_box(const McLocalPlayer *player,
     Mc777Aabb *out)
 {
-    (void)player;
-    (void)out;
-    return false;
+    if (player == NULL || out == NULL) return false;
+    *out = mc777_aabb_deflate_all(player->entity.bb, 0.001);
+    return true;
 }
 
 /* Entity.isInWater */
 static bool mc777_entity_is_in_water(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return player != NULL && player->entity.was_touching_water;
 }
 
 /* Entity.isInLava */
 static bool mc777_entity_is_in_lava(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return player != NULL && !player->entity.first_tick
+        && mc777_fluid_interaction_is_in(player, MC777_FLUID_TAG_LAVA);
 }
 
 /* Entity.isInLiquid */
 static bool mc777_entity_is_in_liquid(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return mc777_entity_is_in_water(player) || mc777_entity_is_in_lava(player);
 }
 
 /* Entity.isUnderWater (virtual: LocalPlayer.isUnderWater) */
 static bool mc777_entity_is_under_water(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    if (player == NULL) return false;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        return mc777_local_player_is_under_water(player);
+    }
+    return player->entity.was_eye_in_water && mc777_entity_is_in_water(player);
 }
 
 /* Entity.isInShallowWater */
 static bool mc777_entity_is_in_shallow_water(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return mc777_entity_is_in_water(player) && !mc777_entity_is_under_water(player);
 }
 
 /* Entity.isEyeInFluid */
 static bool mc777_entity_is_eye_in_fluid(const McLocalPlayer *player,
     Mc777FluidTag tag)
 {
-    (void)player;
-    (void)tag;
-    return false;
+    return mc777_fluid_interaction_is_eye_in(player, tag);
 }
 
 /* Entity.getFluidHeight */
 static double mc777_entity_get_fluid_height(const McLocalPlayer *player,
     Mc777FluidTag tag)
 {
-    (void)player;
-    (void)tag;
-    return 0.0;
+    return mc777_fluid_interaction_get_height(player, tag);
 }
 
 /* Entity.getFluidJumpThreshold */
 static double mc777_entity_get_fluid_jump_threshold(const McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0;
-}
-
-/* Entity.isPushedByFluid (Player override) */
-static bool mc777_entity_is_pushed_by_fluid(const McLocalPlayer *player)
-{
-    (void)player;
-    return false;
-}
-
-/* LivingEntity.isAffectedByFluids (Player override) */
-static bool mc777_living_is_affected_by_fluids(const McLocalPlayer *player)
-{
-    (void)player;
-    return false;
+    if (player == NULL) return 0.0;
+    return (double)player->entity.eye_height < 0.4 ? 0.0 : 0.4;
 }
 
 /* Entity.isSwimming (Player override) */
 static bool mc777_entity_is_swimming(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return player != NULL && !player->player.abilities.flying
+        && !mc777_player_is_spectator(player)
+        && mc777_entity_get_shared_flag(player, MC777_FLAG_SWIMMING);
 }
 
 /* Entity.setSwimming */
 static void mc777_entity_set_swimming(McLocalPlayer *player, bool swimming)
 {
-    (void)player;
-    (void)swimming;
+    if (player == NULL) return;
+    mc777_entity_set_shared_flag(player, MC777_FLAG_SWIMMING, swimming);
 }
 
 /* Entity.updateSwimming (Player override) */
 static void mc777_entity_update_swimming(McLocalPlayer *player)
 {
-    (void)player;
+    if (player == NULL) return;
+    if (player->player.abilities.flying) {
+        mc777_entity_set_swimming(player, false);
+    } else if (mc777_entity_is_swimming(player)) {
+        mc777_entity_set_swimming(player, mc777_entity_is_sprinting(player)
+            && mc777_entity_is_in_water(player) && !player->entity.is_passenger);
+    } else {
+        mc777_entity_set_swimming(player, mc777_entity_is_sprinting(player)
+            && mc777_entity_is_under_water(player) && !player->entity.is_passenger
+            && player->world != NULL
+            && mc777_fluid_is_tag(mc777_fluid_type_of(mc777_fluid_phys_at(
+                player->world, player->entity.block_position)),
+                MC777_FLUID_TAG_WATER));
+    }
+}
+
+/* Player.updateIsUnderwater body (the super call of LocalPlayer.updateIsUnderwater) */
+static bool mc777_player_update_is_underwater_base(McLocalPlayer *player) MC777_UNUSED;
+static bool mc777_player_update_is_underwater_base(McLocalPlayer *player)
+{
+    if (player == NULL) return false;
+    player->player.was_underwater = mc777_entity_is_eye_in_fluid(player,
+        MC777_FLUID_TAG_WATER);
+    return player->player.was_underwater;
 }
 
 /* Player.updateIsUnderwater (virtual: LocalPlayer override) */
 static bool mc777_player_update_is_underwater(McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    if (player == NULL) return false;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        return mc777_local_player_update_is_underwater(player);
+    }
+    return mc777_player_update_is_underwater_base(player);
+}
+
+/* LivingEntity.isVisuallySwimming */
+static bool mc777_living_is_visually_swimming(const McLocalPlayer *player)
+{
+    return mc777_entity_has_pose(player, (int32_t)MC777_POSE_SWIMMING)
+        || (!mc777_living_is_fall_flying(player)
+            && mc777_entity_has_pose(player, (int32_t)MC777_POSE_FALL_FLYING));
 }
 
 /* LivingEntity.updateSwimAmount */
 static void mc777_living_update_swim_amount(McLocalPlayer *player)
 {
-    (void)player;
+    if (player == NULL) return;
+    player->living.swim_amount_o = player->living.swim_amount;
+    if (mc777_living_is_visually_swimming(player)) {
+        player->living.swim_amount = mc777_java_minf(1.0F,
+            player->living.swim_amount + 0.09F);
+    } else {
+        player->living.swim_amount = mc777_java_maxf(0.0F,
+            player->living.swim_amount - 0.09F);
+    }
 }
 
-/* LivingEntity.shouldTravelInFluid(FluidState) */
-static bool mc777_living_should_travel_in_fluid(McLocalPlayer *player,
-    int32_t state_id)
-{
-    (void)player;
-    (void)state_id;
-    return false;
-}
-
-/* LivingEntity.travelInFluid */
-static void mc777_living_travel_in_fluid(McLocalPlayer *player, Mc777Vec3 input)
-{
-    (void)player;
-    (void)input;
-}
-
-/* LivingEntity.travelInWater */
-static void mc777_living_travel_in_water(McLocalPlayer *player, Mc777Vec3 input,
-    double base_gravity, bool is_falling, double old_y)
-{
-    (void)player;
-    (void)input;
-    (void)base_gravity;
-    (void)is_falling;
-    (void)old_y;
-}
-
-/* LivingEntity.travelInLava */
-static void mc777_living_travel_in_lava(McLocalPlayer *player, Mc777Vec3 input,
-    double base_gravity, bool is_falling, double old_y)
-{
-    (void)player;
-    (void)input;
-    (void)base_gravity;
-    (void)is_falling;
-    (void)old_y;
-}
-
-/* LivingEntity.getFluidFallingAdjustedMovement */
-static Mc777Vec3 mc777_living_get_fluid_falling_adjusted_movement(McLocalPlayer *player,
-    double base_gravity, bool is_falling, Mc777Vec3 movement)
-{
-    (void)player;
-    (void)base_gravity;
-    (void)is_falling;
-    (void)movement;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
-}
-
-/* LivingEntity.jumpOutOfFluid */
-static void mc777_living_jump_out_of_fluid(McLocalPlayer *player, double old_y)
-{
-    (void)player;
-    (void)old_y;
-}
-
-/* LivingEntity.isInShallowFluid */
-static bool mc777_living_is_in_shallow_fluid(const McLocalPlayer *player,
-    Mc777FluidTag tag)
-{
-    (void)player;
-    (void)tag;
-    return false;
-}
-
-/* LivingEntity.isInFluidDeeperThan */
-static bool mc777_living_is_in_fluid_deeper_than(const McLocalPlayer *player,
-    double depth, Mc777FluidTag tag)
-{
-    (void)player;
-    (void)depth;
-    (void)tag;
-    return false;
-}
-
-/* LivingEntity.jumpInLiquid */
-static void mc777_living_jump_in_liquid(McLocalPlayer *player,
-    Mc777FluidTag tag)
-{
-    (void)player;
-    (void)tag;
-}
-
-/* LivingEntity.goDownInWater */
-static void mc777_living_go_down_in_water(McLocalPlayer *player)
-{
-    (void)player;
-}
-
-/* LivingEntity.canStandOnFluid */
+/* LivingEntity.canStandOnFluid (Player does not override it) */
 static bool mc777_living_can_stand_on_fluid(const McLocalPlayer *player,
     int32_t fluid_state_id)
 {
@@ -36953,31 +37338,214 @@ static bool mc777_living_can_stand_on_fluid(const McLocalPlayer *player,
     return false;
 }
 
-/* Entity.onAboveBubbleColumn (Player override) */
+/* LivingEntity.shouldTravelInFluid(FluidState); state_id is the block state holding the fluid */
+static bool mc777_living_should_travel_in_fluid(McLocalPlayer *player,
+    int32_t state_id)
+{
+    return mc777_entity_is_in_liquid(player)
+        && mc777_living_is_affected_by_fluids(player)
+        && !mc777_living_can_stand_on_fluid(player, state_id);
+}
+
+/* LivingEntity.getWaterSlowDown (Player does not override it) */
+static float mc777_living_get_water_slow_down(const McLocalPlayer *player)
+{
+    (void)player;
+    return 0.8F;
+}
+
+/* LivingEntity.getFluidFallingAdjustedMovement */
+static Mc777Vec3 mc777_living_get_fluid_falling_adjusted_movement(McLocalPlayer *player,
+    double base_gravity, bool is_falling, Mc777Vec3 movement)
+{
+    if (base_gravity != 0.0 && !mc777_entity_is_sprinting(player)) {
+        double yd;
+        if (is_falling && mc777_java_abs(movement.y - 0.005) >= 0.003
+            && mc777_java_abs(movement.y - base_gravity / 16.0) < 0.003) {
+            yd = -0.003;
+        } else {
+            yd = movement.y - base_gravity / 16.0;
+        }
+        return mc777_vec3(movement.x, yd, movement.z);
+    }
+    return movement;
+}
+
+/* LivingEntity.jumpOutOfFluid */
+static void mc777_living_jump_out_of_fluid(McLocalPlayer *player, double old_y)
+{
+    if (player == NULL) return;
+    const Mc777Vec3 movement = player->entity.delta_movement;
+    if (player->entity.horizontal_collision
+        && mc777_entity_is_free(player, movement.x,
+            movement.y + (double)0.6F - player->entity.position.y + old_y,
+            movement.z)) {
+        mc777_entity_set_delta_movement(player,
+            mc777_vec3(movement.x, (double)0.3F, movement.z));
+    }
+}
+
+/* LivingEntity.travelInWater */
+static void mc777_living_travel_in_water(McLocalPlayer *player, Mc777Vec3 input,
+    double base_gravity, bool is_falling, double old_y)
+{
+    if (player == NULL) return;
+    float slow_down = mc777_entity_is_sprinting(player)
+        ? 0.9F : mc777_living_get_water_slow_down(player);
+    float speed = 0.02F;
+    float water_walker = (float)mc777_living_get_attribute_value(player,
+        MC777_ATTR_WATER_MOVEMENT_EFFICIENCY);
+    if (!player->entity.on_ground) water_walker *= 0.5F;
+    if (water_walker > 0.0F) {
+        slow_down += (0.54600006F - slow_down) * water_walker;
+        speed += (mc777_living_get_speed(player) - speed) * water_walker;
+    }
+    if (mc777_living_has_effect(player, MC777_EFFECT_DOLPHINS_GRACE)) {
+        slow_down = 0.96F;
+    }
+    mc777_entity_move_relative(player, speed, input);
+    mc777_entity_move(player, MC777_MOVER_SELF, player->entity.delta_movement);
+    Mc777Vec3 movement = player->entity.delta_movement;
+    if (player->entity.horizontal_collision && mc777_living_on_climbable(player)) {
+        movement = mc777_vec3(movement.x, 0.2, movement.z);
+    }
+    movement = mc777_vec3_multiply_xyz(movement, (double)slow_down, (double)0.8F,
+        (double)slow_down);
+    mc777_entity_set_delta_movement(player,
+        mc777_living_get_fluid_falling_adjusted_movement(player, base_gravity,
+            is_falling, movement));
+    mc777_living_jump_out_of_fluid(player, old_y);
+}
+
+/* LivingEntity.isInShallowFluid */
+static bool mc777_living_is_in_shallow_fluid(const McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    return mc777_entity_get_fluid_height(player, tag)
+        <= mc777_entity_get_fluid_jump_threshold(player);
+}
+
+/* LivingEntity.travelInLava */
+static void mc777_living_travel_in_lava(McLocalPlayer *player, Mc777Vec3 input,
+    double base_gravity, bool is_falling, double old_y)
+{
+    if (player == NULL) return;
+    mc777_entity_move_relative(player, 0.02F, input);
+    mc777_entity_move(player, MC777_MOVER_SELF, player->entity.delta_movement);
+    if (mc777_living_is_in_shallow_fluid(player, MC777_FLUID_TAG_LAVA)) {
+        mc777_entity_set_delta_movement(player,
+            mc777_vec3_multiply_xyz(player->entity.delta_movement, 0.5,
+                (double)0.8F, 0.5));
+        const Mc777Vec3 movement = mc777_living_get_fluid_falling_adjusted_movement(
+            player, base_gravity, is_falling, player->entity.delta_movement);
+        mc777_entity_set_delta_movement(player, movement);
+    } else {
+        mc777_entity_set_delta_movement(player,
+            mc777_vec3_scale(player->entity.delta_movement, 0.5));
+    }
+    if (base_gravity != 0.0) {
+        mc777_entity_set_delta_movement(player,
+            mc777_vec3_add_xyz(player->entity.delta_movement, 0.0,
+                -base_gravity / 4.0, 0.0));
+    }
+    mc777_living_jump_out_of_fluid(player, old_y);
+}
+
+/* LivingEntity.travelInFluid (floatInLiquidWhileRidden needs passengers: never for the player) */
+static void mc777_living_travel_in_fluid(McLocalPlayer *player, Mc777Vec3 input)
+{
+    if (player == NULL) return;
+    const bool is_falling = player->entity.delta_movement.y <= 0.0;
+    const double old_y = player->entity.position.y;
+    const double base_gravity = mc777_living_get_effective_gravity(player);
+    if (mc777_entity_is_in_water(player)) {
+        mc777_living_travel_in_water(player, input, base_gravity, is_falling, old_y);
+    } else {
+        mc777_living_travel_in_lava(player, input, base_gravity, is_falling, old_y);
+    }
+}
+
+/* LivingEntity.isInFluidDeeperThan */
+static bool mc777_living_is_in_fluid_deeper_than(const McLocalPlayer *player,
+    double depth, Mc777FluidTag tag)
+{
+    return mc777_entity_get_fluid_height(player, tag) > depth;
+}
+
+/* LivingEntity.jumpInLiquid */
+static void mc777_living_jump_in_liquid(McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    (void)tag;
+    if (player == NULL) return;
+    mc777_entity_set_delta_movement(player,
+        mc777_vec3_add_xyz(player->entity.delta_movement, 0.0, (double)0.04F, 0.0));
+}
+
+/* LivingEntity.goDownInWater */
+static void mc777_living_go_down_in_water(McLocalPlayer *player)
+{
+    if (player == NULL) return;
+    mc777_entity_set_delta_movement(player,
+        mc777_vec3_add_xyz(player->entity.delta_movement, 0.0, (double)-0.04F, 0.0));
+}
+
+/* Entity.onAboveBubbleColumn (Player override; Entity.handleOnAboveBubbleColumn, particles are server-only) */
 static void mc777_entity_on_above_bubble_column(McLocalPlayer *player,
     bool drag_down, Mc777BlockPos pos)
 {
-    (void)player;
-    (void)drag_down;
     (void)pos;
+    if (player == NULL || player->player.abilities.flying) return;
+    if (mc777_entity_can_simulate_movement(player)) {
+        const Mc777Vec3 movement = player->entity.delta_movement;
+        const double yd = drag_down
+            ? mc777_java_max(-0.9, movement.y - 0.03)
+            : mc777_java_min(1.8, movement.y + 0.1);
+        mc777_entity_set_delta_movement(player,
+            mc777_vec3(movement.x, yd, movement.z));
+    }
 }
 
-/* Entity.onInsideBubbleColumn (Player override) */
+/* Entity.onInsideBubbleColumn (Player override; Entity.handleOnInsideBubbleColumn) */
 static void mc777_entity_on_inside_bubble_column(McLocalPlayer *player,
     bool drag_down)
 {
-    (void)player;
-    (void)drag_down;
+    if (player == NULL || player->player.abilities.flying) return;
+    if (mc777_entity_can_simulate_movement(player)) {
+        const Mc777Vec3 movement = player->entity.delta_movement;
+        const double yd = drag_down
+            ? mc777_java_max(-0.3, movement.y - 0.03)
+            : mc777_java_min(0.7, movement.y + 0.06);
+        mc777_entity_set_delta_movement(player,
+            mc777_vec3(movement.x, yd, movement.z));
+    }
+    mc777_entity_reset_fall_distance(player);
 }
 
-/* BubbleColumnBlock.entityInside, LiquidBlock/FlowingFluid.entityInside */
+/* BubbleColumnBlock.entityInside (LiquidBlock keeps the default no-op). Block
+ * part only: the fluid part is mc777_fluid_state_entity_inside_effects. The
+ * block above is asked for its collision shape at pos, as Mojang does. */
 static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
     int32_t state_id, Mc777BlockPos pos, bool is_precise)
 {
-    (void)player;
-    (void)state_id;
-    (void)pos;
-    (void)is_precise;
+    if (player == NULL || player->world == NULL || !is_precise) return;
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    if (phys == NULL || phys->kind != (uint8_t)MC777_BLOCK_KIND_BUBBLE_COLUMN) return;
+    const McWorld *world = player->world;
+    const int32_t state_above = mc777_world_get_block_state(world,
+        mc777_block_pos_relative(pos, MC777_DIRECTION_UP, 1));
+    const Mc777CollisionContext context = mc777_collision_context_empty();
+    Mc777Shape shape_above;
+    const bool shape_known = mc777_block_collision_shape(world, state_above, pos,
+        &context, &shape_above);
+    const bool nothing_above = shape_known && mc777_shape_is_empty(&shape_above)
+        && mc777_fluid_type_of(mc777_block_phys(state_above)) == MC777_FLUID_EMPTY;
+    const bool drag_down = (phys->flags & MC777_BP_DRAG_DOWN) != 0U;
+    if (nothing_above) {
+        mc777_entity_on_above_bubble_column(player, drag_down, pos);
+    } else {
+        mc777_entity_on_inside_bubble_column(player, drag_down);
+    }
 }
 
 /* ===== MEDIUM FLUID END ===== */
