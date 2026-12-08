@@ -36101,159 +36101,1133 @@ static void mc777_block_fall_on(McLocalPlayer *player, int32_t state_id,
 /* ===== MEDIUM TRAVEL BEGIN ===== */
 /* Owner: Task 8 (LivingEntity/Player travel, attributes, effects). */
 
+/*
+ * Ports of the LivingEntity / Avatar / Player movement code of 26.3 that the
+ * local player runs on a client level: the tick chain (Player.tick ->
+ * LivingEntity.tick -> LivingEntity.baseTick, aiStep), travel in air and
+ * with an elytra, jumping, climbing, attributes with their modifiers,
+ * client-side mob effects, abilities and game mode.
+ *
+ * Attribute modifiers. AttributeInstance keeps one fastutil
+ * Object2ObjectOpenHashMap per operation and calculateValue sums the
+ * modifiers in that map's iteration order, which matters for doubles. The
+ * modifiers[] array of Mc777AttributeInstance holds the entries of all
+ * three maps in insertion order; the iteration order is rebuilt on demand
+ * by replaying the insertions into a model of the fastutil table (linear
+ * probing on HashCommon.mix(Identifier.hashCode()), iteration from the last
+ * slot down). Removal uses backward shifting in fastutil, which leaves the
+ * table exactly as if the removed key had never been inserted (Knuth, TAOCP
+ * 6.4 Algorithm R), so replaying the surviving entries gives the real
+ * layout. This is exact while a map never held more than 24 entries (the
+ * table is created with 32 slots and grows past 24). The top bit of
+ * Mc777AttributeModifier.operation marks a "ghost": AttributeInstance.
+ * addOrUpdateTransientModifier with an id already present under another
+ * operation leaves the old entry in the old operation's map, where
+ * calculateValue still counts it although modifierById no longer knows it.
+ */
+
+#define MC777T_DEG_TO_RAD ((float)(3.141592653589793 / 180.0)) /* (float)(Math.PI / 180.0) */
+#define MC777T_RAD_TO_DEG (180.0F / (float)3.141592653589793)  /* 180.0F / (float)Math.PI */
+#define MC777T_MODIFIER_OPERATION_MASK 0x03U
+#define MC777T_MODIFIER_GHOST 0x80U
+#define MC777T_OP_ADD_VALUE 0
+#define MC777T_OP_ADD_MULTIPLIED_BASE 1
+#define MC777T_OP_ADD_MULTIPLIED_TOTAL 2
+#define MC777T_HASH_DEFAULT_SLOTS 32   /* Object2ObjectOpenHashMap(): arraySize(16, 0.75f) */
+#define MC777T_HASH_MAX_SLOTS 128
+#define MC777T_EFFECT_MAX_AMPLIFIER 255
+#define MC777T_SPRINTING_MODIFIER_ID "minecraft:sprinting"
+
+/* RangedAttribute definitions of Attributes.* (default, min, max) used while
+ * the generated table does not provide them (mc777_attribute_def NULL). */
+static const Mc777AttributeDef mc777t_attribute_fallback[MC777_ATTR_COUNT] = {
+    { "minecraft:movement_speed", 25, 0.7, 0.0, 1024.0 },
+    { "minecraft:jump_strength", 18, (double)0.42F, 0.0, 32.0 },
+    { "minecraft:gravity", 16, 0.08, -1.0, 1.0 },
+    { "minecraft:step_height", 31, 0.6, 0.0, 10.0 },
+    { "minecraft:scale", 28, 1.0, 0.0625, 16.0 },
+    { "minecraft:safe_fall_distance", 27, 3.0, -1024.0, 1024.0 },
+    { "minecraft:fall_damage_multiplier", 12, 1.0, 0.0, 100.0 },
+    { "minecraft:water_movement_efficiency", 35, 0.0, 0.0, 1.0 },
+    { "minecraft:movement_efficiency", 24, 0.0, 0.0, 1.0 },
+    { "minecraft:sneaking_speed", 29, 0.3, 0.0, 1.0 },
+    { "minecraft:friction_modifier", 15, 1.0, 0.0, 2048.0 },
+    { "minecraft:air_drag_modifier", 0, 1.0, 0.0, 2048.0 },
+    { "minecraft:bounciness", 9, 0.0, 0.0, 1.0 },
+    { "minecraft:knockback_resistance", 19, 0.0, -2.0, 1.0 },
+    { "minecraft:explosion_knockback_resistance", 10, 0.0, 0.0, 1.0 },
+    { "minecraft:max_health", 22, 20.0, 1.0, 1024.0 },
+    { "minecraft:block_interaction_range", 8, 4.5, 0.0, 64.0 },
+    { "minecraft:entity_interaction_range", 11, 3.0, 0.0, 64.0 }
+};
+
+/* Attributes.* definition: generated table first, built-in values otherwise */
+static const Mc777AttributeDef *mc777t_attribute_def(Mc777AttributeId attribute)
+{
+    const Mc777AttributeDef *def = mc777_attribute_def(attribute);
+    if (def != NULL) return def;
+    return &mc777t_attribute_fallback[attribute];
+}
+
+/* MEDIUM-only: Mc777AttributeId range check */
+static bool mc777t_attribute_valid(Mc777AttributeId attribute)
+{
+    return (int)attribute >= 0 && (int)attribute < (int)MC777_ATTR_COUNT;
+}
+
+/* MEDIUM-only: Mc777EffectId range check */
+static bool mc777t_effect_valid(Mc777EffectId effect)
+{
+    return (int)effect >= 0 && (int)effect < (int)MC777_EFFECT_COUNT;
+}
+
+/* ---- Identifier / fastutil hashing ---- */
+
+/* Identifier.parse (Identifier.bySeparator) normalisation: "path" and
+ * ":path" mean "minecraft:path". False when the id does not fit
+ * Mc777AttributeModifier.id. */
+static bool mc777t_normalize_identifier(const char *id,
+    char out[MC777_MODIFIER_ID_SIZE])
+{
+    if (id == NULL) return false;
+    const char *colon = strchr(id, ':');
+    if (colon != NULL && colon != id) {
+        const size_t length = strlen(id);
+        if (length >= (size_t)MC777_MODIFIER_ID_SIZE) return false;
+        memcpy(out, id, length + 1U);
+        return true;
+    }
+    /* withDefaultNamespace(path) */
+    const char *path = colon == id ? id + 1 : id;
+    const size_t length = strlen(path);
+    static const char prefix[] = "minecraft:";
+    const size_t prefix_length = sizeof(prefix) - 1U;
+    if (prefix_length + length >= (size_t)MC777_MODIFIER_ID_SIZE) return false;
+    memcpy(out, prefix, prefix_length);
+    memcpy(out + prefix_length, path, length + 1U);
+    return true;
+}
+
+/* String.hashCode over [begin, end) (identifiers are ASCII) */
+static uint32_t mc777t_java_string_hash(const char *begin, const char *end)
+{
+    uint32_t hash = 0U;
+    for (const char *cursor = begin; cursor < end; cursor++) {
+        hash = hash * 31U + (uint32_t)(unsigned char)*cursor;
+    }
+    return hash;
+}
+
+/* Identifier.hashCode: 31 * namespace.hashCode() + path.hashCode() */
+static uint32_t mc777t_identifier_hash(const char *id)
+{
+    const char *colon = strchr(id, ':');
+    const char *end = id + strlen(id);
+    if (colon == NULL) return mc777t_java_string_hash(id, end);
+    return 31U * mc777t_java_string_hash(id, colon)
+        + mc777t_java_string_hash(colon + 1, end);
+}
+
+/* it.unimi.dsi.fastutil.HashCommon.mix(int) */
+static uint32_t mc777t_fastutil_mix(uint32_t x)
+{
+    const uint32_t h = x * 0x9E3779B9U;
+    return h ^ (h >> 16);
+}
+
+/* ---- AttributeInstance ---- */
+
+/* AttributeModifier.operation (ghost bit masked off) */
+static uint8_t mc777t_modifier_operation(const Mc777AttributeModifier *modifier)
+{
+    return (uint8_t)(modifier->operation & MC777T_MODIFIER_OPERATION_MASK);
+}
+
+/* MEDIUM-only: entry kept only for the iteration order of its old operation map */
+static bool mc777t_modifier_is_ghost(const Mc777AttributeModifier *modifier)
+{
+    return (modifier->operation & MC777T_MODIFIER_GHOST) != 0U;
+}
+
+/* Object2ObjectOpenHashMap.values() iteration order of one operation map:
+ * writes indices into instance->modifiers to order[], returns the count. */
+static size_t mc777t_modifier_iteration_order(const Mc777AttributeInstance *instance,
+    uint8_t operation, uint8_t order[MC777_MAX_ATTRIBUTE_MODIFIERS])
+{
+    int16_t table[MC777T_HASH_MAX_SLOTS];
+    int16_t rebuilt[MC777T_HASH_MAX_SLOTS];
+    uint32_t slots = MC777T_HASH_DEFAULT_SLOTS;
+    size_t size = 0U;
+    for (size_t i = 0U; i < MC777T_HASH_MAX_SLOTS; i++) table[i] = -1;
+    for (uint8_t i = 0U; i < instance->modifier_count; i++) {
+        const Mc777AttributeModifier *modifier = &instance->modifiers[i];
+        if (mc777t_modifier_operation(modifier) != operation) continue;
+        /* Object2ObjectOpenHashMap.insert */
+        uint32_t mask = slots - 1U;
+        uint32_t pos = mc777t_fastutil_mix(mc777t_identifier_hash(modifier->id)) & mask;
+        while (table[pos] >= 0) pos = (pos + 1U) & mask;
+        table[pos] = (int16_t)i;
+        /* if (size++ >= maxFill) rehash(arraySize(size + 1, f)) */
+        const size_t max_fill = (size_t)slots * 3U / 4U;
+        if (size++ >= max_fill && slots < MC777T_HASH_MAX_SLOTS) {
+            const uint32_t new_slots = slots * 2U;
+            const uint32_t new_mask = new_slots - 1U;
+            for (size_t k = 0U; k < MC777T_HASH_MAX_SLOTS; k++) rebuilt[k] = -1;
+            /* Object2ObjectOpenHashMap.rehash walks old slots downwards */
+            for (uint32_t old = slots; old-- > 0U;) {
+                if (table[old] < 0) continue;
+                const Mc777AttributeModifier *moved = &instance->modifiers[table[old]];
+                uint32_t target = mc777t_fastutil_mix(mc777t_identifier_hash(moved->id))
+                    & new_mask;
+                while (rebuilt[target] >= 0) target = (target + 1U) & new_mask;
+                rebuilt[target] = table[old];
+            }
+            memcpy(table, rebuilt, sizeof(table));
+            slots = new_slots;
+        }
+    }
+    /* ObjectOpenHashMap iterators start at slot n - 1 and walk down */
+    size_t count = 0U;
+    for (uint32_t pos = slots; pos-- > 0U;) {
+        if (table[pos] >= 0) order[count++] = (uint8_t)table[pos];
+    }
+    return count;
+}
+
+/* RangedAttribute.sanitizeValue */
+static double mc777t_sanitize_attribute(Mc777AttributeId attribute, double value)
+{
+    const Mc777AttributeDef *def = mc777t_attribute_def(attribute);
+    return value != value ? def->min_value
+        : mc777_mth_clamp(value, def->min_value, def->max_value);
+}
+
+/* AttributeInstance.calculateValue */
+static double mc777t_attribute_calculate(const Mc777AttributeInstance *instance,
+    Mc777AttributeId attribute)
+{
+    uint8_t order[MC777_MAX_ATTRIBUTE_MODIFIERS];
+    double base = instance->base_value;
+    size_t count = mc777t_modifier_iteration_order(instance,
+        MC777T_OP_ADD_VALUE, order);
+    for (size_t i = 0U; i < count; i++) {
+        base += instance->modifiers[order[i]].amount;
+    }
+    double result = base;
+    count = mc777t_modifier_iteration_order(instance,
+        MC777T_OP_ADD_MULTIPLIED_BASE, order);
+    for (size_t i = 0U; i < count; i++) {
+        result += base * instance->modifiers[order[i]].amount;
+    }
+    count = mc777t_modifier_iteration_order(instance,
+        MC777T_OP_ADD_MULTIPLIED_TOTAL, order);
+    for (size_t i = 0U; i < count; i++) {
+        result *= 1.0 + instance->modifiers[order[i]].amount;
+    }
+    return mc777t_sanitize_attribute(attribute, result);
+}
+
+/* AttributeInstance.getValue without updating the cache (same result) */
+static double mc777t_attribute_value_const(const McLocalPlayer *player,
+    Mc777AttributeId attribute)
+{
+    if (!mc777t_attribute_valid(attribute)) return 0.0;
+    const Mc777AttributeInstance *instance = &player->living.attributes[attribute];
+    return instance->dirty ? mc777t_attribute_calculate(instance, attribute)
+        : instance->cached_value;
+}
+
+/* AttributeInstance.setDirty */
+static void mc777t_attribute_set_dirty(Mc777AttributeInstance *instance)
+{
+    instance->dirty = true;
+}
+
+/* modifierById.get(id): the non-ghost entry, -1 when absent */
+static int mc777t_find_modifier(const Mc777AttributeInstance *instance,
+    const char *normalized_id)
+{
+    for (uint8_t i = 0U; i < instance->modifier_count; i++) {
+        const Mc777AttributeModifier *modifier = &instance->modifiers[i];
+        if (!mc777t_modifier_is_ghost(modifier)
+            && strcmp(modifier->id, normalized_id) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* entry of one operation map (ghost or not), -1 when absent */
+static int mc777t_find_modifier_in_operation(const Mc777AttributeInstance *instance,
+    const char *normalized_id, uint8_t operation)
+{
+    for (uint8_t i = 0U; i < instance->modifier_count; i++) {
+        const Mc777AttributeModifier *modifier = &instance->modifiers[i];
+        if (mc777t_modifier_operation(modifier) == operation
+            && strcmp(modifier->id, normalized_id) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* MEDIUM-only: drops one stored modifier entry, keeping insertion order */
+static void mc777t_remove_modifier_entry(Mc777AttributeInstance *instance,
+    uint8_t index)
+{
+    for (uint8_t i = index; i + 1U < instance->modifier_count; i++) {
+        instance->modifiers[i] = instance->modifiers[i + 1U];
+    }
+    instance->modifier_count--;
+    memset(&instance->modifiers[instance->modifier_count], 0,
+        sizeof(instance->modifiers[0]));
+}
+
+/* ---- small LivingEntity / Player helpers ---- */
+
+/* LivingEntity.computeModifiedFriction */
+static float mc777t_compute_modified_friction(float friction, float modifier)
+{
+    return mc777_mth_clampf(1.0F - (1.0F - friction) * modifier, 0.0F, 1.0F);
+}
+
+/* LivingEntity.isDeadOrDying */
+static bool mc777t_is_dead_or_dying(const McLocalPlayer *player)
+{
+    return player->living.health <= 0.0F || player->living.dead;
+}
+
+/* Player.isImmobile */
+static bool mc777t_is_immobile(const McLocalPlayer *player)
+{
+    return mc777t_is_dead_or_dying(player) || mc777_living_is_sleeping(player);
+}
+
+/* Entity.omnidirectionalAirMover (not overridden by players) */
+static bool mc777t_omnidirectional_air_mover(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Player.isEffectiveAi: !level.isClientSide() || isLocalPlayer() */
+static bool mc777t_is_effective_ai(const McLocalPlayer *player)
+{
+    (void)player;
+    return true;
+}
+
+/* Entity.isPassenger (vehicles are out of scope) */
+static bool mc777t_is_passenger(const McLocalPlayer *player)
+{
+    return player->entity.is_passenger;
+}
+
+/* Entity.checkFallDistanceAccumulation */
+static void mc777t_check_fall_distance_accumulation(McLocalPlayer *player)
+{
+    if (player->entity.delta_movement.y > -0.5 && player->entity.fall_distance > 1.0) {
+        player->entity.fall_distance = 1.0;
+    }
+}
+
+/* LivingEntity.isSuppressingSlidingDownLadder (LocalPlayer override) */
+static bool mc777t_is_suppressing_sliding_down_ladder(const McLocalPlayer *player)
+{
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        return !player->player.abilities.flying
+            && mc777_entity_is_shift_key_down(player);
+    }
+    return mc777_entity_is_shift_key_down(player);
+}
+
+/* ItemStack.getItem registry id: AIR (0) for an empty stack */
+static int32_t mc777t_stack_item(const Mc777ItemStack *stack)
+{
+    return stack->count <= 0 ? 0 : stack->item_id;
+}
+
+/* PowderSnowBlock.canEntityWalkOnPowderSnow (players: leather boots) */
+static bool mc777t_can_walk_on_powder_snow(const McLocalPlayer *player)
+{
+    const int32_t feet = mc777t_stack_item(&player->living.equipment[MC777_SLOT_FEET]);
+    if (feet == 0) return false;
+    const Mc777ItemPhys *item = mc777_item_phys(feet);
+    return item != NULL && (item->flags & MC777_ITEM_LEATHER_BOOTS) != 0U;
+}
+
+/* LivingEntity.trapdoorUsableAsLadder */
+static bool mc777t_trapdoor_usable_as_ladder(const McLocalPlayer *player,
+    Mc777BlockPos pos, const Mc777BlockPhys *state)
+{
+    if ((state->flags & MC777_BP_OPEN) == 0U) return false;
+    const Mc777BlockPhys *below = mc777_world_get_block_phys(player->world,
+        mc777_block_pos_offset(pos, 0, -1, 0));
+    return below != NULL && below->kind == (uint8_t)MC777_BLOCK_KIND_LADDER
+        && below->facing == state->facing;
+}
+
+/* LivingEntity.getUsedItemHand / LocalPlayer.getUsedItemHand: true = off hand */
+static bool mc777t_used_item_hand_is_off(const McLocalPlayer *player)
+{
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        return player->local.using_item_hand == 1;
+    }
+    return (player->living.living_flags & MC777_LIVING_FLAG_OFF_HAND) != 0U;
+}
+
+/* LivingEntity.stopUsingItem on a client level (LocalPlayer clears startedUsingItem) */
+static void mc777t_stop_using_item(McLocalPlayer *player)
+{
+    memset(&player->living.use_item, 0, sizeof(player->living.use_item));
+    player->living.use_item_remaining = 0;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        player->local.started_using_item = false;
+    }
+}
+
+/* LivingEntity.tickDeath (LocalPlayer override removes the player at 20) */
+static void mc777t_tick_death(McLocalPlayer *player)
+{
+    player->living.death_time++;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER
+        && player->living.death_time == 20) {
+        player->entity.removed = true;
+    }
+}
+
+/* LivingEntity.tickHeadTurn (Player: 50 degrees, blocking is not modelled) */
+static void mc777t_tick_head_turn(McLocalPlayer *player, float y_body_rot_t)
+{
+    Mc777LivingFields *living = &player->living;
+    const float y_body_rot_d = mc777_mth_wrap_degrees(y_body_rot_t - living->y_body_rot);
+    living->y_body_rot += y_body_rot_d * 0.3F;
+    const float head_diff = mc777_mth_wrap_degrees(player->entity.y_rot
+        - living->y_body_rot);
+    const float max_head_rotation = 50.0F;
+    if (mc777_java_absf(head_diff) > max_head_rotation) {
+        living->y_body_rot = living->y_body_rot
+            + (head_diff - (float)mc777_mth_sign((double)head_diff) * max_head_rotation);
+    }
+}
+
+/* the effect instance's MobEffectInstance.tickDownDuration mapper */
+static int32_t mc777t_effect_map_duration(int32_t duration)
+{
+    return duration != -1 && duration != 0 ? duration - 1 : duration;
+}
+
+/* MobEffectInstance.tickClient */
+static void mc777t_effect_tick_client(Mc777EffectInstance *instance)
+{
+    const int32_t duration = instance->details.duration;
+    if (duration == -1 || duration > 0) {
+        /* tickDownDuration: the hidden chain first, then this instance */
+        for (uint8_t i = 0U; i < instance->hidden_count; i++) {
+            instance->hidden[i].duration =
+                mc777t_effect_map_duration(instance->hidden[i].duration);
+        }
+        instance->details.duration = mc777t_effect_map_duration(duration);
+        /* downgradeToHiddenEffect */
+        if (instance->details.duration == 0 && instance->hidden_count > 0U) {
+            instance->details = instance->hidden[0];
+            for (uint8_t i = 0U; i + 1U < instance->hidden_count; i++) {
+                instance->hidden[i] = instance->hidden[i + 1U];
+            }
+            instance->hidden_count--;
+            memset(&instance->hidden[instance->hidden_count], 0,
+                sizeof(instance->hidden[0]));
+        }
+    }
+}
+
+/* LivingEntity.refreshDirtyAttributes on a client: MAX_HEALTH clamps the
+ * health, SCALE refreshes the dimensions. A changed SCALE is detected by
+ * comparing the stored dimensions with getDimensions(pose); refreshing with
+ * unchanged dimensions is a no-op in Mojang's code as well. */
+static void mc777t_refresh_dirty_attributes(McLocalPlayer *player)
+{
+    const float max_health = (float)mc777_living_get_attribute_value(player,
+        MC777_ATTR_MAX_HEALTH);
+    if (player->living.health > max_health) {
+        player->living.health = mc777_mth_clampf(max_health, 0.0F, max_health);
+    }
+    const Mc777EntityDimensions wanted = mc777_player_get_dimensions(player,
+        player->entity.pose);
+    const Mc777EntityDimensions *current = &player->entity.dimensions;
+    if (memcmp(&wanted.width, &current->width, sizeof(float)) != 0
+        || memcmp(&wanted.height, &current->height, sizeof(float)) != 0
+        || memcmp(&wanted.eye_height, &current->eye_height, sizeof(float)) != 0
+        || wanted.fixed != current->fixed) {
+        mc777_entity_refresh_dimensions(player);
+    }
+}
+
+/* LivingEntity.checkAutoSpinAttack on a client level */
+static void mc777t_check_auto_spin_attack(McLocalPlayer *player, Mc777Aabb old_box,
+    Mc777Aabb current_box)
+{
+    const Mc777Aabb minmax = mc777_aabb_minmax(old_box, current_box);
+    const McWorld *world = player->world;
+    bool any_entity = false;
+    for (size_t i = 0U; world != NULL && i < world->entity_count; i++) {
+        const Mc777TrackedEntity *entity = &world->entities[i];
+        if (entity->entity_id == player->entity.id) continue;
+        if (!mc777_aabb_intersects(entity->bb, minmax)) continue;
+        any_entity = true;
+        const bool living = entity->kind == (uint8_t)MC777_ENTITY_KIND_SHULKER
+            || entity->kind == (uint8_t)MC777_ENTITY_KIND_HAPPY_GHAST
+            || entity->kind == (uint8_t)MC777_ENTITY_KIND_PLAYER;
+        if (living) {
+            player->living.auto_spin_attack_ticks = 0;
+            mc777_entity_set_delta_movement(player,
+                mc777_vec3_scale(player->entity.delta_movement, -0.2));
+            break;
+        }
+    }
+    if (!any_entity && player->entity.horizontal_collision) {
+        player->living.auto_spin_attack_ticks = 0;
+    }
+}
+
+/* EntityDimensions of Avatar.POSES (LivingEntity.SLEEPING_DIMENSIONS for SLEEPING) */
+static Mc777EntityDimensions mc777t_default_dimensions(int32_t pose)
+{
+    Mc777EntityDimensions dimensions;
+    dimensions.fixed = false;
+    switch (pose) {
+    case MC777_POSE_SLEEPING:
+        dimensions.width = 0.2F;
+        dimensions.height = 0.2F;
+        dimensions.eye_height = 0.2F;
+        dimensions.fixed = true;
+        break;
+    case MC777_POSE_FALL_FLYING:
+    case MC777_POSE_SWIMMING:
+    case MC777_POSE_SPIN_ATTACK:
+        dimensions.width = 0.6F;
+        dimensions.height = 0.6F;
+        dimensions.eye_height = 0.4F;
+        break;
+    case MC777_POSE_CROUCHING:
+        dimensions.width = 0.6F;
+        dimensions.height = 1.5F;
+        dimensions.eye_height = 1.27F;
+        break;
+    case MC777_POSE_DYING:
+        dimensions.width = 0.2F;
+        dimensions.height = 0.2F;
+        dimensions.eye_height = 1.62F;
+        dimensions.fixed = true;
+        break;
+    default:
+        dimensions.width = 0.6F;
+        dimensions.height = 1.8F;
+        dimensions.eye_height = 1.62F;
+        break;
+    }
+    return dimensions;
+}
+
+/* ---- construction, snapshot, O1 driver ---- */
+
 /* LivingEntity.<init> (attributes, health) */
 static void mc777_living_init(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777LivingFields *living = &player->living;
+    memset(living, 0, sizeof(*living));
+    /* AttributeMap(DefaultAttributes.getSupplier(type)): defaults */
+    for (int i = 0; i < (int)MC777_ATTR_COUNT; i++) {
+        Mc777AttributeInstance *instance = &living->attributes[i];
+        instance->base_value = mc777t_attribute_def((Mc777AttributeId)i)->default_value;
+        instance->cached_value = 0.0;
+        instance->dirty = true;
+        instance->modifier_count = 0U;
+    }
+    living->effects_dirty = true;
+    living->discard_friction = false;
+    living->health = 1.0F;  /* DATA_HEALTH_ID default before setHealth */
+    /* setHealth(getMaxHealth()) */
+    const float max_health = (float)mc777_living_get_attribute_value(player,
+        MC777_ATTR_MAX_HEALTH);
+    living->health = mc777_mth_clampf(max_health, 0.0F, max_health);
+    living->y_head_rot = player->entity.y_rot;
 }
 
 /* Player/Avatar.<init> (abilities, player attribute bases) */
 static void mc777_player_init(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777PlayerFields *fields = &player->player;
+    memset(fields, 0, sizeof(*fields));
+    /* Player.createAttributes: MOVEMENT_SPEED 0.1F (other bases default) */
+    mc777_attribute_set_base(player, MC777_ATTR_MOVEMENT_SPEED, (double)0.1F);
+    /* Abilities */
+    fields->abilities.invulnerable = false;
+    fields->abilities.flying = false;
+    fields->abilities.mayfly = false;
+    fields->abilities.instabuild = false;
+    fields->abilities.may_build = true;
+    fields->abilities.flying_speed = 0.05F;
+    fields->abilities.walking_speed = 0.1F;
+    fields->game_mode = MC_GAME_MODE_SURVIVAL;
+    /* FoodData */
+    fields->food_level = 20;
+    fields->saturation_level = 5.0F;
+    /* Entity.<init>: dimensions = EntityTypes.PLAYER dimensions */
+    player->entity.dimensions = mc777t_default_dimensions(MC777_POSE_STANDING);
+    player->entity.eye_height = player->entity.dimensions.eye_height;
+    mc777_entity_reapply_position(player);
 }
 
 /* places the player at state (Entity.snapTo, deltas, flags) and clears transient state */
 static void mc777_player_reset_state(McLocalPlayer *player,
     const McPlayerState *state)
 {
-    (void)player;
-    (void)state;
+    Mc777EntityFields *entity = &player->entity;
+    Mc777LivingFields *living = &player->living;
+    const uint32_t flags = state->flags;
+    /* abilities (MC_PLAYER_FLAG_FLYING), attributes and effects are kept */
+    mc777_entity_snap_to(player, state->x, state->y, state->z, state->yaw,
+        state->pitch);
+    mc777_entity_set_delta_movement(player, mc777_vec3(state->motion_x,
+        state->motion_y, state->motion_z));
+    entity->fall_distance = state->fall_distance;
+    mc777_living_set_sprinting(player, (flags & MC_PLAYER_FLAG_SPRINTING) != 0U);
+    mc777_entity_set_swimming(player, (flags & MC_PLAYER_FLAG_SWIMMING) != 0U);
+    mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING,
+        (flags & MC_PLAYER_FLAG_FALL_FLYING) != 0U);
+    const int32_t pose = state->pose >= 0 && state->pose <= 17
+        ? state->pose : MC777_POSE_STANDING;
+    mc777_entity_set_pose(player, pose);
+    mc777_entity_set_on_ground(player, (flags & MC_PLAYER_FLAG_ON_GROUND) != 0U);
+    entity->horizontal_collision = (flags & MC_PLAYER_FLAG_HORIZONTAL_COLLISION) != 0U;
+    entity->vertical_collision = (flags & MC_PLAYER_FLAG_VERTICAL_COLLISION) != 0U;
+    entity->vertical_collision_below = entity->vertical_collision
+        && entity->on_ground;
+    entity->minor_horizontal_collision =
+        (flags & MC_PLAYER_FLAG_MINOR_HORIZONTAL_COLLISION) != 0U;
+    /* transient Entity state */
+    entity->stuck_speed_multiplier = mc777_vec3(0.0, 0.0, 0.0);
+    entity->in_block_state = -1;
+    entity->has_last_known_position = false;
+    entity->last_known_speed = mc777_vec3(0.0, 0.0, 0.0);
+    memset(&entity->fluid_interaction, 0, sizeof(entity->fluid_interaction));
+    entity->was_touching_water = (flags & MC_PLAYER_FLAG_IN_WATER) != 0U;
+    entity->was_eye_in_water = (flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U;
+    entity->is_in_powder_snow = false;
+    entity->was_in_powder_snow = false;
+    mc777_entity_clear_movement_this_tick(player);
+    /* transient LivingEntity / Player state */
+    living->jumping = false;
+    living->xxa = 0.0F;
+    living->yya = 0.0F;
+    living->zza = 0.0F;
+    living->no_jump_delay = 0;
+    living->fall_fly_ticks = 0;
+    living->has_last_climbable_pos = false;
+    living->auto_spin_attack_ticks = 0;
+    living->auto_spin_attack_dmg = 0.0F;
+    living->y_head_rot = state->yaw;
+    living->y_head_rot_o = state->yaw;
+    living->y_body_rot = state->yaw;
+    living->y_body_rot_o = state->yaw;
+    player->player.jump_trigger_time = 0;
+    player->player.was_underwater = (flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U;
 }
 
 /* McPlayerState of the current state (flags through the virtual accessors) */
 static void mc777_player_snapshot(const McLocalPlayer *player,
     McPlayerState *out)
 {
-    (void)player;
-    (void)out;
+    const Mc777EntityFields *entity = &player->entity;
+    memset(out, 0, sizeof(*out));
+    out->x = entity->position.x;
+    out->y = entity->position.y;
+    out->z = entity->position.z;
+    out->motion_x = entity->delta_movement.x;
+    out->motion_y = entity->delta_movement.y;
+    out->motion_z = entity->delta_movement.z;
+    out->fall_distance = entity->fall_distance;
+    out->yaw = entity->y_rot;
+    out->pitch = entity->x_rot;
+    out->pose = entity->pose;
+    uint32_t flags = 0U;
+    if (entity->on_ground) flags |= MC_PLAYER_FLAG_ON_GROUND;
+    if (entity->horizontal_collision) flags |= MC_PLAYER_FLAG_HORIZONTAL_COLLISION;
+    if (entity->vertical_collision) flags |= MC_PLAYER_FLAG_VERTICAL_COLLISION;
+    if (entity->minor_horizontal_collision) {
+        flags |= MC_PLAYER_FLAG_MINOR_HORIZONTAL_COLLISION;
+    }
+    if (mc777_entity_is_sprinting(player)) flags |= MC_PLAYER_FLAG_SPRINTING;
+    if (mc777_entity_is_crouching(player)) flags |= MC_PLAYER_FLAG_CROUCHING;
+    if (mc777_entity_is_swimming(player)) flags |= MC_PLAYER_FLAG_SWIMMING;
+    if (mc777_living_is_fall_flying(player)) flags |= MC_PLAYER_FLAG_FALL_FLYING;
+    if (mc777_entity_is_in_water(player)) flags |= MC_PLAYER_FLAG_IN_WATER;
+    if (mc777_entity_is_in_lava(player)) flags |= MC_PLAYER_FLAG_IN_LAVA;
+    if (mc777_entity_is_under_water(player)) flags |= MC_PLAYER_FLAG_UNDER_WATER;
+    if (player->player.abilities.flying) flags |= MC_PLAYER_FLAG_FLYING;
+    out->flags = flags;
 }
 
 /* O1 driver: apply input, then ClientLevel.tickNonPassenger (commonTick + tick) */
 static bool mc777_player_tick_move(McLocalPlayer *player,
     const McPlayerMoveInput *input, McError *error)
 {
-    (void)player;
-    (void)input;
     (void)error;
-    return false;
+    Mc777LivingFields *living = &player->living;
+    living->xxa = input->xxa;
+    living->zza = input->zza;
+    living->jumping = input->jumping;
+    mc777_living_set_sprinting(player, input->sprinting);
+    mc777_entity_set_shift_key_down(player, input->shift_key_down);
+    mc777_entity_set_y_rot(player, input->yaw);
+    mc777_entity_set_x_rot(player, input->pitch);
+    if (player->entity.removed) return true;
+    mc777_entity_common_tick(player);
+    mc777_entity_tick(player);
+    return true;
 }
+
+/* ---- tick chain ---- */
 
 /* Entity.tick (virtual: LocalPlayer.tick or Player.tick) */
 static void mc777_entity_tick(McLocalPlayer *player)
 {
-    (void)player;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        mc777_local_player_tick(player);
+    } else {
+        mc777_player_tick(player);
+    }
 }
 
 /* Player.tick */
 static void mc777_player_tick(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777PlayerFields *fields = &player->player;
+    player->entity.no_physics = mc777_player_is_spectator(player);
+    if (mc777_player_is_spectator(player) || mc777t_is_passenger(player)) {
+        mc777_entity_set_on_ground(player, false);
+    }
+    if (mc777_living_is_sleeping(player)) {
+        fields->sleep_counter++;
+        if (fields->sleep_counter > 100) fields->sleep_counter = 100;
+    } else if (fields->sleep_counter > 0) {
+        fields->sleep_counter++;
+        if (fields->sleep_counter >= 110) fields->sleep_counter = 0;
+    }
+    mc777_player_update_is_underwater(player);
+    mc777_living_tick(player);
+    const double nx = mc777_mth_clamp(player->entity.position.x, -2.9999999E7,
+        2.9999999E7);
+    const double nz = mc777_mth_clamp(player->entity.position.z, -2.9999999E7,
+        2.9999999E7);
+    if (nx != player->entity.position.x || nz != player->entity.position.z) {
+        mc777_entity_set_pos(player, mc777_vec3(nx, player->entity.position.y, nz));
+    }
+    mc777_player_update_player_pose(player);
 }
 
 /* LivingEntity.tick */
 static void mc777_living_tick(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777EntityFields *entity = &player->entity;
+    Mc777LivingFields *living = &player->living;
+    /* Entity.tick -> this.baseTick() (LivingEntity.baseTick) */
+    mc777_living_base_tick(player);
+    mc777_living_update_using_item(player);
+    mc777_living_update_swim_amount(player);
+    if (!entity->removed) mc777_entity_ai_step(player);
+
+    const double xd = entity->position.x - entity->xo;
+    const double zd = entity->position.z - entity->zo;
+    const float side_dist = (float)(xd * xd + zd * zd);
+    float y_body_rot_t = living->y_body_rot;
+    if (side_dist > 0.0025000002F) {
+        const float walk_direction = (float)mc777_mth_atan2(zd, xd)
+            * MC777T_RAD_TO_DEG - 90.0F;
+        const float diff = mc777_java_absf(mc777_mth_wrap_degrees(entity->y_rot)
+            - walk_direction);
+        if (95.0F < diff && diff < 265.0F) {
+            y_body_rot_t = walk_direction - 180.0F;
+        } else {
+            y_body_rot_t = walk_direction;
+        }
+    }
+    mc777t_tick_head_turn(player, y_body_rot_t);
+    while (entity->y_rot - entity->y_rot_o < -180.0F) entity->y_rot_o -= 360.0F;
+    while (entity->y_rot - entity->y_rot_o >= 180.0F) entity->y_rot_o += 360.0F;
+    while (living->y_body_rot - living->y_body_rot_o < -180.0F) {
+        living->y_body_rot_o -= 360.0F;
+    }
+    while (living->y_body_rot - living->y_body_rot_o >= 180.0F) {
+        living->y_body_rot_o += 360.0F;
+    }
+    while (entity->x_rot - entity->x_rot_o < -180.0F) entity->x_rot_o -= 360.0F;
+    while (entity->x_rot - entity->x_rot_o >= 180.0F) entity->x_rot_o += 360.0F;
+    while (living->y_head_rot - living->y_head_rot_o < -180.0F) {
+        living->y_head_rot_o -= 360.0F;
+    }
+    while (living->y_head_rot - living->y_head_rot_o >= 180.0F) {
+        living->y_head_rot_o += 360.0F;
+    }
+    if (mc777_living_is_fall_flying(player)) {
+        living->fall_fly_ticks++;
+    } else {
+        living->fall_fly_ticks = 0;
+    }
+    if (mc777_living_is_sleeping(player)) mc777_entity_set_x_rot(player, 0.0F);
+    mc777t_refresh_dirty_attributes(player);
+    if (living->current_impulse_context_reset_grace_time > 0) {
+        living->current_impulse_context_reset_grace_time--;
+    }
 }
 
 /* LivingEntity.baseTick */
 static void mc777_living_base_tick(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777LivingFields *living = &player->living;
+    mc777_entity_base_tick(player);
+    if (living->hurt_time > 0) living->hurt_time--;
+    if (living->damage_cooldown_time > 0) living->damage_cooldown_time--;
+    /* ClientLevel.shouldTickDeath is true for the local player itself */
+    if (mc777t_is_dead_or_dying(player)) mc777t_tick_death(player);
+    mc777_living_tick_effects(player);
+    living->y_head_rot_o = living->y_head_rot;
+    living->y_body_rot_o = living->y_body_rot;
 }
 
 /* LivingEntity.aiStep virtual entry (LocalPlayer.aiStep or Player.aiStep) */
 static void mc777_entity_ai_step(McLocalPlayer *player)
 {
-    (void)player;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        mc777_local_player_ai_step(player);
+    } else {
+        mc777_player_ai_step(player);
+    }
 }
 
 /* Player.aiStep */
 static void mc777_player_ai_step(McLocalPlayer *player)
 {
-    (void)player;
+    if (player->player.jump_trigger_time > 0) player->player.jump_trigger_time--;
+    if (player->player.abilities.flying && !mc777t_is_passenger(player)) {
+        mc777_entity_reset_fall_distance(player);
+    }
+    mc777_living_ai_step(player);
+    player->living.y_head_rot = player->entity.y_rot;
+    mc777_living_set_speed(player, (float)mc777_living_get_attribute_value(player,
+        MC777_ATTR_MOVEMENT_SPEED));
 }
 
 /* LivingEntity.aiStep */
 static void mc777_living_ai_step(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777EntityFields *entity = &player->entity;
+    Mc777LivingFields *living = &player->living;
+    if (living->no_jump_delay > 0) living->no_jump_delay--;
+    if (!mc777_entity_can_simulate_movement(player)) {
+        mc777_entity_set_delta_movement(player,
+            mc777_vec3_scale(entity->delta_movement, 0.98));
+    }
+
+    const Mc777Vec3 movement = entity->delta_movement;
+    double dx = movement.x;
+    double dy = movement.y;
+    double dz = movement.z;
+    /* this.is(EntityTypes.PLAYER) */
+    if (mc777_vec3_horizontal_distance_sqr(movement) < 9.0E-6) {
+        dx = 0.0;
+        dz = 0.0;
+    }
+    if (mc777_java_abs(movement.y) < 0.003) dy = 0.0;
+    mc777_entity_set_delta_movement(player, mc777_vec3(dx, dy, dz));
+
+    mc777_living_apply_input(player);
+    if (mc777t_is_immobile(player)) {
+        living->jumping = false;
+        living->xxa = 0.0F;
+        living->zza = 0.0F;
+    }
+
+    if (living->jumping && mc777_living_is_affected_by_fluids(player)) {
+        double fluid_height;
+        if (mc777_entity_is_in_lava(player)) {
+            fluid_height = mc777_entity_get_fluid_height(player, MC777_FLUID_TAG_LAVA);
+        } else {
+            fluid_height = mc777_entity_get_fluid_height(player, MC777_FLUID_TAG_WATER);
+        }
+        const bool in_water_and_has_fluid_height =
+            mc777_entity_is_in_water(player) && fluid_height > 0.0;
+        const double fluid_jump_threshold = mc777_entity_get_fluid_jump_threshold(player);
+        if (!in_water_and_has_fluid_height
+            || (entity->on_ground && !(fluid_height > fluid_jump_threshold))) {
+            if (!mc777_entity_is_in_lava(player)
+                || (entity->on_ground
+                    && mc777_living_is_in_shallow_fluid(player, MC777_FLUID_TAG_LAVA))) {
+                if ((entity->on_ground || (in_water_and_has_fluid_height
+                        && fluid_height <= fluid_jump_threshold))
+                    && living->no_jump_delay == 0) {
+                    mc777_living_jump_from_ground(player);
+                    living->no_jump_delay = 10;
+                }
+            } else {
+                mc777_living_jump_in_liquid(player, MC777_FLUID_TAG_LAVA);
+            }
+        } else {
+            mc777_living_jump_in_liquid(player, MC777_FLUID_TAG_WATER);
+        }
+    } else {
+        living->no_jump_delay = 0;
+    }
+
+    if (mc777_living_is_fall_flying(player)) mc777_living_update_fall_flying(player);
+    const Mc777Aabb before_travel_box = entity->bb;
+    const Mc777Vec3 input = mc777_vec3((double)living->xxa, (double)living->yya,
+        (double)living->zza);
+    if (mc777_living_has_effect(player, MC777_EFFECT_SLOW_FALLING)
+        || mc777_living_has_effect(player, MC777_EFFECT_LEVITATION)) {
+        mc777_entity_reset_fall_distance(player);
+    }
+    if (mc777_entity_can_simulate_movement(player) && mc777t_is_effective_ai(player)) {
+        mc777_player_travel(player, input);
+    }
+    if (mc777_entity_is_local_instance_authoritative(player)) {
+        mc777_entity_apply_effects_from_blocks(player);
+    }
+    if (living->auto_spin_attack_ticks > 0) {
+        living->auto_spin_attack_ticks--;
+        mc777t_check_auto_spin_attack(player, before_travel_box, entity->bb);
+    }
+    /* pushEntities: on a client level EntitySelector.pushableBy only accepts
+     * the local player itself, so the local player pushes nothing. */
 }
 
 /* LivingEntity.applyInput (virtual: LocalPlayer.applyInput) */
 static void mc777_living_apply_input(McLocalPlayer *player)
 {
-    (void)player;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        mc777_local_player_apply_input(player);
+        return;
+    }
+    player->living.xxa *= 0.98F;
+    player->living.zza *= 0.98F;
 }
+
+/* ---- travel ---- */
 
 /* Player.travel */
 static void mc777_player_travel(McLocalPlayer *player, Mc777Vec3 input)
 {
-    (void)player;
-    (void)input;
+    if (mc777t_is_passenger(player)) {
+        mc777_living_travel(player, input);
+        return;
+    }
+    if (mc777_entity_is_swimming(player)) {
+        const double look_angle_y = mc777_entity_get_look_angle(player).y;
+        const double multiplier = look_angle_y < -0.2 ? 0.085 : 0.06;
+        const Mc777BlockPos above = mc777_block_pos_containing(
+            player->entity.position.x, player->entity.position.y + 1.0 - 0.1,
+            player->entity.position.z);
+        const Mc777BlockPhys *above_state = mc777_world_get_block_phys(player->world,
+            above);
+        const bool fluid_above = above_state != NULL
+            && above_state->fluid != (uint8_t)MC777_FLUID_EMPTY;
+        if (look_angle_y <= 0.0 || player->living.jumping || fluid_above) {
+            const Mc777Vec3 movement = player->entity.delta_movement;
+            mc777_entity_set_delta_movement(player, mc777_vec3_add_xyz(movement, 0.0,
+                (look_angle_y - movement.y) * multiplier, 0.0));
+        }
+    }
+    if (player->player.abilities.flying) {
+        const double original_movement_y = player->entity.delta_movement.y;
+        mc777_living_travel(player, input);
+        mc777_entity_set_delta_movement(player, mc777_vec3_with(
+            player->entity.delta_movement, MC777_AXIS_Y, original_movement_y * 0.6));
+    } else {
+        mc777_living_travel(player, input);
+    }
 }
 
 /* LivingEntity.travel */
 static void mc777_living_travel(McLocalPlayer *player, Mc777Vec3 input)
 {
-    (void)player;
-    (void)input;
+    const int32_t state = mc777_world_get_block_state(player->world,
+        player->entity.block_position);
+    if (mc777_living_should_travel_in_fluid(player, state)) {
+        mc777_living_travel_in_fluid(player, input);
+    } else if (mc777_living_is_fall_flying(player)) {
+        mc777_living_travel_fall_flying(player, input);
+    } else {
+        mc777_living_travel_in_air(player, input);
+    }
 }
 
 /* LivingEntity.travelInAir */
 static void mc777_living_travel_in_air(McLocalPlayer *player, Mc777Vec3 input)
 {
-    (void)player;
-    (void)input;
+    const Mc777BlockPos pos_below =
+        mc777_entity_get_block_pos_below_that_affects_my_movement(player);
+    float block_friction = 1.0F;
+    if (player->entity.on_ground) {
+        const Mc777BlockPhys *below = mc777_world_get_block_phys(player->world,
+            pos_below);
+        const float friction = below != NULL ? below->friction : 0.6F;
+        block_friction = mc777t_compute_modified_friction(friction,
+            (float)mc777_living_get_attribute_value(player, MC777_ATTR_FRICTION_MODIFIER));
+    }
+    const Mc777Vec3 movement =
+        mc777_living_handle_relative_friction_and_calculate_movement(player, input,
+            block_friction);
+    double movement_y = movement.y;
+    const Mc777EffectInstance *levitation = mc777_living_get_effect(player,
+        MC777_EFFECT_LEVITATION);
+    if (levitation != NULL) {
+        movement_y += (0.05 * (double)(levitation->details.amplifier + 1)
+            - movement.y) * 0.2;
+    } else if (mc777_world_has_chunk_at(player->world, pos_below)) {
+        movement_y -= mc777_living_get_effective_gravity(player);
+    } else if (player->entity.position.y > (double)mc777_world_min_y(player->world)) {
+        movement_y = -0.1;
+    } else {
+        movement_y = 0.0;
+    }
+
+    if (player->living.discard_friction) {
+        mc777_entity_set_delta_movement(player, mc777_vec3(movement.x, movement_y,
+            movement.z));
+    } else {
+        const float entity_air_drag_modifier = (float)mc777_living_get_attribute_value(
+            player, MC777_ATTR_AIR_DRAG_MODIFIER);
+        const float air_drag = mc777t_compute_modified_friction(0.91F,
+            entity_air_drag_modifier);
+        const float friction = block_friction * air_drag;
+        const float vertical_friction = mc777t_omnidirectional_air_mover(player)
+            ? air_drag
+            : mc777t_compute_modified_friction(0.98F, entity_air_drag_modifier);
+        mc777_entity_set_delta_movement(player, mc777_vec3(
+            movement.x * (double)friction, movement_y * (double)vertical_friction,
+            movement.z * (double)friction));
+    }
 }
 
 /* LivingEntity.travelFallFlying */
 static void mc777_living_travel_fall_flying(McLocalPlayer *player,
     Mc777Vec3 input)
 {
-    (void)player;
-    (void)input;
+    if (mc777_living_on_climbable(player)) {
+        mc777_living_travel_in_air(player, input);
+        mc777_player_stop_fall_flying(player);
+        return;
+    }
+    const Mc777Vec3 last_movement = player->entity.delta_movement;
+    mc777_entity_set_delta_movement(player,
+        mc777_living_update_fall_flying_movement(player, last_movement));
+    mc777_entity_move(player, MC777_MOVER_SELF, player->entity.delta_movement);
+    /* handleFallFlyingCollisions runs on the server only */
 }
 
 /* LivingEntity.updateFallFlyingMovement */
 static Mc777Vec3 mc777_living_update_fall_flying_movement(McLocalPlayer *player,
     Mc777Vec3 movement)
 {
-    (void)player;
-    (void)movement;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    const Mc777Vec3 look_angle = mc777_entity_get_look_angle(player);
+    const float lean_angle = player->entity.x_rot * MC777T_DEG_TO_RAD;
+    const double look_hor_length = mc777_java_sqrt(look_angle.x * look_angle.x
+        + look_angle.z * look_angle.z);
+    const double move_hor_length = mc777_vec3_horizontal_distance(movement);
+    const double gravity = mc777_living_get_effective_gravity(player);
+    const double lift_force = mc777_mth_square(mc777_java_cos((double)lean_angle));
+    movement = mc777_vec3_add_xyz(movement, 0.0,
+        gravity * (-1.0 + lift_force * 0.75), 0.0);
+    if (movement.y < 0.0 && look_hor_length > 0.0) {
+        const double convert = movement.y * -0.1 * lift_force;
+        movement = mc777_vec3_add_xyz(movement,
+            look_angle.x * convert / look_hor_length, convert,
+            look_angle.z * convert / look_hor_length);
+    }
+    if (lean_angle < 0.0F && look_hor_length > 0.0) {
+        const double convert = move_hor_length
+            * (double)(-mc777_mth_sin((double)lean_angle)) * 0.04;
+        movement = mc777_vec3_add_xyz(movement,
+            -look_angle.x * convert / look_hor_length, convert * 3.2,
+            -look_angle.z * convert / look_hor_length);
+    }
+    if (look_hor_length > 0.0) {
+        movement = mc777_vec3_add_xyz(movement,
+            (look_angle.x / look_hor_length * move_hor_length - movement.x) * 0.1,
+            0.0,
+            (look_angle.z / look_hor_length * move_hor_length - movement.z) * 0.1);
+    }
+    return mc777_vec3_multiply_xyz(movement, (double)0.99F, (double)0.98F,
+        (double)0.99F);
 }
 
 /* LivingEntity.handleRelativeFrictionAndCalculateMovement */
 static Mc777Vec3 mc777_living_handle_relative_friction_and_calculate_movement(McLocalPlayer *player,
     Mc777Vec3 input, float block_friction)
 {
-    (void)player;
-    (void)input;
-    (void)block_friction;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    mc777_entity_move_relative(player,
+        mc777_living_get_friction_influenced_speed(player, block_friction), input);
+    mc777_entity_set_delta_movement(player,
+        mc777_living_handle_on_climbable(player, player->entity.delta_movement));
+    mc777_entity_move(player, MC777_MOVER_SELF, player->entity.delta_movement);
+    Mc777Vec3 movement = player->entity.delta_movement;
+    if ((player->entity.horizontal_collision || player->living.jumping)
+        && (mc777_living_on_climbable(player)
+            || (player->entity.was_in_powder_snow
+                && mc777t_can_walk_on_powder_snow(player)))) {
+        movement = mc777_vec3(movement.x, 0.2, movement.z);
+    }
+    return movement;
 }
 
 /* LivingEntity.handleOnClimbable */
 static Mc777Vec3 mc777_living_handle_on_climbable(McLocalPlayer *player,
     Mc777Vec3 delta)
 {
-    (void)player;
-    (void)delta;
-    Mc777Vec3 result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    if (mc777_living_on_climbable(player)) {
+        mc777_entity_reset_fall_distance(player);
+        const double xd = mc777_mth_clamp(delta.x, (double)-0.15F, (double)0.15F);
+        const double zd = mc777_mth_clamp(delta.z, (double)-0.15F, (double)0.15F);
+        double yd = mc777_java_max(delta.y, (double)-0.15F);
+        if (yd < 0.0) {
+            const Mc777BlockPhys *in_block = mc777_block_phys(
+                mc777_entity_get_in_block_state(player));
+            const bool scaffolding = in_block != NULL
+                && in_block->kind == (uint8_t)MC777_BLOCK_KIND_SCAFFOLDING;
+            if (!scaffolding && mc777t_is_suppressing_sliding_down_ladder(player)) {
+                yd = 0.0;
+            }
+        }
+        delta = mc777_vec3(xd, yd, zd);
+    }
+    return delta;
 }
 
 /* LivingEntity.onClimbable (Player override) */
 static bool mc777_living_on_climbable(McLocalPlayer *player)
 {
-    (void)player;
+    if (player->player.abilities.flying) return false;
+    if (mc777_player_is_spectator(player)) return false;
+    const Mc777BlockPos ladder_check_pos = player->entity.block_position;
+    const Mc777BlockPhys *state = mc777_block_phys(
+        mc777_entity_get_in_block_state(player));
+    if (state == NULL) return false;
+    if (mc777_living_is_fall_flying(player)
+        && (state->flags & MC777_BP_TAG_CAN_GLIDE_THROUGH) != 0U) {
+        return false;
+    }
+    if ((state->flags & MC777_BP_TAG_CLIMBABLE) != 0U) {
+        player->living.has_last_climbable_pos = true;
+        player->living.last_climbable_pos = ladder_check_pos;
+        return true;
+    }
+    if (state->kind == (uint8_t)MC777_BLOCK_KIND_TRAPDOOR
+        && mc777t_trapdoor_usable_as_ladder(player, ladder_check_pos, state)) {
+        player->living.has_last_climbable_pos = true;
+        player->living.last_climbable_pos = ladder_check_pos;
+        return true;
+    }
     return false;
 }
 
@@ -36261,265 +37235,401 @@ static bool mc777_living_on_climbable(McLocalPlayer *player)
 static float mc777_living_get_friction_influenced_speed(McLocalPlayer *player,
     float block_friction)
 {
-    (void)player;
-    (void)block_friction;
-    return 0.0F;
+    if (player->entity.on_ground) {
+        return (double)block_friction > 0.6
+            ? mc777_living_get_speed(player)
+                * (0.21600002F / (block_friction * block_friction * block_friction))
+            : mc777_living_get_speed(player);
+    }
+    return mc777_player_get_flying_speed(player);
 }
 
-/* LivingEntity.getSpeed */
+/* LivingEntity.getSpeed (Player override: the MOVEMENT_SPEED attribute) */
 static float mc777_living_get_speed(const McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    return (float)mc777t_attribute_value_const(player, MC777_ATTR_MOVEMENT_SPEED);
 }
 
 /* LivingEntity.setSpeed */
 static void mc777_living_set_speed(McLocalPlayer *player, float speed)
 {
-    (void)player;
-    (void)speed;
+    player->living.speed = speed;
 }
 
 /* Player.getFlyingSpeed */
 static float mc777_player_get_flying_speed(const McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    const bool sprinting = mc777_entity_is_sprinting(player);
+    if (player->player.abilities.flying && !mc777t_is_passenger(player)) {
+        return sprinting ? player->player.abilities.flying_speed * 2.0F
+            : player->player.abilities.flying_speed;
+    }
+    return sprinting ? 0.025999999F : 0.02F;
 }
 
 /* Entity.getGravity (LivingEntity.getDefaultGravity: GRAVITY attribute) */
 static double mc777_entity_get_gravity(McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0;
+    return player->entity.no_gravity ? 0.0
+        : mc777_living_get_attribute_value(player, MC777_ATTR_GRAVITY);
 }
 
 /* LivingEntity.getEffectiveGravity */
 static double mc777_living_get_effective_gravity(McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0;
+    const bool is_falling = player->entity.delta_movement.y <= 0.0;
+    return is_falling && mc777_living_has_effect(player, MC777_EFFECT_SLOW_FALLING)
+        ? mc777_java_min(mc777_entity_get_gravity(player), 0.01)
+        : mc777_entity_get_gravity(player);
 }
 
 /* Entity.getAirDrag / LivingEntity override (AIR_DRAG_MODIFIER) */
 static float mc777_entity_get_air_drag(McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    return mc777t_compute_modified_friction(
+        mc777t_omnidirectional_air_mover(player) ? 0.91F : 0.98F,
+        (float)mc777_living_get_attribute_value(player, MC777_ATTR_AIR_DRAG_MODIFIER));
 }
 
 /* LivingEntity.jumpFromGround */
 static void mc777_living_jump_from_ground(McLocalPlayer *player)
 {
-    (void)player;
+    const float jump_power = mc777_living_get_jump_power(player);
+    if (!(jump_power <= 1.0E-5F)) {
+        const Mc777Vec3 movement = player->entity.delta_movement;
+        mc777_entity_set_delta_movement(player, mc777_vec3(movement.x,
+            mc777_java_max((double)jump_power, movement.y), movement.z));
+        if (mc777_entity_is_sprinting(player)) {
+            const float angle = player->entity.y_rot * MC777T_DEG_TO_RAD;
+            mc777_entity_add_delta_movement(player, mc777_vec3(
+                (double)(-mc777_mth_sin((double)angle)) * 0.2, 0.0,
+                (double)mc777_mth_cos((double)angle) * 0.2));
+        }
+    }
 }
 
 /* LivingEntity.getJumpPower() */
 static float mc777_living_get_jump_power(McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    /* getJumpPower(1.0F) */
+    const float multiplier = 1.0F;
+    return (float)mc777_living_get_attribute_value(player, MC777_ATTR_JUMP_STRENGTH)
+        * multiplier * mc777_entity_get_block_jump_factor(player)
+        + mc777_living_get_jump_boost_power(player);
 }
 
 /* LivingEntity.getJumpBoostPower */
 static float mc777_living_get_jump_boost_power(const McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    const Mc777EffectInstance *jump_boost = mc777_living_get_effect(player,
+        MC777_EFFECT_JUMP_BOOST);
+    return jump_boost != NULL
+        ? 0.1F * ((float)jump_boost->details.amplifier + 1.0F) : 0.0F;
 }
 
 /* Entity.maxUpStep (LivingEntity: STEP_HEIGHT attribute) */
 static float mc777_entity_max_up_step(McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    /* no controlling passenger: the Math.max(maxUpStep, 1.0F) branch never applies */
+    return (float)mc777_living_get_attribute_value(player, MC777_ATTR_STEP_HEIGHT);
 }
 
 /* LivingEntity.isFallFlying */
 static bool mc777_living_is_fall_flying(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return mc777_entity_get_shared_flag(player, MC777_FLAG_FALL_FLYING);
 }
 
 /* LivingEntity.updateFallFlying */
 static void mc777_living_update_fall_flying(McLocalPlayer *player)
 {
-    (void)player;
+    mc777t_check_fall_distance_accumulation(player);
+    /* the glide check and elytra damage run on the server only */
 }
 
 /* LivingEntity.canGlide (Player override) */
 static bool mc777_living_can_glide(const McLocalPlayer *player)
 {
-    (void)player;
+    if (player->player.abilities.flying) return false;
+    if (player->entity.on_ground || mc777t_is_passenger(player)
+        || mc777_living_has_effect(player, MC777_EFFECT_LEVITATION)) {
+        return false;
+    }
+    for (int slot = 0; slot < (int)MC777_SLOT_COUNT; slot++) {
+        if (mc777_living_can_glide_using(&player->living.equipment[slot],
+                (Mc777EquipmentSlot)slot)) {
+            return true;
+        }
+    }
     return false;
 }
 
 /* Player.tryToStartFallFlying */
 static bool mc777_player_try_to_start_fall_flying(McLocalPlayer *player)
 {
-    (void)player;
+    if (!mc777_living_is_fall_flying(player) && mc777_living_can_glide(player)
+        && !mc777_entity_is_in_liquid(player)) {
+        mc777_player_start_fall_flying(player);
+        return true;
+    }
     return false;
 }
 
 /* Player.startFallFlying */
 static void mc777_player_start_fall_flying(McLocalPlayer *player)
 {
-    (void)player;
+    mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING, true);
 }
 
-/* Player.stopFallFlying */
+/* Player.stopFallFlying (LivingEntity.stopFallFlying) */
 static void mc777_player_stop_fall_flying(McLocalPlayer *player)
 {
-    (void)player;
+    mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING, true);
+    mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING, false);
 }
 
 /* LivingEntity.setSprinting (minecraft:sprinting modifier) */
 static void mc777_living_set_sprinting(McLocalPlayer *player, bool sprinting)
 {
-    (void)player;
-    (void)sprinting;
+    /* Entity.setSprinting */
+    mc777_entity_set_shared_flag(player, MC777_FLAG_SPRINTING, sprinting);
+    mc777_attribute_remove_modifier(player, MC777_ATTR_MOVEMENT_SPEED,
+        MC777T_SPRINTING_MODIFIER_ID);
+    if (sprinting) {
+        /* SPEED_MODIFIER_SPRINTING: 0.3F, ADD_MULTIPLIED_TOTAL */
+        mc777_attribute_add_or_update_modifier(player, MC777_ATTR_MOVEMENT_SPEED,
+            MC777T_SPRINTING_MODIFIER_ID, (double)0.3F, MC777T_OP_ADD_MULTIPLIED_TOTAL);
+    }
 }
 
-/* LivingEntity.startAutoSpinAttack */
+/* LivingEntity.startAutoSpinAttack (Player override; the flag is set by the server) */
 static void mc777_living_start_auto_spin_attack(McLocalPlayer *player,
     int32_t ticks, float damage, const Mc777ItemStack *item)
 {
-    (void)player;
-    (void)ticks;
-    (void)damage;
-    (void)item;
+    player->living.auto_spin_attack_ticks = ticks;
+    player->living.auto_spin_attack_dmg = damage;
+    if (item != NULL) {
+        player->living.auto_spin_attack_item = *item;
+    } else {
+        memset(&player->living.auto_spin_attack_item, 0,
+            sizeof(player->living.auto_spin_attack_item));
+    }
 }
 
 /* LivingEntity.isAutoSpinAttack */
 static bool mc777_living_is_auto_spin_attack(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return (player->living.living_flags & MC777_LIVING_FLAG_SPIN_ATTACK) != 0U;
+}
+
+/* ---- pose and dimensions ---- */
+
+/* Player.getDesiredPose */
+static int32_t mc777t_get_desired_pose(const McLocalPlayer *player)
+{
+    if (mc777_living_is_sleeping(player)) return MC777_POSE_SLEEPING;
+    if (mc777_entity_is_swimming(player)) return MC777_POSE_SWIMMING;
+    if (mc777_living_is_fall_flying(player)) return MC777_POSE_FALL_FLYING;
+    if (mc777_living_is_auto_spin_attack(player)) return MC777_POSE_SPIN_ATTACK;
+    return mc777_entity_is_shift_key_down(player) && !player->player.abilities.flying
+        ? MC777_POSE_CROUCHING : MC777_POSE_STANDING;
 }
 
 /* Player.updatePlayerPose */
 static void mc777_player_update_player_pose(McLocalPlayer *player)
 {
-    (void)player;
+    if (mc777_player_can_player_fit_within_blocks_and_entities_when(player,
+            MC777_POSE_SWIMMING)) {
+        const int32_t desired_pose = mc777t_get_desired_pose(player);
+        int32_t actual_pose;
+        if (mc777_player_is_spectator(player) || mc777t_is_passenger(player)
+            || mc777_player_can_player_fit_within_blocks_and_entities_when(player,
+                desired_pose)) {
+            actual_pose = desired_pose;
+        } else if (mc777_player_can_player_fit_within_blocks_and_entities_when(player,
+                       MC777_POSE_CROUCHING)) {
+            actual_pose = MC777_POSE_CROUCHING;
+        } else {
+            actual_pose = MC777_POSE_SWIMMING;
+        }
+        mc777_entity_set_pose(player, actual_pose);
+    }
 }
 
 /* Player.canPlayerFitWithinBlocksAndEntitiesWhen */
 static bool mc777_player_can_player_fit_within_blocks_and_entities_when(McLocalPlayer *player,
     int32_t pose)
 {
-    (void)player;
-    (void)pose;
-    return false;
+    const Mc777EntityDimensions dimensions = mc777_player_get_dimensions(player, pose);
+    const Mc777Aabb box = mc777_aabb_deflate_all(
+        mc777_dimensions_make_bounding_box(&dimensions, player->entity.position),
+        1.0E-7);
+    return mc777_world_no_collision(player->world, player, box, false);
 }
 
 /* LivingEntity.getDimensions (Avatar.getDefaultDimensions scaled by getScale) */
 static Mc777EntityDimensions mc777_player_get_dimensions(McLocalPlayer *player,
     int32_t pose)
 {
-    (void)player;
-    (void)pose;
-    Mc777EntityDimensions result;
-    memset(&result, 0, sizeof(result));
-    return result;
+    const Mc777EntityDimensions base = mc777t_default_dimensions(pose);
+    if (pose == MC777_POSE_SLEEPING) return base;
+    return mc777_dimensions_scale(&base, mc777_living_get_scale(player));
 }
 
 /* LivingEntity.getScale (SCALE attribute) */
 static float mc777_living_get_scale(McLocalPlayer *player)
 {
-    (void)player;
-    return 0.0F;
+    /* sanitizeScale is the identity for players */
+    return (float)mc777_living_get_attribute_value(player, MC777_ATTR_SCALE);
 }
+
+/* ---- attributes ---- */
 
 /* LivingEntity.getAttributeValue (AttributeInstance.getValue, cached) */
 static double mc777_living_get_attribute_value(McLocalPlayer *player,
     Mc777AttributeId attribute)
 {
-    (void)player;
-    (void)attribute;
-    return 0.0;
+    if (!mc777t_attribute_valid(attribute)) return 0.0;
+    Mc777AttributeInstance *instance = &player->living.attributes[attribute];
+    if (instance->dirty) {
+        instance->cached_value = mc777t_attribute_calculate(instance, attribute);
+        instance->dirty = false;
+    }
+    return instance->cached_value;
 }
 
 /* AttributeInstance.getBaseValue */
 static double mc777_attribute_get_base(const McLocalPlayer *player,
     Mc777AttributeId attribute)
 {
-    (void)player;
-    (void)attribute;
-    return 0.0;
+    if (!mc777t_attribute_valid(attribute)) return 0.0;
+    return player->living.attributes[attribute].base_value;
 }
 
 /* AttributeInstance.setBaseValue */
 static void mc777_attribute_set_base(McLocalPlayer *player,
     Mc777AttributeId attribute, double base)
 {
-    (void)player;
-    (void)attribute;
-    (void)base;
+    if (!mc777t_attribute_valid(attribute)) return;
+    Mc777AttributeInstance *instance = &player->living.attributes[attribute];
+    /* if (baseValue != this.baseValue): NaN compares unequal in both languages */
+    if (base != instance->base_value) {
+        instance->base_value = base;
+        mc777t_attribute_set_dirty(instance);
+    }
 }
 
 /* AttributeInstance.addOrUpdateTransientModifier */
 static bool mc777_attribute_add_or_update_modifier(McLocalPlayer *player,
     Mc777AttributeId attribute, const char *id, double amount, int operation)
 {
-    (void)player;
-    (void)attribute;
-    (void)id;
-    (void)amount;
-    (void)operation;
-    return false;
+    char key[MC777_MODIFIER_ID_SIZE];
+    if (!mc777t_attribute_valid(attribute) || operation < MC777T_OP_ADD_VALUE
+        || operation > MC777T_OP_ADD_MULTIPLIED_TOTAL
+        || !mc777t_normalize_identifier(id, key)) {
+        return false;
+    }
+    Mc777AttributeInstance *instance = &player->living.attributes[attribute];
+    const uint8_t op = (uint8_t)operation;
+    /* modifierById.put(id, modifier) */
+    const int previous = mc777t_find_modifier(instance, key);
+    if (previous >= 0 && mc777t_modifier_operation(&instance->modifiers[previous]) != op) {
+        /* the old operation map keeps its entry */
+        instance->modifiers[previous].operation =
+            (uint8_t)(instance->modifiers[previous].operation | MC777T_MODIFIER_GHOST);
+    }
+    /* getModifiers(operation).put(id, modifier): replaces in place when present */
+    const int slot = mc777t_find_modifier_in_operation(instance, key, op);
+    if (slot >= 0) {
+        instance->modifiers[slot].amount = amount;
+        instance->modifiers[slot].operation = op;
+    } else {
+        if (instance->modifier_count >= MC777_MAX_ATTRIBUTE_MODIFIERS) {
+            if (previous >= 0) {
+                instance->modifiers[previous].operation = (uint8_t)
+                    (instance->modifiers[previous].operation & MC777T_MODIFIER_OPERATION_MASK);
+            }
+            return false;
+        }
+        Mc777AttributeModifier *modifier = &instance->modifiers[instance->modifier_count];
+        memset(modifier, 0, sizeof(*modifier));
+        memcpy(modifier->id, key, strlen(key) + 1U);
+        modifier->amount = amount;
+        modifier->operation = op;
+        instance->modifier_count++;
+    }
+    mc777t_attribute_set_dirty(instance);
+    return true;
 }
 
 /* AttributeInstance.removeModifier(Identifier) */
 static bool mc777_attribute_remove_modifier(McLocalPlayer *player,
     Mc777AttributeId attribute, const char *id)
 {
-    (void)player;
-    (void)attribute;
-    (void)id;
-    return false;
+    char key[MC777_MODIFIER_ID_SIZE];
+    if (!mc777t_attribute_valid(attribute) || !mc777t_normalize_identifier(id, key)) {
+        return false;
+    }
+    Mc777AttributeInstance *instance = &player->living.attributes[attribute];
+    const int index = mc777t_find_modifier(instance, key);
+    if (index < 0) return false;
+    mc777t_remove_modifier_entry(instance, (uint8_t)index);
+    mc777t_attribute_set_dirty(instance);
+    return true;
 }
 
 /* AttributeInstance.hasModifier(Identifier) */
 static bool mc777_attribute_has_modifier(const McLocalPlayer *player,
     Mc777AttributeId attribute, const char *id)
 {
-    (void)player;
-    (void)attribute;
-    (void)id;
-    return false;
+    char key[MC777_MODIFIER_ID_SIZE];
+    if (!mc777t_attribute_valid(attribute) || !mc777t_normalize_identifier(id, key)) {
+        return false;
+    }
+    return mc777t_find_modifier(&player->living.attributes[attribute], key) >= 0;
 }
 
 /* AttributeInstance.removeModifiers */
 static void mc777_attribute_remove_modifiers(McLocalPlayer *player,
     Mc777AttributeId attribute)
 {
-    (void)player;
-    (void)attribute;
+    if (!mc777t_attribute_valid(attribute)) return;
+    Mc777AttributeInstance *instance = &player->living.attributes[attribute];
+    uint8_t i = 0U;
+    while (i < instance->modifier_count) {
+        if (mc777t_modifier_is_ghost(&instance->modifiers[i])) {
+            i++;
+            continue;
+        }
+        mc777t_remove_modifier_entry(instance, i);
+        mc777t_attribute_set_dirty(instance);
+    }
 }
+
+/* ---- effects ---- */
 
 /* LivingEntity.tickEffects (client: MobEffectInstance.tickClient) */
 static void mc777_living_tick_effects(McLocalPlayer *player)
 {
-    (void)player;
+    for (int i = 0; i < (int)MC777_EFFECT_COUNT; i++) {
+        Mc777EffectInstance *instance = &player->living.effects[i];
+        if (instance->active) mc777t_effect_tick_client(instance);
+    }
 }
 
 /* LivingEntity.hasEffect */
 static bool mc777_living_has_effect(const McLocalPlayer *player,
     Mc777EffectId effect)
 {
-    (void)player;
-    (void)effect;
-    return false;
+    return mc777t_effect_valid(effect) && player->living.effects[effect].active;
 }
 
 /* LivingEntity.getEffect, NULL when absent */
 static const Mc777EffectInstance *mc777_living_get_effect(const McLocalPlayer *player,
     Mc777EffectId effect)
 {
-    (void)player;
-    (void)effect;
-    return NULL;
+    return mc777_living_has_effect(player, effect)
+        ? &player->living.effects[effect] : NULL;
 }
 
 /* LivingEntity.forceAddEffect (ClientPacketListener.handleUpdateMobEffect) */
@@ -36527,96 +37637,146 @@ static bool mc777_living_add_effect(McLocalPlayer *player, Mc777EffectId effect,
     int32_t amplifier, int32_t duration, bool ambient, bool visible,
     bool show_icon)
 {
-    (void)player;
-    (void)effect;
-    (void)amplifier;
-    (void)duration;
-    (void)ambient;
-    (void)visible;
-    (void)show_icon;
-    return false;
+    if (!mc777t_effect_valid(effect)) return false;
+    /* canBeAffected: players are in none of the immunity tags */
+    Mc777EffectInstance *instance = &player->living.effects[effect];
+    memset(instance, 0, sizeof(*instance));
+    instance->active = true;
+    instance->details.amplifier = mc777_mth_clampi(amplifier, 0,
+        MC777T_EFFECT_MAX_AMPLIFIER);
+    instance->details.duration = duration;
+    instance->details.ambient = ambient;
+    instance->details.visible = visible;
+    instance->details.show_icon = show_icon;
+    instance->hidden_count = 0U;
+    return true;
 }
 
 /* LivingEntity.removeEffectNoUpdate */
 static void mc777_living_remove_effect(McLocalPlayer *player,
     Mc777EffectId effect)
 {
-    (void)player;
-    (void)effect;
+    if (!mc777t_effect_valid(effect)) return;
+    memset(&player->living.effects[effect], 0, sizeof(player->living.effects[effect]));
 }
+
+/* ---- abilities, game mode, misc state ---- */
 
 /* ClientPacketListener.handlePlayerAbilities */
 static void mc777_player_set_abilities(McLocalPlayer *player, uint8_t flags,
     float fly_speed, float walk_speed)
 {
-    (void)player;
-    (void)flags;
-    (void)fly_speed;
-    (void)walk_speed;
+    Mc777Abilities *abilities = &player->player.abilities;
+    abilities->flying = (flags & MC_ABILITY_FLYING) != 0U;
+    abilities->instabuild = (flags & MC_ABILITY_INSTABUILD) != 0U;
+    abilities->invulnerable = (flags & MC_ABILITY_INVULNERABLE) != 0U;
+    abilities->mayfly = (flags & MC_ABILITY_MAY_FLY) != 0U;
+    abilities->flying_speed = fly_speed;
+    abilities->walking_speed = walk_speed;
 }
 
 /* GameType.updatePlayerAbilities (MultiPlayerGameMode.setLocalMode) */
 static void mc777_player_set_game_mode(McLocalPlayer *player, int32_t game_mode)
 {
-    (void)player;
-    (void)game_mode;
+    /* GameType.byId: unknown ids map to SURVIVAL */
+    if (game_mode < MC_GAME_MODE_SURVIVAL || game_mode > MC_GAME_MODE_SPECTATOR) {
+        game_mode = MC_GAME_MODE_SURVIVAL;
+    }
+    player->player.game_mode = game_mode;
+    Mc777Abilities *abilities = &player->player.abilities;
+    if (game_mode == MC_GAME_MODE_CREATIVE) {
+        abilities->mayfly = true;
+        abilities->instabuild = true;
+        abilities->invulnerable = true;
+    } else if (game_mode == MC_GAME_MODE_SPECTATOR) {
+        abilities->mayfly = true;
+        abilities->instabuild = false;
+        abilities->invulnerable = true;
+        abilities->flying = true;
+    } else {
+        abilities->mayfly = false;
+        abilities->instabuild = false;
+        abilities->invulnerable = false;
+        abilities->flying = false;
+    }
+    /* mayBuild = !isBlockPlacingRestricted() */
+    abilities->may_build = game_mode != MC_GAME_MODE_ADVENTURE
+        && game_mode != MC_GAME_MODE_SPECTATOR;
 }
 
 /* Player.isSpectator */
 static bool mc777_player_is_spectator(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return player->player.game_mode == MC_GAME_MODE_SPECTATOR;
 }
 
 /* Player.isCreative */
 static bool mc777_player_is_creative(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return player->player.game_mode == MC_GAME_MODE_CREATIVE;
 }
 
 /* Player.hasEnoughFoodToDoExhaustiveManoeuvres */
 static bool mc777_player_has_enough_food_to_do_exhaustive_manoeuvres(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    /* FoodData.hasEnoughFood: getFoodLevel() > 6.0F */
+    return (float)player->player.food_level > 6.0F
+        || player->player.abilities.mayfly;
 }
 
-/* LivingEntity.isUsingItem */
+/* LivingEntity.isUsingItem (LocalPlayer override: startedUsingItem) */
 static bool mc777_living_is_using_item(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    if (player->sim == (uint8_t)MC777_SIM_LOCAL_PLAYER) {
+        return player->local.started_using_item;
+    }
+    return (player->living.living_flags & MC777_LIVING_FLAG_IS_USING) != 0U;
 }
 
 /* LivingEntity.updatingUsingItem */
 static void mc777_living_update_using_item(McLocalPlayer *player)
 {
-    (void)player;
+    if (!mc777_living_is_using_item(player)) return;
+    const Mc777ItemStack *hand = &player->living.equipment[
+        mc777t_used_item_hand_is_off(player) ? MC777_SLOT_OFFHAND : MC777_SLOT_MAINHAND];
+    /* ItemStack.isSameItem(getItemInHand(getUsedItemHand()), useItem) */
+    if (mc777t_stack_item(hand) == mc777t_stack_item(&player->living.use_item)) {
+        player->living.use_item = *hand;
+        /* updateUsingItem: onUseTick has no movement effect on a client level;
+         * the item is completed by the server */
+        player->living.use_item_remaining--;
+    } else {
+        mc777t_stop_using_item(player);
+    }
 }
 
 /* LivingEntity.isAlive */
 static bool mc777_living_is_alive(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return !player->entity.removed && player->living.health > 0.0F;
 }
 
 /* LivingEntity.isSleeping */
 static bool mc777_living_is_sleeping(const McLocalPlayer *player)
 {
-    (void)player;
-    return false;
+    return player->player.sleeping;
 }
 
 /* LivingEntity.canGlideUsing */
 static bool mc777_living_can_glide_using(const Mc777ItemStack *item,
     Mc777EquipmentSlot slot)
 {
-    (void)item;
-    (void)slot;
-    return false;
+    if (item == NULL || mc777t_stack_item(item) == 0 || !item->glider) {
+        return false;
+    }
+    if (item->equippable_slot < 0 || item->equippable_slot != (int8_t)slot) return false;
+    /* ItemStack.nextDamageWillBreak */
+    const bool damageable = item->max_damage > 0 && !item->unbreakable;
+    if (damageable) {
+        const int32_t damage = mc777_mth_clampi(item->damage, 0, item->max_damage);
+        if (damage >= item->max_damage - 1) return false;
+    }
+    return true;
 }
 
 /* ===== MEDIUM TRAVEL END ===== */
