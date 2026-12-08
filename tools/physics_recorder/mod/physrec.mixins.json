@@ -1,0 +1,17 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "mcprotocol.physrec.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "ConnectionMixin",
+    "KeyboardHandlerMixin",
+    "MinecraftMixin",
+    "MouseHandlerMixin",
+    "PacketDecoderMixin",
+    "PacketUtilsMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
