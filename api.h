@@ -1,6 +1,7 @@
 #ifndef MC_PROTOCOL_API_H
 #define MC_PROTOCOL_API_H
 
+#include <float.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -42,6 +43,14 @@ extern "C" {
  * mc_client_poll() or mc_client_run(). Callbacks run synchronously on that same
  * thread. mc_client_disconnect() is the sole operation intended to interrupt a
  * running client from another thread. */
+
+/* ============================================================
+ * LOW LEVEL
+ *
+ * Everything from here to the MEDIUM LEVEL banner is the LOW level: wire
+ * framing, codecs, typed packets, replay and the client lifecycle for every
+ * supported release. LOW never simulates the game; MEDIUM below builds on it.
+ * ============================================================ */
 
 /* ============================================================
  * PUBLIC TYPES
@@ -2502,6 +2511,186 @@ int mc_client_protocol(const McClient *client);
 McState mc_client_state(const McClient *client);
 McBackend mc_client_backend(const McClient *client);
 void mc_client_traffic(const McClient *client, McTraffic *traffic);
+
+/* ============================================================
+ * MEDIUM LEVEL - protocol 777 (26.3) only
+ *
+ * A bit-exact port of the vanilla 26.3 local player physics (LocalPlayer ->
+ * Player -> LivingEntity -> Entity, VoxelShape collision, fluids) over a
+ * world owned by the library. MEDIUM speaks exactly one protocol,
+ * MC_MEDIUM_PROTOCOL; every other release stays LOW only.
+ *
+ * Bit-exact results need IEEE binary32/binary64 arithmetic without excess
+ * precision or contraction, so MEDIUM exists only when FLT_EVAL_METHOD == 0
+ * and the compiler is not in fast-math mode. Elsewhere (32-bit x87 builds,
+ * -ffast-math) MC_MEDIUM_AVAILABLE is 0, the declarations below are absent
+ * and the LOW level builds unchanged. Define MC_DISABLE_MEDIUM to leave
+ * MEDIUM out on purpose, or MC_REQUIRE_MEDIUM to make its absence a build
+ * error. With GCC compile api.c in ISO mode (-std=c11, as the Makefile does)
+ * or with -ffp-contract=off; clang is covered by pragmas inside api.c.
+ * ============================================================ */
+
+#if !defined(MC_DISABLE_MEDIUM) && defined(FLT_EVAL_METHOD) \
+    && FLT_EVAL_METHOD == 0 && !defined(__FAST_MATH__) \
+    && !(defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__ != 0)
+#define MC_MEDIUM_AVAILABLE 1
+#else
+#define MC_MEDIUM_AVAILABLE 0
+#endif
+
+#if defined(MC_REQUIRE_MEDIUM) && !MC_MEDIUM_AVAILABLE
+#error "MC_REQUIRE_MEDIUM: MEDIUM needs FLT_EVAL_METHOD == 0 and no fast-math"
+#endif
+
+#if MC_MEDIUM_AVAILABLE
+
+#define MC_MEDIUM_PROTOCOL 777
+
+typedef struct McWorld McWorld;
+typedef struct McLocalPlayer McLocalPlayer;
+typedef struct McSession McSession;
+
+/* Keys held during one client tick (LocalPlayer level, KeyboardInput):
+ * forward/backward/left/right are the movement keys, jump the jump key,
+ * shift the sneak key and sprint the sprint key. yaw and pitch are the
+ * rotation the camera applies before the tick, in degrees. */
+typedef struct {
+    bool forward, backward, left, right, jump, shift, sprint;
+    float yaw, pitch;
+} McPlayerInput;
+
+/* Direct Player-level input (the O1 oracle level): the values LivingEntity
+ * reads as xxa/zza/jumping, plus the sprint and shift-key-down flags. */
+typedef struct {
+    float xxa, zza;
+    bool jumping, sprinting, shift_key_down;
+    float yaw, pitch;
+} McPlayerMoveInput;
+
+#define MC_PLAYER_FLAG_ON_GROUND (1U << 0)
+#define MC_PLAYER_FLAG_HORIZONTAL_COLLISION (1U << 1)
+#define MC_PLAYER_FLAG_VERTICAL_COLLISION (1U << 2)
+#define MC_PLAYER_FLAG_MINOR_HORIZONTAL_COLLISION (1U << 3)
+#define MC_PLAYER_FLAG_SPRINTING (1U << 4)
+#define MC_PLAYER_FLAG_CROUCHING (1U << 5)
+#define MC_PLAYER_FLAG_SWIMMING (1U << 6)
+#define MC_PLAYER_FLAG_FALL_FLYING (1U << 7)
+#define MC_PLAYER_FLAG_IN_WATER (1U << 8)
+#define MC_PLAYER_FLAG_IN_LAVA (1U << 9)
+#define MC_PLAYER_FLAG_UNDER_WATER (1U << 10)
+#define MC_PLAYER_FLAG_FLYING (1U << 11)
+
+/* Mojang Pose ordinals (net.minecraft.world.entity.Pose). */
+#define MC_POSE_STANDING 0
+#define MC_POSE_FALL_FLYING 1
+#define MC_POSE_SLEEPING 2
+#define MC_POSE_SWIMMING 3
+#define MC_POSE_SPIN_ATTACK 4
+#define MC_POSE_CROUCHING 5
+#define MC_POSE_DYING 7
+
+/* Abilities flags, as in the clientbound player_abilities packet. */
+#define MC_ABILITY_INVULNERABLE 0x01U
+#define MC_ABILITY_FLYING 0x02U
+#define MC_ABILITY_MAY_FLY 0x04U
+#define MC_ABILITY_INSTABUILD 0x08U
+
+/* GameType ids. */
+#define MC_GAME_MODE_SURVIVAL 0
+#define MC_GAME_MODE_CREATIVE 1
+#define MC_GAME_MODE_ADVENTURE 2
+#define MC_GAME_MODE_SPECTATOR 3
+
+/* Physics snapshot. Positions and motion are blocks and blocks per tick,
+ * fall_distance is Entity.fallDistance, pose a Pose ordinal and flags a
+ * mask of MC_PLAYER_FLAG_* values. */
+typedef struct {
+    double x, y, z, motion_x, motion_y, motion_z, fall_distance;
+    float yaw, pitch;
+    int32_t pose;
+    uint32_t flags;
+} McPlayerState;
+
+/* Receives each serverbound PLAY packet a tick produces, in send order.
+ * packet_id is the protocol 777 PLAY serverbound id and payload the packet
+ * body without the id; the buffer is valid only during the call. */
+typedef void (*McPacketOutFn)(void *userdata, int32_t packet_id,
+    const unsigned char *payload, size_t size);
+
+/* World. Block state ids are 26.3 ids (0 <= id < 35723). A world from
+ * mc_world_create is a standalone arena: every column starts loaded and
+ * filled with air. The world of an McSession starts with every column
+ * unloaded. In both, chunk packets load columns and forget_level_chunk
+ * unloads them. mc_world_get_block returns -1 for an unloaded column or a y
+ * outside the build height. mc_world_apply_packet consumes protocol 777
+ * PLAY clientbound world packets (chunks, block changes, world border,
+ * collidable entities); ids it does not use are accepted and ignored, and a
+ * malformed payload fails without changing the world. */
+McWorld *mc_world_create(int32_t min_y, int32_t height, McError *error);
+void mc_world_destroy(McWorld *world);
+bool mc_world_set_block(McWorld *world, int32_t x, int32_t y, int32_t z,
+    int32_t state_id, McError *error);
+int32_t mc_world_get_block(const McWorld *world, int32_t x, int32_t y,
+    int32_t z);
+bool mc_world_apply_packet(McWorld *world, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error);
+void mc_world_set_border(McWorld *world, double center_x, double center_z,
+    double size);
+
+/* Local player. The world must outlive the player. reset places the player
+ * at the given state and clears transient movement state; attributes,
+ * effects, abilities, game mode and options are kept. apply_packet consumes
+ * protocol 777 PLAY clientbound packets: player packets update the player,
+ * world packets are forwarded to its world, unrelated ids are ignored.
+ * tick runs one LocalPlayer client tick (Minecraft.tick order) and passes
+ * every serverbound packet to out; tick_move runs one Player.tick with
+ * the given Player-level input and sends nothing. set_attribute_base and
+ * add_effect take namespaced ids ("minecraft:gravity", "minecraft:speed")
+ * and return false for ids MEDIUM does not model. set_option takes a client
+ * option name as in options.txt (autoJump, toggleCrouch, toggleSprint,
+ * sprintWindow); booleans are 0 or 1. */
+McLocalPlayer *mc_local_player_create(McWorld *world, McError *error);
+void mc_local_player_destroy(McLocalPlayer *player);
+void mc_local_player_reset(McLocalPlayer *player, const McPlayerState *state);
+bool mc_local_player_apply_packet(McLocalPlayer *player, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error);
+bool mc_local_player_set_attribute_base(McLocalPlayer *player,
+    const char *attribute_id, double base);
+bool mc_local_player_add_effect(McLocalPlayer *player, const char *effect_id,
+    int32_t amplifier, int32_t duration);
+void mc_local_player_set_abilities(McLocalPlayer *player, uint8_t flags,
+    float fly_speed, float walk_speed);
+void mc_local_player_set_game_mode(McLocalPlayer *player, int32_t game_mode);
+bool mc_local_player_set_option(McLocalPlayer *player, const char *name,
+    int32_t value);
+bool mc_local_player_tick(McLocalPlayer *player, const McPlayerInput *input,
+    McPacketOutFn out, void *userdata, McError *error);
+bool mc_local_player_tick_move(McLocalPlayer *player,
+    const McPlayerMoveInput *input, McError *error);
+void mc_local_player_state(const McLocalPlayer *player, McPlayerState *state);
+
+/* Session: an McClient on protocol 777 that feeds every PLAY packet to its
+ * world and local player and sends what the player produces. Return values
+ * follow the LOW client: connect returns 0 or -1, poll returns 1 after one
+ * packet, 0 on timeout and -1 on error, tick returns 0 or -1. The client,
+ * world and player stay owned by the session. */
+McSession *mc_session_create(char *error, size_t error_size);
+int mc_session_connect(McSession *session, const char *host, uint16_t port,
+    const char *username, char *error, size_t error_size);
+int mc_session_poll(McSession *session, uint32_t timeout_ms, char *error,
+    size_t error_size);
+int mc_session_tick(McSession *session, const McPlayerInput *input,
+    char *error, size_t error_size);
+McClient *mc_session_client(McSession *session);
+McWorld *mc_session_world(McSession *session);
+McLocalPlayer *mc_session_player(McSession *session);
+void mc_session_destroy(McSession *session);
+
+#endif /* MC_MEDIUM_AVAILABLE */
+
+/* ============================================================
+ * HIGH LEVEL - reserved
+ * ============================================================ */
 
 #ifdef __cplusplus
 }

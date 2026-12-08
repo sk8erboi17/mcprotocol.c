@@ -31735,3 +31735,5784 @@ int mc_client_run(McClient *client, char *error, size_t error_size)
     }
     return 0;
 }
+
+/* ============================================================
+ * MEDIUM LEVEL - protocol 777 (26.3) only
+ *
+ * A bit-exact port of the vanilla 26.3 local player physics. The code
+ * below is split into slots, each owned by one task of
+ * docs/superpowers/plans/2026-12-08-medium-physics.md (ownership table in
+ * docs/superpowers/plans/medium-slot-ownership.md). Slots appear in this
+ * order: PROTOTYPES, GENERATED-777, MATH, WORLD, MOVE, TRAVEL, FLUID,
+ * LOCAL-PLAYER, PUBLIC; each is delimited by BEGIN/END marker comments.
+ * ============================================================ */
+
+#if MC_MEDIUM_AVAILABLE
+
+/* api.h already derives MC_MEDIUM_AVAILABLE from these; the checks stay here
+ * so that forcing the macro cannot build an inexact MEDIUM. */
+#if FLT_EVAL_METHOD != 0
+#error "MEDIUM requires FLT_EVAL_METHOD == 0 (no excess precision)"
+#endif
+#if defined(__FAST_MATH__)
+#error "MEDIUM must not be compiled with fast-math"
+#endif
+
+/* Java rounds every float and double operation separately; a fused
+ * multiply-add would change results. Clang honours both pragmas. GCC
+ * ignores the STDC pragma (and warns), but ISO mode (-std=c11) already
+ * implies -ffp-contract=off; in GNU mode the optimize pragma turns it off
+ * for the MEDIUM functions that follow. */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#pragma clang fp contract(off)
+#elif defined(__GNUC__) && !defined(__STRICT_ANSI__)
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
+/* ===== MEDIUM PROTOTYPES BEGIN ===== */
+/* Owner: Task 1 (contracts; Task 11 reconciles). */
+/*
+ * Owner: Task 1 (written once) and Task 11 (reconciliation). No other task
+ * edits this slot; see docs/superpowers/plans/medium-slot-ownership.md. A
+ * task that needs a cross-slot function missing here declares it in its own
+ * slot and reports it.
+ *
+ * Rules for every MEDIUM slot:
+ * - Every ported function carries a one-line comment naming the Mojang
+ *   Class.method it ports. Arithmetic keeps Java's float/double types and
+ *   operation order; -Wdouble-promotion and -Wconversion force every
+ *   float<->double conversion to be written exactly where Java widens or
+ *   narrows.
+ * - Mth.sin/Mth.cos use Mojang's 65536-entry table (MATH slot).
+ * - No libm calls. The LOW level links with -lz only, glibc keeps sin, floor
+ *   and sqrt in libm, and Java's Math semantics differ from C's anyway: use
+ *   the mc777_java_* helpers (MATH slot). Classification macros such as
+ *   isfinite and isnan are fine.
+ * - Java narrowing casts ((int)double, (long)double, (int)float) go through
+ *   mc777_java_d2i/d2l/f2i/f2l: C leaves out-of-range conversions undefined,
+ *   Java saturates and maps NaN to 0.
+ * - The simulated entity is always one McLocalPlayer. player->sim selects
+ *   the Java class being emulated: MC777_SIM_PLAYER is the O1 oracle (a
+ *   Player whose isLocalPlayer() is true, on a client level, driven by
+ *   mc_local_player_tick_move); MC777_SIM_LOCAL_PLAYER is LocalPlayer
+ *   (mc_local_player_tick). A function porting a method that LocalPlayer
+ *   overrides is the virtual entry point: it checks player->sim and calls
+ *   the mc777_local_player_* override declared below.
+ * - Collision shapes are values (Mc777Shape) that never point into
+ *   themselves, so they can be copied freely. Generated coordinates and
+ *   bits live in static pools; runtime shapes use the inline storage.
+ * - Public entry points (PUBLIC slot) validate arguments and delegate to
+ *   the internal functions below, so later tasks implement internals
+ *   instead of editing PUBLIC.
+ */
+
+#if defined(__GNUC__) || defined(__clang__)
+#define MC777_UNUSED __attribute__((unused))
+#else
+#define MC777_UNUSED
+#endif
+
+#define MC777_PROTOCOL 777
+#define MC777_BLOCK_STATE_COUNT 35723      /* Block.BLOCK_STATE_REGISTRY.size() in 26.3 */
+#define MC777_STATE_AIR 0                  /* minecraft:air default state id */
+#define MC777_SHAPE_ID_EMPTY 0U            /* generated shape id of Shapes.empty() */
+#define MC777_SHAPE_ID_BLOCK 1U            /* generated shape id of Shapes.block() */
+#define MC777_SHAPE_ID_RUNTIME 0xFFFFU     /* shape built at run time (not in the table) */
+#define MC777_NO_DIRECTION 0xFFU           /* Mc777BlockPhys.facing when absent */
+#define MC777_SHAPE_INLINE_COORDS 8        /* runtime explicit coordinates per axis */
+#define MC777_SHAPE_MAX_OFFSETS 2          /* nested OffsetDoubleList depth (block offset + BlockCollisions move) */
+#define MC777_MAX_MOVEMENTS_THIS_TICK 100  /* Entity.movementThisTick capacity */
+#define MC777_MAX_ATTRIBUTE_MODIFIERS 32
+#define MC777_MODIFIER_ID_SIZE 64          /* "namespace:path" of an attribute modifier */
+#define MC777_MAX_HIDDEN_EFFECTS 4         /* MobEffectInstance.hiddenEffect chain kept */
+#define MC777_FLUID_TYPE_COUNT 5
+#define MC777_MAX_STEP_UP_CANDIDATES 64    /* Entity.collectCandidateStepUpHeights output bound */
+
+/* Shared entity flags (Entity.DATA_SHARED_FLAGS_ID bit indices). */
+#define MC777_FLAG_ONFIRE 0
+#define MC777_FLAG_SHIFT_KEY_DOWN 1
+#define MC777_FLAG_SPRINTING 3
+#define MC777_FLAG_SWIMMING 4
+#define MC777_FLAG_INVISIBLE 5
+#define MC777_FLAG_GLOWING 6
+#define MC777_FLAG_FALL_FLYING 7
+
+/* LivingEntity.DATA_LIVING_ENTITY_FLAGS bits. */
+#define MC777_LIVING_FLAG_IS_USING 0x01U
+#define MC777_LIVING_FLAG_OFF_HAND 0x02U
+#define MC777_LIVING_FLAG_SPIN_ATTACK 0x04U
+
+typedef enum {                     /* Direction.Axis ordinals */
+    MC777_AXIS_X = 0,
+    MC777_AXIS_Y = 1,
+    MC777_AXIS_Z = 2
+} Mc777Axis;
+
+typedef enum {                     /* Direction ordinals (= 3D data values) */
+    MC777_DIRECTION_DOWN = 0,
+    MC777_DIRECTION_UP = 1,
+    MC777_DIRECTION_NORTH = 2,
+    MC777_DIRECTION_SOUTH = 3,
+    MC777_DIRECTION_WEST = 4,
+    MC777_DIRECTION_EAST = 5
+} Mc777Direction;
+
+typedef enum {                     /* Pose ordinals used by player physics */
+    MC777_POSE_STANDING = 0,
+    MC777_POSE_FALL_FLYING = 1,
+    MC777_POSE_SLEEPING = 2,
+    MC777_POSE_SWIMMING = 3,
+    MC777_POSE_SPIN_ATTACK = 4,
+    MC777_POSE_CROUCHING = 5,
+    MC777_POSE_LONG_JUMPING = 6,
+    MC777_POSE_DYING = 7
+} Mc777Pose;
+
+typedef enum {                     /* which Java class the player emulates */
+    MC777_SIM_PLAYER = 0,
+    MC777_SIM_LOCAL_PLAYER = 1
+} Mc777SimKind;
+
+typedef enum {                     /* MoverType ordinals */
+    MC777_MOVER_SELF = 0,
+    MC777_MOVER_PLAYER = 1,
+    MC777_MOVER_PISTON = 2,
+    MC777_MOVER_SHULKER_BOX = 3,
+    MC777_MOVER_SHULKER = 4
+} Mc777MoverType;
+
+typedef enum {                     /* Fluid registry ids (Fluids) */
+    MC777_FLUID_EMPTY = 0,
+    MC777_FLUID_FLOWING_WATER = 1,
+    MC777_FLUID_WATER = 2,
+    MC777_FLUID_FLOWING_LAVA = 3,
+    MC777_FLUID_LAVA = 4
+} Mc777FluidType;
+
+typedef enum {                     /* FluidTags used by physics */
+    MC777_FLUID_TAG_WATER = 0,
+    MC777_FLUID_TAG_LAVA = 1,
+    MC777_FLUID_TAG_COUNT = 2
+} Mc777FluidTag;
+
+typedef enum {                     /* EquipmentSlot ordinals */
+    MC777_SLOT_MAINHAND = 0,
+    MC777_SLOT_OFFHAND = 1,
+    MC777_SLOT_FEET = 2,
+    MC777_SLOT_LEGS = 3,
+    MC777_SLOT_CHEST = 4,
+    MC777_SLOT_HEAD = 5,
+    MC777_SLOT_BODY = 6,
+    MC777_SLOT_SADDLE = 7,
+    MC777_SLOT_COUNT = 8
+} Mc777EquipmentSlot;
+
+typedef enum {                     /* BooleanOp constants (Shapes.join) */
+    MC777_OP_FALSE = 0,
+    MC777_OP_NOT_OR,
+    MC777_OP_ONLY_SECOND,
+    MC777_OP_NOT_FIRST,
+    MC777_OP_ONLY_FIRST,
+    MC777_OP_NOT_SECOND,
+    MC777_OP_NOT_SAME,
+    MC777_OP_NOT_AND,
+    MC777_OP_AND,
+    MC777_OP_SAME,
+    MC777_OP_SECOND,
+    MC777_OP_CAUSES,
+    MC777_OP_FIRST,
+    MC777_OP_CAUSED_BY,
+    MC777_OP_OR,
+    MC777_OP_TRUE
+} Mc777BooleanOp;
+
+/* ---- Block data contract (filled by GENERATED-777, Task 2) ---- */
+
+typedef enum {                     /* Block identity/class that physics special-cases */
+    MC777_BLOCK_KIND_DEFAULT = 0,
+    MC777_BLOCK_KIND_AIR,              /* air, cave_air, void_air */
+    MC777_BLOCK_KIND_WATER,            /* Blocks.WATER (LiquidBlock) */
+    MC777_BLOCK_KIND_LAVA,             /* Blocks.LAVA (LiquidBlock) */
+    MC777_BLOCK_KIND_BUBBLE_COLUMN,    /* Blocks.BUBBLE_COLUMN */
+    MC777_BLOCK_KIND_LADDER,           /* Blocks.LADDER */
+    MC777_BLOCK_KIND_TRAPDOOR,         /* instanceof TrapDoorBlock */
+    MC777_BLOCK_KIND_SCAFFOLDING,      /* Blocks.SCAFFOLDING */
+    MC777_BLOCK_KIND_POWDER_SNOW,      /* Blocks.POWDER_SNOW */
+    MC777_BLOCK_KIND_COBWEB,           /* instanceof WebBlock */
+    MC777_BLOCK_KIND_SWEET_BERRY_BUSH, /* SweetBerryBushBlock */
+    MC777_BLOCK_KIND_HONEY,            /* HoneyBlock */
+    MC777_BLOCK_KIND_SLIME,            /* SlimeBlock */
+    MC777_BLOCK_KIND_BED,              /* instanceof AbstractBedBlock */
+    MC777_BLOCK_KIND_SHELF_MUSHROOM,   /* ShelfMushroomBlock */
+    MC777_BLOCK_KIND_FENCE_GATE,       /* instanceof FenceGateBlock */
+    MC777_BLOCK_KIND_ICE,              /* instanceof IceBlock (ice, frosted_ice) */
+    MC777_BLOCK_KIND_MOVING_PISTON,    /* Blocks.MOVING_PISTON */
+    MC777_BLOCK_KIND_NETHER_PORTAL,    /* Blocks.NETHER_PORTAL */
+    MC777_BLOCK_KIND_END_PORTAL,       /* Blocks.END_PORTAL */
+    MC777_BLOCK_KIND_END_GATEWAY,      /* Blocks.END_GATEWAY */
+    MC777_BLOCK_KIND_SHULKER_BOX,      /* instanceof ShulkerBoxBlock */
+    MC777_BLOCK_KIND_CAULDRON          /* AbstractCauldronBlock family */
+} Mc777BlockKind;
+
+typedef enum {                     /* how BlockStateBase.getCollisionShape depends on context */
+    MC777_COLLISION_STATIC = 0,        /* collision_shape, independent of context and position */
+    MC777_COLLISION_SCAFFOLDING,       /* ScaffoldingBlock: collision_shape = SHAPE_STABLE,
+                                          collision_shape_alt = SHAPE_UNSTABLE_BOTTOM,
+                                          collision_shape_alt2 = SHAPE_BELOW_BLOCK */
+    MC777_COLLISION_POWDER_SNOW,       /* PowderSnowBlock: collision_shape = walkable (super) shape,
+                                          collision_shape_alt = FALLING_COLLISION_SHAPE */
+    MC777_COLLISION_LIQUID,            /* LiquidBlock: empty unless the context collides with fluids,
+                                          collision_shape_alt = Shapes.block() */
+    MC777_COLLISION_OFFSET,            /* collision_shape.move(state.getOffset(pos)) (bamboo, dripstone) */
+    MC777_COLLISION_BLOCK_ENTITY,      /* depends on a block entity (shulker box): collision_shape is the closed shape */
+    MC777_COLLISION_MOVING_PISTON      /* MovingPistonBlock (out of scope: empty) */
+} Mc777CollisionKind;
+
+typedef enum {                     /* BlockStateBase.getEntityInsideCollisionShape */
+    MC777_INSIDE_BLOCK = 0,            /* default Shapes.block() singleton: entityInside is always precise */
+    MC777_INSIDE_SHAPE,                /* entity_inside_shape (end portal, tripwire, cauldron contents, ...) */
+    MC777_INSIDE_COLLISION_OR_BLOCK    /* PowderSnowBlock: collision shape for the entity, else Shapes.block() */
+} Mc777EntityInsideKind;
+
+typedef enum {                     /* BlockBehaviour.OffsetType */
+    MC777_OFFSET_NONE = 0,
+    MC777_OFFSET_XZ = 1,
+    MC777_OFFSET_XYZ = 2
+} Mc777OffsetType;
+
+#define MC777_BP_AIR (1U << 0)                        /* BlockState.isAir */
+#define MC777_BP_LIQUID (1U << 1)                     /* BlockState.liquid */
+#define MC777_BP_LARGE_COLLISION (1U << 2)            /* BlockState.hasLargeCollisionShape */
+#define MC777_BP_COLLISION_FULL_BLOCK (1U << 3)       /* BlockState.isCollisionShapeFullBlock */
+#define MC777_BP_SUFFOCATING (1U << 4)                /* BlockState.isSuffocating */
+#define MC777_BP_BLOCKS_MOTION (1U << 5)              /* BlockState.blocksMotion */
+#define MC777_BP_SOLID (1U << 6)                      /* BlockState.isSolid (legacy) */
+#define MC777_BP_DYNAMIC_SHAPE (1U << 7)              /* BlockState.hasDynamicShape (no Cache) */
+#define MC777_BP_TAG_CLIMBABLE (1U << 8)              /* BlockTags.CLIMBABLE */
+#define MC777_BP_TAG_CAN_GLIDE_THROUGH (1U << 9)      /* BlockTags.CAN_GLIDE_THROUGH */
+#define MC777_BP_TAG_FENCES (1U << 10)                /* BlockTags.FENCES */
+#define MC777_BP_TAG_WALLS (1U << 11)                 /* BlockTags.WALLS */
+#define MC777_BP_TAG_SUPPRESSES_BOUNCE (1U << 12)     /* BlockTags.SUPPRESSES_BOUNCE */
+#define MC777_BP_TAG_FALL_DAMAGE_RESETTING (1U << 13) /* BlockTags.FALL_DAMAGE_RESETTING */
+#define MC777_BP_TAG_BLOCKS_FLUID_FLOW (1U << 14)     /* BlockTags.BLOCKS_FLUID_FLOW */
+#define MC777_BP_TAG_PORTALS (1U << 15)               /* BlockTags.PORTALS */
+#define MC777_BP_FLUID_SOURCE (1U << 16)              /* FluidState.isSource */
+#define MC777_BP_FLUID_FALLING (1U << 17)             /* FlowingFluid.FALLING */
+#define MC777_BP_OPEN (1U << 18)                      /* TrapDoorBlock.OPEN */
+#define MC777_BP_DRAG_DOWN (1U << 19)                 /* BubbleColumnBlock.DRAG_DOWN */
+#define MC777_BP_SCAFFOLD_UNSTABLE_BOTTOM (1U << 20)  /* ScaffoldingBlock DISTANCE != 0 && BOTTOM */
+#define MC777_BP_WATERLOGGED (1U << 21)               /* BlockStateProperties.WATERLOGGED */
+#define MC777_BP_ENTITY_INSIDE (1U << 22)             /* entityInside has movement effects */
+#define MC777_BP_STEP_ON (1U << 23)                   /* stepOn has movement effects */
+#define MC777_BP_FALL_ON (1U << 24)                   /* fallOn overrides the default */
+#define MC777_BP_REPLACEABLE (1U << 25)               /* BlockState.canBeReplaced() */
+
+/* Every per-state value the 26.3 physics reads. Shapes are ids into the
+ * generated table (mc777_shape_from_id); 0 is Shapes.empty() and 1 is
+ * Shapes.block(). Face masks have bit d set when isFaceSturdy(level, pos,
+ * Direction d, SupportType) holds. */
+typedef struct {
+    uint16_t block_id;               /* BuiltInRegistries.BLOCK id of state.getBlock() */
+    uint8_t kind;                    /* Mc777BlockKind */
+    uint8_t collision_kind;          /* Mc777CollisionKind */
+    uint16_t collision_shape;        /* getCollisionShape (see Mc777CollisionKind) */
+    uint16_t collision_shape_alt;
+    uint16_t collision_shape_alt2;
+    uint16_t outline_shape;          /* getShape(level, pos, CollisionContext.empty()) */
+    uint16_t entity_inside_shape;    /* for MC777_INSIDE_SHAPE */
+    uint8_t entity_inside_kind;      /* Mc777EntityInsideKind */
+    uint8_t offset_type;             /* Mc777OffsetType */
+    float max_horizontal_offset;     /* Block.getMaxHorizontalOffset */
+    float max_vertical_offset;       /* Block.getMaxVerticalOffset */
+    uint32_t flags;                  /* MC777_BP_* */
+    uint8_t face_sturdy_full;        /* SupportType.FULL (isFaceSturdy default) */
+    uint8_t face_sturdy_center;      /* SupportType.CENTER */
+    uint8_t face_sturdy_rigid;       /* SupportType.RIGID */
+    uint8_t facing;                  /* FACING/HORIZONTAL_FACING Direction, MC777_NO_DIRECTION if none */
+    float friction;                  /* Block.getFriction */
+    float speed_factor;              /* Block.getSpeedFactor */
+    float jump_factor;               /* Block.getJumpFactor */
+    float bounce_restitution;        /* Block.getBounceRestitution */
+    float fall_distance_reduction;   /* BlockBehaviour.fallDistanceReduction */
+    uint8_t fluid;                   /* Mc777FluidType of getFluidState() */
+    uint8_t fluid_amount;            /* FluidState.getAmount() (0..8) */
+    float fluid_own_height;          /* FluidState.getOwnHeight() */
+} Mc777BlockPhys;
+
+#define MC777_ITEM_GLIDER (1U << 0)          /* default DataComponents.GLIDER */
+#define MC777_ITEM_LEATHER_BOOTS (1U << 1)   /* Items.LEATHER_BOOTS (PowderSnowBlock.canEntityWalkOnPowderSnow) */
+#define MC777_ITEM_TRIDENT (1U << 2)         /* Items.TRIDENT */
+#define MC777_ITEM_FIREWORK_ROCKET (1U << 3) /* Items.FIREWORK_ROCKET */
+#define MC777_ITEM_UNBREAKABLE (1U << 4)     /* default DataComponents.UNBREAKABLE */
+
+typedef struct {                   /* default components of an Item prototype */
+    uint32_t flags;                  /* MC777_ITEM_* */
+    int32_t max_damage;              /* DataComponents.MAX_DAMAGE, 0 if not damageable */
+    int8_t equippable_slot;          /* DataComponents.EQUIPPABLE slot (Mc777EquipmentSlot), -1 if none */
+    float use_speed_multiplier;      /* DataComponents.USE_EFFECTS speedMultiplier (UseEffects.DEFAULT if absent) */
+} Mc777ItemPhys;
+
+typedef enum {                     /* entity types the player physics reacts to */
+    MC777_ENTITY_KIND_OTHER = 0,
+    MC777_ENTITY_KIND_BOAT,            /* AbstractBoat (boats, chest boats, rafts): canBeCollidedWith */
+    MC777_ENTITY_KIND_SHULKER,         /* Shulker: canBeCollidedWith while alive */
+    MC777_ENTITY_KIND_HAPPY_GHAST,     /* HappyGhast: conditional canBeCollidedWith */
+    MC777_ENTITY_KIND_FIREWORK_ROCKET, /* FireworkRocketEntity (elytra boost) */
+    MC777_ENTITY_KIND_PLAYER
+} Mc777EntityKind;
+
+typedef struct {
+    float width, height, eye_height; /* EntityDimensions */
+    bool fixed;
+} Mc777EntityDimensions;
+
+typedef struct {
+    uint8_t kind;                    /* Mc777EntityKind */
+    Mc777EntityDimensions dimensions;/* EntityType.getDimensions() */
+} Mc777EntityTypeInfo;
+
+typedef enum {                     /* attributes the physics reads */
+    MC777_ATTR_MOVEMENT_SPEED = 0,
+    MC777_ATTR_JUMP_STRENGTH,
+    MC777_ATTR_GRAVITY,
+    MC777_ATTR_STEP_HEIGHT,
+    MC777_ATTR_SCALE,
+    MC777_ATTR_SAFE_FALL_DISTANCE,
+    MC777_ATTR_FALL_DAMAGE_MULTIPLIER,
+    MC777_ATTR_WATER_MOVEMENT_EFFICIENCY,
+    MC777_ATTR_MOVEMENT_EFFICIENCY,
+    MC777_ATTR_SNEAKING_SPEED,
+    MC777_ATTR_FRICTION_MODIFIER,
+    MC777_ATTR_AIR_DRAG_MODIFIER,
+    MC777_ATTR_BOUNCINESS,
+    MC777_ATTR_KNOCKBACK_RESISTANCE,
+    MC777_ATTR_EXPLOSION_KNOCKBACK_RESISTANCE,
+    MC777_ATTR_MAX_HEALTH,
+    MC777_ATTR_BLOCK_INTERACTION_RANGE,
+    MC777_ATTR_ENTITY_INTERACTION_RANGE,
+    MC777_ATTR_COUNT
+} Mc777AttributeId;
+
+typedef struct {
+    const char *name;                /* "minecraft:movement_speed" */
+    int32_t registry_id;             /* BuiltInRegistries.ATTRIBUTE id */
+    double default_value;            /* Attribute.getDefaultValue */
+    double min_value, max_value;     /* RangedAttribute bounds */
+} Mc777AttributeDef;
+
+typedef enum {                     /* mob effects the physics reads */
+    MC777_EFFECT_SPEED = 0,
+    MC777_EFFECT_SLOWNESS,
+    MC777_EFFECT_JUMP_BOOST,
+    MC777_EFFECT_LEVITATION,
+    MC777_EFFECT_SLOW_FALLING,
+    MC777_EFFECT_DOLPHINS_GRACE,
+    MC777_EFFECT_BLINDNESS,
+    MC777_EFFECT_WEAVING,
+    MC777_EFFECT_COUNT
+} Mc777EffectId;
+
+typedef struct {
+    const char *name;                /* "minecraft:speed" */
+    int32_t registry_id;             /* BuiltInRegistries.MOB_EFFECT id */
+} Mc777EffectDef;
+
+/* ---- Math values (MATH, Task 5) ---- */
+
+typedef struct { double x, y, z; } Mc777Vec3;           /* Vec3 */
+typedef struct { float x, y; } Mc777Vec2;               /* Vec2 */
+typedef struct { int32_t x, y, z; } Mc777BlockPos;      /* BlockPos */
+typedef struct {                                        /* AABB */
+    double min_x, min_y, min_z, max_x, max_y, max_z;
+} Mc777Aabb;
+
+/* One VoxelShape.getCoords(axis) list; its size is always the discrete
+ * size on that axis + 1. parts > 0 is CubePointRange (coordinate i =
+ * (double)i / parts). Otherwise it is a DoubleArrayList: values points into
+ * the generated pool, or is NULL to select inline_values (runtime shapes).
+ * offsets[] are nested OffsetDoubleList layers applied in order:
+ * ((base + offsets[0]) + offsets[1]). */
+typedef struct {
+    int32_t parts;
+    const double *values;
+    double inline_values[MC777_SHAPE_INLINE_COORDS];
+    uint8_t offset_count;
+    double offsets[MC777_SHAPE_MAX_OFFSETS];
+} Mc777ShapeAxis;
+
+/* BitSetDiscreteVoxelShape: bit (x * y_size + y) * z_size + z, Java BitSet
+ * word order. bits == NULL selects inline_bits (at most 64 cells). */
+typedef struct {
+    int32_t x_size, y_size, z_size;
+    int32_t x_min, y_min, z_min, x_max, y_max, z_max;
+    const uint64_t *bits;
+    uint64_t inline_bits;
+} Mc777DiscreteShape;
+
+#define MC777_SHAPE_KIND_ARRAY 0U          /* ArrayVoxelShape (VoxelShape.findIndex: binary search) */
+#define MC777_SHAPE_KIND_CUBE 1U           /* CubeVoxelShape (findIndex: floor(clamp(coord * size))) */
+
+typedef struct {
+    uint8_t kind;                    /* MC777_SHAPE_KIND_* */
+    uint16_t id;                     /* generated id, or MC777_SHAPE_ID_RUNTIME */
+    Mc777DiscreteShape discrete;
+    Mc777ShapeAxis axes[3];          /* indexed by Mc777Axis */
+} Mc777Shape;
+
+typedef struct {                   /* growable list (List<VoxelShape>) */
+    Mc777Shape *items;
+    size_t count;
+    size_t capacity;
+    bool failed;                     /* an allocation failed; contents are incomplete */
+} Mc777ShapeList;
+
+typedef struct {                   /* growable list (List<AABB>) */
+    Mc777Aabb *items;
+    size_t count;
+    size_t capacity;
+    bool failed;
+} Mc777AabbList;
+
+/* ---- World contract (WORLD, Task 6) ---- */
+
+typedef struct {                   /* EntityCollisionContext / CollisionContext.empty() */
+    bool is_entity;                  /* false: CollisionContext.empty() */
+    bool descending;                 /* isDescending(): entity.isDescending() */
+    double entity_bottom;            /* entityBottom: entity.getY() or the withPosition override */
+    bool always_collide_with_fluid;  /* alwaysCollideWithFluid() */
+    bool placement;                  /* isPlacement() */
+    double fall_distance;            /* entity.fallDistance (PowderSnowBlock) */
+    bool can_walk_on_powder_snow;    /* PowderSnowBlock.canEntityWalkOnPowderSnow(entity) */
+    int32_t held_item_id;            /* heldItem (outline shapes only) */
+} Mc777CollisionContext;
+
+typedef enum {                     /* ClipContext.Block */
+    MC777_CLIP_BLOCK_COLLIDER = 0,
+    MC777_CLIP_BLOCK_OUTLINE,
+    MC777_CLIP_BLOCK_VISUAL,
+    MC777_CLIP_BLOCK_FALLDAMAGE_RESETTING
+} Mc777ClipBlock;
+
+typedef enum {                     /* ClipContext.Fluid */
+    MC777_CLIP_FLUID_NONE = 0,
+    MC777_CLIP_FLUID_SOURCE_ONLY,
+    MC777_CLIP_FLUID_ANY,
+    MC777_CLIP_FLUID_WATER
+} Mc777ClipFluid;
+
+typedef struct {                   /* ClipContext */
+    Mc777Vec3 from, to;
+    uint8_t block;                   /* Mc777ClipBlock */
+    uint8_t fluid;                   /* Mc777ClipFluid */
+    bool entity_is_player;           /* context entity is a Player (FALLDAMAGE_RESETTING portals) */
+    Mc777CollisionContext collision;
+} Mc777ClipContext;
+
+typedef struct {                   /* BlockHitResult */
+    bool miss;
+    Mc777Vec3 location;
+    Mc777Direction direction;
+    Mc777BlockPos pos;
+    bool inside;
+} Mc777BlockHitResult;
+
+typedef struct {                   /* WorldBorder and its extent */
+    double center_x, center_z;
+    double damage_per_block, safe_zone;
+    int32_t warning_time, warning_blocks;
+    int32_t absolute_max_size;       /* default 29999984 */
+    bool moving;                     /* MovingBorderExtent instead of StaticBorderExtent */
+    double size;                     /* current size of either extent */
+    double min_x, max_x, min_z, max_z; /* StaticBorderExtent box */
+    double lerp_from, lerp_to, lerp_duration, previous_size;
+    int64_t lerp_begin, lerp_end, lerp_progress;
+} Mc777WorldBorder;
+
+typedef struct {                   /* client copy of a non-player entity the physics needs */
+    int32_t entity_id;
+    int32_t type_id;                 /* EntityType registry id */
+    uint8_t kind;                    /* Mc777EntityKind */
+    bool alive;
+    Mc777Vec3 position;
+    Mc777Vec3 delta_movement;
+    float y_rot, x_rot;
+    Mc777EntityDimensions dimensions;
+    Mc777Aabb bb;
+    int32_t lerp_steps;              /* InterpolationHandler */
+    Mc777Vec3 lerp_target;
+    float lerp_y_rot, lerp_x_rot;
+    uint8_t attach_face;             /* Shulker.DATA_ATTACH_FACE_ID */
+    uint8_t peek;                    /* Shulker.DATA_PEEK_ID */
+    bool is_baby, is_vehicle, still_timeout; /* HappyGhast.canBeCollidedWith inputs */
+    int32_t attached_entity_id;      /* FireworkRocketEntity.DATA_ATTACHED_TO_TARGET, -1 if none */
+    int32_t life;                    /* FireworkRocketEntity.life */
+} Mc777TrackedEntity;
+
+struct Mc777ChunkStore;            /* defined by the WORLD slot (Task 6) */
+
+struct McWorld {
+    int32_t min_y;                   /* DimensionType.minY */
+    int32_t height;                  /* DimensionType.height */
+    bool columns_loaded_by_default;  /* standalone arena (mc_world_create) */
+    bool fast_lava;                  /* EnvironmentAttributes.FAST_LAVA of the dimension */
+    int64_t game_time;               /* Level.getGameTime */
+    Mc777WorldBorder border;
+    struct Mc777ChunkStore *chunks;
+    Mc777TrackedEntity *entities;
+    size_t entity_count, entity_capacity;
+};
+
+/* ---- Player state (MOVE, TRAVEL, FLUID, LOCAL-PLAYER) ---- */
+
+typedef struct {                   /* Entity.Movement */
+    Mc777Vec3 from, to;
+    bool has_axis_dependent_original_movement;
+    Mc777Vec3 axis_dependent_original_movement;
+} Mc777Movement;
+
+typedef struct {                   /* EntityFluidInteraction.Tracker (one per fluid type) */
+    bool present;                    /* in fluidTrackers */
+    double height;
+    bool eyes_inside;
+} Mc777FluidTracker;
+
+typedef struct {                   /* EntityFluidInteraction.CurrentAccumulator (one per tag) */
+    double height;
+    Mc777Vec3 accumulated_current;
+    int32_t current_count;
+} Mc777CurrentAccumulator;
+
+typedef struct {                   /* EntityFluidInteraction */
+    Mc777FluidTracker trackers[MC777_FLUID_TYPE_COUNT]; /* indexed by Mc777FluidType */
+    uint8_t tracker_order[MC777_FLUID_TYPE_COUNT];      /* fluidTrackers list order */
+    uint8_t tracker_count;
+    Mc777CurrentAccumulator currents[MC777_FLUID_TAG_COUNT];
+} Mc777FluidInteraction;
+
+typedef struct {                   /* MobEffectInstance details */
+    int32_t amplifier;
+    int32_t duration;                /* -1 = MobEffectInstance.INFINITE_DURATION */
+    bool ambient, visible, show_icon;
+} Mc777EffectDetails;
+
+typedef struct {                   /* MobEffectInstance in LivingEntity.activeEffects */
+    bool active;
+    Mc777EffectDetails details;
+    uint8_t hidden_count;            /* hiddenEffect chain, nearest first */
+    Mc777EffectDetails hidden[MC777_MAX_HIDDEN_EFFECTS];
+} Mc777EffectInstance;
+
+typedef struct {                   /* AttributeModifier */
+    char id[MC777_MODIFIER_ID_SIZE]; /* Identifier "namespace:path" */
+    double amount;
+    uint8_t operation;               /* 0 ADD_VALUE, 1 ADD_MULTIPLIED_BASE, 2 ADD_MULTIPLIED_TOTAL */
+} Mc777AttributeModifier;
+
+/* AttributeInstance. Modifiers are kept in insertion order; calculateValue
+ * must visit them in the iteration order of the fastutil hash maps Mojang
+ * uses (TRAVEL slot), because sums of doubles depend on order. */
+typedef struct {
+    double base_value;
+    double cached_value;
+    bool dirty;
+    uint8_t modifier_count;
+    Mc777AttributeModifier modifiers[MC777_MAX_ATTRIBUTE_MODIFIERS];
+} Mc777AttributeInstance;
+
+typedef struct {                   /* ItemStack fields the physics reads */
+    int32_t item_id;                 /* Item registry id, 0 = empty */
+    int32_t count;
+    int32_t damage;                  /* DataComponents.DAMAGE */
+    int32_t max_damage;              /* DataComponents.MAX_DAMAGE, 0 if not damageable */
+    int8_t equippable_slot;          /* DataComponents.EQUIPPABLE slot, -1 if none */
+    bool glider;                     /* has DataComponents.GLIDER */
+    bool unbreakable;                /* has DataComponents.UNBREAKABLE */
+    float use_speed_multiplier;      /* DataComponents.USE_EFFECTS speedMultiplier */
+    float spin_attack_strength;      /* EnchantmentHelper.getTridentSpinAttackStrength (riptide) */
+} Mc777ItemStack;
+
+typedef struct {                   /* Abilities */
+    bool invulnerable, flying, mayfly, instabuild, may_build;
+    float flying_speed;              /* default 0.05F */
+    float walking_speed;             /* default 0.1F */
+} Mc777Abilities;
+
+typedef struct {                   /* Input record (ClientInput.keyPresses) */
+    bool forward, backward, left, right, jump, shift, sprint;
+} Mc777Input;
+
+typedef struct {                   /* client Options read by LocalPlayer */
+    bool auto_jump;                  /* autoJump, default false */
+    bool toggle_crouch;              /* toggleCrouch, default false */
+    bool toggle_sprint;              /* toggleSprint, default false */
+    int32_t sprint_window;           /* sprintWindow, default 7 (0..10) */
+} Mc777Options;
+
+typedef struct {                   /* Entity */
+    int32_t id;
+    Mc777Vec3 position;
+    Mc777BlockPos block_position;
+    Mc777Vec3 delta_movement;
+    float y_rot, x_rot, y_rot_o, x_rot_o;
+    Mc777Aabb bb;
+    bool on_ground;
+    bool horizontal_collision, vertical_collision, vertical_collision_below;
+    bool minor_horizontal_collision;
+    Mc777Vec3 stuck_speed_multiplier;
+    float move_dist, fly_dist;
+    float walk_dist, walk_dist_o;    /* Entity walkDist bookkeeping used by LocalPlayer.move */
+    double fall_distance;
+    float next_step;
+    double xo, yo, zo;
+    double x_old, y_old, z_old;
+    bool no_physics;
+    int32_t tick_count;
+    int32_t remaining_fire_ticks;
+    bool has_visual_fire;
+    Mc777FluidInteraction fluid_interaction;
+    bool was_touching_water, was_eye_in_water;
+    int32_t invulnerable_time;
+    bool first_tick;
+    uint8_t shared_flags;            /* DATA_SHARED_FLAGS_ID */
+    bool no_gravity;                 /* DATA_NO_GRAVITY */
+    int32_t pose;                    /* DATA_POSE (Mc777Pose) */
+    int32_t ticks_frozen;            /* DATA_TICKS_FROZEN */
+    Mc777EntityDimensions dimensions;
+    float eye_height;
+    bool is_in_powder_snow, was_in_powder_snow;
+    bool has_main_supporting_block;
+    Mc777BlockPos main_supporting_block_pos;
+    bool on_ground_no_blocks;
+    Mc777Vec3 last_known_speed;
+    bool has_last_known_position;
+    Mc777Vec3 last_known_position;
+    int32_t in_block_state;          /* cached getInBlockState, -1 = null */
+    Mc777Movement movement_this_tick[MC777_MAX_MOVEMENTS_THIS_TICK]; /* ArrayDeque ring */
+    uint32_t movement_this_tick_head;
+    uint32_t movement_this_tick_count;
+    Mc777Movement final_movements_this_tick[MC777_MAX_MOVEMENTS_THIS_TICK + 1];
+    uint32_t final_movements_this_tick_count;
+    int64_t *visited_blocks;         /* LongOpenHashSet of BlockPos.asLong */
+    size_t visited_blocks_count, visited_blocks_capacity;
+    uint32_t inside_effects;         /* InsideBlockEffectApplier.StepBasedCollector pending types */
+    bool is_passenger;               /* vehicles are out of scope: always false */
+    bool removed;
+} Mc777EntityFields;
+
+typedef struct {                   /* LivingEntity */
+    bool jumping;
+    float xxa, yya, zza;
+    float speed;
+    int32_t no_jump_delay;
+    int32_t fall_fly_ticks;
+    bool has_last_climbable_pos;
+    Mc777BlockPos last_climbable_pos;
+    float y_body_rot, y_body_rot_o, y_head_rot, y_head_rot_o;
+    float swim_amount, swim_amount_o;
+    bool discard_friction;
+    int32_t hurt_time, hurt_duration, death_time, damage_cooldown_time;
+    int32_t auto_spin_attack_ticks;
+    float auto_spin_attack_dmg;
+    Mc777ItemStack auto_spin_attack_item;
+    int32_t current_impulse_context_reset_grace_time;
+    bool has_current_impulse_impact_pos;
+    Mc777Vec3 current_impulse_impact_pos;
+    uint8_t living_flags;            /* DATA_LIVING_ENTITY_FLAGS */
+    Mc777ItemStack use_item;
+    int32_t use_item_remaining;
+    float health;                    /* DATA_HEALTH_ID */
+    bool dead;
+    bool effects_dirty;
+    Mc777AttributeInstance attributes[MC777_ATTR_COUNT];
+    Mc777EffectInstance effects[MC777_EFFECT_COUNT];
+    Mc777ItemStack equipment[MC777_SLOT_COUNT];
+} Mc777LivingFields;
+
+typedef struct {                   /* Player / Avatar */
+    int32_t jump_trigger_time;
+    bool was_underwater;
+    Mc777Abilities abilities;
+    int32_t game_mode;               /* GameType id of the local player */
+    int32_t food_level;              /* FoodData.foodLevel */
+    float saturation_level;
+    bool sleeping;                   /* LivingEntity.isSleeping (sleeping position present) */
+    int32_t sleep_counter;
+} Mc777PlayerFields;
+
+typedef struct {                   /* LocalPlayer, ClientInput, Options, Minecraft.tick glue */
+    double x_last, y_last, z_last;
+    float y_rot_last, x_rot_last;
+    bool last_on_ground, last_horizontal_collision;
+    bool crouching;
+    bool was_sprinting;
+    int32_t position_reminder;
+    Mc777Input key_presses;          /* ClientInput.keyPresses */
+    Mc777Vec2 move_vector;           /* ClientInput.moveVector */
+    Mc777Input last_sent_input;      /* lastSentInput */
+    int32_t sprint_trigger_time;
+    float y_bob, x_bob, y_bob_o, x_bob_o;
+    int32_t jump_riding_ticks;
+    float jump_riding_scale;
+    float portal_effect_intensity, o_portal_effect_intensity;
+    bool started_using_item;
+    int32_t using_item_hand;
+    bool hands_busy;
+    bool auto_jump_enabled;          /* default true, refreshed from options */
+    int32_t auto_jump_time;
+    bool was_fall_flying;
+    int32_t water_vision_time;
+    bool has_client_loaded;          /* ClientPacketListener.hasClientLoaded */
+    bool shift_toggled, sprint_toggled;           /* ToggleKeyMapping state */
+    bool shift_key_was_down, sprint_key_was_down; /* edge detection for toggles */
+    Mc777Options options;
+    McPacketOutFn out;               /* serverbound sink during mc_local_player_tick */
+    void *out_userdata;
+    bool out_failed;                 /* an encoder failed during this tick */
+} Mc777LocalFields;
+
+struct McLocalPlayer {
+    McWorld *world;
+    uint8_t sim;                     /* Mc777SimKind */
+    Mc777EntityFields entity;
+    Mc777LivingFields living;
+    Mc777PlayerFields player;
+    Mc777LocalFields local;
+};
+
+/* Visitor callbacks; returning false stops the iteration. */
+typedef bool (*Mc777BlockShapeVisitor)(void *userdata, Mc777BlockPos pos,
+    const Mc777Shape *shape);
+typedef bool (*Mc777BlockStepVisitor)(void *userdata, Mc777BlockPos pos,
+    int32_t step_index);
+
+/* Records code (first error wins, as LOW's record_error) and tags it with
+ * protocol 777 / PLAY. Contract helper shared by every slot. */
+static void mc777_set_error(McError *error, McErrorCode code) MC777_UNUSED;
+static void mc777_set_error(McError *error, McErrorCode code)
+{
+    if (error == NULL || error->code != MC_ERROR_NONE) return;
+    record_error(error, code, MC_ERROR_OFFSET_UNKNOWN);
+    error->protocol = MC777_PROTOCOL;
+    error->state = MC_STATE_PLAY;
+}
+
+/* Cross-slot functions. [Tn SLOT] names the owning task and slot; the
+ * rest of each comment names the Mojang method ported (or the role of a
+ * MEDIUM-only helper). Every one has a stub in its slot until the owning
+ * task implements it. */
+
+/* --- GENERATED-777 --- */
+/* [T2 GENERATED-777] Block.BLOCK_STATE_REGISTRY: per-state physics data, NULL outside [0, MC777_BLOCK_STATE_COUNT) */
+static const Mc777BlockPhys *mc777_block_phys(int32_t state_id) MC777_UNUSED;
+/* [T2 GENERATED-777] generated VoxelShape (CubeVoxelShape/ArrayVoxelShape + BitSetDiscreteVoxelShape); false for an unknown id */
+static bool mc777_shape_from_id(uint16_t shape_id,
+    Mc777Shape *out) MC777_UNUSED;
+/* [T2 GENERATED-777] number of generated shapes */
+static uint32_t mc777_shape_table_size(void) MC777_UNUSED;
+/* [T2 GENERATED-777] BuiltInRegistries.BLOCK key of the state's block ("minecraft:stone"), NULL if invalid */
+static const char *mc777_block_name(int32_t state_id) MC777_UNUSED;
+/* [T2 GENERATED-777] Item prototype components (BuiltInRegistries.ITEM), NULL if invalid */
+static const Mc777ItemPhys *mc777_item_phys(int32_t item_id) MC777_UNUSED;
+/* [T2 GENERATED-777] EntityType (BuiltInRegistries.ENTITY_TYPE), NULL if invalid */
+static const Mc777EntityTypeInfo *mc777_entity_type_info(int32_t entity_type_id) MC777_UNUSED;
+/* [T2 GENERATED-777] Attributes.* definition (name, registry id, default, range) */
+static const Mc777AttributeDef *mc777_attribute_def(Mc777AttributeId attribute) MC777_UNUSED;
+/* [T2 GENERATED-777] BuiltInRegistries.ATTRIBUTE id -> Mc777AttributeId, -1 if not modelled */
+static int mc777_attribute_from_registry_id(int32_t registry_id) MC777_UNUSED;
+/* [T2 GENERATED-777] Attributes key ("minecraft:gravity") -> Mc777AttributeId, -1 if not modelled */
+static int mc777_attribute_from_name(const char *name) MC777_UNUSED;
+/* [T2 GENERATED-777] MobEffects.* definition (name, registry id) */
+static const Mc777EffectDef *mc777_effect_def(Mc777EffectId effect) MC777_UNUSED;
+/* [T2 GENERATED-777] BuiltInRegistries.MOB_EFFECT id -> Mc777EffectId, -1 if not modelled */
+static int mc777_effect_from_registry_id(int32_t registry_id) MC777_UNUSED;
+/* [T2 GENERATED-777] MobEffects key ("minecraft:speed") -> Mc777EffectId, -1 if not modelled */
+static int mc777_effect_from_name(const char *name) MC777_UNUSED;
+
+/* --- MATH: Java semantics --- */
+/* [T5 MATH] Java (int) cast of a double (saturating, NaN -> 0) */
+static int32_t mc777_java_d2i(double value) MC777_UNUSED;
+/* [T5 MATH] Java (long) cast of a double */
+static int64_t mc777_java_d2l(double value) MC777_UNUSED;
+/* [T5 MATH] Java (int) cast of a float */
+static int32_t mc777_java_f2i(float value) MC777_UNUSED;
+/* [T5 MATH] Java (long) cast of a float */
+static int64_t mc777_java_f2l(float value) MC777_UNUSED;
+/* [T5 MATH] Math.floor */
+static double mc777_java_floor(double value) MC777_UNUSED;
+/* [T5 MATH] Math.ceil */
+static double mc777_java_ceil(double value) MC777_UNUSED;
+/* [T5 MATH] Math.sqrt (correctly rounded) */
+static double mc777_java_sqrt(double value) MC777_UNUSED;
+/* [T5 MATH] Math.sin (StrictMath/fdlibm results) */
+static double mc777_java_sin(double value) MC777_UNUSED;
+/* [T5 MATH] Math.cos */
+static double mc777_java_cos(double value) MC777_UNUSED;
+/* [T5 MATH] Math.asin */
+static double mc777_java_asin(double value) MC777_UNUSED;
+/* [T5 MATH] Math.acos */
+static double mc777_java_acos(double value) MC777_UNUSED;
+/* [T5 MATH] Math.atan */
+static double mc777_java_atan(double value) MC777_UNUSED;
+/* [T5 MATH] Math.atan2 */
+static double mc777_java_atan2(double y, double x) MC777_UNUSED;
+/* [T5 MATH] Math.abs(double) */
+static double mc777_java_abs(double value) MC777_UNUSED;
+/* [T5 MATH] Math.abs(float) */
+static float mc777_java_absf(float value) MC777_UNUSED;
+/* [T5 MATH] Math.signum(double) */
+static double mc777_java_signum(double value) MC777_UNUSED;
+/* [T5 MATH] Math.max(double, double) (NaN and signed zero rules) */
+static double mc777_java_max(double a, double b) MC777_UNUSED;
+/* [T5 MATH] Math.min(double, double) */
+static double mc777_java_min(double a, double b) MC777_UNUSED;
+/* [T5 MATH] Math.max(float, float) */
+static float mc777_java_maxf(float a, float b) MC777_UNUSED;
+/* [T5 MATH] Math.min(float, float) */
+static float mc777_java_minf(float a, float b) MC777_UNUSED;
+/* [T5 MATH] Math.toRadians */
+static double mc777_java_to_radians(double degrees) MC777_UNUSED;
+
+/* --- MATH: Mth --- */
+/* [T5 MATH] Mth.sin (65536-entry table) */
+static float mc777_mth_sin(double radians) MC777_UNUSED;
+/* [T5 MATH] Mth.cos (65536-entry table) */
+static float mc777_mth_cos(double radians) MC777_UNUSED;
+/* [T5 MATH] Mth.sqrt(float) */
+static float mc777_mth_sqrt(float value) MC777_UNUSED;
+/* [T5 MATH] Mth.floor(double) */
+static int32_t mc777_mth_floor(double value) MC777_UNUSED;
+/* [T5 MATH] Mth.floor(float) */
+static int32_t mc777_mth_floorf(float value) MC777_UNUSED;
+/* [T5 MATH] Mth.lfloor */
+static int64_t mc777_mth_lfloor(double value) MC777_UNUSED;
+/* [T5 MATH] Mth.ceil(double) */
+static int32_t mc777_mth_ceil(double value) MC777_UNUSED;
+/* [T5 MATH] Mth.ceil(float) */
+static int32_t mc777_mth_ceilf(float value) MC777_UNUSED;
+/* [T5 MATH] Mth.clamp(double, double, double) */
+static double mc777_mth_clamp(double value, double min,
+    double max) MC777_UNUSED;
+/* [T5 MATH] Mth.clamp(float, float, float) */
+static float mc777_mth_clampf(float value, float min, float max) MC777_UNUSED;
+/* [T5 MATH] Mth.clamp(int, int, int) */
+static int32_t mc777_mth_clampi(int32_t value, int32_t min,
+    int32_t max) MC777_UNUSED;
+/* [T5 MATH] Mth.lerp(double, double, double) */
+static double mc777_mth_lerp(double alpha, double a, double b) MC777_UNUSED;
+/* [T5 MATH] Mth.lerp(float, float, float) */
+static float mc777_mth_lerpf(float alpha, float a, float b) MC777_UNUSED;
+/* [T5 MATH] Mth.wrapDegrees(float) */
+static float mc777_mth_wrap_degrees(float degrees) MC777_UNUSED;
+/* [T5 MATH] Mth.wrapDegrees(double) */
+static double mc777_mth_wrap_degrees_d(double degrees) MC777_UNUSED;
+/* [T5 MATH] Mth.degreesDifference */
+static float mc777_mth_degrees_difference(float from, float to) MC777_UNUSED;
+/* [T5 MATH] Mth.approachDegrees */
+static float mc777_mth_approach_degrees(float current, float target,
+    float speed) MC777_UNUSED;
+/* [T5 MATH] Mth.absMax */
+static double mc777_mth_abs_max(double a, double b) MC777_UNUSED;
+/* [T5 MATH] Mth.equal(double, double) */
+static bool mc777_mth_equal(double a, double b) MC777_UNUSED;
+/* [T5 MATH] Mth.equal(float, float) */
+static bool mc777_mth_equalf(float a, float b) MC777_UNUSED;
+/* [T5 MATH] Mth.square(double) */
+static double mc777_mth_square(double value) MC777_UNUSED;
+/* [T5 MATH] Mth.square(float) */
+static float mc777_mth_squaref(float value) MC777_UNUSED;
+/* [T5 MATH] Mth.atan2 (table based) */
+static double mc777_mth_atan2(double y, double x) MC777_UNUSED;
+/* [T5 MATH] Mth.lengthSquared(double, double, double) */
+static double mc777_mth_length_squared(double x, double y,
+    double z) MC777_UNUSED;
+/* [T5 MATH] Mth.lengthSquared(double, double) */
+static double mc777_mth_length_squared2(double x, double y) MC777_UNUSED;
+/* [T5 MATH] Mth.length(double, double, double) */
+static double mc777_mth_length(double x, double y, double z) MC777_UNUSED;
+/* [T5 MATH] Mth.frac(double) */
+static double mc777_mth_frac(double value) MC777_UNUSED;
+/* [T5 MATH] Mth.sign */
+static int32_t mc777_mth_sign(double value) MC777_UNUSED;
+/* [T5 MATH] Mth.getSeed(int, int, int) */
+static int64_t mc777_mth_get_seed(int32_t x, int32_t y, int32_t z) MC777_UNUSED;
+
+/* --- MATH: Vec3 / Vec2 / BlockPos / Direction --- */
+/* [T5 MATH] new Vec3(x, y, z) */
+static Mc777Vec3 mc777_vec3(double x, double y, double z) MC777_UNUSED;
+/* [T5 MATH] Vec3.add(Vec3) */
+static Mc777Vec3 mc777_vec3_add(Mc777Vec3 a, Mc777Vec3 b) MC777_UNUSED;
+/* [T5 MATH] Vec3.add(double, double, double) */
+static Mc777Vec3 mc777_vec3_add_xyz(Mc777Vec3 a, double x, double y,
+    double z) MC777_UNUSED;
+/* [T5 MATH] Vec3.subtract(Vec3) */
+static Mc777Vec3 mc777_vec3_subtract(Mc777Vec3 a, Mc777Vec3 b) MC777_UNUSED;
+/* [T5 MATH] Vec3.scale */
+static Mc777Vec3 mc777_vec3_scale(Mc777Vec3 a, double factor) MC777_UNUSED;
+/* [T5 MATH] Vec3.multiply(Vec3) */
+static Mc777Vec3 mc777_vec3_multiply(Mc777Vec3 a, Mc777Vec3 b) MC777_UNUSED;
+/* [T5 MATH] Vec3.multiply(double, double, double) */
+static Mc777Vec3 mc777_vec3_multiply_xyz(Mc777Vec3 a, double x, double y,
+    double z) MC777_UNUSED;
+/* [T5 MATH] Vec3.normalize */
+static Mc777Vec3 mc777_vec3_normalize(Mc777Vec3 a) MC777_UNUSED;
+/* [T5 MATH] Vec3.reverse */
+static Mc777Vec3 mc777_vec3_reverse(Mc777Vec3 a) MC777_UNUSED;
+/* [T5 MATH] Vec3.cross */
+static Mc777Vec3 mc777_vec3_cross(Mc777Vec3 a, Mc777Vec3 b) MC777_UNUSED;
+/* [T5 MATH] Vec3.horizontal */
+static Mc777Vec3 mc777_vec3_horizontal(Mc777Vec3 a) MC777_UNUSED;
+/* [T5 MATH] Vec3.dot */
+static double mc777_vec3_dot(Mc777Vec3 a, Mc777Vec3 b) MC777_UNUSED;
+/* [T5 MATH] Vec3.length */
+static double mc777_vec3_length(Mc777Vec3 a) MC777_UNUSED;
+/* [T5 MATH] Vec3.lengthSqr */
+static double mc777_vec3_length_sqr(Mc777Vec3 a) MC777_UNUSED;
+/* [T5 MATH] Vec3.horizontalDistance */
+static double mc777_vec3_horizontal_distance(Mc777Vec3 a) MC777_UNUSED;
+/* [T5 MATH] Vec3.horizontalDistanceSqr */
+static double mc777_vec3_horizontal_distance_sqr(Mc777Vec3 a) MC777_UNUSED;
+/* [T5 MATH] Vec3.distanceToSqr(Vec3) */
+static double mc777_vec3_distance_to_sqr(Mc777Vec3 a, Mc777Vec3 b) MC777_UNUSED;
+/* [T5 MATH] Vec3.get(Direction.Axis) */
+static double mc777_vec3_get(Mc777Vec3 a, Mc777Axis axis) MC777_UNUSED;
+/* [T5 MATH] Vec3.with(Direction.Axis, double) */
+static Mc777Vec3 mc777_vec3_with(Mc777Vec3 a, Mc777Axis axis,
+    double value) MC777_UNUSED;
+/* [T5 MATH] Vec3.isFinite */
+static bool mc777_vec3_is_finite(Mc777Vec3 a) MC777_UNUSED;
+/* [T5 MATH] Vec3.xRot */
+static Mc777Vec3 mc777_vec3_x_rot(Mc777Vec3 a, float radians) MC777_UNUSED;
+/* [T5 MATH] Vec3.yRot */
+static Mc777Vec3 mc777_vec3_y_rot(Mc777Vec3 a, float radians) MC777_UNUSED;
+/* [T5 MATH] Vec3.atLowerCornerOf */
+static Mc777Vec3 mc777_vec3_at_lower_corner_of(Mc777BlockPos pos) MC777_UNUSED;
+/* [T5 MATH] Vec3.atCenterOf */
+static Mc777Vec3 mc777_vec3_at_center_of(Mc777BlockPos pos) MC777_UNUSED;
+/* [T5 MATH] Vec3.atBottomCenterOf */
+static Mc777Vec3 mc777_vec3_at_bottom_center_of(Mc777BlockPos pos) MC777_UNUSED;
+/* [T5 MATH] Entity.calculateViewVector (pure math) */
+static Mc777Vec3 mc777_calculate_view_vector(float x_rot,
+    float y_rot) MC777_UNUSED;
+/* [T5 MATH] new Vec2(x, y) */
+static Mc777Vec2 mc777_vec2(float x, float y) MC777_UNUSED;
+/* [T5 MATH] Vec2.scale */
+static Mc777Vec2 mc777_vec2_scale(Mc777Vec2 v, float factor) MC777_UNUSED;
+/* [T5 MATH] Vec2.normalized */
+static Mc777Vec2 mc777_vec2_normalized(Mc777Vec2 v) MC777_UNUSED;
+/* [T5 MATH] Vec2.lengthSquared */
+static float mc777_vec2_length_squared(Mc777Vec2 v) MC777_UNUSED;
+/* [T5 MATH] Vec2.length */
+static float mc777_vec2_length(Mc777Vec2 v) MC777_UNUSED;
+/* [T5 MATH] new BlockPos(x, y, z) */
+static Mc777BlockPos mc777_block_pos(int32_t x, int32_t y,
+    int32_t z) MC777_UNUSED;
+/* [T5 MATH] BlockPos.containing(double, double, double) */
+static Mc777BlockPos mc777_block_pos_containing(double x, double y,
+    double z) MC777_UNUSED;
+/* [T5 MATH] BlockPos.relative(Direction, int) */
+static Mc777BlockPos mc777_block_pos_relative(Mc777BlockPos pos,
+    Mc777Direction direction, int32_t steps) MC777_UNUSED;
+/* [T5 MATH] BlockPos.offset(int, int, int) */
+static Mc777BlockPos mc777_block_pos_offset(Mc777BlockPos pos, int32_t dx,
+    int32_t dy, int32_t dz) MC777_UNUSED;
+/* [T5 MATH] BlockPos.asLong */
+static int64_t mc777_block_pos_as_long(Mc777BlockPos pos) MC777_UNUSED;
+/* [T5 MATH] Vec3i.distToCenterSqr(Position) */
+static double mc777_block_pos_dist_to_center_sqr(Mc777BlockPos pos,
+    Mc777Vec3 point) MC777_UNUSED;
+/* [T5 MATH] Vec3i.compareTo */
+static int mc777_block_pos_compare(Mc777BlockPos a,
+    Mc777BlockPos b) MC777_UNUSED;
+/* [T5 MATH] Vec3i.equals */
+static bool mc777_block_pos_equal(Mc777BlockPos a,
+    Mc777BlockPos b) MC777_UNUSED;
+/* [T5 MATH] Direction.getAxis */
+static Mc777Axis mc777_direction_axis(Mc777Direction direction) MC777_UNUSED;
+/* [T5 MATH] Direction.getStepX */
+static int32_t mc777_direction_step_x(Mc777Direction direction) MC777_UNUSED;
+/* [T5 MATH] Direction.getStepY */
+static int32_t mc777_direction_step_y(Mc777Direction direction) MC777_UNUSED;
+/* [T5 MATH] Direction.getStepZ */
+static int32_t mc777_direction_step_z(Mc777Direction direction) MC777_UNUSED;
+/* [T5 MATH] Direction.getOpposite */
+static Mc777Direction mc777_direction_opposite(Mc777Direction direction) MC777_UNUSED;
+/* [T5 MATH] Direction.fromAxisAndDirection */
+static Mc777Direction mc777_direction_from_axis_and_direction(Mc777Axis axis,
+    bool positive) MC777_UNUSED;
+/* [T5 MATH] Direction.axisStepOrder */
+static void mc777_direction_axis_step_order(Mc777Vec3 movement,
+    Mc777Axis out[3]) MC777_UNUSED;
+/* [T5 MATH] Direction.Axis.choose(double, double, double) */
+static double mc777_axis_choose(Mc777Axis axis, double x, double y,
+    double z) MC777_UNUSED;
+
+/* --- MATH: AABB / EntityDimensions --- */
+/* [T5 MATH] new AABB(double...) (min/max normalised) */
+static Mc777Aabb mc777_aabb(double x1, double y1, double z1, double x2,
+    double y2, double z2) MC777_UNUSED;
+/* [T5 MATH] new AABB(BlockPos) */
+static Mc777Aabb mc777_aabb_of_block(Mc777BlockPos pos) MC777_UNUSED;
+/* [T5 MATH] AABB.ofSize */
+static Mc777Aabb mc777_aabb_of_size(Mc777Vec3 center, double width,
+    double height, double depth) MC777_UNUSED;
+/* [T5 MATH] AABB.encapsulatingFullBlocks */
+static Mc777Aabb mc777_aabb_encapsulating_full_blocks(Mc777BlockPos a,
+    Mc777BlockPos b) MC777_UNUSED;
+/* [T5 MATH] AABB.move(double, double, double) */
+static Mc777Aabb mc777_aabb_move(Mc777Aabb box, double dx, double dy,
+    double dz) MC777_UNUSED;
+/* [T5 MATH] AABB.move(Vec3) */
+static Mc777Aabb mc777_aabb_move_vec(Mc777Aabb box,
+    Mc777Vec3 delta) MC777_UNUSED;
+/* [T5 MATH] AABB.inflate(double, double, double) */
+static Mc777Aabb mc777_aabb_inflate(Mc777Aabb box, double x, double y,
+    double z) MC777_UNUSED;
+/* [T5 MATH] AABB.inflate(double) */
+static Mc777Aabb mc777_aabb_inflate_all(Mc777Aabb box,
+    double amount) MC777_UNUSED;
+/* [T5 MATH] AABB.deflate(double, double, double) */
+static Mc777Aabb mc777_aabb_deflate(Mc777Aabb box, double x, double y,
+    double z) MC777_UNUSED;
+/* [T5 MATH] AABB.deflate(double) */
+static Mc777Aabb mc777_aabb_deflate_all(Mc777Aabb box,
+    double amount) MC777_UNUSED;
+/* [T5 MATH] AABB.expandTowards(Vec3) */
+static Mc777Aabb mc777_aabb_expand_towards(Mc777Aabb box,
+    Mc777Vec3 delta) MC777_UNUSED;
+/* [T5 MATH] AABB.contract */
+static Mc777Aabb mc777_aabb_contract(Mc777Aabb box, double x, double y,
+    double z) MC777_UNUSED;
+/* [T5 MATH] AABB.intersect */
+static Mc777Aabb mc777_aabb_intersect(Mc777Aabb a, Mc777Aabb b) MC777_UNUSED;
+/* [T5 MATH] AABB.minmax */
+static Mc777Aabb mc777_aabb_minmax(Mc777Aabb a, Mc777Aabb b) MC777_UNUSED;
+/* [T5 MATH] AABB.intersects(AABB) */
+static bool mc777_aabb_intersects(Mc777Aabb a, Mc777Aabb b) MC777_UNUSED;
+/* [T5 MATH] AABB.intersects(double...) */
+static bool mc777_aabb_intersects_xyz(Mc777Aabb box, double x0, double y0,
+    double z0, double x1, double y1, double z1) MC777_UNUSED;
+/* [T5 MATH] AABB.contains(Vec3) */
+static bool mc777_aabb_contains(Mc777Aabb box, Mc777Vec3 point) MC777_UNUSED;
+/* [T5 MATH] AABB.getSize */
+static double mc777_aabb_get_size(Mc777Aabb box) MC777_UNUSED;
+/* [T5 MATH] AABB.getXsize */
+static double mc777_aabb_get_xsize(Mc777Aabb box) MC777_UNUSED;
+/* [T5 MATH] AABB.getYsize */
+static double mc777_aabb_get_ysize(Mc777Aabb box) MC777_UNUSED;
+/* [T5 MATH] AABB.getZsize */
+static double mc777_aabb_get_zsize(Mc777Aabb box) MC777_UNUSED;
+/* [T5 MATH] AABB.min(Direction.Axis) */
+static double mc777_aabb_min(Mc777Aabb box, Mc777Axis axis) MC777_UNUSED;
+/* [T5 MATH] AABB.max(Direction.Axis) */
+static double mc777_aabb_max(Mc777Aabb box, Mc777Axis axis) MC777_UNUSED;
+/* [T5 MATH] AABB.getCenter */
+static Mc777Vec3 mc777_aabb_get_center(Mc777Aabb box) MC777_UNUSED;
+/* [T5 MATH] AABB.getBottomCenter */
+static Mc777Vec3 mc777_aabb_get_bottom_center(Mc777Aabb box) MC777_UNUSED;
+/* [T5 MATH] AABB.distanceToSqr(Vec3) */
+static double mc777_aabb_distance_to_sqr(Mc777Aabb box,
+    Mc777Vec3 point) MC777_UNUSED;
+/* [T5 MATH] AABB.clip(Vec3, Vec3): true and *hit when it hits */
+static bool mc777_aabb_clip(Mc777Aabb box, Mc777Vec3 from, Mc777Vec3 to,
+    Mc777Vec3 *hit) MC777_UNUSED;
+/* [T5 MATH] EntityDimensions.makeBoundingBox(Vec3) */
+static Mc777Aabb mc777_dimensions_make_bounding_box(const Mc777EntityDimensions *dimensions,
+    Mc777Vec3 position) MC777_UNUSED;
+/* [T5 MATH] EntityDimensions.scale(float) */
+static Mc777EntityDimensions mc777_dimensions_scale(const Mc777EntityDimensions *dimensions,
+    float factor) MC777_UNUSED;
+
+/* --- MATH: VoxelShape / Shapes --- */
+/* [T5 MATH] Shapes.empty() */
+static void mc777_shape_empty(Mc777Shape *out) MC777_UNUSED;
+/* [T5 MATH] Shapes.block() */
+static void mc777_shape_block(Mc777Shape *out) MC777_UNUSED;
+/* [T5 MATH] Shapes.INFINITY */
+static void mc777_shape_infinity(Mc777Shape *out) MC777_UNUSED;
+/* [T5 MATH] Shapes.box (false where Mojang throws) */
+static bool mc777_shapes_box(double min_x, double min_y, double min_z,
+    double max_x, double max_y, double max_z, Mc777Shape *out) MC777_UNUSED;
+/* [T5 MATH] Shapes.create(AABB) */
+static void mc777_shapes_create(Mc777Aabb box, Mc777Shape *out) MC777_UNUSED;
+/* [T5 MATH] Shapes.join (optimised); false when the result exceeds inline storage */
+static bool mc777_shapes_join(const Mc777Shape *first, const Mc777Shape *second,
+    Mc777BooleanOp op, Mc777Shape *out) MC777_UNUSED;
+/* [T5 MATH] Shapes.joinIsNotEmpty */
+static bool mc777_shapes_join_is_not_empty(const Mc777Shape *first,
+    const Mc777Shape *second, Mc777BooleanOp op) MC777_UNUSED;
+/* [T5 MATH] Shapes.collide(Axis, AABB, Iterable, double) */
+static double mc777_shapes_collide(Mc777Axis axis, Mc777Aabb moving,
+    const Mc777ShapeList *shapes, double distance) MC777_UNUSED;
+/* [T5 MATH] BooleanOp.apply */
+static bool mc777_boolean_op_apply(Mc777BooleanOp op, bool first,
+    bool second) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.isEmpty */
+static bool mc777_shape_is_empty(const Mc777Shape *shape) MC777_UNUSED;
+/* [T5 MATH] identity test shape == Shapes.block() */
+static bool mc777_shape_is_block_singleton(const Mc777Shape *shape) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.min(Axis) */
+static double mc777_shape_min(const Mc777Shape *shape,
+    Mc777Axis axis) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.max(Axis) */
+static double mc777_shape_max(const Mc777Shape *shape,
+    Mc777Axis axis) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.bounds */
+static Mc777Aabb mc777_shape_bounds(const Mc777Shape *shape) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.move(double, double, double); false past MC777_SHAPE_MAX_OFFSETS */
+static bool mc777_shape_move(const Mc777Shape *shape, double dx, double dy,
+    double dz, Mc777Shape *out) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.collide */
+static double mc777_shape_collide(const Mc777Shape *shape, Mc777Axis axis,
+    Mc777Aabb moving, double distance) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.toAabbs (appends) */
+static bool mc777_shape_to_aabbs(const Mc777Shape *shape,
+    Mc777AabbList *out) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.get(Axis, int) */
+static double mc777_shape_get_coord(const Mc777Shape *shape, Mc777Axis axis,
+    int32_t index) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.getCoords(Axis).size() */
+static int32_t mc777_shape_coord_count(const Mc777Shape *shape,
+    Mc777Axis axis) MC777_UNUSED;
+/* [T5 MATH] VoxelShape.findIndex / CubeVoxelShape.findIndex */
+static int32_t mc777_shape_find_index(const Mc777Shape *shape, Mc777Axis axis,
+    double coord) MC777_UNUSED;
+/* [T5 MATH] DiscreteVoxelShape.isFull */
+static bool mc777_shape_is_full(const Mc777Shape *shape, int32_t x, int32_t y,
+    int32_t z) MC777_UNUSED;
+/* [T5 MATH] List.add (sets list->failed on allocation failure) */
+static bool mc777_shape_list_push(Mc777ShapeList *list,
+    const Mc777Shape *shape) MC777_UNUSED;
+/* [T5 MATH] List.clear (keeps capacity) */
+static void mc777_shape_list_clear(Mc777ShapeList *list) MC777_UNUSED;
+/* [T5 MATH] releases list storage */
+static void mc777_shape_list_free(Mc777ShapeList *list) MC777_UNUSED;
+/* [T5 MATH] List.add */
+static bool mc777_aabb_list_push(Mc777AabbList *list,
+    Mc777Aabb box) MC777_UNUSED;
+/* [T5 MATH] List.clear (keeps capacity) */
+static void mc777_aabb_list_clear(Mc777AabbList *list) MC777_UNUSED;
+/* [T5 MATH] releases list storage */
+static void mc777_aabb_list_free(Mc777AabbList *list) MC777_UNUSED;
+
+/* --- WORLD: storage and packets --- */
+/* [T6 WORLD] ClientLevel construction (empty chunk storage, default WorldBorder) */
+static bool mc777_world_init(McWorld *world, int32_t min_y, int32_t height,
+    bool columns_loaded_by_default, McError *error) MC777_UNUSED;
+/* [T6 WORLD] releases chunk storage and tracked entities */
+static void mc777_world_free(McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] LevelChunk.setBlockState (keeps LevelChunkSection counts) */
+static bool mc777_world_set_block_state(McWorld *world, Mc777BlockPos pos,
+    int32_t state_id, McError *error) MC777_UNUSED;
+/* [T6 WORLD] state id, -1 when the column is unloaded or y is outside the build height */
+static int32_t mc777_world_get_block_raw(const McWorld *world,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T6 WORLD] ClientPacketListener.handle* for world packets (chunks, blocks, border, entities) */
+static bool mc777_world_apply_packet(McWorld *world, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error) MC777_UNUSED;
+/* [T6 WORLD] ClientLevel.tick (game time, WorldBorder.tick, tracked entity interpolation) */
+static void mc777_world_tick(McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] ClientLevel.getBlockState (air when unloaded or outside height) */
+static int32_t mc777_world_get_block_state(const McWorld *world,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T6 WORLD] mc777_block_phys(getBlockState(pos)), never NULL */
+static const Mc777BlockPhys *mc777_world_get_block_phys(const McWorld *world,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T6 WORLD] ClientChunkCache.hasChunk */
+static bool mc777_world_has_chunk(const McWorld *world, int32_t chunk_x,
+    int32_t chunk_z) MC777_UNUSED;
+/* [T6 WORLD] LevelReader.hasChunkAt(BlockPos) */
+static bool mc777_world_has_chunk_at(const McWorld *world,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T6 WORLD] LevelReader.hasChunksAt(int, int, int, int) */
+static bool mc777_world_has_chunks_at(const McWorld *world, int32_t x0,
+    int32_t z0, int32_t x1, int32_t z1) MC777_UNUSED;
+/* [T6 WORLD] LevelChunkSection.hasFluid (fluidCount from the chunk packet, kept by setBlockState) */
+static bool mc777_world_section_has_fluid(const McWorld *world, int32_t chunk_x,
+    int32_t section_y, int32_t chunk_z, bool *chunk_loaded) MC777_UNUSED;
+/* [T6 WORLD] LevelHeightAccessor.getMinY */
+static int32_t mc777_world_min_y(const McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] LevelHeightAccessor.getMaxY */
+static int32_t mc777_world_max_y(const McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] LevelHeightAccessor.isOutsideBuildHeight(int) */
+static bool mc777_world_is_outside_build_height(const McWorld *world,
+    int32_t y) MC777_UNUSED;
+
+/* --- WORLD: block shapes and collision getters --- */
+/* [T6 WORLD] BlockBehaviour.BlockStateBase.getOffset (offsetFunction) */
+static Mc777Vec3 mc777_block_offset(const Mc777BlockPhys *phys,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T6 WORLD] BlockStateBase.getCollisionShape(level, pos, context) in block-local coordinates */
+static bool mc777_block_collision_shape(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos, const Mc777CollisionContext *context,
+    Mc777Shape *out) MC777_UNUSED;
+/* [T6 WORLD] BlockStateBase.getEntityInsideCollisionShape */
+static bool mc777_block_entity_inside_shape(const McWorld *world,
+    int32_t state_id, Mc777BlockPos pos, const McLocalPlayer *player,
+    Mc777Shape *out) MC777_UNUSED;
+/* [T6 WORLD] BlockStateBase.isFaceSturdy(level, pos, direction) (SupportType.FULL) */
+static bool mc777_block_is_face_sturdy(const Mc777BlockPhys *phys,
+    Mc777Direction direction) MC777_UNUSED;
+/* [T6 WORLD] CollisionContext.of(Entity) (EntityCollisionContext) */
+static Mc777CollisionContext mc777_collision_context_of(const McLocalPlayer *player) MC777_UNUSED;
+/* [T6 WORLD] CollisionContext.withPosition(Entity, double) */
+static Mc777CollisionContext mc777_collision_context_with_position(const McLocalPlayer *player,
+    double entity_bottom) MC777_UNUSED;
+/* [T6 WORLD] CollisionContext.empty() */
+static Mc777CollisionContext mc777_collision_context_empty(void) MC777_UNUSED;
+/* [T6 WORLD] EntityCollisionContext.isAbove */
+static bool mc777_collision_context_is_above(const Mc777CollisionContext *context,
+    const Mc777Shape *shape, Mc777BlockPos pos,
+    bool default_value) MC777_UNUSED;
+/* [T6 WORLD] BlockCollisions iteration (Cursor3D order, shapes moved to world coordinates); false when the visitor stopped */
+static bool mc777_world_for_each_block_collision(const McWorld *world,
+    const Mc777CollisionContext *context, Mc777Aabb box,
+    bool only_suffocating_blocks, Mc777BlockShapeVisitor visit,
+    void *userdata) MC777_UNUSED;
+/* [T6 WORLD] CollisionGetter.getBlockCollisions (appends) */
+static bool mc777_world_get_block_collisions(const McWorld *world,
+    const Mc777CollisionContext *context, Mc777Aabb box,
+    Mc777ShapeList *out) MC777_UNUSED;
+/* [T6 WORLD] EntityGetter.getEntityCollisions (appends) */
+static bool mc777_world_get_entity_collisions(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box,
+    Mc777ShapeList *out) MC777_UNUSED;
+/* [T6 WORLD] CollisionGetter.noCollision(Entity, AABB[, boolean]) */
+static bool mc777_world_no_collision(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box, bool check_liquid) MC777_UNUSED;
+/* [T6 WORLD] CollisionGetter.noBlockCollision(Entity, AABB) */
+static bool mc777_world_no_block_collision(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box) MC777_UNUSED;
+/* [T6 WORLD] CollisionGetter.collidesWithSuffocatingBlock */
+static bool mc777_world_collides_with_suffocating_block(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box) MC777_UNUSED;
+/* [T6 WORLD] CollisionGetter.findSupportingBlock */
+static bool mc777_world_find_supporting_block(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box,
+    Mc777BlockPos *out) MC777_UNUSED;
+/* [T6 WORLD] BlockGetter.forEachBlockIntersectedBetween */
+static bool mc777_world_for_each_block_intersected_between(Mc777Vec3 from,
+    Mc777Vec3 to, Mc777Aabb box, Mc777BlockStepVisitor visit,
+    void *userdata) MC777_UNUSED;
+/* [T6 WORLD] BlockGetter.clip */
+static bool mc777_world_clip(const McWorld *world,
+    const Mc777ClipContext *context, Mc777BlockHitResult *out) MC777_UNUSED;
+
+/* --- WORLD: world border --- */
+/* [T6 WORLD] WorldBorder.setCenter + WorldBorder.setSize */
+static void mc777_border_set(McWorld *world, double center_x, double center_z,
+    double size) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.lerpSizeBetween */
+static void mc777_border_lerp_size_between(McWorld *world, double from,
+    double to, int64_t ticks, int64_t game_time) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.tick */
+static void mc777_border_tick(McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.getMinX */
+static double mc777_border_min_x(const McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.getMaxX */
+static double mc777_border_max_x(const McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.getMinZ */
+static double mc777_border_min_z(const McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.getMaxZ */
+static double mc777_border_max_z(const McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.getSize */
+static double mc777_border_size(const McWorld *world) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.getCollisionShape */
+static bool mc777_border_collision_shape(const McWorld *world,
+    Mc777Shape *out) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.isWithinBounds(double, double) */
+static bool mc777_border_is_within_bounds_xz(const McWorld *world, double x,
+    double z) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.isWithinBounds(AABB) */
+static bool mc777_border_is_within_bounds_aabb(const McWorld *world,
+    Mc777Aabb box) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.isInsideCloseToBorder(Entity, AABB) */
+static bool mc777_border_is_inside_close_to_border(const McWorld *world,
+    const McLocalPlayer *player, Mc777Aabb box) MC777_UNUSED;
+/* [T6 WORLD] WorldBorder.getDistanceToBorder(double, double) */
+static double mc777_border_distance_to_border(const McWorld *world, double x,
+    double z) MC777_UNUSED;
+
+/* --- MOVE: Entity state --- */
+/* [T7 MOVE] Entity.<init> field defaults (allocates visitedBlocks) */
+static bool mc777_entity_init(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] releases visitedBlocks storage */
+static void mc777_entity_free(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.setPos(Vec3) */
+static void mc777_entity_set_pos(McLocalPlayer *player,
+    Mc777Vec3 position) MC777_UNUSED;
+/* [T7 MOVE] Entity.setPosRaw */
+static void mc777_entity_set_pos_raw(McLocalPlayer *player, double x, double y,
+    double z) MC777_UNUSED;
+/* [T7 MOVE] Entity.makeBoundingBox(Vec3) */
+static Mc777Aabb mc777_entity_make_bounding_box(const McLocalPlayer *player,
+    Mc777Vec3 position) MC777_UNUSED;
+/* [T7 MOVE] Entity.setBoundingBox */
+static void mc777_entity_set_bounding_box(McLocalPlayer *player,
+    Mc777Aabb box) MC777_UNUSED;
+/* [T7 MOVE] Entity.reapplyPosition */
+static void mc777_entity_reapply_position(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.setDeltaMovement(Vec3) */
+static void mc777_entity_set_delta_movement(McLocalPlayer *player,
+    Mc777Vec3 delta) MC777_UNUSED;
+/* [T7 MOVE] Entity.addDeltaMovement */
+static void mc777_entity_add_delta_movement(McLocalPlayer *player,
+    Mc777Vec3 delta) MC777_UNUSED;
+/* [T7 MOVE] Entity.push(double, double, double) */
+static void mc777_entity_push(McLocalPlayer *player, double x, double y,
+    double z) MC777_UNUSED;
+/* [T7 MOVE] Entity.setYRot */
+static void mc777_entity_set_y_rot(McLocalPlayer *player,
+    float y_rot) MC777_UNUSED;
+/* [T7 MOVE] Entity.setXRot */
+static void mc777_entity_set_x_rot(McLocalPlayer *player,
+    float x_rot) MC777_UNUSED;
+/* [T7 MOVE] Entity.setOldPosAndRot() */
+static void mc777_entity_set_old_pos_and_rot(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.commonTick */
+static void mc777_entity_common_tick(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.snapTo(double, double, double, float, float) */
+static void mc777_entity_snap_to(McLocalPlayer *player, double x, double y,
+    double z, float y_rot, float x_rot) MC777_UNUSED;
+/* [T7 MOVE] Entity.absSnapTo(double, double, double, float, float) */
+static void mc777_entity_abs_snap_to(McLocalPlayer *player, double x, double y,
+    double z, float y_rot, float x_rot) MC777_UNUSED;
+/* [T7 MOVE] Entity.setOnGround */
+static void mc777_entity_set_on_ground(McLocalPlayer *player,
+    bool on_ground) MC777_UNUSED;
+/* [T7 MOVE] Entity.setOnGroundWithMovement(boolean, boolean, Vec3) */
+static void mc777_entity_set_on_ground_with_movement(McLocalPlayer *player,
+    bool on_ground, bool horizontal_collision, Mc777Vec3 movement) MC777_UNUSED;
+/* [T7 MOVE] Entity.checkSupportingBlock (movement may be NULL) */
+static void mc777_entity_check_supporting_block(McLocalPlayer *player,
+    bool on_ground, const Mc777Vec3 *movement) MC777_UNUSED;
+/* [T7 MOVE] Entity.resetFallDistance */
+static void mc777_entity_reset_fall_distance(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.getSharedFlag */
+static bool mc777_entity_get_shared_flag(const McLocalPlayer *player,
+    int32_t flag) MC777_UNUSED;
+/* [T7 MOVE] Entity.setSharedFlag */
+static void mc777_entity_set_shared_flag(McLocalPlayer *player, int32_t flag,
+    bool value) MC777_UNUSED;
+/* [T7 MOVE] Entity.isShiftKeyDown (virtual: LocalPlayer.isShiftKeyDown) */
+static bool mc777_entity_is_shift_key_down(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.setShiftKeyDown */
+static void mc777_entity_set_shift_key_down(McLocalPlayer *player,
+    bool down) MC777_UNUSED;
+/* [T7 MOVE] Entity.isSteppingCarefully */
+static bool mc777_entity_is_stepping_carefully(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.isSuppressingBounce (Player override) */
+static bool mc777_entity_is_suppressing_bounce(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.isCrouching (virtual: LocalPlayer.isCrouching) */
+static bool mc777_entity_is_crouching(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.isSprinting */
+static bool mc777_entity_is_sprinting(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.setPose */
+static void mc777_entity_set_pose(McLocalPlayer *player,
+    int32_t pose) MC777_UNUSED;
+/* [T7 MOVE] Entity.hasPose */
+static bool mc777_entity_has_pose(const McLocalPlayer *player,
+    int32_t pose) MC777_UNUSED;
+/* [T7 MOVE] Entity.refreshDimensions */
+static void mc777_entity_refresh_dimensions(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.getEyeY */
+static double mc777_entity_get_eye_y(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.getLookAngle */
+static Mc777Vec3 mc777_entity_get_look_angle(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.isFree(double, double, double) */
+static bool mc777_entity_is_free(McLocalPlayer *player, double dx, double dy,
+    double dz) MC777_UNUSED;
+/* [T7 MOVE] Entity.canSimulateMovement */
+static bool mc777_entity_can_simulate_movement(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.isLocalInstanceAuthoritative */
+static bool mc777_entity_is_local_instance_authoritative(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.isAffectedByBlocks */
+static bool mc777_entity_is_affected_by_blocks(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.getInBlockState (cached) */
+static int32_t mc777_entity_get_in_block_state(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.baseTick */
+static void mc777_entity_base_tick(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.checkBelowWorld */
+static void mc777_entity_check_below_world(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.getInputVector */
+static Mc777Vec3 mc777_entity_get_input_vector(Mc777Vec3 input, float speed,
+    float y_rot) MC777_UNUSED;
+/* [T7 MOVE] Entity.moveRelative */
+static void mc777_entity_move_relative(McLocalPlayer *player, float speed,
+    Mc777Vec3 input) MC777_UNUSED;
+
+/* --- MOVE: Entity.move and collision --- */
+/* [T7 MOVE] Entity.move (virtual: LocalPlayer.move) */
+static void mc777_entity_move(McLocalPlayer *player, Mc777MoverType mover_type,
+    Mc777Vec3 movement) MC777_UNUSED;
+/* [T7 MOVE] Entity.collide */
+static Mc777Vec3 mc777_entity_collide(McLocalPlayer *player,
+    Mc777Vec3 movement) MC777_UNUSED;
+/* [T7 MOVE] Entity.collideBoundingBox */
+static Mc777Vec3 mc777_entity_collide_bounding_box(const McLocalPlayer *player,
+    Mc777Vec3 movement, Mc777Aabb box,
+    const Mc777ShapeList *entity_colliders) MC777_UNUSED;
+/* [T7 MOVE] Entity.collectColliders / collectCollidersIgnoringWorldBorder */
+static bool mc777_entity_collect_colliders(const McLocalPlayer *player,
+    const Mc777ShapeList *entity_colliders, Mc777Aabb box,
+    bool ignore_world_border, Mc777ShapeList *out) MC777_UNUSED;
+/* [T7 MOVE] Entity.collectCandidateStepUpHeights (sorted) */
+static size_t mc777_entity_collect_candidate_step_up_heights(Mc777Aabb box,
+    const Mc777ShapeList *colliders, float max_step, float step_height_to_skip,
+    float *out, size_t capacity) MC777_UNUSED;
+/* [T7 MOVE] Entity.collideWithShapes */
+static Mc777Vec3 mc777_entity_collide_with_shapes(Mc777Vec3 movement,
+    Mc777Aabb box, const Mc777ShapeList *shapes) MC777_UNUSED;
+/* [T7 MOVE] Entity.maybeBackOffFromEdge (Player override) */
+static Mc777Vec3 mc777_entity_maybe_back_off_from_edge(McLocalPlayer *player,
+    Mc777Vec3 delta, Mc777MoverType mover_type) MC777_UNUSED;
+/* [T7 MOVE] Player.canFallAtLeast */
+static bool mc777_player_can_fall_at_least(const McLocalPlayer *player,
+    double dx, double dz, double min_height) MC777_UNUSED;
+/* [T7 MOVE] Player.isAboveGround */
+static bool mc777_player_is_above_ground(const McLocalPlayer *player,
+    float max_up_step) MC777_UNUSED;
+/* [T7 MOVE] Player.isStayingOnGroundSurface */
+static bool mc777_player_is_staying_on_ground_surface(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.isHorizontalCollisionMinor (virtual: LocalPlayer override) */
+static bool mc777_entity_is_horizontal_collision_minor(const McLocalPlayer *player,
+    Mc777Vec3 movement) MC777_UNUSED;
+/* [T7 MOVE] Entity.checkFallDamage (LivingEntity/Player overrides) */
+static void mc777_entity_check_fall_damage(McLocalPlayer *player, double ya,
+    bool on_ground, int32_t on_state, Mc777BlockPos pos) MC777_UNUSED;
+/* [T7 MOVE] Entity.restituteMovementAfterCollisions */
+static void mc777_entity_restitute_movement_after_collisions(McLocalPlayer *player,
+    int32_t effect_state, bool x_collision, bool z_collision,
+    Mc777Vec3 movement) MC777_UNUSED;
+/* [T7 MOVE] Entity.getOnPos(float) */
+static Mc777BlockPos mc777_entity_get_on_pos(const McLocalPlayer *player,
+    float offset) MC777_UNUSED;
+/* [T7 MOVE] Entity.getOnPosLegacy */
+static Mc777BlockPos mc777_entity_get_on_pos_legacy(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.getBlockPosBelowThatAffectsMyMovement */
+static Mc777BlockPos mc777_entity_get_block_pos_below_that_affects_my_movement(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.getBlockSpeedFactor (LivingEntity/Player overrides) */
+static float mc777_entity_get_block_speed_factor(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.getBlockJumpFactor */
+static float mc777_entity_get_block_jump_factor(const McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.addMovementThisTick */
+static void mc777_entity_add_movement_this_tick(McLocalPlayer *player,
+    Mc777Movement movement) MC777_UNUSED;
+/* [T7 MOVE] Entity.removeLatestMovementRecording */
+static void mc777_entity_remove_latest_movement_recording(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.clearMovementThisTick */
+static void mc777_entity_clear_movement_this_tick(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.applyEffectsFromBlocks() */
+static void mc777_entity_apply_effects_from_blocks(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.applyEffectsFromBlocksForLastMovements */
+static void mc777_entity_apply_effects_from_blocks_for_last_movements(McLocalPlayer *player) MC777_UNUSED;
+/* [T7 MOVE] Entity.applyEffectsFromBlocks(Vec3, Vec3) */
+static void mc777_entity_apply_effects_from_blocks_between(McLocalPlayer *player,
+    Mc777Vec3 from, Mc777Vec3 to) MC777_UNUSED;
+/* [T7 MOVE] Entity.checkInsideBlocks */
+static void mc777_entity_check_inside_blocks(McLocalPlayer *player,
+    const Mc777Movement *movements, size_t count) MC777_UNUSED;
+/* [T7 MOVE] Entity.collidedWithShapeMovingFrom */
+static bool mc777_entity_collided_with_shape_moving_from(const McLocalPlayer *player,
+    Mc777Vec3 from, Mc777Vec3 to, const Mc777AabbList *boxes) MC777_UNUSED;
+/* [T7 MOVE] Entity.makeStuckInBlock (Player override) */
+static void mc777_entity_make_stuck_in_block(McLocalPlayer *player,
+    int32_t state_id, Mc777Vec3 speed_multiplier) MC777_UNUSED;
+/* [T7 MOVE] Block.entityInside dispatch (WebBlock, SweetBerryBushBlock, PowderSnowBlock, HoneyBlock; fluids/bubble columns -> FLUID) */
+static void mc777_block_entity_inside(McLocalPlayer *player, int32_t state_id,
+    Mc777BlockPos pos, bool is_precise) MC777_UNUSED;
+/* [T7 MOVE] Block.stepOn dispatch (SlimeBlock) */
+static void mc777_block_step_on(McLocalPlayer *player, int32_t state_id,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T7 MOVE] Block.fallOn dispatch */
+static void mc777_block_fall_on(McLocalPlayer *player, int32_t state_id,
+    Mc777BlockPos pos, double fall_distance) MC777_UNUSED;
+
+/* --- TRAVEL: construction, snapshot, ticks --- */
+/* [T8 TRAVEL] LivingEntity.<init> (attributes, health) */
+static void mc777_living_init(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player/Avatar.<init> (abilities, player attribute bases) */
+static void mc777_player_init(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] places the player at state (Entity.snapTo, deltas, flags) and clears transient state */
+static void mc777_player_reset_state(McLocalPlayer *player,
+    const McPlayerState *state) MC777_UNUSED;
+/* [T8 TRAVEL] McPlayerState of the current state (flags through the virtual accessors) */
+static void mc777_player_snapshot(const McLocalPlayer *player,
+    McPlayerState *out) MC777_UNUSED;
+/* [T8 TRAVEL] O1 driver: apply input, then ClientLevel.tickNonPassenger (commonTick + tick) */
+static bool mc777_player_tick_move(McLocalPlayer *player,
+    const McPlayerMoveInput *input, McError *error) MC777_UNUSED;
+/* [T8 TRAVEL] Entity.tick (virtual: LocalPlayer.tick or Player.tick) */
+static void mc777_entity_tick(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player.tick */
+static void mc777_player_tick(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.tick */
+static void mc777_living_tick(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.baseTick */
+static void mc777_living_base_tick(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.aiStep virtual entry (LocalPlayer.aiStep or Player.aiStep) */
+static void mc777_entity_ai_step(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player.aiStep */
+static void mc777_player_ai_step(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.aiStep */
+static void mc777_living_ai_step(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.applyInput (virtual: LocalPlayer.applyInput) */
+static void mc777_living_apply_input(McLocalPlayer *player) MC777_UNUSED;
+
+/* --- TRAVEL: travel --- */
+/* [T8 TRAVEL] Player.travel */
+static void mc777_player_travel(McLocalPlayer *player,
+    Mc777Vec3 input) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.travel */
+static void mc777_living_travel(McLocalPlayer *player,
+    Mc777Vec3 input) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.travelInAir */
+static void mc777_living_travel_in_air(McLocalPlayer *player,
+    Mc777Vec3 input) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.travelFallFlying */
+static void mc777_living_travel_fall_flying(McLocalPlayer *player,
+    Mc777Vec3 input) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.updateFallFlyingMovement */
+static Mc777Vec3 mc777_living_update_fall_flying_movement(McLocalPlayer *player,
+    Mc777Vec3 movement) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.handleRelativeFrictionAndCalculateMovement */
+static Mc777Vec3 mc777_living_handle_relative_friction_and_calculate_movement(McLocalPlayer *player,
+    Mc777Vec3 input, float block_friction) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.handleOnClimbable */
+static Mc777Vec3 mc777_living_handle_on_climbable(McLocalPlayer *player,
+    Mc777Vec3 delta) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.onClimbable (Player override) */
+static bool mc777_living_on_climbable(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.getFrictionInfluencedSpeed */
+static float mc777_living_get_friction_influenced_speed(McLocalPlayer *player,
+    float block_friction) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.getSpeed */
+static float mc777_living_get_speed(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.setSpeed */
+static void mc777_living_set_speed(McLocalPlayer *player,
+    float speed) MC777_UNUSED;
+/* [T8 TRAVEL] Player.getFlyingSpeed */
+static float mc777_player_get_flying_speed(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Entity.getGravity (LivingEntity.getDefaultGravity: GRAVITY attribute) */
+static double mc777_entity_get_gravity(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.getEffectiveGravity */
+static double mc777_living_get_effective_gravity(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Entity.getAirDrag / LivingEntity override (AIR_DRAG_MODIFIER) */
+static float mc777_entity_get_air_drag(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.jumpFromGround */
+static void mc777_living_jump_from_ground(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.getJumpPower() */
+static float mc777_living_get_jump_power(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.getJumpBoostPower */
+static float mc777_living_get_jump_boost_power(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Entity.maxUpStep (LivingEntity: STEP_HEIGHT attribute) */
+static float mc777_entity_max_up_step(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.isFallFlying */
+static bool mc777_living_is_fall_flying(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.updateFallFlying */
+static void mc777_living_update_fall_flying(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.canGlide (Player override) */
+static bool mc777_living_can_glide(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player.tryToStartFallFlying */
+static bool mc777_player_try_to_start_fall_flying(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player.startFallFlying */
+static void mc777_player_start_fall_flying(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player.stopFallFlying */
+static void mc777_player_stop_fall_flying(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.setSprinting (minecraft:sprinting modifier) */
+static void mc777_living_set_sprinting(McLocalPlayer *player,
+    bool sprinting) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.startAutoSpinAttack */
+static void mc777_living_start_auto_spin_attack(McLocalPlayer *player,
+    int32_t ticks, float damage, const Mc777ItemStack *item) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.isAutoSpinAttack */
+static bool mc777_living_is_auto_spin_attack(const McLocalPlayer *player) MC777_UNUSED;
+
+/* --- TRAVEL: pose and dimensions --- */
+/* [T8 TRAVEL] Player.updatePlayerPose */
+static void mc777_player_update_player_pose(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player.canPlayerFitWithinBlocksAndEntitiesWhen */
+static bool mc777_player_can_player_fit_within_blocks_and_entities_when(McLocalPlayer *player,
+    int32_t pose) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.getDimensions (Avatar.getDefaultDimensions scaled by getScale) */
+static Mc777EntityDimensions mc777_player_get_dimensions(McLocalPlayer *player,
+    int32_t pose) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.getScale (SCALE attribute) */
+static float mc777_living_get_scale(McLocalPlayer *player) MC777_UNUSED;
+
+/* --- TRAVEL: attributes, effects, abilities, items --- */
+/* [T8 TRAVEL] LivingEntity.getAttributeValue (AttributeInstance.getValue, cached) */
+static double mc777_living_get_attribute_value(McLocalPlayer *player,
+    Mc777AttributeId attribute) MC777_UNUSED;
+/* [T8 TRAVEL] AttributeInstance.getBaseValue */
+static double mc777_attribute_get_base(const McLocalPlayer *player,
+    Mc777AttributeId attribute) MC777_UNUSED;
+/* [T8 TRAVEL] AttributeInstance.setBaseValue */
+static void mc777_attribute_set_base(McLocalPlayer *player,
+    Mc777AttributeId attribute, double base) MC777_UNUSED;
+/* [T8 TRAVEL] AttributeInstance.addOrUpdateTransientModifier */
+static bool mc777_attribute_add_or_update_modifier(McLocalPlayer *player,
+    Mc777AttributeId attribute, const char *id, double amount,
+    int operation) MC777_UNUSED;
+/* [T8 TRAVEL] AttributeInstance.removeModifier(Identifier) */
+static bool mc777_attribute_remove_modifier(McLocalPlayer *player,
+    Mc777AttributeId attribute, const char *id) MC777_UNUSED;
+/* [T8 TRAVEL] AttributeInstance.hasModifier(Identifier) */
+static bool mc777_attribute_has_modifier(const McLocalPlayer *player,
+    Mc777AttributeId attribute, const char *id) MC777_UNUSED;
+/* [T8 TRAVEL] AttributeInstance.removeModifiers */
+static void mc777_attribute_remove_modifiers(McLocalPlayer *player,
+    Mc777AttributeId attribute) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.tickEffects (client: MobEffectInstance.tickClient) */
+static void mc777_living_tick_effects(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.hasEffect */
+static bool mc777_living_has_effect(const McLocalPlayer *player,
+    Mc777EffectId effect) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.getEffect, NULL when absent */
+static const Mc777EffectInstance *mc777_living_get_effect(const McLocalPlayer *player,
+    Mc777EffectId effect) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.forceAddEffect (ClientPacketListener.handleUpdateMobEffect) */
+static bool mc777_living_add_effect(McLocalPlayer *player, Mc777EffectId effect,
+    int32_t amplifier, int32_t duration, bool ambient, bool visible,
+    bool show_icon) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.removeEffectNoUpdate */
+static void mc777_living_remove_effect(McLocalPlayer *player,
+    Mc777EffectId effect) MC777_UNUSED;
+/* [T8 TRAVEL] ClientPacketListener.handlePlayerAbilities */
+static void mc777_player_set_abilities(McLocalPlayer *player, uint8_t flags,
+    float fly_speed, float walk_speed) MC777_UNUSED;
+/* [T8 TRAVEL] GameType.updatePlayerAbilities (MultiPlayerGameMode.setLocalMode) */
+static void mc777_player_set_game_mode(McLocalPlayer *player,
+    int32_t game_mode) MC777_UNUSED;
+/* [T8 TRAVEL] Player.isSpectator */
+static bool mc777_player_is_spectator(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player.isCreative */
+static bool mc777_player_is_creative(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] Player.hasEnoughFoodToDoExhaustiveManoeuvres */
+static bool mc777_player_has_enough_food_to_do_exhaustive_manoeuvres(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.isUsingItem */
+static bool mc777_living_is_using_item(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.updatingUsingItem */
+static void mc777_living_update_using_item(McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.isAlive */
+static bool mc777_living_is_alive(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.isSleeping */
+static bool mc777_living_is_sleeping(const McLocalPlayer *player) MC777_UNUSED;
+/* [T8 TRAVEL] LivingEntity.canGlideUsing */
+static bool mc777_living_can_glide_using(const Mc777ItemStack *item,
+    Mc777EquipmentSlot slot) MC777_UNUSED;
+
+/* --- FLUID: fluid states --- */
+/* [T9 FLUID] Fluid.isSame */
+static bool mc777_fluid_is_same(Mc777FluidType a,
+    Mc777FluidType b) MC777_UNUSED;
+/* [T9 FLUID] FluidState.is(TagKey) */
+static bool mc777_fluid_is_tag(Mc777FluidType fluid,
+    Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] FluidState.getHeight (FlowingFluid.getHeight) */
+static float mc777_fluid_get_height(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T9 FLUID] FluidState.getHeightForCamera */
+static float mc777_fluid_get_height_for_camera(const McWorld *world,
+    int32_t state_id, Mc777BlockPos pos) MC777_UNUSED;
+/* [T9 FLUID] FluidState.getFlow (FlowingFluid.getFlow) */
+static Mc777Vec3 mc777_fluid_get_flow(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T9 FLUID] FluidState.getShape (FlowingFluid.getShape) */
+static bool mc777_fluid_get_shape(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos, Mc777Shape *out) MC777_UNUSED;
+
+/* --- FLUID: entity fluid interaction --- */
+/* [T9 FLUID] EntityFluidInteraction.update */
+static bool mc777_fluid_interaction_update(McLocalPlayer *player,
+    bool ignore_current) MC777_UNUSED;
+/* [T9 FLUID] EntityFluidInteraction.getFluidHeight */
+static double mc777_fluid_interaction_get_height(const McLocalPlayer *player,
+    Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] EntityFluidInteraction.isInFluid */
+static bool mc777_fluid_interaction_is_in(const McLocalPlayer *player,
+    Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] EntityFluidInteraction.isEyeInFluid */
+static bool mc777_fluid_interaction_is_eye_in(const McLocalPlayer *player,
+    Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] EntityFluidInteraction.applyCurrentTo */
+static void mc777_fluid_interaction_apply_current(McLocalPlayer *player,
+    Mc777FluidTag tag, double scale) MC777_UNUSED;
+/* [T9 FLUID] Entity.updateFluidInteraction */
+static bool mc777_entity_update_fluid_interaction(McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.getFluidInteractionBox (false = null) */
+static bool mc777_entity_get_fluid_interaction_box(const McLocalPlayer *player,
+    Mc777Aabb *out) MC777_UNUSED;
+/* [T9 FLUID] Entity.isInWater */
+static bool mc777_entity_is_in_water(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.isInLava */
+static bool mc777_entity_is_in_lava(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.isInLiquid */
+static bool mc777_entity_is_in_liquid(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.isUnderWater (virtual: LocalPlayer.isUnderWater) */
+static bool mc777_entity_is_under_water(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.isInShallowWater */
+static bool mc777_entity_is_in_shallow_water(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.isEyeInFluid */
+static bool mc777_entity_is_eye_in_fluid(const McLocalPlayer *player,
+    Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] Entity.getFluidHeight */
+static double mc777_entity_get_fluid_height(const McLocalPlayer *player,
+    Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] Entity.getFluidJumpThreshold */
+static double mc777_entity_get_fluid_jump_threshold(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.isPushedByFluid (Player override) */
+static bool mc777_entity_is_pushed_by_fluid(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.isAffectedByFluids (Player override) */
+static bool mc777_living_is_affected_by_fluids(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.isSwimming (Player override) */
+static bool mc777_entity_is_swimming(const McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Entity.setSwimming */
+static void mc777_entity_set_swimming(McLocalPlayer *player,
+    bool swimming) MC777_UNUSED;
+/* [T9 FLUID] Entity.updateSwimming (Player override) */
+static void mc777_entity_update_swimming(McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] Player.updateIsUnderwater (virtual: LocalPlayer override) */
+static bool mc777_player_update_is_underwater(McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.updateSwimAmount */
+static void mc777_living_update_swim_amount(McLocalPlayer *player) MC777_UNUSED;
+
+/* --- FLUID: travel in fluids --- */
+/* [T9 FLUID] LivingEntity.shouldTravelInFluid(FluidState) */
+static bool mc777_living_should_travel_in_fluid(McLocalPlayer *player,
+    int32_t state_id) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.travelInFluid */
+static void mc777_living_travel_in_fluid(McLocalPlayer *player,
+    Mc777Vec3 input) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.travelInWater */
+static void mc777_living_travel_in_water(McLocalPlayer *player, Mc777Vec3 input,
+    double base_gravity, bool is_falling, double old_y) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.travelInLava */
+static void mc777_living_travel_in_lava(McLocalPlayer *player, Mc777Vec3 input,
+    double base_gravity, bool is_falling, double old_y) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.getFluidFallingAdjustedMovement */
+static Mc777Vec3 mc777_living_get_fluid_falling_adjusted_movement(McLocalPlayer *player,
+    double base_gravity, bool is_falling, Mc777Vec3 movement) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.jumpOutOfFluid */
+static void mc777_living_jump_out_of_fluid(McLocalPlayer *player,
+    double old_y) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.isInShallowFluid */
+static bool mc777_living_is_in_shallow_fluid(const McLocalPlayer *player,
+    Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.isInFluidDeeperThan */
+static bool mc777_living_is_in_fluid_deeper_than(const McLocalPlayer *player,
+    double depth, Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.jumpInLiquid */
+static void mc777_living_jump_in_liquid(McLocalPlayer *player,
+    Mc777FluidTag tag) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.goDownInWater */
+static void mc777_living_go_down_in_water(McLocalPlayer *player) MC777_UNUSED;
+/* [T9 FLUID] LivingEntity.canStandOnFluid */
+static bool mc777_living_can_stand_on_fluid(const McLocalPlayer *player,
+    int32_t fluid_state_id) MC777_UNUSED;
+/* [T9 FLUID] Entity.onAboveBubbleColumn (Player override) */
+static void mc777_entity_on_above_bubble_column(McLocalPlayer *player,
+    bool drag_down, Mc777BlockPos pos) MC777_UNUSED;
+/* [T9 FLUID] Entity.onInsideBubbleColumn (Player override) */
+static void mc777_entity_on_inside_bubble_column(McLocalPlayer *player,
+    bool drag_down) MC777_UNUSED;
+/* [T9 FLUID] BubbleColumnBlock.entityInside, LiquidBlock/FlowingFluid.entityInside */
+static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
+    int32_t state_id, Mc777BlockPos pos, bool is_precise) MC777_UNUSED;
+
+/* --- LOCAL-PLAYER: LocalPlayer --- */
+/* [T10 LOCAL-PLAYER] LocalPlayer.<init> and Options defaults */
+static void mc777_local_player_init(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] client bookkeeping after a reset (xLast/yLast/zLast, rotations, lastSentInput, positionReminder) */
+static void mc777_local_player_reset_client(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] Options (options.txt keys) */
+static bool mc777_local_player_set_option(McLocalPlayer *player,
+    const char *name, int32_t value) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] ClientPacketListener.handle* for the local player; forwards world packets */
+static bool mc777_local_player_apply_packet(McLocalPlayer *player,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] Minecraft.tick (local player part, ends with ServerboundClientTickEndPacket) */
+static bool mc777_local_player_client_tick(McLocalPlayer *player,
+    const McPlayerInput *input, McPacketOutFn out, void *userdata,
+    McError *error) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.tick */
+static void mc777_local_player_tick(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.aiStep */
+static void mc777_local_player_ai_step(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.applyInput */
+static void mc777_local_player_apply_input(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.move (auto-jump) */
+static void mc777_local_player_move(McLocalPlayer *player,
+    Mc777MoverType mover_type, Mc777Vec3 movement) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.updateAutoJump */
+static void mc777_local_player_update_auto_jump(McLocalPlayer *player, float xa,
+    float za) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.isHorizontalCollisionMinor */
+static bool mc777_local_player_is_horizontal_collision_minor(const McLocalPlayer *player,
+    Mc777Vec3 movement) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.isShiftKeyDown */
+static bool mc777_local_player_is_shift_key_down(const McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.isCrouching */
+static bool mc777_local_player_is_crouching(const McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.isMovingSlowly */
+static bool mc777_local_player_is_moving_slowly(const McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.isUnderWater */
+static bool mc777_local_player_is_under_water(const McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.updateIsUnderwater */
+static bool mc777_local_player_update_is_underwater(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.moveTowardsClosestSpace */
+static void mc777_local_player_move_towards_closest_space(McLocalPlayer *player,
+    double x, double z) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.suffocatesAt */
+static bool mc777_local_player_suffocates_at(const McLocalPlayer *player,
+    Mc777BlockPos pos) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.sendPosition */
+static void mc777_local_player_send_position(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.sendIsSprintingIfNeeded */
+static void mc777_local_player_send_is_sprinting_if_needed(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.canStartSprinting */
+static bool mc777_local_player_can_start_sprinting(McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] LocalPlayer.isSprintingPossible */
+static bool mc777_local_player_is_sprinting_possible(McLocalPlayer *player,
+    bool allow_shallow_water) MC777_UNUSED;
+
+/* --- LOCAL-PLAYER: session (struct McSession is defined in this slot) --- */
+/* [T10 LOCAL-PLAYER] McSession: McClient on protocol 777 plus world and local player */
+static McSession *mc777_session_create(char *error,
+    size_t error_size) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] mc_client_connect, then world/player setup from login */
+static int mc777_session_connect(McSession *session, const char *host,
+    uint16_t port, const char *username, char *error,
+    size_t error_size) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] mc_client_poll, feeding PLAY packets to the world and player */
+static int mc777_session_poll(McSession *session, uint32_t timeout_ms,
+    char *error, size_t error_size) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] one Minecraft.tick sending through the client */
+static int mc777_session_tick(McSession *session, const McPlayerInput *input,
+    char *error, size_t error_size) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] session accessor */
+static McClient *mc777_session_client(McSession *session) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] session accessor */
+static McWorld *mc777_session_world(McSession *session) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] session accessor */
+static McLocalPlayer *mc777_session_player(McSession *session) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] releases the session, its client, world and player */
+static void mc777_session_destroy(McSession *session) MC777_UNUSED;
+
+/* ===== MEDIUM PROTOTYPES END ===== */
+
+/* ----- MEDIUM slot boundary: PROTOTYPES | GENERATED-777 ----- */
+
+/* ===== MEDIUM GENERATED-777 BEGIN ===== */
+/* Owner: Task 2 (block data extractor, generated 777 tables). */
+
+/* Task 2 replaces the stubs below with tables generated from the 26.3 jar
+ * (tools/physics_extractor) and keeps them byte-identical to
+ * schema/derived/777-block-physics.json through make generate-check. */
+
+/* Block.BLOCK_STATE_REGISTRY: per-state physics data, NULL outside [0, MC777_BLOCK_STATE_COUNT) */
+static const Mc777BlockPhys *mc777_block_phys(int32_t state_id)
+{
+    static const Mc777BlockPhys air = {
+        0U, (uint8_t)MC777_BLOCK_KIND_AIR, (uint8_t)MC777_COLLISION_STATIC,
+        MC777_SHAPE_ID_EMPTY, MC777_SHAPE_ID_EMPTY, MC777_SHAPE_ID_EMPTY,
+        MC777_SHAPE_ID_EMPTY, MC777_SHAPE_ID_BLOCK, (uint8_t)MC777_INSIDE_BLOCK,
+        (uint8_t)MC777_OFFSET_NONE, 0.0F, 0.0F, MC777_BP_AIR | MC777_BP_REPLACEABLE,
+        0U, 0U, 0U, MC777_NO_DIRECTION, 0.6F, 1.0F, 1.0F, 0.0F, 1.0F,
+        (uint8_t)MC777_FLUID_EMPTY, 0U, 0.0F
+    };
+    /* Stub until Task 2: every valid id reads as air. */
+    if (state_id < 0 || state_id >= MC777_BLOCK_STATE_COUNT) return NULL;
+    return &air;
+}
+
+/* generated VoxelShape (CubeVoxelShape/ArrayVoxelShape + BitSetDiscreteVoxelShape); false for an unknown id */
+static bool mc777_shape_from_id(uint16_t shape_id, Mc777Shape *out)
+{
+    (void)shape_id;
+    (void)out;
+    return false;
+}
+
+/* number of generated shapes */
+static uint32_t mc777_shape_table_size(void)
+{
+    return 0;
+}
+
+/* BuiltInRegistries.BLOCK key of the state's block ("minecraft:stone"), NULL if invalid */
+static const char *mc777_block_name(int32_t state_id)
+{
+    (void)state_id;
+    return NULL;
+}
+
+/* Item prototype components (BuiltInRegistries.ITEM), NULL if invalid */
+static const Mc777ItemPhys *mc777_item_phys(int32_t item_id)
+{
+    (void)item_id;
+    return NULL;
+}
+
+/* EntityType (BuiltInRegistries.ENTITY_TYPE), NULL if invalid */
+static const Mc777EntityTypeInfo *mc777_entity_type_info(int32_t entity_type_id)
+{
+    (void)entity_type_id;
+    return NULL;
+}
+
+/* Attributes.* definition (name, registry id, default, range) */
+static const Mc777AttributeDef *mc777_attribute_def(Mc777AttributeId attribute)
+{
+    (void)attribute;
+    return NULL;
+}
+
+/* BuiltInRegistries.ATTRIBUTE id -> Mc777AttributeId, -1 if not modelled */
+static int mc777_attribute_from_registry_id(int32_t registry_id)
+{
+    (void)registry_id;
+    return -1;
+}
+
+/* Attributes key ("minecraft:gravity") -> Mc777AttributeId, -1 if not modelled */
+static int mc777_attribute_from_name(const char *name)
+{
+    (void)name;
+    return -1;
+}
+
+/* MobEffects.* definition (name, registry id) */
+static const Mc777EffectDef *mc777_effect_def(Mc777EffectId effect)
+{
+    (void)effect;
+    return NULL;
+}
+
+/* BuiltInRegistries.MOB_EFFECT id -> Mc777EffectId, -1 if not modelled */
+static int mc777_effect_from_registry_id(int32_t registry_id)
+{
+    (void)registry_id;
+    return -1;
+}
+
+/* MobEffects key ("minecraft:speed") -> Mc777EffectId, -1 if not modelled */
+static int mc777_effect_from_name(const char *name)
+{
+    (void)name;
+    return -1;
+}
+
+/* ===== MEDIUM GENERATED-777 END ===== */
+
+/* ----- MEDIUM slot boundary: GENERATED-777 | MATH ----- */
+
+/* ===== MEDIUM MATH BEGIN ===== */
+/* Owner: Task 5 (Mth, Vec3, AABB, VoxelShape core). */
+
+/* Java (int) cast of a double (saturating, NaN -> 0) */
+static int32_t mc777_java_d2i(double value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Java (long) cast of a double */
+static int64_t mc777_java_d2l(double value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Java (int) cast of a float */
+static int32_t mc777_java_f2i(float value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Java (long) cast of a float */
+static int64_t mc777_java_f2l(float value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Math.floor */
+static double mc777_java_floor(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.ceil */
+static double mc777_java_ceil(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.sqrt (correctly rounded) */
+static double mc777_java_sqrt(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.sin (StrictMath/fdlibm results) */
+static double mc777_java_sin(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.cos */
+static double mc777_java_cos(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.asin */
+static double mc777_java_asin(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.acos */
+static double mc777_java_acos(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.atan */
+static double mc777_java_atan(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.atan2 */
+static double mc777_java_atan2(double y, double x)
+{
+    (void)y;
+    (void)x;
+    return 0.0;
+}
+
+/* Math.abs(double) */
+static double mc777_java_abs(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.abs(float) */
+static float mc777_java_absf(float value)
+{
+    (void)value;
+    return 0.0F;
+}
+
+/* Math.signum(double) */
+static double mc777_java_signum(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Math.max(double, double) (NaN and signed zero rules) */
+static double mc777_java_max(double a, double b)
+{
+    (void)a;
+    (void)b;
+    return 0.0;
+}
+
+/* Math.min(double, double) */
+static double mc777_java_min(double a, double b)
+{
+    (void)a;
+    (void)b;
+    return 0.0;
+}
+
+/* Math.max(float, float) */
+static float mc777_java_maxf(float a, float b)
+{
+    (void)a;
+    (void)b;
+    return 0.0F;
+}
+
+/* Math.min(float, float) */
+static float mc777_java_minf(float a, float b)
+{
+    (void)a;
+    (void)b;
+    return 0.0F;
+}
+
+/* Math.toRadians */
+static double mc777_java_to_radians(double degrees)
+{
+    (void)degrees;
+    return 0.0;
+}
+
+/* Mth.sin (65536-entry table) */
+static float mc777_mth_sin(double radians)
+{
+    (void)radians;
+    return 0.0F;
+}
+
+/* Mth.cos (65536-entry table) */
+static float mc777_mth_cos(double radians)
+{
+    (void)radians;
+    return 0.0F;
+}
+
+/* Mth.sqrt(float) */
+static float mc777_mth_sqrt(float value)
+{
+    (void)value;
+    return 0.0F;
+}
+
+/* Mth.floor(double) */
+static int32_t mc777_mth_floor(double value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Mth.floor(float) */
+static int32_t mc777_mth_floorf(float value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Mth.lfloor */
+static int64_t mc777_mth_lfloor(double value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Mth.ceil(double) */
+static int32_t mc777_mth_ceil(double value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Mth.ceil(float) */
+static int32_t mc777_mth_ceilf(float value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Mth.clamp(double, double, double) */
+static double mc777_mth_clamp(double value, double min, double max)
+{
+    (void)value;
+    (void)min;
+    (void)max;
+    return 0.0;
+}
+
+/* Mth.clamp(float, float, float) */
+static float mc777_mth_clampf(float value, float min, float max)
+{
+    (void)value;
+    (void)min;
+    (void)max;
+    return 0.0F;
+}
+
+/* Mth.clamp(int, int, int) */
+static int32_t mc777_mth_clampi(int32_t value, int32_t min, int32_t max)
+{
+    (void)value;
+    (void)min;
+    (void)max;
+    return 0;
+}
+
+/* Mth.lerp(double, double, double) */
+static double mc777_mth_lerp(double alpha, double a, double b)
+{
+    (void)alpha;
+    (void)a;
+    (void)b;
+    return 0.0;
+}
+
+/* Mth.lerp(float, float, float) */
+static float mc777_mth_lerpf(float alpha, float a, float b)
+{
+    (void)alpha;
+    (void)a;
+    (void)b;
+    return 0.0F;
+}
+
+/* Mth.wrapDegrees(float) */
+static float mc777_mth_wrap_degrees(float degrees)
+{
+    (void)degrees;
+    return 0.0F;
+}
+
+/* Mth.wrapDegrees(double) */
+static double mc777_mth_wrap_degrees_d(double degrees)
+{
+    (void)degrees;
+    return 0.0;
+}
+
+/* Mth.degreesDifference */
+static float mc777_mth_degrees_difference(float from, float to)
+{
+    (void)from;
+    (void)to;
+    return 0.0F;
+}
+
+/* Mth.approachDegrees */
+static float mc777_mth_approach_degrees(float current, float target,
+    float speed)
+{
+    (void)current;
+    (void)target;
+    (void)speed;
+    return 0.0F;
+}
+
+/* Mth.absMax */
+static double mc777_mth_abs_max(double a, double b)
+{
+    (void)a;
+    (void)b;
+    return 0.0;
+}
+
+/* Mth.equal(double, double) */
+static bool mc777_mth_equal(double a, double b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* Mth.equal(float, float) */
+static bool mc777_mth_equalf(float a, float b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* Mth.square(double) */
+static double mc777_mth_square(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Mth.square(float) */
+static float mc777_mth_squaref(float value)
+{
+    (void)value;
+    return 0.0F;
+}
+
+/* Mth.atan2 (table based) */
+static double mc777_mth_atan2(double y, double x)
+{
+    (void)y;
+    (void)x;
+    return 0.0;
+}
+
+/* Mth.lengthSquared(double, double, double) */
+static double mc777_mth_length_squared(double x, double y, double z)
+{
+    (void)x;
+    (void)y;
+    (void)z;
+    return 0.0;
+}
+
+/* Mth.lengthSquared(double, double) */
+static double mc777_mth_length_squared2(double x, double y)
+{
+    (void)x;
+    (void)y;
+    return 0.0;
+}
+
+/* Mth.length(double, double, double) */
+static double mc777_mth_length(double x, double y, double z)
+{
+    (void)x;
+    (void)y;
+    (void)z;
+    return 0.0;
+}
+
+/* Mth.frac(double) */
+static double mc777_mth_frac(double value)
+{
+    (void)value;
+    return 0.0;
+}
+
+/* Mth.sign */
+static int32_t mc777_mth_sign(double value)
+{
+    (void)value;
+    return 0;
+}
+
+/* Mth.getSeed(int, int, int) */
+static int64_t mc777_mth_get_seed(int32_t x, int32_t y, int32_t z)
+{
+    (void)x;
+    (void)y;
+    (void)z;
+    return 0;
+}
+
+/* new Vec3(x, y, z) */
+static Mc777Vec3 mc777_vec3(double x, double y, double z)
+{
+    (void)x;
+    (void)y;
+    (void)z;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.add(Vec3) */
+static Mc777Vec3 mc777_vec3_add(Mc777Vec3 a, Mc777Vec3 b)
+{
+    (void)a;
+    (void)b;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.add(double, double, double) */
+static Mc777Vec3 mc777_vec3_add_xyz(Mc777Vec3 a, double x, double y, double z)
+{
+    (void)a;
+    (void)x;
+    (void)y;
+    (void)z;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.subtract(Vec3) */
+static Mc777Vec3 mc777_vec3_subtract(Mc777Vec3 a, Mc777Vec3 b)
+{
+    (void)a;
+    (void)b;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.scale */
+static Mc777Vec3 mc777_vec3_scale(Mc777Vec3 a, double factor)
+{
+    (void)a;
+    (void)factor;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.multiply(Vec3) */
+static Mc777Vec3 mc777_vec3_multiply(Mc777Vec3 a, Mc777Vec3 b)
+{
+    (void)a;
+    (void)b;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.multiply(double, double, double) */
+static Mc777Vec3 mc777_vec3_multiply_xyz(Mc777Vec3 a, double x, double y,
+    double z)
+{
+    (void)a;
+    (void)x;
+    (void)y;
+    (void)z;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.normalize */
+static Mc777Vec3 mc777_vec3_normalize(Mc777Vec3 a)
+{
+    (void)a;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.reverse */
+static Mc777Vec3 mc777_vec3_reverse(Mc777Vec3 a)
+{
+    (void)a;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.cross */
+static Mc777Vec3 mc777_vec3_cross(Mc777Vec3 a, Mc777Vec3 b)
+{
+    (void)a;
+    (void)b;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.horizontal */
+static Mc777Vec3 mc777_vec3_horizontal(Mc777Vec3 a)
+{
+    (void)a;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.dot */
+static double mc777_vec3_dot(Mc777Vec3 a, Mc777Vec3 b)
+{
+    (void)a;
+    (void)b;
+    return 0.0;
+}
+
+/* Vec3.length */
+static double mc777_vec3_length(Mc777Vec3 a)
+{
+    (void)a;
+    return 0.0;
+}
+
+/* Vec3.lengthSqr */
+static double mc777_vec3_length_sqr(Mc777Vec3 a)
+{
+    (void)a;
+    return 0.0;
+}
+
+/* Vec3.horizontalDistance */
+static double mc777_vec3_horizontal_distance(Mc777Vec3 a)
+{
+    (void)a;
+    return 0.0;
+}
+
+/* Vec3.horizontalDistanceSqr */
+static double mc777_vec3_horizontal_distance_sqr(Mc777Vec3 a)
+{
+    (void)a;
+    return 0.0;
+}
+
+/* Vec3.distanceToSqr(Vec3) */
+static double mc777_vec3_distance_to_sqr(Mc777Vec3 a, Mc777Vec3 b)
+{
+    (void)a;
+    (void)b;
+    return 0.0;
+}
+
+/* Vec3.get(Direction.Axis) */
+static double mc777_vec3_get(Mc777Vec3 a, Mc777Axis axis)
+{
+    (void)a;
+    (void)axis;
+    return 0.0;
+}
+
+/* Vec3.with(Direction.Axis, double) */
+static Mc777Vec3 mc777_vec3_with(Mc777Vec3 a, Mc777Axis axis, double value)
+{
+    (void)a;
+    (void)axis;
+    (void)value;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.isFinite */
+static bool mc777_vec3_is_finite(Mc777Vec3 a)
+{
+    (void)a;
+    return false;
+}
+
+/* Vec3.xRot */
+static Mc777Vec3 mc777_vec3_x_rot(Mc777Vec3 a, float radians)
+{
+    (void)a;
+    (void)radians;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.yRot */
+static Mc777Vec3 mc777_vec3_y_rot(Mc777Vec3 a, float radians)
+{
+    (void)a;
+    (void)radians;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.atLowerCornerOf */
+static Mc777Vec3 mc777_vec3_at_lower_corner_of(Mc777BlockPos pos)
+{
+    (void)pos;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.atCenterOf */
+static Mc777Vec3 mc777_vec3_at_center_of(Mc777BlockPos pos)
+{
+    (void)pos;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec3.atBottomCenterOf */
+static Mc777Vec3 mc777_vec3_at_bottom_center_of(Mc777BlockPos pos)
+{
+    (void)pos;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.calculateViewVector (pure math) */
+static Mc777Vec3 mc777_calculate_view_vector(float x_rot, float y_rot)
+{
+    (void)x_rot;
+    (void)y_rot;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* new Vec2(x, y) */
+static Mc777Vec2 mc777_vec2(float x, float y)
+{
+    (void)x;
+    (void)y;
+    Mc777Vec2 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec2.scale */
+static Mc777Vec2 mc777_vec2_scale(Mc777Vec2 v, float factor)
+{
+    (void)v;
+    (void)factor;
+    Mc777Vec2 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec2.normalized */
+static Mc777Vec2 mc777_vec2_normalized(Mc777Vec2 v)
+{
+    (void)v;
+    Mc777Vec2 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Vec2.lengthSquared */
+static float mc777_vec2_length_squared(Mc777Vec2 v)
+{
+    (void)v;
+    return 0.0F;
+}
+
+/* Vec2.length */
+static float mc777_vec2_length(Mc777Vec2 v)
+{
+    (void)v;
+    return 0.0F;
+}
+
+/* new BlockPos(x, y, z) */
+static Mc777BlockPos mc777_block_pos(int32_t x, int32_t y, int32_t z)
+{
+    (void)x;
+    (void)y;
+    (void)z;
+    Mc777BlockPos result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* BlockPos.containing(double, double, double) */
+static Mc777BlockPos mc777_block_pos_containing(double x, double y, double z)
+{
+    (void)x;
+    (void)y;
+    (void)z;
+    Mc777BlockPos result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* BlockPos.relative(Direction, int) */
+static Mc777BlockPos mc777_block_pos_relative(Mc777BlockPos pos,
+    Mc777Direction direction, int32_t steps)
+{
+    (void)pos;
+    (void)direction;
+    (void)steps;
+    Mc777BlockPos result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* BlockPos.offset(int, int, int) */
+static Mc777BlockPos mc777_block_pos_offset(Mc777BlockPos pos, int32_t dx,
+    int32_t dy, int32_t dz)
+{
+    (void)pos;
+    (void)dx;
+    (void)dy;
+    (void)dz;
+    Mc777BlockPos result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* BlockPos.asLong */
+static int64_t mc777_block_pos_as_long(Mc777BlockPos pos)
+{
+    (void)pos;
+    return 0;
+}
+
+/* Vec3i.distToCenterSqr(Position) */
+static double mc777_block_pos_dist_to_center_sqr(Mc777BlockPos pos,
+    Mc777Vec3 point)
+{
+    (void)pos;
+    (void)point;
+    return 0.0;
+}
+
+/* Vec3i.compareTo */
+static int mc777_block_pos_compare(Mc777BlockPos a, Mc777BlockPos b)
+{
+    (void)a;
+    (void)b;
+    return 0;
+}
+
+/* Vec3i.equals */
+static bool mc777_block_pos_equal(Mc777BlockPos a, Mc777BlockPos b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* Direction.getAxis */
+static Mc777Axis mc777_direction_axis(Mc777Direction direction)
+{
+    (void)direction;
+    return MC777_AXIS_X;
+}
+
+/* Direction.getStepX */
+static int32_t mc777_direction_step_x(Mc777Direction direction)
+{
+    (void)direction;
+    return 0;
+}
+
+/* Direction.getStepY */
+static int32_t mc777_direction_step_y(Mc777Direction direction)
+{
+    (void)direction;
+    return 0;
+}
+
+/* Direction.getStepZ */
+static int32_t mc777_direction_step_z(Mc777Direction direction)
+{
+    (void)direction;
+    return 0;
+}
+
+/* Direction.getOpposite */
+static Mc777Direction mc777_direction_opposite(Mc777Direction direction)
+{
+    (void)direction;
+    return MC777_DIRECTION_DOWN;
+}
+
+/* Direction.fromAxisAndDirection */
+static Mc777Direction mc777_direction_from_axis_and_direction(Mc777Axis axis,
+    bool positive)
+{
+    (void)axis;
+    (void)positive;
+    return MC777_DIRECTION_DOWN;
+}
+
+/* Direction.axisStepOrder */
+static void mc777_direction_axis_step_order(Mc777Vec3 movement,
+    Mc777Axis out[3])
+{
+    (void)movement;
+    (void)out;
+}
+
+/* Direction.Axis.choose(double, double, double) */
+static double mc777_axis_choose(Mc777Axis axis, double x, double y, double z)
+{
+    (void)axis;
+    (void)x;
+    (void)y;
+    (void)z;
+    return 0.0;
+}
+
+/* new AABB(double...) (min/max normalised) */
+static Mc777Aabb mc777_aabb(double x1, double y1, double z1, double x2,
+    double y2, double z2)
+{
+    (void)x1;
+    (void)y1;
+    (void)z1;
+    (void)x2;
+    (void)y2;
+    (void)z2;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* new AABB(BlockPos) */
+static Mc777Aabb mc777_aabb_of_block(Mc777BlockPos pos)
+{
+    (void)pos;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.ofSize */
+static Mc777Aabb mc777_aabb_of_size(Mc777Vec3 center, double width,
+    double height, double depth)
+{
+    (void)center;
+    (void)width;
+    (void)height;
+    (void)depth;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.encapsulatingFullBlocks */
+static Mc777Aabb mc777_aabb_encapsulating_full_blocks(Mc777BlockPos a,
+    Mc777BlockPos b)
+{
+    (void)a;
+    (void)b;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.move(double, double, double) */
+static Mc777Aabb mc777_aabb_move(Mc777Aabb box, double dx, double dy, double dz)
+{
+    (void)box;
+    (void)dx;
+    (void)dy;
+    (void)dz;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.move(Vec3) */
+static Mc777Aabb mc777_aabb_move_vec(Mc777Aabb box, Mc777Vec3 delta)
+{
+    (void)box;
+    (void)delta;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.inflate(double, double, double) */
+static Mc777Aabb mc777_aabb_inflate(Mc777Aabb box, double x, double y, double z)
+{
+    (void)box;
+    (void)x;
+    (void)y;
+    (void)z;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.inflate(double) */
+static Mc777Aabb mc777_aabb_inflate_all(Mc777Aabb box, double amount)
+{
+    (void)box;
+    (void)amount;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.deflate(double, double, double) */
+static Mc777Aabb mc777_aabb_deflate(Mc777Aabb box, double x, double y, double z)
+{
+    (void)box;
+    (void)x;
+    (void)y;
+    (void)z;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.deflate(double) */
+static Mc777Aabb mc777_aabb_deflate_all(Mc777Aabb box, double amount)
+{
+    (void)box;
+    (void)amount;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.expandTowards(Vec3) */
+static Mc777Aabb mc777_aabb_expand_towards(Mc777Aabb box, Mc777Vec3 delta)
+{
+    (void)box;
+    (void)delta;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.contract */
+static Mc777Aabb mc777_aabb_contract(Mc777Aabb box, double x, double y,
+    double z)
+{
+    (void)box;
+    (void)x;
+    (void)y;
+    (void)z;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.intersect */
+static Mc777Aabb mc777_aabb_intersect(Mc777Aabb a, Mc777Aabb b)
+{
+    (void)a;
+    (void)b;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.minmax */
+static Mc777Aabb mc777_aabb_minmax(Mc777Aabb a, Mc777Aabb b)
+{
+    (void)a;
+    (void)b;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.intersects(AABB) */
+static bool mc777_aabb_intersects(Mc777Aabb a, Mc777Aabb b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* AABB.intersects(double...) */
+static bool mc777_aabb_intersects_xyz(Mc777Aabb box, double x0, double y0,
+    double z0, double x1, double y1, double z1)
+{
+    (void)box;
+    (void)x0;
+    (void)y0;
+    (void)z0;
+    (void)x1;
+    (void)y1;
+    (void)z1;
+    return false;
+}
+
+/* AABB.contains(Vec3) */
+static bool mc777_aabb_contains(Mc777Aabb box, Mc777Vec3 point)
+{
+    (void)box;
+    (void)point;
+    return false;
+}
+
+/* AABB.getSize */
+static double mc777_aabb_get_size(Mc777Aabb box)
+{
+    (void)box;
+    return 0.0;
+}
+
+/* AABB.getXsize */
+static double mc777_aabb_get_xsize(Mc777Aabb box)
+{
+    (void)box;
+    return 0.0;
+}
+
+/* AABB.getYsize */
+static double mc777_aabb_get_ysize(Mc777Aabb box)
+{
+    (void)box;
+    return 0.0;
+}
+
+/* AABB.getZsize */
+static double mc777_aabb_get_zsize(Mc777Aabb box)
+{
+    (void)box;
+    return 0.0;
+}
+
+/* AABB.min(Direction.Axis) */
+static double mc777_aabb_min(Mc777Aabb box, Mc777Axis axis)
+{
+    (void)box;
+    (void)axis;
+    return 0.0;
+}
+
+/* AABB.max(Direction.Axis) */
+static double mc777_aabb_max(Mc777Aabb box, Mc777Axis axis)
+{
+    (void)box;
+    (void)axis;
+    return 0.0;
+}
+
+/* AABB.getCenter */
+static Mc777Vec3 mc777_aabb_get_center(Mc777Aabb box)
+{
+    (void)box;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.getBottomCenter */
+static Mc777Vec3 mc777_aabb_get_bottom_center(Mc777Aabb box)
+{
+    (void)box;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* AABB.distanceToSqr(Vec3) */
+static double mc777_aabb_distance_to_sqr(Mc777Aabb box, Mc777Vec3 point)
+{
+    (void)box;
+    (void)point;
+    return 0.0;
+}
+
+/* AABB.clip(Vec3, Vec3): true and *hit when it hits */
+static bool mc777_aabb_clip(Mc777Aabb box, Mc777Vec3 from, Mc777Vec3 to,
+    Mc777Vec3 *hit)
+{
+    (void)box;
+    (void)from;
+    (void)to;
+    (void)hit;
+    return false;
+}
+
+/* EntityDimensions.makeBoundingBox(Vec3) */
+static Mc777Aabb mc777_dimensions_make_bounding_box(const Mc777EntityDimensions *dimensions,
+    Mc777Vec3 position)
+{
+    (void)dimensions;
+    (void)position;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* EntityDimensions.scale(float) */
+static Mc777EntityDimensions mc777_dimensions_scale(const Mc777EntityDimensions *dimensions,
+    float factor)
+{
+    (void)dimensions;
+    (void)factor;
+    Mc777EntityDimensions result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Shapes.empty() */
+static void mc777_shape_empty(Mc777Shape *out)
+{
+    (void)out;
+}
+
+/* Shapes.block() */
+static void mc777_shape_block(Mc777Shape *out)
+{
+    (void)out;
+}
+
+/* Shapes.INFINITY */
+static void mc777_shape_infinity(Mc777Shape *out)
+{
+    (void)out;
+}
+
+/* Shapes.box (false where Mojang throws) */
+static bool mc777_shapes_box(double min_x, double min_y, double min_z,
+    double max_x, double max_y, double max_z, Mc777Shape *out)
+{
+    (void)min_x;
+    (void)min_y;
+    (void)min_z;
+    (void)max_x;
+    (void)max_y;
+    (void)max_z;
+    (void)out;
+    return false;
+}
+
+/* Shapes.create(AABB) */
+static void mc777_shapes_create(Mc777Aabb box, Mc777Shape *out)
+{
+    (void)box;
+    (void)out;
+}
+
+/* Shapes.join (optimised); false when the result exceeds inline storage */
+static bool mc777_shapes_join(const Mc777Shape *first, const Mc777Shape *second,
+    Mc777BooleanOp op, Mc777Shape *out)
+{
+    (void)first;
+    (void)second;
+    (void)op;
+    (void)out;
+    return false;
+}
+
+/* Shapes.joinIsNotEmpty */
+static bool mc777_shapes_join_is_not_empty(const Mc777Shape *first,
+    const Mc777Shape *second, Mc777BooleanOp op)
+{
+    (void)first;
+    (void)second;
+    (void)op;
+    return false;
+}
+
+/* Shapes.collide(Axis, AABB, Iterable, double) */
+static double mc777_shapes_collide(Mc777Axis axis, Mc777Aabb moving,
+    const Mc777ShapeList *shapes, double distance)
+{
+    (void)axis;
+    (void)moving;
+    (void)shapes;
+    (void)distance;
+    return 0.0;
+}
+
+/* BooleanOp.apply */
+static bool mc777_boolean_op_apply(Mc777BooleanOp op, bool first, bool second)
+{
+    (void)op;
+    (void)first;
+    (void)second;
+    return false;
+}
+
+/* VoxelShape.isEmpty */
+static bool mc777_shape_is_empty(const Mc777Shape *shape)
+{
+    (void)shape;
+    return false;
+}
+
+/* identity test shape == Shapes.block() */
+static bool mc777_shape_is_block_singleton(const Mc777Shape *shape)
+{
+    (void)shape;
+    return false;
+}
+
+/* VoxelShape.min(Axis) */
+static double mc777_shape_min(const Mc777Shape *shape, Mc777Axis axis)
+{
+    (void)shape;
+    (void)axis;
+    return 0.0;
+}
+
+/* VoxelShape.max(Axis) */
+static double mc777_shape_max(const Mc777Shape *shape, Mc777Axis axis)
+{
+    (void)shape;
+    (void)axis;
+    return 0.0;
+}
+
+/* VoxelShape.bounds */
+static Mc777Aabb mc777_shape_bounds(const Mc777Shape *shape)
+{
+    (void)shape;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* VoxelShape.move(double, double, double); false past MC777_SHAPE_MAX_OFFSETS */
+static bool mc777_shape_move(const Mc777Shape *shape, double dx, double dy,
+    double dz, Mc777Shape *out)
+{
+    (void)shape;
+    (void)dx;
+    (void)dy;
+    (void)dz;
+    (void)out;
+    return false;
+}
+
+/* VoxelShape.collide */
+static double mc777_shape_collide(const Mc777Shape *shape, Mc777Axis axis,
+    Mc777Aabb moving, double distance)
+{
+    (void)shape;
+    (void)axis;
+    (void)moving;
+    (void)distance;
+    return 0.0;
+}
+
+/* VoxelShape.toAabbs (appends) */
+static bool mc777_shape_to_aabbs(const Mc777Shape *shape, Mc777AabbList *out)
+{
+    (void)shape;
+    (void)out;
+    return false;
+}
+
+/* VoxelShape.get(Axis, int) */
+static double mc777_shape_get_coord(const Mc777Shape *shape, Mc777Axis axis,
+    int32_t index)
+{
+    (void)shape;
+    (void)axis;
+    (void)index;
+    return 0.0;
+}
+
+/* VoxelShape.getCoords(Axis).size() */
+static int32_t mc777_shape_coord_count(const Mc777Shape *shape, Mc777Axis axis)
+{
+    (void)shape;
+    (void)axis;
+    return 0;
+}
+
+/* VoxelShape.findIndex / CubeVoxelShape.findIndex */
+static int32_t mc777_shape_find_index(const Mc777Shape *shape, Mc777Axis axis,
+    double coord)
+{
+    (void)shape;
+    (void)axis;
+    (void)coord;
+    return 0;
+}
+
+/* DiscreteVoxelShape.isFull */
+static bool mc777_shape_is_full(const Mc777Shape *shape, int32_t x, int32_t y,
+    int32_t z)
+{
+    (void)shape;
+    (void)x;
+    (void)y;
+    (void)z;
+    return false;
+}
+
+/* List.add (sets list->failed on allocation failure) */
+static bool mc777_shape_list_push(Mc777ShapeList *list, const Mc777Shape *shape)
+{
+    (void)list;
+    (void)shape;
+    return false;
+}
+
+/* List.clear (keeps capacity) */
+static void mc777_shape_list_clear(Mc777ShapeList *list)
+{
+    (void)list;
+}
+
+/* releases list storage */
+static void mc777_shape_list_free(Mc777ShapeList *list)
+{
+    (void)list;
+}
+
+/* List.add */
+static bool mc777_aabb_list_push(Mc777AabbList *list, Mc777Aabb box)
+{
+    (void)list;
+    (void)box;
+    return false;
+}
+
+/* List.clear (keeps capacity) */
+static void mc777_aabb_list_clear(Mc777AabbList *list)
+{
+    (void)list;
+}
+
+/* releases list storage */
+static void mc777_aabb_list_free(Mc777AabbList *list)
+{
+    (void)list;
+}
+
+/* ===== MEDIUM MATH END ===== */
+
+/* ----- MEDIUM slot boundary: MATH | WORLD ----- */
+
+/* ===== MEDIUM WORLD BEGIN ===== */
+/* Owner: Task 6 (world model, collision getters, world border). */
+
+/* ClientLevel construction (empty chunk storage, default WorldBorder) */
+static bool mc777_world_init(McWorld *world, int32_t min_y, int32_t height,
+    bool columns_loaded_by_default, McError *error)
+{
+    (void)world;
+    (void)min_y;
+    (void)height;
+    (void)columns_loaded_by_default;
+    (void)error;
+    return true;
+}
+
+/* releases chunk storage and tracked entities */
+static void mc777_world_free(McWorld *world)
+{
+    (void)world;
+}
+
+/* LevelChunk.setBlockState (keeps LevelChunkSection counts) */
+static bool mc777_world_set_block_state(McWorld *world, Mc777BlockPos pos,
+    int32_t state_id, McError *error)
+{
+    (void)world;
+    (void)pos;
+    (void)state_id;
+    (void)error;
+    return false;
+}
+
+/* state id, -1 when the column is unloaded or y is outside the build height */
+static int32_t mc777_world_get_block_raw(const McWorld *world,
+    Mc777BlockPos pos)
+{
+    (void)world;
+    (void)pos;
+    return -1;
+}
+
+/* ClientPacketListener.handle* for world packets (chunks, blocks, border, entities) */
+static bool mc777_world_apply_packet(McWorld *world, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    (void)world;
+    (void)packet_id;
+    (void)payload;
+    (void)size;
+    (void)error;
+    return false;
+}
+
+/* ClientLevel.tick (game time, WorldBorder.tick, tracked entity interpolation) */
+static void mc777_world_tick(McWorld *world)
+{
+    (void)world;
+}
+
+/* ClientLevel.getBlockState (air when unloaded or outside height) */
+static int32_t mc777_world_get_block_state(const McWorld *world,
+    Mc777BlockPos pos)
+{
+    (void)world;
+    (void)pos;
+    return MC777_STATE_AIR;
+}
+
+/* mc777_block_phys(getBlockState(pos)), never NULL */
+static const Mc777BlockPhys *mc777_world_get_block_phys(const McWorld *world,
+    Mc777BlockPos pos)
+{
+    (void)world;
+    (void)pos;
+    return mc777_block_phys(MC777_STATE_AIR);
+}
+
+/* ClientChunkCache.hasChunk */
+static bool mc777_world_has_chunk(const McWorld *world, int32_t chunk_x,
+    int32_t chunk_z)
+{
+    (void)world;
+    (void)chunk_x;
+    (void)chunk_z;
+    return false;
+}
+
+/* LevelReader.hasChunkAt(BlockPos) */
+static bool mc777_world_has_chunk_at(const McWorld *world, Mc777BlockPos pos)
+{
+    (void)world;
+    (void)pos;
+    return false;
+}
+
+/* LevelReader.hasChunksAt(int, int, int, int) */
+static bool mc777_world_has_chunks_at(const McWorld *world, int32_t x0,
+    int32_t z0, int32_t x1, int32_t z1)
+{
+    (void)world;
+    (void)x0;
+    (void)z0;
+    (void)x1;
+    (void)z1;
+    return false;
+}
+
+/* LevelChunkSection.hasFluid (fluidCount from the chunk packet, kept by setBlockState) */
+static bool mc777_world_section_has_fluid(const McWorld *world, int32_t chunk_x,
+    int32_t section_y, int32_t chunk_z, bool *chunk_loaded)
+{
+    (void)world;
+    (void)chunk_x;
+    (void)section_y;
+    (void)chunk_z;
+    (void)chunk_loaded;
+    return false;
+}
+
+/* LevelHeightAccessor.getMinY */
+static int32_t mc777_world_min_y(const McWorld *world)
+{
+    (void)world;
+    return 0;
+}
+
+/* LevelHeightAccessor.getMaxY */
+static int32_t mc777_world_max_y(const McWorld *world)
+{
+    (void)world;
+    return 0;
+}
+
+/* LevelHeightAccessor.isOutsideBuildHeight(int) */
+static bool mc777_world_is_outside_build_height(const McWorld *world, int32_t y)
+{
+    (void)world;
+    (void)y;
+    return false;
+}
+
+/* BlockBehaviour.BlockStateBase.getOffset (offsetFunction) */
+static Mc777Vec3 mc777_block_offset(const Mc777BlockPhys *phys,
+    Mc777BlockPos pos)
+{
+    (void)phys;
+    (void)pos;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* BlockStateBase.getCollisionShape(level, pos, context) in block-local coordinates */
+static bool mc777_block_collision_shape(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos, const Mc777CollisionContext *context, Mc777Shape *out)
+{
+    (void)world;
+    (void)state_id;
+    (void)pos;
+    (void)context;
+    (void)out;
+    return false;
+}
+
+/* BlockStateBase.getEntityInsideCollisionShape */
+static bool mc777_block_entity_inside_shape(const McWorld *world,
+    int32_t state_id, Mc777BlockPos pos, const McLocalPlayer *player,
+    Mc777Shape *out)
+{
+    (void)world;
+    (void)state_id;
+    (void)pos;
+    (void)player;
+    (void)out;
+    return false;
+}
+
+/* BlockStateBase.isFaceSturdy(level, pos, direction) (SupportType.FULL) */
+static bool mc777_block_is_face_sturdy(const Mc777BlockPhys *phys,
+    Mc777Direction direction)
+{
+    (void)phys;
+    (void)direction;
+    return false;
+}
+
+/* CollisionContext.of(Entity) (EntityCollisionContext) */
+static Mc777CollisionContext mc777_collision_context_of(const McLocalPlayer *player)
+{
+    (void)player;
+    Mc777CollisionContext result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* CollisionContext.withPosition(Entity, double) */
+static Mc777CollisionContext mc777_collision_context_with_position(const McLocalPlayer *player,
+    double entity_bottom)
+{
+    (void)player;
+    (void)entity_bottom;
+    Mc777CollisionContext result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* CollisionContext.empty() */
+static Mc777CollisionContext mc777_collision_context_empty(void)
+{
+    Mc777CollisionContext result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* EntityCollisionContext.isAbove */
+static bool mc777_collision_context_is_above(const Mc777CollisionContext *context,
+    const Mc777Shape *shape, Mc777BlockPos pos, bool default_value)
+{
+    (void)context;
+    (void)shape;
+    (void)pos;
+    (void)default_value;
+    return false;
+}
+
+/* BlockCollisions iteration (Cursor3D order, shapes moved to world coordinates); false when the visitor stopped */
+static bool mc777_world_for_each_block_collision(const McWorld *world,
+    const Mc777CollisionContext *context, Mc777Aabb box,
+    bool only_suffocating_blocks, Mc777BlockShapeVisitor visit, void *userdata)
+{
+    (void)world;
+    (void)context;
+    (void)box;
+    (void)only_suffocating_blocks;
+    (void)visit;
+    (void)userdata;
+    return false;
+}
+
+/* CollisionGetter.getBlockCollisions (appends) */
+static bool mc777_world_get_block_collisions(const McWorld *world,
+    const Mc777CollisionContext *context, Mc777Aabb box, Mc777ShapeList *out)
+{
+    (void)world;
+    (void)context;
+    (void)box;
+    (void)out;
+    return false;
+}
+
+/* EntityGetter.getEntityCollisions (appends) */
+static bool mc777_world_get_entity_collisions(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box, Mc777ShapeList *out)
+{
+    (void)world;
+    (void)source;
+    (void)box;
+    (void)out;
+    return false;
+}
+
+/* CollisionGetter.noCollision(Entity, AABB[, boolean]) */
+static bool mc777_world_no_collision(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box, bool check_liquid)
+{
+    (void)world;
+    (void)source;
+    (void)box;
+    (void)check_liquid;
+    return false;
+}
+
+/* CollisionGetter.noBlockCollision(Entity, AABB) */
+static bool mc777_world_no_block_collision(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box)
+{
+    (void)world;
+    (void)source;
+    (void)box;
+    return false;
+}
+
+/* CollisionGetter.collidesWithSuffocatingBlock */
+static bool mc777_world_collides_with_suffocating_block(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box)
+{
+    (void)world;
+    (void)source;
+    (void)box;
+    return false;
+}
+
+/* CollisionGetter.findSupportingBlock */
+static bool mc777_world_find_supporting_block(const McWorld *world,
+    const McLocalPlayer *source, Mc777Aabb box, Mc777BlockPos *out)
+{
+    (void)world;
+    (void)source;
+    (void)box;
+    (void)out;
+    return false;
+}
+
+/* BlockGetter.forEachBlockIntersectedBetween */
+static bool mc777_world_for_each_block_intersected_between(Mc777Vec3 from,
+    Mc777Vec3 to, Mc777Aabb box, Mc777BlockStepVisitor visit, void *userdata)
+{
+    (void)from;
+    (void)to;
+    (void)box;
+    (void)visit;
+    (void)userdata;
+    return false;
+}
+
+/* BlockGetter.clip */
+static bool mc777_world_clip(const McWorld *world,
+    const Mc777ClipContext *context, Mc777BlockHitResult *out)
+{
+    (void)world;
+    (void)context;
+    (void)out;
+    return false;
+}
+
+/* WorldBorder.setCenter + WorldBorder.setSize */
+static void mc777_border_set(McWorld *world, double center_x, double center_z,
+    double size)
+{
+    (void)world;
+    (void)center_x;
+    (void)center_z;
+    (void)size;
+}
+
+/* WorldBorder.lerpSizeBetween */
+static void mc777_border_lerp_size_between(McWorld *world, double from,
+    double to, int64_t ticks, int64_t game_time)
+{
+    (void)world;
+    (void)from;
+    (void)to;
+    (void)ticks;
+    (void)game_time;
+}
+
+/* WorldBorder.tick */
+static void mc777_border_tick(McWorld *world)
+{
+    (void)world;
+}
+
+/* WorldBorder.getMinX */
+static double mc777_border_min_x(const McWorld *world)
+{
+    (void)world;
+    return 0.0;
+}
+
+/* WorldBorder.getMaxX */
+static double mc777_border_max_x(const McWorld *world)
+{
+    (void)world;
+    return 0.0;
+}
+
+/* WorldBorder.getMinZ */
+static double mc777_border_min_z(const McWorld *world)
+{
+    (void)world;
+    return 0.0;
+}
+
+/* WorldBorder.getMaxZ */
+static double mc777_border_max_z(const McWorld *world)
+{
+    (void)world;
+    return 0.0;
+}
+
+/* WorldBorder.getSize */
+static double mc777_border_size(const McWorld *world)
+{
+    (void)world;
+    return 0.0;
+}
+
+/* WorldBorder.getCollisionShape */
+static bool mc777_border_collision_shape(const McWorld *world, Mc777Shape *out)
+{
+    (void)world;
+    (void)out;
+    return false;
+}
+
+/* WorldBorder.isWithinBounds(double, double) */
+static bool mc777_border_is_within_bounds_xz(const McWorld *world, double x,
+    double z)
+{
+    (void)world;
+    (void)x;
+    (void)z;
+    return false;
+}
+
+/* WorldBorder.isWithinBounds(AABB) */
+static bool mc777_border_is_within_bounds_aabb(const McWorld *world,
+    Mc777Aabb box)
+{
+    (void)world;
+    (void)box;
+    return false;
+}
+
+/* WorldBorder.isInsideCloseToBorder(Entity, AABB) */
+static bool mc777_border_is_inside_close_to_border(const McWorld *world,
+    const McLocalPlayer *player, Mc777Aabb box)
+{
+    (void)world;
+    (void)player;
+    (void)box;
+    return false;
+}
+
+/* WorldBorder.getDistanceToBorder(double, double) */
+static double mc777_border_distance_to_border(const McWorld *world, double x,
+    double z)
+{
+    (void)world;
+    (void)x;
+    (void)z;
+    return 0.0;
+}
+
+/* ===== MEDIUM WORLD END ===== */
+
+/* ----- MEDIUM slot boundary: WORLD | MOVE ----- */
+
+/* ===== MEDIUM MOVE BEGIN ===== */
+/* Owner: Task 7 (Entity.move, collisions, block interactions). */
+
+/* Entity.<init> field defaults (allocates visitedBlocks) */
+static bool mc777_entity_init(McLocalPlayer *player)
+{
+    (void)player;
+    return true;
+}
+
+/* releases visitedBlocks storage */
+static void mc777_entity_free(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.setPos(Vec3) */
+static void mc777_entity_set_pos(McLocalPlayer *player, Mc777Vec3 position)
+{
+    (void)player;
+    (void)position;
+}
+
+/* Entity.setPosRaw */
+static void mc777_entity_set_pos_raw(McLocalPlayer *player, double x, double y,
+    double z)
+{
+    (void)player;
+    (void)x;
+    (void)y;
+    (void)z;
+}
+
+/* Entity.makeBoundingBox(Vec3) */
+static Mc777Aabb mc777_entity_make_bounding_box(const McLocalPlayer *player,
+    Mc777Vec3 position)
+{
+    (void)player;
+    (void)position;
+    Mc777Aabb result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.setBoundingBox */
+static void mc777_entity_set_bounding_box(McLocalPlayer *player, Mc777Aabb box)
+{
+    (void)player;
+    (void)box;
+}
+
+/* Entity.reapplyPosition */
+static void mc777_entity_reapply_position(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.setDeltaMovement(Vec3) */
+static void mc777_entity_set_delta_movement(McLocalPlayer *player,
+    Mc777Vec3 delta)
+{
+    (void)player;
+    (void)delta;
+}
+
+/* Entity.addDeltaMovement */
+static void mc777_entity_add_delta_movement(McLocalPlayer *player,
+    Mc777Vec3 delta)
+{
+    (void)player;
+    (void)delta;
+}
+
+/* Entity.push(double, double, double) */
+static void mc777_entity_push(McLocalPlayer *player, double x, double y,
+    double z)
+{
+    (void)player;
+    (void)x;
+    (void)y;
+    (void)z;
+}
+
+/* Entity.setYRot */
+static void mc777_entity_set_y_rot(McLocalPlayer *player, float y_rot)
+{
+    (void)player;
+    (void)y_rot;
+}
+
+/* Entity.setXRot */
+static void mc777_entity_set_x_rot(McLocalPlayer *player, float x_rot)
+{
+    (void)player;
+    (void)x_rot;
+}
+
+/* Entity.setOldPosAndRot() */
+static void mc777_entity_set_old_pos_and_rot(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.commonTick */
+static void mc777_entity_common_tick(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.snapTo(double, double, double, float, float) */
+static void mc777_entity_snap_to(McLocalPlayer *player, double x, double y,
+    double z, float y_rot, float x_rot)
+{
+    (void)player;
+    (void)x;
+    (void)y;
+    (void)z;
+    (void)y_rot;
+    (void)x_rot;
+}
+
+/* Entity.absSnapTo(double, double, double, float, float) */
+static void mc777_entity_abs_snap_to(McLocalPlayer *player, double x, double y,
+    double z, float y_rot, float x_rot)
+{
+    (void)player;
+    (void)x;
+    (void)y;
+    (void)z;
+    (void)y_rot;
+    (void)x_rot;
+}
+
+/* Entity.setOnGround */
+static void mc777_entity_set_on_ground(McLocalPlayer *player, bool on_ground)
+{
+    (void)player;
+    (void)on_ground;
+}
+
+/* Entity.setOnGroundWithMovement(boolean, boolean, Vec3) */
+static void mc777_entity_set_on_ground_with_movement(McLocalPlayer *player,
+    bool on_ground, bool horizontal_collision, Mc777Vec3 movement)
+{
+    (void)player;
+    (void)on_ground;
+    (void)horizontal_collision;
+    (void)movement;
+}
+
+/* Entity.checkSupportingBlock (movement may be NULL) */
+static void mc777_entity_check_supporting_block(McLocalPlayer *player,
+    bool on_ground, const Mc777Vec3 *movement)
+{
+    (void)player;
+    (void)on_ground;
+    (void)movement;
+}
+
+/* Entity.resetFallDistance */
+static void mc777_entity_reset_fall_distance(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.getSharedFlag */
+static bool mc777_entity_get_shared_flag(const McLocalPlayer *player,
+    int32_t flag)
+{
+    (void)player;
+    (void)flag;
+    return false;
+}
+
+/* Entity.setSharedFlag */
+static void mc777_entity_set_shared_flag(McLocalPlayer *player, int32_t flag,
+    bool value)
+{
+    (void)player;
+    (void)flag;
+    (void)value;
+}
+
+/* Entity.isShiftKeyDown (virtual: LocalPlayer.isShiftKeyDown) */
+static bool mc777_entity_is_shift_key_down(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.setShiftKeyDown */
+static void mc777_entity_set_shift_key_down(McLocalPlayer *player, bool down)
+{
+    (void)player;
+    (void)down;
+}
+
+/* Entity.isSteppingCarefully */
+static bool mc777_entity_is_stepping_carefully(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isSuppressingBounce (Player override) */
+static bool mc777_entity_is_suppressing_bounce(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isCrouching (virtual: LocalPlayer.isCrouching) */
+static bool mc777_entity_is_crouching(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isSprinting */
+static bool mc777_entity_is_sprinting(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.setPose */
+static void mc777_entity_set_pose(McLocalPlayer *player, int32_t pose)
+{
+    (void)player;
+    (void)pose;
+}
+
+/* Entity.hasPose */
+static bool mc777_entity_has_pose(const McLocalPlayer *player, int32_t pose)
+{
+    (void)player;
+    (void)pose;
+    return false;
+}
+
+/* Entity.refreshDimensions */
+static void mc777_entity_refresh_dimensions(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.getEyeY */
+static double mc777_entity_get_eye_y(const McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0;
+}
+
+/* Entity.getLookAngle */
+static Mc777Vec3 mc777_entity_get_look_angle(const McLocalPlayer *player)
+{
+    (void)player;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.isFree(double, double, double) */
+static bool mc777_entity_is_free(McLocalPlayer *player, double dx, double dy,
+    double dz)
+{
+    (void)player;
+    (void)dx;
+    (void)dy;
+    (void)dz;
+    return false;
+}
+
+/* Entity.canSimulateMovement */
+static bool mc777_entity_can_simulate_movement(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isLocalInstanceAuthoritative */
+static bool mc777_entity_is_local_instance_authoritative(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isAffectedByBlocks */
+static bool mc777_entity_is_affected_by_blocks(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.getInBlockState (cached) */
+static int32_t mc777_entity_get_in_block_state(McLocalPlayer *player)
+{
+    (void)player;
+    return MC777_STATE_AIR;
+}
+
+/* Entity.baseTick */
+static void mc777_entity_base_tick(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.checkBelowWorld */
+static void mc777_entity_check_below_world(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.getInputVector */
+static Mc777Vec3 mc777_entity_get_input_vector(Mc777Vec3 input, float speed,
+    float y_rot)
+{
+    (void)input;
+    (void)speed;
+    (void)y_rot;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.moveRelative */
+static void mc777_entity_move_relative(McLocalPlayer *player, float speed,
+    Mc777Vec3 input)
+{
+    (void)player;
+    (void)speed;
+    (void)input;
+}
+
+/* Entity.move (virtual: LocalPlayer.move) */
+static void mc777_entity_move(McLocalPlayer *player, Mc777MoverType mover_type,
+    Mc777Vec3 movement)
+{
+    (void)player;
+    (void)mover_type;
+    (void)movement;
+}
+
+/* Entity.collide */
+static Mc777Vec3 mc777_entity_collide(McLocalPlayer *player, Mc777Vec3 movement)
+{
+    (void)player;
+    (void)movement;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.collideBoundingBox */
+static Mc777Vec3 mc777_entity_collide_bounding_box(const McLocalPlayer *player,
+    Mc777Vec3 movement, Mc777Aabb box, const Mc777ShapeList *entity_colliders)
+{
+    (void)player;
+    (void)movement;
+    (void)box;
+    (void)entity_colliders;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.collectColliders / collectCollidersIgnoringWorldBorder */
+static bool mc777_entity_collect_colliders(const McLocalPlayer *player,
+    const Mc777ShapeList *entity_colliders, Mc777Aabb box,
+    bool ignore_world_border, Mc777ShapeList *out)
+{
+    (void)player;
+    (void)entity_colliders;
+    (void)box;
+    (void)ignore_world_border;
+    (void)out;
+    return false;
+}
+
+/* Entity.collectCandidateStepUpHeights (sorted) */
+static size_t mc777_entity_collect_candidate_step_up_heights(Mc777Aabb box,
+    const Mc777ShapeList *colliders, float max_step, float step_height_to_skip,
+    float *out, size_t capacity)
+{
+    (void)box;
+    (void)colliders;
+    (void)max_step;
+    (void)step_height_to_skip;
+    (void)out;
+    (void)capacity;
+    return 0;
+}
+
+/* Entity.collideWithShapes */
+static Mc777Vec3 mc777_entity_collide_with_shapes(Mc777Vec3 movement,
+    Mc777Aabb box, const Mc777ShapeList *shapes)
+{
+    (void)movement;
+    (void)box;
+    (void)shapes;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.maybeBackOffFromEdge (Player override) */
+static Mc777Vec3 mc777_entity_maybe_back_off_from_edge(McLocalPlayer *player,
+    Mc777Vec3 delta, Mc777MoverType mover_type)
+{
+    (void)player;
+    (void)delta;
+    (void)mover_type;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Player.canFallAtLeast */
+static bool mc777_player_can_fall_at_least(const McLocalPlayer *player,
+    double dx, double dz, double min_height)
+{
+    (void)player;
+    (void)dx;
+    (void)dz;
+    (void)min_height;
+    return false;
+}
+
+/* Player.isAboveGround */
+static bool mc777_player_is_above_ground(const McLocalPlayer *player,
+    float max_up_step)
+{
+    (void)player;
+    (void)max_up_step;
+    return false;
+}
+
+/* Player.isStayingOnGroundSurface */
+static bool mc777_player_is_staying_on_ground_surface(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isHorizontalCollisionMinor (virtual: LocalPlayer override) */
+static bool mc777_entity_is_horizontal_collision_minor(const McLocalPlayer *player,
+    Mc777Vec3 movement)
+{
+    (void)player;
+    (void)movement;
+    return false;
+}
+
+/* Entity.checkFallDamage (LivingEntity/Player overrides) */
+static void mc777_entity_check_fall_damage(McLocalPlayer *player, double ya,
+    bool on_ground, int32_t on_state, Mc777BlockPos pos)
+{
+    (void)player;
+    (void)ya;
+    (void)on_ground;
+    (void)on_state;
+    (void)pos;
+}
+
+/* Entity.restituteMovementAfterCollisions */
+static void mc777_entity_restitute_movement_after_collisions(McLocalPlayer *player,
+    int32_t effect_state, bool x_collision, bool z_collision,
+    Mc777Vec3 movement)
+{
+    (void)player;
+    (void)effect_state;
+    (void)x_collision;
+    (void)z_collision;
+    (void)movement;
+}
+
+/* Entity.getOnPos(float) */
+static Mc777BlockPos mc777_entity_get_on_pos(const McLocalPlayer *player,
+    float offset)
+{
+    (void)player;
+    (void)offset;
+    Mc777BlockPos result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.getOnPosLegacy */
+static Mc777BlockPos mc777_entity_get_on_pos_legacy(const McLocalPlayer *player)
+{
+    (void)player;
+    Mc777BlockPos result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.getBlockPosBelowThatAffectsMyMovement */
+static Mc777BlockPos mc777_entity_get_block_pos_below_that_affects_my_movement(const McLocalPlayer *player)
+{
+    (void)player;
+    Mc777BlockPos result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* Entity.getBlockSpeedFactor (LivingEntity/Player overrides) */
+static float mc777_entity_get_block_speed_factor(const McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* Entity.getBlockJumpFactor */
+static float mc777_entity_get_block_jump_factor(const McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* Entity.addMovementThisTick */
+static void mc777_entity_add_movement_this_tick(McLocalPlayer *player,
+    Mc777Movement movement)
+{
+    (void)player;
+    (void)movement;
+}
+
+/* Entity.removeLatestMovementRecording */
+static void mc777_entity_remove_latest_movement_recording(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.clearMovementThisTick */
+static void mc777_entity_clear_movement_this_tick(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.applyEffectsFromBlocks() */
+static void mc777_entity_apply_effects_from_blocks(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.applyEffectsFromBlocksForLastMovements */
+static void mc777_entity_apply_effects_from_blocks_for_last_movements(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Entity.applyEffectsFromBlocks(Vec3, Vec3) */
+static void mc777_entity_apply_effects_from_blocks_between(McLocalPlayer *player,
+    Mc777Vec3 from, Mc777Vec3 to)
+{
+    (void)player;
+    (void)from;
+    (void)to;
+}
+
+/* Entity.checkInsideBlocks */
+static void mc777_entity_check_inside_blocks(McLocalPlayer *player,
+    const Mc777Movement *movements, size_t count)
+{
+    (void)player;
+    (void)movements;
+    (void)count;
+}
+
+/* Entity.collidedWithShapeMovingFrom */
+static bool mc777_entity_collided_with_shape_moving_from(const McLocalPlayer *player,
+    Mc777Vec3 from, Mc777Vec3 to, const Mc777AabbList *boxes)
+{
+    (void)player;
+    (void)from;
+    (void)to;
+    (void)boxes;
+    return false;
+}
+
+/* Entity.makeStuckInBlock (Player override) */
+static void mc777_entity_make_stuck_in_block(McLocalPlayer *player,
+    int32_t state_id, Mc777Vec3 speed_multiplier)
+{
+    (void)player;
+    (void)state_id;
+    (void)speed_multiplier;
+}
+
+/* Block.entityInside dispatch (WebBlock, SweetBerryBushBlock, PowderSnowBlock, HoneyBlock; fluids/bubble columns -> FLUID) */
+static void mc777_block_entity_inside(McLocalPlayer *player, int32_t state_id,
+    Mc777BlockPos pos, bool is_precise)
+{
+    (void)player;
+    (void)state_id;
+    (void)pos;
+    (void)is_precise;
+}
+
+/* Block.stepOn dispatch (SlimeBlock) */
+static void mc777_block_step_on(McLocalPlayer *player, int32_t state_id,
+    Mc777BlockPos pos)
+{
+    (void)player;
+    (void)state_id;
+    (void)pos;
+}
+
+/* Block.fallOn dispatch */
+static void mc777_block_fall_on(McLocalPlayer *player, int32_t state_id,
+    Mc777BlockPos pos, double fall_distance)
+{
+    (void)player;
+    (void)state_id;
+    (void)pos;
+    (void)fall_distance;
+}
+
+/* ===== MEDIUM MOVE END ===== */
+
+/* ----- MEDIUM slot boundary: MOVE | TRAVEL ----- */
+
+/* ===== MEDIUM TRAVEL BEGIN ===== */
+/* Owner: Task 8 (LivingEntity/Player travel, attributes, effects). */
+
+/* LivingEntity.<init> (attributes, health) */
+static void mc777_living_init(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Player/Avatar.<init> (abilities, player attribute bases) */
+static void mc777_player_init(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* places the player at state (Entity.snapTo, deltas, flags) and clears transient state */
+static void mc777_player_reset_state(McLocalPlayer *player,
+    const McPlayerState *state)
+{
+    (void)player;
+    (void)state;
+}
+
+/* McPlayerState of the current state (flags through the virtual accessors) */
+static void mc777_player_snapshot(const McLocalPlayer *player,
+    McPlayerState *out)
+{
+    (void)player;
+    (void)out;
+}
+
+/* O1 driver: apply input, then ClientLevel.tickNonPassenger (commonTick + tick) */
+static bool mc777_player_tick_move(McLocalPlayer *player,
+    const McPlayerMoveInput *input, McError *error)
+{
+    (void)player;
+    (void)input;
+    (void)error;
+    return false;
+}
+
+/* Entity.tick (virtual: LocalPlayer.tick or Player.tick) */
+static void mc777_entity_tick(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Player.tick */
+static void mc777_player_tick(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.tick */
+static void mc777_living_tick(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.baseTick */
+static void mc777_living_base_tick(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.aiStep virtual entry (LocalPlayer.aiStep or Player.aiStep) */
+static void mc777_entity_ai_step(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Player.aiStep */
+static void mc777_player_ai_step(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.aiStep */
+static void mc777_living_ai_step(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.applyInput (virtual: LocalPlayer.applyInput) */
+static void mc777_living_apply_input(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Player.travel */
+static void mc777_player_travel(McLocalPlayer *player, Mc777Vec3 input)
+{
+    (void)player;
+    (void)input;
+}
+
+/* LivingEntity.travel */
+static void mc777_living_travel(McLocalPlayer *player, Mc777Vec3 input)
+{
+    (void)player;
+    (void)input;
+}
+
+/* LivingEntity.travelInAir */
+static void mc777_living_travel_in_air(McLocalPlayer *player, Mc777Vec3 input)
+{
+    (void)player;
+    (void)input;
+}
+
+/* LivingEntity.travelFallFlying */
+static void mc777_living_travel_fall_flying(McLocalPlayer *player,
+    Mc777Vec3 input)
+{
+    (void)player;
+    (void)input;
+}
+
+/* LivingEntity.updateFallFlyingMovement */
+static Mc777Vec3 mc777_living_update_fall_flying_movement(McLocalPlayer *player,
+    Mc777Vec3 movement)
+{
+    (void)player;
+    (void)movement;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* LivingEntity.handleRelativeFrictionAndCalculateMovement */
+static Mc777Vec3 mc777_living_handle_relative_friction_and_calculate_movement(McLocalPlayer *player,
+    Mc777Vec3 input, float block_friction)
+{
+    (void)player;
+    (void)input;
+    (void)block_friction;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* LivingEntity.handleOnClimbable */
+static Mc777Vec3 mc777_living_handle_on_climbable(McLocalPlayer *player,
+    Mc777Vec3 delta)
+{
+    (void)player;
+    (void)delta;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* LivingEntity.onClimbable (Player override) */
+static bool mc777_living_on_climbable(McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LivingEntity.getFrictionInfluencedSpeed */
+static float mc777_living_get_friction_influenced_speed(McLocalPlayer *player,
+    float block_friction)
+{
+    (void)player;
+    (void)block_friction;
+    return 0.0F;
+}
+
+/* LivingEntity.getSpeed */
+static float mc777_living_get_speed(const McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* LivingEntity.setSpeed */
+static void mc777_living_set_speed(McLocalPlayer *player, float speed)
+{
+    (void)player;
+    (void)speed;
+}
+
+/* Player.getFlyingSpeed */
+static float mc777_player_get_flying_speed(const McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* Entity.getGravity (LivingEntity.getDefaultGravity: GRAVITY attribute) */
+static double mc777_entity_get_gravity(McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0;
+}
+
+/* LivingEntity.getEffectiveGravity */
+static double mc777_living_get_effective_gravity(McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0;
+}
+
+/* Entity.getAirDrag / LivingEntity override (AIR_DRAG_MODIFIER) */
+static float mc777_entity_get_air_drag(McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* LivingEntity.jumpFromGround */
+static void mc777_living_jump_from_ground(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.getJumpPower() */
+static float mc777_living_get_jump_power(McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* LivingEntity.getJumpBoostPower */
+static float mc777_living_get_jump_boost_power(const McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* Entity.maxUpStep (LivingEntity: STEP_HEIGHT attribute) */
+static float mc777_entity_max_up_step(McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* LivingEntity.isFallFlying */
+static bool mc777_living_is_fall_flying(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LivingEntity.updateFallFlying */
+static void mc777_living_update_fall_flying(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.canGlide (Player override) */
+static bool mc777_living_can_glide(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Player.tryToStartFallFlying */
+static bool mc777_player_try_to_start_fall_flying(McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Player.startFallFlying */
+static void mc777_player_start_fall_flying(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Player.stopFallFlying */
+static void mc777_player_stop_fall_flying(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.setSprinting (minecraft:sprinting modifier) */
+static void mc777_living_set_sprinting(McLocalPlayer *player, bool sprinting)
+{
+    (void)player;
+    (void)sprinting;
+}
+
+/* LivingEntity.startAutoSpinAttack */
+static void mc777_living_start_auto_spin_attack(McLocalPlayer *player,
+    int32_t ticks, float damage, const Mc777ItemStack *item)
+{
+    (void)player;
+    (void)ticks;
+    (void)damage;
+    (void)item;
+}
+
+/* LivingEntity.isAutoSpinAttack */
+static bool mc777_living_is_auto_spin_attack(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Player.updatePlayerPose */
+static void mc777_player_update_player_pose(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Player.canPlayerFitWithinBlocksAndEntitiesWhen */
+static bool mc777_player_can_player_fit_within_blocks_and_entities_when(McLocalPlayer *player,
+    int32_t pose)
+{
+    (void)player;
+    (void)pose;
+    return false;
+}
+
+/* LivingEntity.getDimensions (Avatar.getDefaultDimensions scaled by getScale) */
+static Mc777EntityDimensions mc777_player_get_dimensions(McLocalPlayer *player,
+    int32_t pose)
+{
+    (void)player;
+    (void)pose;
+    Mc777EntityDimensions result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* LivingEntity.getScale (SCALE attribute) */
+static float mc777_living_get_scale(McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0F;
+}
+
+/* LivingEntity.getAttributeValue (AttributeInstance.getValue, cached) */
+static double mc777_living_get_attribute_value(McLocalPlayer *player,
+    Mc777AttributeId attribute)
+{
+    (void)player;
+    (void)attribute;
+    return 0.0;
+}
+
+/* AttributeInstance.getBaseValue */
+static double mc777_attribute_get_base(const McLocalPlayer *player,
+    Mc777AttributeId attribute)
+{
+    (void)player;
+    (void)attribute;
+    return 0.0;
+}
+
+/* AttributeInstance.setBaseValue */
+static void mc777_attribute_set_base(McLocalPlayer *player,
+    Mc777AttributeId attribute, double base)
+{
+    (void)player;
+    (void)attribute;
+    (void)base;
+}
+
+/* AttributeInstance.addOrUpdateTransientModifier */
+static bool mc777_attribute_add_or_update_modifier(McLocalPlayer *player,
+    Mc777AttributeId attribute, const char *id, double amount, int operation)
+{
+    (void)player;
+    (void)attribute;
+    (void)id;
+    (void)amount;
+    (void)operation;
+    return false;
+}
+
+/* AttributeInstance.removeModifier(Identifier) */
+static bool mc777_attribute_remove_modifier(McLocalPlayer *player,
+    Mc777AttributeId attribute, const char *id)
+{
+    (void)player;
+    (void)attribute;
+    (void)id;
+    return false;
+}
+
+/* AttributeInstance.hasModifier(Identifier) */
+static bool mc777_attribute_has_modifier(const McLocalPlayer *player,
+    Mc777AttributeId attribute, const char *id)
+{
+    (void)player;
+    (void)attribute;
+    (void)id;
+    return false;
+}
+
+/* AttributeInstance.removeModifiers */
+static void mc777_attribute_remove_modifiers(McLocalPlayer *player,
+    Mc777AttributeId attribute)
+{
+    (void)player;
+    (void)attribute;
+}
+
+/* LivingEntity.tickEffects (client: MobEffectInstance.tickClient) */
+static void mc777_living_tick_effects(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.hasEffect */
+static bool mc777_living_has_effect(const McLocalPlayer *player,
+    Mc777EffectId effect)
+{
+    (void)player;
+    (void)effect;
+    return false;
+}
+
+/* LivingEntity.getEffect, NULL when absent */
+static const Mc777EffectInstance *mc777_living_get_effect(const McLocalPlayer *player,
+    Mc777EffectId effect)
+{
+    (void)player;
+    (void)effect;
+    return NULL;
+}
+
+/* LivingEntity.forceAddEffect (ClientPacketListener.handleUpdateMobEffect) */
+static bool mc777_living_add_effect(McLocalPlayer *player, Mc777EffectId effect,
+    int32_t amplifier, int32_t duration, bool ambient, bool visible,
+    bool show_icon)
+{
+    (void)player;
+    (void)effect;
+    (void)amplifier;
+    (void)duration;
+    (void)ambient;
+    (void)visible;
+    (void)show_icon;
+    return false;
+}
+
+/* LivingEntity.removeEffectNoUpdate */
+static void mc777_living_remove_effect(McLocalPlayer *player,
+    Mc777EffectId effect)
+{
+    (void)player;
+    (void)effect;
+}
+
+/* ClientPacketListener.handlePlayerAbilities */
+static void mc777_player_set_abilities(McLocalPlayer *player, uint8_t flags,
+    float fly_speed, float walk_speed)
+{
+    (void)player;
+    (void)flags;
+    (void)fly_speed;
+    (void)walk_speed;
+}
+
+/* GameType.updatePlayerAbilities (MultiPlayerGameMode.setLocalMode) */
+static void mc777_player_set_game_mode(McLocalPlayer *player, int32_t game_mode)
+{
+    (void)player;
+    (void)game_mode;
+}
+
+/* Player.isSpectator */
+static bool mc777_player_is_spectator(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Player.isCreative */
+static bool mc777_player_is_creative(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Player.hasEnoughFoodToDoExhaustiveManoeuvres */
+static bool mc777_player_has_enough_food_to_do_exhaustive_manoeuvres(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LivingEntity.isUsingItem */
+static bool mc777_living_is_using_item(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LivingEntity.updatingUsingItem */
+static void mc777_living_update_using_item(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.isAlive */
+static bool mc777_living_is_alive(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LivingEntity.isSleeping */
+static bool mc777_living_is_sleeping(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LivingEntity.canGlideUsing */
+static bool mc777_living_can_glide_using(const Mc777ItemStack *item,
+    Mc777EquipmentSlot slot)
+{
+    (void)item;
+    (void)slot;
+    return false;
+}
+
+/* ===== MEDIUM TRAVEL END ===== */
+
+/* ----- MEDIUM slot boundary: TRAVEL | FLUID ----- */
+
+/* ===== MEDIUM FLUID BEGIN ===== */
+/* Owner: Task 9 (fluids and swimming). */
+
+/* Fluid.isSame */
+static bool mc777_fluid_is_same(Mc777FluidType a, Mc777FluidType b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* FluidState.is(TagKey) */
+static bool mc777_fluid_is_tag(Mc777FluidType fluid, Mc777FluidTag tag)
+{
+    (void)fluid;
+    (void)tag;
+    return false;
+}
+
+/* FluidState.getHeight (FlowingFluid.getHeight) */
+static float mc777_fluid_get_height(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos)
+{
+    (void)world;
+    (void)state_id;
+    (void)pos;
+    return 0.0F;
+}
+
+/* FluidState.getHeightForCamera */
+static float mc777_fluid_get_height_for_camera(const McWorld *world,
+    int32_t state_id, Mc777BlockPos pos)
+{
+    (void)world;
+    (void)state_id;
+    (void)pos;
+    return 0.0F;
+}
+
+/* FluidState.getFlow (FlowingFluid.getFlow) */
+static Mc777Vec3 mc777_fluid_get_flow(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos)
+{
+    (void)world;
+    (void)state_id;
+    (void)pos;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* FluidState.getShape (FlowingFluid.getShape) */
+static bool mc777_fluid_get_shape(const McWorld *world, int32_t state_id,
+    Mc777BlockPos pos, Mc777Shape *out)
+{
+    (void)world;
+    (void)state_id;
+    (void)pos;
+    (void)out;
+    return false;
+}
+
+/* EntityFluidInteraction.update */
+static bool mc777_fluid_interaction_update(McLocalPlayer *player,
+    bool ignore_current)
+{
+    (void)player;
+    (void)ignore_current;
+    return false;
+}
+
+/* EntityFluidInteraction.getFluidHeight */
+static double mc777_fluid_interaction_get_height(const McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    (void)player;
+    (void)tag;
+    return 0.0;
+}
+
+/* EntityFluidInteraction.isInFluid */
+static bool mc777_fluid_interaction_is_in(const McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    (void)player;
+    (void)tag;
+    return false;
+}
+
+/* EntityFluidInteraction.isEyeInFluid */
+static bool mc777_fluid_interaction_is_eye_in(const McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    (void)player;
+    (void)tag;
+    return false;
+}
+
+/* EntityFluidInteraction.applyCurrentTo */
+static void mc777_fluid_interaction_apply_current(McLocalPlayer *player,
+    Mc777FluidTag tag, double scale)
+{
+    (void)player;
+    (void)tag;
+    (void)scale;
+}
+
+/* Entity.updateFluidInteraction */
+static bool mc777_entity_update_fluid_interaction(McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.getFluidInteractionBox (false = null) */
+static bool mc777_entity_get_fluid_interaction_box(const McLocalPlayer *player,
+    Mc777Aabb *out)
+{
+    (void)player;
+    (void)out;
+    return false;
+}
+
+/* Entity.isInWater */
+static bool mc777_entity_is_in_water(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isInLava */
+static bool mc777_entity_is_in_lava(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isInLiquid */
+static bool mc777_entity_is_in_liquid(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isUnderWater (virtual: LocalPlayer.isUnderWater) */
+static bool mc777_entity_is_under_water(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isInShallowWater */
+static bool mc777_entity_is_in_shallow_water(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isEyeInFluid */
+static bool mc777_entity_is_eye_in_fluid(const McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    (void)player;
+    (void)tag;
+    return false;
+}
+
+/* Entity.getFluidHeight */
+static double mc777_entity_get_fluid_height(const McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    (void)player;
+    (void)tag;
+    return 0.0;
+}
+
+/* Entity.getFluidJumpThreshold */
+static double mc777_entity_get_fluid_jump_threshold(const McLocalPlayer *player)
+{
+    (void)player;
+    return 0.0;
+}
+
+/* Entity.isPushedByFluid (Player override) */
+static bool mc777_entity_is_pushed_by_fluid(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LivingEntity.isAffectedByFluids (Player override) */
+static bool mc777_living_is_affected_by_fluids(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.isSwimming (Player override) */
+static bool mc777_entity_is_swimming(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* Entity.setSwimming */
+static void mc777_entity_set_swimming(McLocalPlayer *player, bool swimming)
+{
+    (void)player;
+    (void)swimming;
+}
+
+/* Entity.updateSwimming (Player override) */
+static void mc777_entity_update_swimming(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Player.updateIsUnderwater (virtual: LocalPlayer override) */
+static bool mc777_player_update_is_underwater(McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LivingEntity.updateSwimAmount */
+static void mc777_living_update_swim_amount(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.shouldTravelInFluid(FluidState) */
+static bool mc777_living_should_travel_in_fluid(McLocalPlayer *player,
+    int32_t state_id)
+{
+    (void)player;
+    (void)state_id;
+    return false;
+}
+
+/* LivingEntity.travelInFluid */
+static void mc777_living_travel_in_fluid(McLocalPlayer *player, Mc777Vec3 input)
+{
+    (void)player;
+    (void)input;
+}
+
+/* LivingEntity.travelInWater */
+static void mc777_living_travel_in_water(McLocalPlayer *player, Mc777Vec3 input,
+    double base_gravity, bool is_falling, double old_y)
+{
+    (void)player;
+    (void)input;
+    (void)base_gravity;
+    (void)is_falling;
+    (void)old_y;
+}
+
+/* LivingEntity.travelInLava */
+static void mc777_living_travel_in_lava(McLocalPlayer *player, Mc777Vec3 input,
+    double base_gravity, bool is_falling, double old_y)
+{
+    (void)player;
+    (void)input;
+    (void)base_gravity;
+    (void)is_falling;
+    (void)old_y;
+}
+
+/* LivingEntity.getFluidFallingAdjustedMovement */
+static Mc777Vec3 mc777_living_get_fluid_falling_adjusted_movement(McLocalPlayer *player,
+    double base_gravity, bool is_falling, Mc777Vec3 movement)
+{
+    (void)player;
+    (void)base_gravity;
+    (void)is_falling;
+    (void)movement;
+    Mc777Vec3 result;
+    memset(&result, 0, sizeof(result));
+    return result;
+}
+
+/* LivingEntity.jumpOutOfFluid */
+static void mc777_living_jump_out_of_fluid(McLocalPlayer *player, double old_y)
+{
+    (void)player;
+    (void)old_y;
+}
+
+/* LivingEntity.isInShallowFluid */
+static bool mc777_living_is_in_shallow_fluid(const McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    (void)player;
+    (void)tag;
+    return false;
+}
+
+/* LivingEntity.isInFluidDeeperThan */
+static bool mc777_living_is_in_fluid_deeper_than(const McLocalPlayer *player,
+    double depth, Mc777FluidTag tag)
+{
+    (void)player;
+    (void)depth;
+    (void)tag;
+    return false;
+}
+
+/* LivingEntity.jumpInLiquid */
+static void mc777_living_jump_in_liquid(McLocalPlayer *player,
+    Mc777FluidTag tag)
+{
+    (void)player;
+    (void)tag;
+}
+
+/* LivingEntity.goDownInWater */
+static void mc777_living_go_down_in_water(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LivingEntity.canStandOnFluid */
+static bool mc777_living_can_stand_on_fluid(const McLocalPlayer *player,
+    int32_t fluid_state_id)
+{
+    (void)player;
+    (void)fluid_state_id;
+    return false;
+}
+
+/* Entity.onAboveBubbleColumn (Player override) */
+static void mc777_entity_on_above_bubble_column(McLocalPlayer *player,
+    bool drag_down, Mc777BlockPos pos)
+{
+    (void)player;
+    (void)drag_down;
+    (void)pos;
+}
+
+/* Entity.onInsideBubbleColumn (Player override) */
+static void mc777_entity_on_inside_bubble_column(McLocalPlayer *player,
+    bool drag_down)
+{
+    (void)player;
+    (void)drag_down;
+}
+
+/* BubbleColumnBlock.entityInside, LiquidBlock/FlowingFluid.entityInside */
+static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
+    int32_t state_id, Mc777BlockPos pos, bool is_precise)
+{
+    (void)player;
+    (void)state_id;
+    (void)pos;
+    (void)is_precise;
+}
+
+/* ===== MEDIUM FLUID END ===== */
+
+/* ----- MEDIUM slot boundary: FLUID | LOCAL-PLAYER ----- */
+
+/* ===== MEDIUM LOCAL-PLAYER BEGIN ===== */
+/* Owner: Task 10 (LocalPlayer layer and McSession). */
+
+/* struct McSession (public typedef in api.h) is defined in this slot by
+ * Task 10; until then the session stubs only pass pointers around. */
+
+/* LocalPlayer.<init> and Options defaults */
+static void mc777_local_player_init(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* client bookkeeping after a reset (xLast/yLast/zLast, rotations, lastSentInput, positionReminder) */
+static void mc777_local_player_reset_client(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* Options (options.txt keys) */
+static bool mc777_local_player_set_option(McLocalPlayer *player,
+    const char *name, int32_t value)
+{
+    (void)player;
+    (void)name;
+    (void)value;
+    return false;
+}
+
+/* ClientPacketListener.handle* for the local player; forwards world packets */
+static bool mc777_local_player_apply_packet(McLocalPlayer *player,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error)
+{
+    (void)player;
+    (void)packet_id;
+    (void)payload;
+    (void)size;
+    (void)error;
+    return false;
+}
+
+/* Minecraft.tick (local player part, ends with ServerboundClientTickEndPacket) */
+static bool mc777_local_player_client_tick(McLocalPlayer *player,
+    const McPlayerInput *input, McPacketOutFn out, void *userdata,
+    McError *error)
+{
+    (void)player;
+    (void)input;
+    (void)out;
+    (void)userdata;
+    (void)error;
+    return false;
+}
+
+/* LocalPlayer.tick */
+static void mc777_local_player_tick(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LocalPlayer.aiStep */
+static void mc777_local_player_ai_step(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LocalPlayer.applyInput */
+static void mc777_local_player_apply_input(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LocalPlayer.move (auto-jump) */
+static void mc777_local_player_move(McLocalPlayer *player,
+    Mc777MoverType mover_type, Mc777Vec3 movement)
+{
+    (void)player;
+    (void)mover_type;
+    (void)movement;
+}
+
+/* LocalPlayer.updateAutoJump */
+static void mc777_local_player_update_auto_jump(McLocalPlayer *player, float xa,
+    float za)
+{
+    (void)player;
+    (void)xa;
+    (void)za;
+}
+
+/* LocalPlayer.isHorizontalCollisionMinor */
+static bool mc777_local_player_is_horizontal_collision_minor(const McLocalPlayer *player,
+    Mc777Vec3 movement)
+{
+    (void)player;
+    (void)movement;
+    return false;
+}
+
+/* LocalPlayer.isShiftKeyDown */
+static bool mc777_local_player_is_shift_key_down(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LocalPlayer.isCrouching */
+static bool mc777_local_player_is_crouching(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LocalPlayer.isMovingSlowly */
+static bool mc777_local_player_is_moving_slowly(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LocalPlayer.isUnderWater */
+static bool mc777_local_player_is_under_water(const McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LocalPlayer.updateIsUnderwater */
+static bool mc777_local_player_update_is_underwater(McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LocalPlayer.moveTowardsClosestSpace */
+static void mc777_local_player_move_towards_closest_space(McLocalPlayer *player,
+    double x, double z)
+{
+    (void)player;
+    (void)x;
+    (void)z;
+}
+
+/* LocalPlayer.suffocatesAt */
+static bool mc777_local_player_suffocates_at(const McLocalPlayer *player,
+    Mc777BlockPos pos)
+{
+    (void)player;
+    (void)pos;
+    return false;
+}
+
+/* LocalPlayer.sendPosition */
+static void mc777_local_player_send_position(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LocalPlayer.sendIsSprintingIfNeeded */
+static void mc777_local_player_send_is_sprinting_if_needed(McLocalPlayer *player)
+{
+    (void)player;
+}
+
+/* LocalPlayer.canStartSprinting */
+static bool mc777_local_player_can_start_sprinting(McLocalPlayer *player)
+{
+    (void)player;
+    return false;
+}
+
+/* LocalPlayer.isSprintingPossible */
+static bool mc777_local_player_is_sprinting_possible(McLocalPlayer *player,
+    bool allow_shallow_water)
+{
+    (void)player;
+    (void)allow_shallow_water;
+    return false;
+}
+
+/* McSession: McClient on protocol 777 plus world and local player */
+static McSession *mc777_session_create(char *error, size_t error_size)
+{
+    (void)error;
+    (void)error_size;
+    set_error(error, error_size, "%s", "MEDIUM session not implemented yet");
+    return NULL;
+}
+
+/* mc_client_connect, then world/player setup from login */
+static int mc777_session_connect(McSession *session, const char *host,
+    uint16_t port, const char *username, char *error, size_t error_size)
+{
+    (void)session;
+    (void)host;
+    (void)port;
+    (void)username;
+    (void)error;
+    (void)error_size;
+    set_error(error, error_size, "%s", "MEDIUM session not implemented yet");
+    return -1;
+}
+
+/* mc_client_poll, feeding PLAY packets to the world and player */
+static int mc777_session_poll(McSession *session, uint32_t timeout_ms,
+    char *error, size_t error_size)
+{
+    (void)session;
+    (void)timeout_ms;
+    (void)error;
+    (void)error_size;
+    set_error(error, error_size, "%s", "MEDIUM session not implemented yet");
+    return -1;
+}
+
+/* one Minecraft.tick sending through the client */
+static int mc777_session_tick(McSession *session, const McPlayerInput *input,
+    char *error, size_t error_size)
+{
+    (void)session;
+    (void)input;
+    (void)error;
+    (void)error_size;
+    set_error(error, error_size, "%s", "MEDIUM session not implemented yet");
+    return -1;
+}
+
+/* session accessor */
+static McClient *mc777_session_client(McSession *session)
+{
+    (void)session;
+    return NULL;
+}
+
+/* session accessor */
+static McWorld *mc777_session_world(McSession *session)
+{
+    (void)session;
+    return NULL;
+}
+
+/* session accessor */
+static McLocalPlayer *mc777_session_player(McSession *session)
+{
+    (void)session;
+    return NULL;
+}
+
+/* releases the session, its client, world and player */
+static void mc777_session_destroy(McSession *session)
+{
+    (void)session;
+}
+
+/* ===== MEDIUM LOCAL-PLAYER END ===== */
+
+/* ----- MEDIUM slot boundary: LOCAL-PLAYER | PUBLIC ----- */
+
+/* ===== MEDIUM PUBLIC BEGIN ===== */
+/* Owner: Task 1 (thin public wrappers; Tasks 6/10 implement the internals they call). */
+
+/* Public entry points validate arguments and delegate to the slot
+ * internals declared in PROTOTYPES, so the owning tasks implement those
+ * internals instead of editing this slot. A failing internal that did not
+ * record an error code is reported as MC_ERROR_INTERNAL. */
+
+static bool mc777_public_result(bool ok, McError *error)
+{
+    if (!ok) mc777_set_error(error, MC_ERROR_INTERNAL);
+    return ok;
+}
+
+McWorld *mc_world_create(int32_t min_y, int32_t height, McError *error)
+{
+    mc_error_clear(error);
+    /* DimensionType bounds: 16-aligned, at least one section, inside
+     * [-2032, 2031] (MIN_Y, MAX_Y). */
+    if (height < 16 || height > 4064 || min_y < -2032 || min_y > 2016
+        || (min_y % 16) != 0 || (height % 16) != 0
+        || min_y + height > 2032) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return NULL;
+    }
+    McWorld *world = calloc(1U, sizeof(*world));
+    if (world == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    world->min_y = min_y;
+    world->height = height;
+    world->columns_loaded_by_default = true;
+    if (!mc777_public_result(
+            mc777_world_init(world, min_y, height, true, error), error)) {
+        mc777_world_free(world);
+        free(world);
+        return NULL;
+    }
+    return world;
+}
+
+void mc_world_destroy(McWorld *world)
+{
+    if (world == NULL) return;
+    mc777_world_free(world);
+    free(world);
+}
+
+bool mc_world_set_block(McWorld *world, int32_t x, int32_t y, int32_t z,
+    int32_t state_id, McError *error)
+{
+    mc_error_clear(error);
+    if (world == NULL || state_id < 0 || state_id >= MC777_BLOCK_STATE_COUNT
+        || y < world->min_y || y - world->min_y >= world->height) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(mc777_world_set_block_state(world,
+        mc777_block_pos(x, y, z), state_id, error), error);
+}
+
+int32_t mc_world_get_block(const McWorld *world, int32_t x, int32_t y,
+    int32_t z)
+{
+    if (world == NULL) return -1;
+    return mc777_world_get_block_raw(world, mc777_block_pos(x, y, z));
+}
+
+bool mc_world_apply_packet(McWorld *world, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    mc_error_clear(error);
+    if (world == NULL || (payload == NULL && size != 0U) || packet_id < 0) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(
+        mc777_world_apply_packet(world, packet_id, payload, size, error), error);
+}
+
+void mc_world_set_border(McWorld *world, double center_x, double center_z,
+    double size)
+{
+    if (world == NULL) return;
+    mc777_border_set(world, center_x, center_z, size);
+}
+
+McLocalPlayer *mc_local_player_create(McWorld *world, McError *error)
+{
+    mc_error_clear(error);
+    if (world == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return NULL;
+    }
+    McLocalPlayer *player = calloc(1U, sizeof(*player));
+    if (player == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    player->world = world;
+    player->sim = (uint8_t)MC777_SIM_LOCAL_PLAYER;
+    /* Java constructor chain: Entity, LivingEntity, Player, LocalPlayer. */
+    if (!mc777_public_result(mc777_entity_init(player), error)) {
+        mc777_entity_free(player);
+        free(player);
+        return NULL;
+    }
+    mc777_living_init(player);
+    mc777_player_init(player);
+    mc777_local_player_init(player);
+    return player;
+}
+
+void mc_local_player_destroy(McLocalPlayer *player)
+{
+    if (player == NULL) return;
+    mc777_entity_free(player);
+    free(player);
+}
+
+void mc_local_player_reset(McLocalPlayer *player, const McPlayerState *state)
+{
+    if (player == NULL || state == NULL) return;
+    mc777_player_reset_state(player, state);
+    mc777_local_player_reset_client(player);
+}
+
+bool mc_local_player_apply_packet(McLocalPlayer *player, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    mc_error_clear(error);
+    if (player == NULL || (payload == NULL && size != 0U) || packet_id < 0) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(mc777_local_player_apply_packet(player,
+        packet_id, payload, size, error), error);
+}
+
+bool mc_local_player_set_attribute_base(McLocalPlayer *player,
+    const char *attribute_id, double base)
+{
+    if (player == NULL || attribute_id == NULL) return false;
+    const int attribute = mc777_attribute_from_name(attribute_id);
+    if (attribute < 0 || attribute >= (int)MC777_ATTR_COUNT) return false;
+    mc777_attribute_set_base(player, (Mc777AttributeId)attribute, base);
+    return true;
+}
+
+bool mc_local_player_add_effect(McLocalPlayer *player, const char *effect_id,
+    int32_t amplifier, int32_t duration)
+{
+    if (player == NULL || effect_id == NULL) return false;
+    const int effect = mc777_effect_from_name(effect_id);
+    if (effect < 0 || effect >= (int)MC777_EFFECT_COUNT) return false;
+    return mc777_living_add_effect(player, (Mc777EffectId)effect, amplifier,
+        duration, false, true, true);
+}
+
+void mc_local_player_set_abilities(McLocalPlayer *player, uint8_t flags,
+    float fly_speed, float walk_speed)
+{
+    if (player == NULL) return;
+    mc777_player_set_abilities(player, flags, fly_speed, walk_speed);
+}
+
+void mc_local_player_set_game_mode(McLocalPlayer *player, int32_t game_mode)
+{
+    if (player == NULL) return;
+    mc777_player_set_game_mode(player, game_mode);
+}
+
+bool mc_local_player_set_option(McLocalPlayer *player, const char *name,
+    int32_t value)
+{
+    if (player == NULL || name == NULL) return false;
+    return mc777_local_player_set_option(player, name, value);
+}
+
+bool mc_local_player_tick(McLocalPlayer *player, const McPlayerInput *input,
+    McPacketOutFn out, void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (player == NULL || input == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    player->sim = (uint8_t)MC777_SIM_LOCAL_PLAYER;
+    return mc777_public_result(mc777_local_player_client_tick(player, input,
+        out, userdata, error), error);
+}
+
+bool mc_local_player_tick_move(McLocalPlayer *player,
+    const McPlayerMoveInput *input, McError *error)
+{
+    mc_error_clear(error);
+    if (player == NULL || input == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    player->sim = (uint8_t)MC777_SIM_PLAYER;
+    return mc777_public_result(mc777_player_tick_move(player, input, error),
+        error);
+}
+
+void mc_local_player_state(const McLocalPlayer *player, McPlayerState *state)
+{
+    if (state == NULL) return;
+    memset(state, 0, sizeof(*state));
+    if (player == NULL) return;
+    mc777_player_snapshot(player, state);
+}
+
+McSession *mc_session_create(char *error, size_t error_size)
+{
+    return mc777_session_create(error, error_size);
+}
+
+int mc_session_connect(McSession *session, const char *host, uint16_t port,
+    const char *username, char *error, size_t error_size)
+{
+    if (session == NULL || host == NULL || username == NULL) {
+        set_error(error, error_size, "%s", "Invalid MEDIUM session arguments");
+        return -1;
+    }
+    return mc777_session_connect(session, host, port, username, error,
+        error_size);
+}
+
+int mc_session_poll(McSession *session, uint32_t timeout_ms, char *error,
+    size_t error_size)
+{
+    if (session == NULL) {
+        set_error(error, error_size, "%s", "Invalid MEDIUM session arguments");
+        return -1;
+    }
+    return mc777_session_poll(session, timeout_ms, error, error_size);
+}
+
+int mc_session_tick(McSession *session, const McPlayerInput *input,
+    char *error, size_t error_size)
+{
+    if (session == NULL || input == NULL) {
+        set_error(error, error_size, "%s", "Invalid MEDIUM session arguments");
+        return -1;
+    }
+    return mc777_session_tick(session, input, error, error_size);
+}
+
+McClient *mc_session_client(McSession *session)
+{
+    return session == NULL ? NULL : mc777_session_client(session);
+}
+
+McWorld *mc_session_world(McSession *session)
+{
+    return session == NULL ? NULL : mc777_session_world(session);
+}
+
+McLocalPlayer *mc_session_player(McSession *session)
+{
+    return session == NULL ? NULL : mc777_session_player(session);
+}
+
+void mc_session_destroy(McSession *session)
+{
+    if (session == NULL) return;
+    mc777_session_destroy(session);
+}
+
+/* ===== MEDIUM PUBLIC END ===== */
+
+#endif /* MC_MEDIUM_AVAILABLE */

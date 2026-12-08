@@ -29,12 +29,16 @@ FUZZ_TARGETS = varint nbt frame compressed_frame dispatcher movement inventory c
 FUZZ_BINARIES = $(addprefix build/fuzz/,$(FUZZ_TARGETS))
 FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 	-fsanitize=fuzzer,address,undefined -DMC_FUZZ_LIBFUZZER
+MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
+	medium_fluid medium_local_player medium_blockdata
+MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 
 .PHONY: all clean shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
+	test-medium test-medium-traces \
 	fuzz-build fuzz-smoke check
 
 all: libmcprotocol.a
@@ -150,6 +154,14 @@ test-generated: tests/generated_test
 test-schema:
 	$(PYTHON) tests/schema_compiler_test.py
 
+# MEDIUM (protocol 777 physics). Not yet part of `test`: Task 11 adds both
+# targets there once the slots are integrated.
+test-medium: $(MEDIUM_TEST_BINARIES)
+	@for test in $(MEDIUM_TEST_BINARIES); do ./$$test || exit 1; done
+
+test-medium-traces: tests/medium_trace_test
+	./tests/medium_trace_test
+
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py
 
@@ -228,6 +240,10 @@ tests/connect_profile_test: tests/connect_profile_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/connect_profile_test.c api.c -lz -o $@
 
+$(MEDIUM_TEST_BINARIES) tests/medium_trace_test: tests/%: tests/%.c api.c api.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+		-I. $< api.c -lz -o $@
+
 build/fuzz/%: tests/fuzz/%_fuzz.c tests/fuzz/fuzz_common.h api.c api.h
 	@mkdir -p build/fuzz
 	$(FUZZ_CC) $(CPPFLAGS) $(FUZZ_FLAGS) -I. $< api.c -lz -o $@
@@ -236,5 +252,6 @@ clean:
 	rm -f api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
-		tests/generated_test tests/connect_profile_test
+		tests/generated_test tests/connect_profile_test \
+		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test
 	rm -rf build
