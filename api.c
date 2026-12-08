@@ -46876,42 +46876,1233 @@ static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
 /* ===== MEDIUM LOCAL-PLAYER BEGIN ===== */
 /* Owner: Task 10 (LocalPlayer layer and McSession). */
 
-/* struct McSession (public typedef in api.h) is defined in this slot by
- * Task 10; until then the session stubs only pass pointers around. */
+/* 26.3 PLAY packet ids used by the local player layer (GameProtocols). */
+#define MC777_SB_ACCEPT_TELEPORTATION 0
+#define MC777_SB_CLIENT_TICK_END 13
+#define MC777_SB_MOVE_PLAYER_POS 30
+#define MC777_SB_MOVE_PLAYER_POS_ROT 31
+#define MC777_SB_MOVE_PLAYER_ROT 32
+#define MC777_SB_MOVE_PLAYER_STATUS_ONLY 33
+#define MC777_SB_PLAYER_ABILITIES 40
+#define MC777_SB_PLAYER_COMMAND 42
+#define MC777_SB_PLAYER_INPUT 43
+#define MC777_SB_PLAYER_LOADED 44
+#define MC777_CB_EXPLODE 36
+#define MC777_CB_GAME_EVENT 39
+#define MC777_CB_LOGIN 50
+#define MC777_CB_PLAYER_ABILITIES 65
+#define MC777_CB_PLAYER_POSITION 73
+#define MC777_CB_PLAYER_ROTATION 74
+#define MC777_CB_REMOVE_MOB_EFFECT 79
+#define MC777_CB_RESPAWN 84
+#define MC777_CB_SET_ENTITY_DATA 101
+#define MC777_CB_SET_ENTITY_MOTION 103
+#define MC777_CB_SET_HEALTH 106
+#define MC777_CB_UPDATE_ATTRIBUTES 134
+#define MC777_CB_UPDATE_MOB_EFFECT 135
+#define MC777_CFG_REGISTRY_DATA 7
+
+/* ServerboundPlayerCommandPacket.Action ordinals */
+#define MC777_COMMAND_START_SPRINTING 1
+#define MC777_COMMAND_STOP_SPRINTING 2
+#define MC777_COMMAND_START_FALL_FLYING 6
+
+/* Relative ordinals (bits of the player_position flags) */
+#define MC777_RELATIVE_X (1U << 0)
+#define MC777_RELATIVE_Y (1U << 1)
+#define MC777_RELATIVE_Z (1U << 2)
+#define MC777_RELATIVE_Y_ROT (1U << 3)
+#define MC777_RELATIVE_X_ROT (1U << 4)
+#define MC777_RELATIVE_DELTA_X (1U << 5)
+#define MC777_RELATIVE_DELTA_Y (1U << 6)
+#define MC777_RELATIVE_DELTA_Z (1U << 7)
+#define MC777_RELATIVE_ROTATE_DELTA (1U << 8)
+
+/* ClientboundGameEventPacket types */
+#define MC777_GAME_EVENT_CHANGE_GAME_MODE 3
+#define MC777_GAME_EVENT_LEVEL_CHUNKS_LOAD_START 13
+
+/* EntityDataSerializers ids (26.3) */
+#define MC777_SER_BYTE 0
+#define MC777_SER_INT 1
+#define MC777_SER_LONG 2
+#define MC777_SER_FLOAT 3
+#define MC777_SER_STRING 4
+#define MC777_SER_COMPONENT 5
+#define MC777_SER_OPTIONAL_COMPONENT 6
+#define MC777_SER_BOOLEAN 8
+#define MC777_SER_ROTATIONS 9
+#define MC777_SER_BLOCK_POS 10
+#define MC777_SER_OPTIONAL_BLOCK_POS 11
+#define MC777_SER_DIRECTION 12
+#define MC777_SER_OPTIONAL_LIVING_ENTITY_REFERENCE 13
+#define MC777_SER_BLOCK_STATE 14
+#define MC777_SER_OPTIONAL_BLOCK_STATE 15
+#define MC777_SER_OPTIONAL_UNSIGNED_INT 19
+#define MC777_SER_POSE 20
+#define MC777_SER_VECTOR3 39
+#define MC777_SER_QUATERNION 40
+#define MC777_SER_HUMANOID_ARM 42
+
+/* Entity/LivingEntity/LocalPlayer synched data ids (26.3) */
+#define MC777_DATA_SHARED_FLAGS 0
+#define MC777_DATA_NO_GRAVITY 5
+#define MC777_DATA_POSE 6
+#define MC777_DATA_TICKS_FROZEN 7
+#define MC777_DATA_LIVING_ENTITY_FLAGS 8
+#define MC777_DATA_HEALTH 9
+#define MC777_DATA_SLEEPING_POS 14
+
+#define MC777_LP_DEG_TO_RAD ((float)(3.141592653589793 / 180.0)) /* (float)(Math.PI / 180.0) */
+#define MC777_LP_FLOAT_MIN_VALUE 0x1p-149F                       /* Float.MIN_VALUE */
+#define MC777_LP_LOAD_TIMEOUT_TICKS 600                          /* LevelLoadTracker.CLIENT_WAIT_TIMEOUT_MS at 20 ticks/s */
+
+/*
+ * Client state that Mc777LocalFields has no field for yet (reported to Task
+ * 11): packets produced while a clientbound packet is handled between ticks
+ * (they belong before the next tick's packets, as Minecraft.runTick handles
+ * packets before ticking) and the LevelLoadTracker state. They live in a
+ * small table keyed by player, guarded by a spin lock; an entry exists only
+ * while it holds something.
+ */
+#define MC777_LP_SIDE_CAPACITY 256
+#define MC777_LP_PENDING_MAX 16
+#define MC777_LP_PENDING_BYTES 48
+
+typedef struct {
+    int32_t packet_id;
+    uint8_t size;
+    unsigned char bytes[MC777_LP_PENDING_BYTES];
+} Mc777LpPending;
+
+typedef enum {                     /* LevelLoadTracker.ClientState */
+    MC777_LOAD_NONE = 0,             /* no tracker (level ready) */
+    MC777_LOAD_WAITING_FOR_SERVER,   /* WaitingForServer */
+    MC777_LOAD_WAITING_FOR_PLAYER_CHUNK /* WaitingForPlayerChunk */
+} Mc777LoadStage;
+
+typedef struct {
+    const McLocalPlayer *owner;
+    uint8_t pending_count;
+    uint8_t load_stage;              /* Mc777LoadStage */
+    int32_t load_ticks;              /* ticks since startClientLoad */
+    Mc777LpPending pending[MC777_LP_PENDING_MAX];
+} Mc777LpSide;
+
+static Mc777LpSide mc777_lp_side[MC777_LP_SIDE_CAPACITY];
+static atomic_flag mc777_lp_side_lock = ATOMIC_FLAG_INIT;
+
+/* Keyboard state (KeyMapping.isDown) read by KeyboardInput.tick during the
+ * running client tick; Mc777LocalFields has no field for it (reported). */
+static _Thread_local Mc777Input mc777_lp_keyboard;
+
+/* new Vec3(x, y, z): a plain constructor, kept local so packet decoding
+ * does not depend on another slot */
+static Mc777Vec3 mc777_lp_vec3(double x, double y, double z)
+{
+    Mc777Vec3 vector = {x, y, z};
+    return vector;
+}
+
+static void mc777_lp_lock(void)
+{
+    while (atomic_flag_test_and_set_explicit(&mc777_lp_side_lock,
+        memory_order_acquire)) {
+    }
+}
+
+static void mc777_lp_unlock(void)
+{
+    atomic_flag_clear_explicit(&mc777_lp_side_lock, memory_order_release);
+}
+
+/* side entry of player (lock held); NULL when absent and create is false or the table is full */
+static Mc777LpSide *mc777_lp_side_find(const McLocalPlayer *player, bool create)
+{
+    Mc777LpSide *empty = NULL;
+    for (size_t i = 0; i < MC777_LP_SIDE_CAPACITY; i++) {
+        if (mc777_lp_side[i].owner == player) return &mc777_lp_side[i];
+        if (empty == NULL && mc777_lp_side[i].owner == NULL) empty = &mc777_lp_side[i];
+    }
+    if (!create || empty == NULL) return NULL;
+    memset(empty, 0, sizeof(*empty));
+    empty->owner = player;
+    return empty;
+}
+
+/* frees the entry once it holds nothing (lock held) */
+static void mc777_lp_side_release_if_empty(Mc777LpSide *side)
+{
+    if (side != NULL && side->pending_count == 0U
+        && side->load_stage == (uint8_t)MC777_LOAD_NONE) {
+        side->owner = NULL;
+    }
+}
+
+/* forgets every side state of player (new player, reset or destroy) */
+static void mc777_lp_side_purge(const McLocalPlayer *player)
+{
+    mc777_lp_lock();
+    Mc777LpSide *side = mc777_lp_side_find(player, false);
+    if (side != NULL) side->owner = NULL;
+    mc777_lp_unlock();
+}
+
+/* McPacketOutFn used when the caller passes no sink: packets are dropped */
+static void mc777_lp_discard(void *userdata, int32_t packet_id,
+    const unsigned char *payload, size_t size)
+{
+    (void)userdata;
+    (void)packet_id;
+    (void)payload;
+    (void)size;
+}
+
+/* ClientPacketListener.send: to the tick sink, or queued between ticks */
+static void mc777_lp_send(McLocalPlayer *player, int32_t packet_id,
+    const McPacket *packet)
+{
+    if (packet->failed) {
+        player->local.out_failed = true;
+        return;
+    }
+    if (player->local.out != NULL) {
+        player->local.out(player->local.out_userdata, packet_id, packet->data,
+            packet->length);
+        return;
+    }
+    bool queued = false;
+    if (packet->length <= MC777_LP_PENDING_BYTES) {
+        mc777_lp_lock();
+        Mc777LpSide *side = mc777_lp_side_find(player, true);
+        if (side != NULL && side->pending_count < MC777_LP_PENDING_MAX) {
+            Mc777LpPending *pending = &side->pending[side->pending_count++];
+            pending->packet_id = packet_id;
+            pending->size = (uint8_t)packet->length;
+            if (packet->length != 0U) {
+                memcpy(pending->bytes, packet->data, packet->length);
+            }
+            queued = true;
+        } else {
+            mc777_lp_side_release_if_empty(side);
+        }
+        mc777_lp_unlock();
+    }
+    if (!queued) player->local.out_failed = true;
+}
+
+/* passes the packets queued since the previous tick to the current sink, in order */
+static void mc777_lp_flush_pending(McLocalPlayer *player)
+{
+    Mc777LpPending pending[MC777_LP_PENDING_MAX];
+    size_t count = 0U;
+    mc777_lp_lock();
+    Mc777LpSide *side = mc777_lp_side_find(player, false);
+    if (side != NULL) {
+        count = side->pending_count;
+        memcpy(pending, side->pending, count * sizeof(pending[0]));
+        side->pending_count = 0U;
+        mc777_lp_side_release_if_empty(side);
+    }
+    mc777_lp_unlock();
+    for (size_t i = 0; i < count; i++) {
+        if (player->local.out != NULL) {
+            player->local.out(player->local.out_userdata, pending[i].packet_id,
+                pending[i].bytes, pending[i].size);
+        }
+    }
+}
+
+/* LevelLoadTracker state of player */
+static Mc777LoadStage mc777_lp_load_stage(const McLocalPlayer *player)
+{
+    mc777_lp_lock();
+    Mc777LpSide *side = mc777_lp_side_find(player, false);
+    const Mc777LoadStage stage = side == NULL ? MC777_LOAD_NONE
+                                              : (Mc777LoadStage)side->load_stage;
+    mc777_lp_unlock();
+    return stage;
+}
+
+/* sets the LevelLoadTracker state; false when the table is full */
+static bool mc777_lp_set_load_stage(const McLocalPlayer *player,
+    Mc777LoadStage stage, bool reset_timer)
+{
+    bool ok = true;
+    mc777_lp_lock();
+    Mc777LpSide *side = mc777_lp_side_find(player,
+        stage != MC777_LOAD_NONE);
+    if (side != NULL) {
+        side->load_stage = (uint8_t)stage;
+        if (reset_timer) side->load_ticks = 0;
+        mc777_lp_side_release_if_empty(side);
+    } else if (stage != MC777_LOAD_NONE) {
+        ok = false;
+    }
+    mc777_lp_unlock();
+    return ok;
+}
+
+/* ---- serverbound packets ---- */
+
+/* ServerboundMovePlayerPacket.packFlags */
+static uint8_t mc777_lp_move_flags(bool on_ground, bool horizontal_collision)
+{
+    return (uint8_t)((on_ground ? 1U : 0U) | (horizontal_collision ? 2U : 0U));
+}
+
+/* ServerboundPlayerCommandPacket(entity, action) */
+static void mc777_lp_send_player_command(McLocalPlayer *player, int32_t action)
+{
+    unsigned char storage[16];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc_packet_varint(&packet, player->entity.id);
+    mc_packet_varint(&packet, action);
+    mc_packet_varint(&packet, 0);
+    mc777_lp_send(player, MC777_SB_PLAYER_COMMAND, &packet);
+}
+
+/* LocalPlayer.onUpdateAbilities (ServerboundPlayerAbilitiesPacket) */
+static void mc777_lp_on_update_abilities(McLocalPlayer *player)
+{
+    unsigned char storage[1];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc_packet_u8(&packet, player->player.abilities.flying ? 2U : 0U);
+    mc777_lp_send(player, MC777_SB_PLAYER_ABILITIES, &packet);
+}
+
+/* ServerboundMovePlayerPacket.Rot */
+static void mc777_lp_send_rot(McLocalPlayer *player, float y_rot, float x_rot,
+    bool on_ground, bool horizontal_collision)
+{
+    unsigned char storage[9];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc_packet_float(&packet, y_rot);
+    mc_packet_float(&packet, x_rot);
+    mc_packet_u8(&packet, mc777_lp_move_flags(on_ground, horizontal_collision));
+    mc777_lp_send(player, MC777_SB_MOVE_PLAYER_ROT, &packet);
+}
+
+/* Input.STREAM_CODEC flags byte */
+static uint8_t mc777_lp_input_flags(const Mc777Input *input)
+{
+    return (uint8_t)((input->forward ? 1U : 0U) | (input->backward ? 2U : 0U)
+        | (input->left ? 4U : 0U) | (input->right ? 8U : 0U)
+        | (input->jump ? 16U : 0U) | (input->shift ? 32U : 0U)
+        | (input->sprint ? 64U : 0U));
+}
+
+/* ---- LocalPlayer ---- */
+
+/* LocalPlayer field initializers and Options defaults (keeps the side state) */
+static void mc777_lp_init_fields(McLocalPlayer *player)
+{
+    memset(&player->local, 0, sizeof(player->local));
+    player->local.auto_jump_enabled = true;
+    player->local.options.auto_jump = false;
+    player->local.options.toggle_crouch = false;
+    player->local.options.toggle_sprint = false;
+    player->local.options.sprint_window = 7;
+    /* A standalone player starts in a loaded level; login and respawn
+     * start the LevelLoadTracker. */
+    player->local.has_client_loaded = true;
+}
 
 /* LocalPlayer.<init> and Options defaults */
 static void mc777_local_player_init(McLocalPlayer *player)
 {
-    (void)player;
+    mc777_lp_side_purge(player);
+    mc777_lp_init_fields(player);
 }
 
 /* client bookkeeping after a reset (xLast/yLast/zLast, rotations, lastSentInput, positionReminder) */
 static void mc777_local_player_reset_client(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777LocalFields *local = &player->local;
+    const Mc777Options options = local->options;
+    const bool shift_toggled = local->shift_toggled;
+    const bool sprint_toggled = local->sprint_toggled;
+    const bool shift_key_was_down = local->shift_key_was_down;
+    const bool sprint_key_was_down = local->sprint_key_was_down;
+    mc777_local_player_init(player);
+    /* options and the physical key state are not player state */
+    local->options = options;
+    local->shift_toggled = shift_toggled;
+    local->sprint_toggled = sprint_toggled;
+    local->shift_key_was_down = shift_key_was_down;
+    local->sprint_key_was_down = sprint_key_was_down;
+    local->x_last = player->entity.position.x;
+    local->y_last = player->entity.position.y;
+    local->z_last = player->entity.position.z;
+    local->y_rot_last = player->entity.y_rot;
+    local->x_rot_last = player->entity.x_rot;
+    local->last_on_ground = player->entity.on_ground;
+    local->last_horizontal_collision = player->entity.horizontal_collision;
+    local->was_sprinting = mc777_entity_is_sprinting(player);
+    local->crouching = mc777_entity_has_pose(player, MC777_POSE_CROUCHING);
+    local->auto_jump_enabled = local->options.auto_jump;
+    local->x_bob = local->x_bob_o = player->entity.x_rot;
+    local->y_bob = local->y_bob_o = player->entity.y_rot;
 }
 
 /* Options (options.txt keys) */
 static bool mc777_local_player_set_option(McLocalPlayer *player,
     const char *name, int32_t value)
 {
-    (void)player;
-    (void)name;
-    (void)value;
-    return false;
+    Mc777Options *options = &player->local.options;
+    const bool is_bool = value == 0 || value == 1;
+    if (strcmp(name, "autoJump") == 0 && is_bool) {
+        options->auto_jump = value != 0;
+    } else if (strcmp(name, "toggleCrouch") == 0 && is_bool) {
+        options->toggle_crouch = value != 0;
+    } else if (strcmp(name, "toggleSprint") == 0 && is_bool) {
+        options->toggle_sprint = value != 0;
+    } else if (strcmp(name, "sprintWindow") == 0 && value >= 0 && value <= 10) {
+        options->sprint_window = value;  /* OptionInstance.IntRange(0, 10) */
+    } else {
+        return false;
+    }
+    return true;
 }
 
-/* ClientPacketListener.handle* for the local player; forwards world packets */
-static bool mc777_local_player_apply_packet(McLocalPlayer *player,
-    int32_t packet_id, const unsigned char *payload, size_t size,
-    McError *error)
+/* LocalPlayer.isShiftKeyDown */
+static bool mc777_local_player_is_shift_key_down(const McLocalPlayer *player)
 {
-    (void)player;
-    (void)packet_id;
-    (void)payload;
-    (void)size;
-    (void)error;
-    return false;
+    return player->local.key_presses.shift;
+}
+
+/* LocalPlayer.isCrouching */
+static bool mc777_local_player_is_crouching(const McLocalPlayer *player)
+{
+    return player->local.crouching;
+}
+
+/* LivingEntity.isVisuallySwimming */
+static bool mc777_lp_is_visually_swimming(const McLocalPlayer *player)
+{
+    return mc777_entity_has_pose(player, MC777_POSE_SWIMMING)
+        || (!mc777_living_is_fall_flying(player)
+            && mc777_entity_has_pose(player, MC777_POSE_FALL_FLYING));
+}
+
+/* LocalPlayer.isMovingSlowly */
+static bool mc777_local_player_is_moving_slowly(const McLocalPlayer *player)
+{
+    /* isCrouching() || isVisuallyCrawling() */
+    return mc777_local_player_is_crouching(player)
+        || (mc777_lp_is_visually_swimming(player)
+            && !mc777_entity_is_in_water(player));
+}
+
+/* LocalPlayer.isUnderWater */
+static bool mc777_local_player_is_under_water(const McLocalPlayer *player)
+{
+    return player->player.was_underwater;
+}
+
+/* LocalPlayer.updateIsUnderwater */
+static bool mc777_local_player_update_is_underwater(McLocalPlayer *player)
+{
+    /* super.updateIsUnderwater() (Player): wasUnderwater = isEyeInFluid(WATER);
+     * the enter/exit sounds are presentation. */
+    player->player.was_underwater = mc777_entity_is_eye_in_fluid(player,
+        MC777_FLUID_TAG_WATER);
+    return player->player.was_underwater;
+}
+
+/* LocalPlayer.isUsingItem */
+static bool mc777_lp_is_using_item(const McLocalPlayer *player)
+{
+    return player->local.started_using_item;
+}
+
+/* LocalPlayer.itemUseSpeedMultiplier (UseEffects.DEFAULT for an empty stack) */
+static float mc777_lp_item_use_speed_multiplier(const McLocalPlayer *player)
+{
+    const Mc777ItemStack *item = &player->living.use_item;
+    return item->item_id == 0 || item->count <= 0 ? 0.2F
+                                                  : item->use_speed_multiplier;
+}
+
+/* LocalPlayer.isSlowDueToUsingItem */
+static bool mc777_lp_is_slow_due_to_using_item(const McLocalPlayer *player)
+{
+    /* UseEffects.canSprint: the only vanilla UseEffects that allows sprinting
+     * is the spear's (true, false, 1.0F); Mc777ItemStack has no canSprint
+     * field (reported), so it is derived from the speed multiplier. */
+    const Mc777ItemStack *item = &player->living.use_item;
+    const bool can_sprint = item->item_id != 0 && item->count > 0
+        && item->use_speed_multiplier == 1.0F;
+    return mc777_lp_is_using_item(player) && !can_sprint;
+}
+
+/* ClientInput.hasForwardImpulse */
+static bool mc777_lp_has_forward_impulse(const McLocalPlayer *player)
+{
+    return player->local.move_vector.y > 1.0E-5F;
+}
+
+/* LocalPlayer.distanceToUnitSquare */
+static float mc777_lp_distance_to_unit_square(Mc777Vec2 direction)
+{
+    const float direction_x = mc777_java_absf(direction.x);
+    const float direction_y = mc777_java_absf(direction.y);
+    const float tan = direction_y > direction_x ? direction_x / direction_y
+                                                : direction_y / direction_x;
+    return mc777_mth_sqrt(1.0F + mc777_mth_squaref(tan));
+}
+
+/* LocalPlayer.modifyInputSpeedForSquareMovement */
+static Mc777Vec2 mc777_lp_modify_input_speed_for_square_movement(Mc777Vec2 input)
+{
+    const float length = mc777_vec2_length(input);
+    if (length <= 0.0F) return input;
+    const Mc777Vec2 direction = mc777_vec2_scale(input, 1.0F / length);
+    const float distance = mc777_lp_distance_to_unit_square(direction);
+    const float modified_length = mc777_java_minf(length * distance, 1.0F);
+    return mc777_vec2_scale(direction, modified_length);
+}
+
+/* LocalPlayer.modifyInput */
+static Mc777Vec2 mc777_lp_modify_input(McLocalPlayer *player, Mc777Vec2 input)
+{
+    if (mc777_vec2_length_squared(input) == 0.0F) return input;
+    Mc777Vec2 new_input = mc777_vec2_scale(input, 0.98F);
+    if (mc777_lp_is_using_item(player) && !player->entity.is_passenger) {
+        new_input = mc777_vec2_scale(new_input,
+            mc777_lp_item_use_speed_multiplier(player));
+    }
+    if (mc777_local_player_is_moving_slowly(player)) {
+        const float sneaking_movement_factor = (float)mc777_living_get_attribute_value(
+            player, MC777_ATTR_SNEAKING_SPEED);
+        new_input = mc777_vec2_scale(new_input, sneaking_movement_factor);
+    }
+    return mc777_lp_modify_input_speed_for_square_movement(new_input);
+}
+
+/* LocalPlayer.applyInput */
+static void mc777_local_player_apply_input(McLocalPlayer *player)
+{
+    Mc777LocalFields *local = &player->local;
+    /* isControlledCamera(): the local player is always the camera */
+    const Mc777Vec2 modified = mc777_lp_modify_input(player, local->move_vector);
+    player->living.xxa = modified.x;
+    player->living.zza = modified.y;
+    player->living.jumping = local->key_presses.jump;
+    local->y_bob_o = local->y_bob;
+    local->x_bob_o = local->x_bob;
+    local->x_bob = local->x_bob + (player->entity.x_rot - local->x_bob) * 0.5F;
+    local->y_bob = local->y_bob + (player->entity.y_rot - local->y_bob) * 0.5F;
+}
+
+/* KeyboardInput.calculateImpulse */
+static float mc777_lp_calculate_impulse(bool positive, bool negative)
+{
+    if (positive == negative) return 0.0F;
+    return positive ? 1.0F : -1.0F;
+}
+
+/* KeyboardInput.tick */
+static void mc777_lp_keyboard_input_tick(McLocalPlayer *player)
+{
+    Mc777LocalFields *local = &player->local;
+    local->key_presses = mc777_lp_keyboard;
+    const float forward_impulse = mc777_lp_calculate_impulse(
+        local->key_presses.forward, local->key_presses.backward);
+    const float left_impulse = mc777_lp_calculate_impulse(
+        local->key_presses.left, local->key_presses.right);
+    local->move_vector = mc777_vec2_normalized(
+        mc777_vec2(left_impulse, forward_impulse));
+}
+
+/* LocalPlayer.suffocatesAt */
+static bool mc777_local_player_suffocates_at(const McLocalPlayer *player,
+    Mc777BlockPos pos)
+{
+    const Mc777Aabb bounding_box = player->entity.bb;
+    const Mc777Aabb test_area = mc777_aabb_deflate_all(mc777_aabb((double)pos.x,
+        bounding_box.min_y, (double)pos.z, (double)pos.x + 1.0,
+        bounding_box.max_y, (double)pos.z + 1.0), 1.0E-7);
+    return mc777_world_collides_with_suffocating_block(player->world, player,
+        test_area);
+}
+
+/* LocalPlayer.moveTowardsClosestSpace */
+static void mc777_local_player_move_towards_closest_space(McLocalPlayer *player,
+    double x, double z)
+{
+    const Mc777BlockPos pos = mc777_block_pos_containing(x,
+        player->entity.position.y, z);
+    if (!mc777_local_player_suffocates_at(player, pos)) return;
+    const double xd = x - (double)pos.x;
+    const double zd = z - (double)pos.z;
+    static const Mc777Direction directions[4] = {
+        MC777_DIRECTION_WEST, MC777_DIRECTION_EAST,
+        MC777_DIRECTION_NORTH, MC777_DIRECTION_SOUTH
+    };
+    bool found = false;
+    Mc777Direction dir = MC777_DIRECTION_WEST;
+    double closest = DBL_MAX;  /* Double.MAX_VALUE */
+    for (size_t i = 0; i < 4U; i++) {
+        const Mc777Direction direction = directions[i];
+        const double axis_distance = mc777_axis_choose(
+            mc777_direction_axis(direction), xd, 0.0, zd);
+        const bool positive = direction == MC777_DIRECTION_EAST
+            || direction == MC777_DIRECTION_SOUTH;
+        const double distance_to_edge = positive ? 1.0 - axis_distance
+                                                 : axis_distance;
+        if (distance_to_edge < closest && !mc777_local_player_suffocates_at(
+                player, mc777_block_pos_relative(pos, direction, 1))) {
+            closest = distance_to_edge;
+            dir = direction;
+            found = true;
+        }
+    }
+    if (!found) return;
+    const Mc777Vec3 old_movement = player->entity.delta_movement;
+    if (mc777_direction_axis(dir) == MC777_AXIS_X) {
+        mc777_entity_set_delta_movement(player, mc777_lp_vec3(
+            0.1 * (double)mc777_direction_step_x(dir), old_movement.y,
+            old_movement.z));
+    } else {
+        mc777_entity_set_delta_movement(player, mc777_lp_vec3(old_movement.x,
+            old_movement.y, 0.1 * (double)mc777_direction_step_z(dir)));
+    }
+}
+
+/* LocalPlayer.isSprintingPossible */
+static bool mc777_local_player_is_sprinting_possible(McLocalPlayer *player,
+    bool allow_shallow_water)
+{
+    /* isMobilityRestricted() is Player's hasEffect(BLINDNESS); vehicles are
+     * out of scope, so the food branch always applies. */
+    return !mc777_living_has_effect(player, MC777_EFFECT_BLINDNESS)
+        && (player->entity.is_passenger
+                ? false
+                : mc777_player_has_enough_food_to_do_exhaustive_manoeuvres(player))
+        && (allow_shallow_water || !mc777_entity_is_in_shallow_water(player));
+}
+
+/* LocalPlayer.canStartSprinting */
+static bool mc777_local_player_can_start_sprinting(McLocalPlayer *player)
+{
+    return !mc777_entity_is_sprinting(player)
+        && mc777_lp_has_forward_impulse(player)
+        && mc777_local_player_is_sprinting_possible(player,
+            player->player.abilities.flying)
+        && !mc777_lp_is_slow_due_to_using_item(player)
+        && (!mc777_living_is_fall_flying(player)
+            || mc777_local_player_is_under_water(player))
+        && (!mc777_local_player_is_moving_slowly(player)
+            || mc777_local_player_is_under_water(player));
+}
+
+/* LocalPlayer.shouldStopRunSprinting */
+static bool mc777_lp_should_stop_run_sprinting(McLocalPlayer *player)
+{
+    return !mc777_local_player_is_sprinting_possible(player,
+               player->player.abilities.flying)
+        || !mc777_lp_has_forward_impulse(player)
+        || (player->entity.horizontal_collision
+            && !player->entity.minor_horizontal_collision);
+}
+
+/* LocalPlayer.shouldStopSwimSprinting */
+static bool mc777_lp_should_stop_swim_sprinting(McLocalPlayer *player)
+{
+    return !mc777_local_player_is_sprinting_possible(player, true)
+        || !mc777_entity_is_in_water(player)
+        || (!mc777_lp_has_forward_impulse(player) && !player->entity.on_ground
+            && !player->local.key_presses.shift);
+}
+
+/* LocalPlayer.handlePortalTransitionEffect (no portal process is modelled: Portal.Transition.NONE) */
+static void mc777_lp_handle_portal_transition_effect(McLocalPlayer *player)
+{
+    Mc777LocalFields *local = &player->local;
+    local->o_portal_effect_intensity = local->portal_effect_intensity;
+    float step = 0.0F;
+    if (local->portal_effect_intensity > 0.0F) step = -0.05F;
+    local->portal_effect_intensity = mc777_mth_clampf(
+        local->portal_effect_intensity + step, 0.0F, 1.0F);
+}
+
+/* LocalPlayer.aiStep */
+static void mc777_local_player_ai_step(McLocalPlayer *player)
+{
+    Mc777LocalFields *local = &player->local;
+    Mc777Abilities *abilities = &player->player.abilities;
+    if (local->sprint_trigger_time > 0) local->sprint_trigger_time--;
+    /* no LevelLoadingScreen while ticking: portal effect (portal cooldown is
+     * not modelled); tickSpinningEffect only drives rendering */
+    mc777_lp_handle_portal_transition_effect(player);
+    const bool was_jumping = local->key_presses.jump;
+    const bool was_shift_key_down = local->key_presses.shift;
+    const bool has_forward_impulse = mc777_lp_has_forward_impulse(player);
+    local->crouching = !abilities->flying && !mc777_entity_is_swimming(player)
+        && !player->entity.is_passenger
+        && mc777_player_can_player_fit_within_blocks_and_entities_when(player,
+            MC777_POSE_CROUCHING)
+        && (mc777_local_player_is_shift_key_down(player)
+            || (!mc777_living_is_sleeping(player)
+                && !mc777_player_can_player_fit_within_blocks_and_entities_when(
+                    player, MC777_POSE_STANDING)));
+    mc777_lp_keyboard_input_tick(player);
+    bool was_auto_jump = false;
+    if (local->auto_jump_time > 0) {
+        local->auto_jump_time--;
+        was_auto_jump = true;
+        local->key_presses.jump = true;  /* ClientInput.makeJump */
+    }
+    if (!player->entity.no_physics && !player->entity.is_passenger) {
+        mc777_local_player_move_towards_closest_space(player,
+            player->entity.position.x - (double)player->entity.dimensions.width * 0.35,
+            player->entity.position.z + (double)player->entity.dimensions.width * 0.35);
+        mc777_local_player_move_towards_closest_space(player,
+            player->entity.position.x - (double)player->entity.dimensions.width * 0.35,
+            player->entity.position.z - (double)player->entity.dimensions.width * 0.35);
+        mc777_local_player_move_towards_closest_space(player,
+            player->entity.position.x + (double)player->entity.dimensions.width * 0.35,
+            player->entity.position.z - (double)player->entity.dimensions.width * 0.35);
+        mc777_local_player_move_towards_closest_space(player,
+            player->entity.position.x + (double)player->entity.dimensions.width * 0.35,
+            player->entity.position.z + (double)player->entity.dimensions.width * 0.35);
+    }
+    if (was_shift_key_down
+        || (mc777_lp_is_slow_due_to_using_item(player)
+            && !player->entity.is_passenger)
+        || local->key_presses.backward) {
+        local->sprint_trigger_time = 0;
+    }
+    if (mc777_local_player_can_start_sprinting(player)) {
+        if (!has_forward_impulse) {
+            if (local->sprint_trigger_time > 0) {
+                mc777_living_set_sprinting(player, true);
+            } else {
+                local->sprint_trigger_time = local->options.sprint_window;
+            }
+        }
+        if (local->key_presses.sprint) mc777_living_set_sprinting(player, true);
+    }
+    if (mc777_entity_is_sprinting(player)) {
+        if (mc777_entity_is_swimming(player)) {
+            if (mc777_lp_should_stop_swim_sprinting(player)) {
+                mc777_living_set_sprinting(player, false);
+            }
+        } else if (mc777_lp_should_stop_run_sprinting(player)) {
+            mc777_living_set_sprinting(player, false);
+        }
+    }
+    bool just_toggled_creative_flight = false;
+    if (abilities->mayfly) {
+        if (mc777_player_is_spectator(player)) {  /* gameMode.isSpectator() */
+            if (!abilities->flying) {
+                abilities->flying = true;
+                just_toggled_creative_flight = true;
+                mc777_lp_on_update_abilities(player);
+            }
+        } else if (!was_jumping && local->key_presses.jump && !was_auto_jump) {
+            if (player->player.jump_trigger_time == 0) {
+                player->player.jump_trigger_time = 7;
+            } else if (!mc777_entity_is_swimming(player)) {
+                /* getVehicle() == null: vehicles are out of scope */
+                abilities->flying = !abilities->flying;
+                if (abilities->flying && player->entity.on_ground) {
+                    mc777_living_jump_from_ground(player);
+                }
+                just_toggled_creative_flight = true;
+                mc777_lp_on_update_abilities(player);
+                player->player.jump_trigger_time = 0;
+            }
+        }
+    }
+    if (local->key_presses.jump && !just_toggled_creative_flight && !was_jumping
+        && !mc777_living_on_climbable(player)
+        && mc777_player_try_to_start_fall_flying(player)) {
+        mc777_lp_send_player_command(player, MC777_COMMAND_START_FALL_FLYING);
+    }
+    local->was_fall_flying = mc777_living_is_fall_flying(player);
+    if (mc777_entity_is_in_water(player) && local->key_presses.shift
+        && mc777_living_is_affected_by_fluids(player)) {
+        mc777_living_go_down_in_water(player);
+    }
+    if (mc777_entity_is_eye_in_fluid(player, MC777_FLUID_TAG_WATER)) {
+        const int32_t speed = mc777_player_is_spectator(player) ? 10 : 1;
+        local->water_vision_time = mc777_mth_clampi(
+            local->water_vision_time + speed, 0, 600);
+    } else if (local->water_vision_time > 0) {
+        (void)mc777_entity_is_eye_in_fluid(player, MC777_FLUID_TAG_WATER);
+        local->water_vision_time = mc777_mth_clampi(
+            local->water_vision_time - 10, 0, 600);
+    }
+    if (abilities->flying) {  /* && isControlledCamera() */
+        int32_t input_ya = 0;
+        if (local->key_presses.shift) input_ya--;
+        if (local->key_presses.jump) input_ya++;
+        if (input_ya != 0) {
+            mc777_entity_set_delta_movement(player, mc777_vec3_add_xyz(
+                player->entity.delta_movement, 0.0,
+                (double)((float)input_ya * abilities->flying_speed * 3.0F), 0.0));
+        }
+    }
+    /* jumpableVehicle() is null: vehicles are out of scope */
+    local->jump_riding_scale = 0.0F;
+    /* super.aiStep(): AbstractClientPlayer.aiStep (updateBob is view
+     * bobbing) then Player.aiStep */
+    mc777_player_ai_step(player);
+    if (player->entity.on_ground && abilities->flying
+        && !mc777_player_is_spectator(player)) {
+        abilities->flying = false;
+        mc777_lp_on_update_abilities(player);
+    }
+}
+
+/* LocalPlayer.tick */
+static void mc777_local_player_tick(McLocalPlayer *player)
+{
+    if (!player->local.has_client_loaded) return;
+    /* dropSpamThrottler, hands/items animation and ambient sounds are
+     * presentation; super.tick(): AbstractClientPlayer.tick (avatar
+     * animation state) then Player.tick */
+    mc777_player_tick(player);
+}
+
+/* Entity.move without the LocalPlayer.move dispatch (super.move of
+ * LocalPlayer.move). MISSING PROTOTYPE, reported to Task 11: MOVE has to
+ * export its non-virtual Entity.move body under this name and this
+ * definition must go. Until then it runs the virtual entry point as a
+ * Player, which cannot recurse into LocalPlayer.move. */
+static void mc777_entity_move_super(McLocalPlayer *player,
+    Mc777MoverType mover_type, Mc777Vec3 movement)
+{
+    const uint8_t sim = player->sim;
+    player->sim = (uint8_t)MC777_SIM_PLAYER;
+    mc777_entity_move(player, mover_type, movement);
+    player->sim = sim;
+}
+
+/* LocalPlayer.move (auto-jump) */
+static void mc777_local_player_move(McLocalPlayer *player,
+    Mc777MoverType mover_type, Mc777Vec3 movement)
+{
+    const double prev_x = player->entity.position.x;
+    const double prev_z = player->entity.position.z;
+    mc777_entity_move_super(player, mover_type, movement);
+    const float delta_x = (float)(player->entity.position.x - prev_x);
+    const float delta_z = (float)(player->entity.position.z - prev_z);
+    mc777_local_player_update_auto_jump(player, delta_x, delta_z);
+    /* addWalkedDistance(Mth.length(deltaX, deltaZ) * 0.6F): ClientAvatarState
+     * walk animation, no physics effect */
+    const float walked = (float)mc777_java_sqrt(
+        (double)(delta_x * delta_x + delta_z * delta_z));
+    player->entity.walk_dist = player->entity.walk_dist + walked * 0.6F;
+}
+
+/* LocalPlayer.canAutoJump */
+static bool mc777_lp_can_auto_jump(McLocalPlayer *player)
+{
+    /* isMoving(): input.getMoveVector().lengthSquared() > 0.0F */
+    return player->local.auto_jump_enabled && player->local.auto_jump_time <= 0
+        && player->entity.on_ground
+        && !mc777_player_is_staying_on_ground_surface(player)
+        && !player->entity.is_passenger
+        && mc777_vec2_length_squared(player->local.move_vector) > 0.0F
+        && (double)mc777_entity_get_block_jump_factor(player) >= 1.0;
+}
+
+/* Vec3.directionFromRotation(Entity.getRotationVector()) = Entity.getForward */
+static Mc777Vec3 mc777_lp_get_forward(const McLocalPlayer *player)
+{
+    const float rot_x = player->entity.x_rot;
+    const float rot_y = player->entity.y_rot;
+    const float y_cos = mc777_mth_cos((double)(-rot_y * MC777_LP_DEG_TO_RAD
+        - (float)3.141592653589793));
+    const float y_sin = mc777_mth_sin((double)(-rot_y * MC777_LP_DEG_TO_RAD
+        - (float)3.141592653589793));
+    const float x_cos = -mc777_mth_cos((double)(-rot_x * MC777_LP_DEG_TO_RAD));
+    const float x_sin = mc777_mth_sin((double)(-rot_x * MC777_LP_DEG_TO_RAD));
+    return mc777_lp_vec3((double)(y_sin * x_cos), (double)x_sin,
+        (double)(y_cos * x_cos));
+}
+
+/* BlockState.getCollisionShape(level, pos, context).isEmpty() */
+static bool mc777_lp_collision_shape_empty(const McLocalPlayer *player,
+    Mc777BlockPos pos, const Mc777CollisionContext *context,
+    Mc777Shape *shape)
+{
+    const int32_t state = mc777_world_get_block_state(player->world, pos);
+    if (!mc777_block_collision_shape(player->world, state, pos, context, shape)) {
+        mc777_shape_empty(shape);
+    }
+    return mc777_shape_is_empty(shape);
+}
+
+/* AABB.intersects(Vec3, Vec3) */
+static bool mc777_lp_aabb_intersects_segment(Mc777Aabb box, Mc777Vec3 min,
+    Mc777Vec3 max)
+{
+    return mc777_aabb_intersects_xyz(box, mc777_java_min(min.x, max.x),
+        mc777_java_min(min.y, max.y), mc777_java_min(min.z, max.z),
+        mc777_java_max(min.x, max.x), mc777_java_max(min.y, max.y),
+        mc777_java_max(min.z, max.z));
+}
+
+/* LocalPlayer.updateAutoJump */
+static void mc777_local_player_update_auto_jump(McLocalPlayer *player, float xa,
+    float za)
+{
+    if (!mc777_lp_can_auto_jump(player)) return;
+    const Mc777Vec3 move_begin = player->entity.position;
+    const Mc777Vec3 move_end = mc777_vec3_add_xyz(move_begin, (double)xa, 0.0,
+        (double)za);
+    Mc777Vec3 move_diff = mc777_lp_vec3((double)xa, 0.0, (double)za);
+    const float current_speed = mc777_living_get_speed(player);
+    float move_dist_sq = (float)mc777_vec3_length_sqr(move_diff);
+    if (move_dist_sq <= 0.001F) {
+        const Mc777Vec2 move = player->local.move_vector;
+        const float input_xa = current_speed * move.x;
+        const float input_za = current_speed * move.y;
+        const float y_sin = mc777_mth_sin((double)(player->entity.y_rot
+            * MC777_LP_DEG_TO_RAD));
+        const float y_cos = mc777_mth_cos((double)(player->entity.y_rot
+            * MC777_LP_DEG_TO_RAD));
+        move_diff = mc777_lp_vec3((double)(input_xa * y_cos - input_za * y_sin),
+            move_diff.y, (double)(input_za * y_cos + input_xa * y_sin));
+        move_dist_sq = (float)mc777_vec3_length_sqr(move_diff);
+        if (move_dist_sq <= 0.001F) return;
+    }
+    /* Mth.invSqrt(float) = org.joml.Math.invsqrt: 1.0F / (float)Math.sqrt */
+    const float move_dist_inverted = 1.0F
+        / (float)mc777_java_sqrt((double)move_dist_sq);
+    const Mc777Vec3 move_dir = mc777_vec3_scale(move_diff,
+        (double)move_dist_inverted);
+    const Mc777Vec3 facing_dir = mc777_lp_get_forward(player);
+    const float facing_vs_moving = (float)(facing_dir.x * move_dir.x
+        + facing_dir.z * move_dir.z);
+    if (facing_vs_moving < -0.15F) return;
+    const Mc777CollisionContext context = mc777_collision_context_of(player);
+    Mc777Shape shape;
+    Mc777BlockPos ceiling_pos = mc777_block_pos_containing(
+        player->entity.position.x, player->entity.bb.max_y,
+        player->entity.position.z);
+    if (!mc777_lp_collision_shape_empty(player, ceiling_pos, &context, &shape)) {
+        return;
+    }
+    ceiling_pos = mc777_block_pos_relative(ceiling_pos, MC777_DIRECTION_UP, 1);
+    if (!mc777_lp_collision_shape_empty(player, ceiling_pos, &context, &shape)) {
+        return;
+    }
+    float jump_height = 1.2F;
+    const Mc777EffectInstance *jump_boost = mc777_living_get_effect(player,
+        MC777_EFFECT_JUMP_BOOST);
+    if (mc777_living_has_effect(player, MC777_EFFECT_JUMP_BOOST)
+        && jump_boost != NULL) {
+        jump_height += (float)(jump_boost->details.amplifier + 1) * 0.75F;
+    }
+    const float look_ahead_dist = mc777_java_maxf(current_speed * 7.0F,
+        1.0F / move_dist_inverted);
+    Mc777Vec3 seg_end = mc777_vec3_add(move_end,
+        mc777_vec3_scale(move_dir, (double)look_ahead_dist));
+    const float player_width = player->entity.dimensions.width;
+    const float player_height = player->entity.dimensions.height;
+    const Mc777Vec3 top = mc777_vec3_add_xyz(seg_end, 0.0, (double)player_height,
+        0.0);
+    const Mc777Aabb test_box = mc777_aabb_inflate(mc777_aabb(move_begin.x,
+        move_begin.y, move_begin.z, top.x, top.y, top.z), (double)player_width,
+        0.0, (double)player_width);
+    const Mc777Vec3 seg_begin = mc777_vec3_add_xyz(move_begin, 0.0,
+        (double)0.51F, 0.0);
+    seg_end = mc777_vec3_add_xyz(seg_end, 0.0, (double)0.51F, 0.0);
+    const Mc777Vec3 right_dir = mc777_vec3_cross(move_dir,
+        mc777_lp_vec3(0.0, 1.0, 0.0));
+    const Mc777Vec3 right_offset = mc777_vec3_scale(right_dir,
+        (double)(player_width * 0.5F));
+    const Mc777Vec3 left_seg_begin = mc777_vec3_subtract(seg_begin, right_offset);
+    const Mc777Vec3 left_seg_end = mc777_vec3_subtract(seg_end, right_offset);
+    const Mc777Vec3 right_seg_begin = mc777_vec3_add(seg_begin, right_offset);
+    const Mc777Vec3 right_seg_end = mc777_vec3_add(seg_end, right_offset);
+    /* level().getCollisions(this, testBox): entity collisions, then blocks */
+    Mc777ShapeList collisions = {0};
+    Mc777AabbList boxes = {0};
+    (void)mc777_world_get_entity_collisions(player->world, player, test_box,
+        &collisions);
+    (void)mc777_world_get_block_collisions(player->world, &context, test_box,
+        &collisions);
+    for (size_t i = 0; i < collisions.count; i++) {
+        (void)mc777_shape_to_aabbs(&collisions.items[i], &boxes);
+    }
+    float obstacle_height = MC777_LP_FLOAT_MIN_VALUE;
+    bool give_up = false;
+    for (size_t i = 0; i < boxes.count; i++) {
+        const Mc777Aabb box = boxes.items[i];
+        if (!mc777_lp_aabb_intersects_segment(box, left_seg_begin, left_seg_end)
+            && !mc777_lp_aabb_intersects_segment(box, right_seg_begin,
+                right_seg_end)) {
+            continue;
+        }
+        obstacle_height = (float)box.max_y;
+        const Mc777Vec3 obstacle_center = mc777_aabb_get_center(box);
+        const Mc777BlockPos obstacle_block_pos = mc777_block_pos_containing(
+            obstacle_center.x, obstacle_center.y, obstacle_center.z);
+        for (int32_t steps = 1; (float)steps < jump_height; steps++) {
+            const Mc777BlockPos above_pos = mc777_block_pos_relative(
+                obstacle_block_pos, MC777_DIRECTION_UP, steps);
+            if (!mc777_lp_collision_shape_empty(player, above_pos, &context,
+                    &shape)) {
+                /* (float)blockShape.max(Y) + abovePos1.getY() in float */
+                obstacle_height = (float)mc777_shape_max(&shape, MC777_AXIS_Y)
+                    + (float)above_pos.y;
+                if ((double)obstacle_height - player->entity.position.y
+                    > (double)jump_height) {
+                    give_up = true;
+                    break;
+                }
+            }
+            if (steps > 1) {
+                ceiling_pos = mc777_block_pos_relative(ceiling_pos,
+                    MC777_DIRECTION_UP, 1);
+                if (!mc777_lp_collision_shape_empty(player, ceiling_pos,
+                        &context, &shape)) {
+                    give_up = true;
+                    break;
+                }
+            }
+        }
+        break;
+    }
+    mc777_shape_list_free(&collisions);
+    mc777_aabb_list_free(&boxes);
+    if (give_up || obstacle_height == MC777_LP_FLOAT_MIN_VALUE) return;
+    const float ydelta = (float)((double)obstacle_height
+        - player->entity.position.y);
+    if (!(ydelta <= 0.5F) && !(ydelta > jump_height)) {
+        player->local.auto_jump_time = 1;
+    }
+}
+
+/* LocalPlayer.isHorizontalCollisionMinor */
+static bool mc777_local_player_is_horizontal_collision_minor(const McLocalPlayer *player,
+    Mc777Vec3 movement)
+{
+    const float y_rot_in_radians = player->entity.y_rot * MC777_LP_DEG_TO_RAD;
+    const double y_rot_sin = (double)mc777_mth_sin((double)y_rot_in_radians);
+    const double y_rot_cos = (double)mc777_mth_cos((double)y_rot_in_radians);
+    const double global_xa = (double)player->living.xxa * y_rot_cos
+        - (double)player->living.zza * y_rot_sin;
+    const double global_za = (double)player->living.zza * y_rot_cos
+        + (double)player->living.xxa * y_rot_sin;
+    /* Mth.square(globalXA) + Mth.square(globalZA) */
+    const double a_length_squared = global_xa * global_xa + global_za * global_za;
+    const double movement_length_squared = movement.x * movement.x
+        + movement.z * movement.z;
+    if (a_length_squared < (double)1.0E-5F
+        || movement_length_squared < (double)1.0E-5F) {
+        return false;
+    }
+    const double dot_product = global_xa * movement.x + global_za * movement.z;
+    const double angle = mc777_java_acos(dot_product
+        / mc777_java_sqrt(a_length_squared * movement_length_squared));
+    return angle < (double)0.13962634F;
+}
+
+/* LocalPlayer.sendIsSprintingIfNeeded */
+static void mc777_local_player_send_is_sprinting_if_needed(McLocalPlayer *player)
+{
+    const bool is_sprinting = mc777_entity_is_sprinting(player);
+    if (is_sprinting != player->local.was_sprinting) {
+        mc777_lp_send_player_command(player, is_sprinting
+            ? MC777_COMMAND_START_SPRINTING : MC777_COMMAND_STOP_SPRINTING);
+        player->local.was_sprinting = is_sprinting;
+    }
+}
+
+/* LocalPlayer.sendPosition */
+static void mc777_local_player_send_position(McLocalPlayer *player)
+{
+    Mc777LocalFields *local = &player->local;
+    const Mc777EntityFields *entity = &player->entity;
+    mc777_local_player_send_is_sprinting_if_needed(player);
+    /* isControlledCamera(): always true for the local player */
+    const double delta_x = entity->position.x - local->x_last;
+    const double delta_y = entity->position.y - local->y_last;
+    const double delta_z = entity->position.z - local->z_last;
+    const double delta_y_rot = (double)(entity->y_rot - local->y_rot_last);
+    const double delta_x_rot = (double)(entity->x_rot - local->x_rot_last);
+    local->position_reminder++;
+    /* Mth.lengthSquared(dx, dy, dz) > Mth.square(2.0E-4) */
+    const bool move = delta_x * delta_x + delta_y * delta_y + delta_z * delta_z
+            > 2.0E-4 * 2.0E-4
+        || local->position_reminder >= 20;
+    const bool rot = delta_y_rot != 0.0 || delta_x_rot != 0.0;
+    const uint8_t flags = mc777_lp_move_flags(entity->on_ground,
+        entity->horizontal_collision);
+    unsigned char storage[48];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    if (move && rot) {
+        mc_packet_double(&packet, entity->position.x);
+        mc_packet_double(&packet, entity->position.y);
+        mc_packet_double(&packet, entity->position.z);
+        mc_packet_float(&packet, entity->y_rot);
+        mc_packet_float(&packet, entity->x_rot);
+        mc_packet_u8(&packet, flags);
+        mc777_lp_send(player, MC777_SB_MOVE_PLAYER_POS_ROT, &packet);
+    } else if (move) {
+        mc_packet_double(&packet, entity->position.x);
+        mc_packet_double(&packet, entity->position.y);
+        mc_packet_double(&packet, entity->position.z);
+        mc_packet_u8(&packet, flags);
+        mc777_lp_send(player, MC777_SB_MOVE_PLAYER_POS, &packet);
+    } else if (rot) {
+        mc777_lp_send_rot(player, entity->y_rot, entity->x_rot,
+            entity->on_ground, entity->horizontal_collision);
+    } else if (local->last_on_ground != entity->on_ground
+        || local->last_horizontal_collision != entity->horizontal_collision) {
+        mc_packet_u8(&packet, flags);
+        mc777_lp_send(player, MC777_SB_MOVE_PLAYER_STATUS_ONLY, &packet);
+    }
+    if (move) {
+        local->x_last = entity->position.x;
+        local->y_last = entity->position.y;
+        local->z_last = entity->position.z;
+        local->position_reminder = 0;
+    }
+    if (rot) {
+        local->y_rot_last = entity->y_rot;
+        local->x_rot_last = entity->x_rot;
+    }
+    local->last_on_ground = entity->on_ground;
+    local->last_horizontal_collision = entity->horizontal_collision;
+    local->auto_jump_enabled = local->options.auto_jump;
+}
+
+/* LocalPlayer.sendChanges */
+static void mc777_lp_send_changes(McLocalPlayer *player)
+{
+    Mc777LocalFields *local = &player->local;
+    if (!local->has_client_loaded) return;
+    if (mc777_lp_input_flags(&local->last_sent_input)
+        != mc777_lp_input_flags(&local->key_presses)) {
+        unsigned char storage[1];
+        McPacket packet;
+        mc_packet_init(&packet, storage, sizeof(storage));
+        mc_packet_u8(&packet, mc777_lp_input_flags(&local->key_presses));
+        mc777_lp_send(player, MC777_SB_PLAYER_INPUT, &packet);
+        local->last_sent_input = local->key_presses;
+    }
+    if (player->entity.is_passenger) {
+        /* vehicles are out of scope: only the rotation part of the
+         * passenger branch */
+        mc777_lp_send_rot(player, player->entity.y_rot, player->entity.x_rot,
+            player->entity.on_ground, player->entity.horizontal_collision);
+    } else {
+        mc777_local_player_send_position(player);
+    }
+}
+
+/* ---- Minecraft.tick ---- */
+
+/* KeyMapping/ToggleKeyMapping state after the key events of the frame
+ * before the tick (KeyboardHandler.keyPress -> ToggleKeyMapping.setDown) */
+static void mc777_lp_update_keyboard(McLocalPlayer *player,
+    const McPlayerInput *input)
+{
+    Mc777LocalFields *local = &player->local;
+    if (local->options.toggle_crouch) {
+        if (input->shift && !local->shift_key_was_down) {
+            local->shift_toggled = !local->shift_toggled;
+        }
+    } else {
+        local->shift_toggled = input->shift;
+    }
+    if (local->options.toggle_sprint) {
+        if (input->sprint && !local->sprint_key_was_down) {
+            local->sprint_toggled = !local->sprint_toggled;
+        }
+    } else {
+        local->sprint_toggled = input->sprint;
+    }
+    local->shift_key_was_down = input->shift;
+    local->sprint_key_was_down = input->sprint;
+    mc777_lp_keyboard.forward = input->forward;
+    mc777_lp_keyboard.backward = input->backward;
+    mc777_lp_keyboard.left = input->left;
+    mc777_lp_keyboard.right = input->right;
+    mc777_lp_keyboard.jump = input->jump;
+    mc777_lp_keyboard.shift = local->shift_toggled;
+    mc777_lp_keyboard.sprint = local->sprint_toggled;
+}
+
+/* ClientPacketListener.tick: LevelLoadTracker.tickClientLoad, isLevelReady, notifyPlayerLoaded */
+static void mc777_lp_tick_level_load(McLocalPlayer *player)
+{
+    bool waiting_for_chunk = false;
+    int32_t ticks = 0;
+    mc777_lp_lock();
+    Mc777LpSide *side = mc777_lp_side_find(player, false);
+    if (side != NULL && side->load_stage != (uint8_t)MC777_LOAD_NONE) {
+        if (side->load_ticks < INT32_MAX) side->load_ticks++;
+        ticks = side->load_ticks;
+        waiting_for_chunk = side->load_stage
+            == (uint8_t)MC777_LOAD_WAITING_FOR_PLAYER_CHUNK;
+    }
+    mc777_lp_unlock();
+    if (!waiting_for_chunk) return;
+    /* WaitingForPlayerChunk.isReady: timeout, or the camera block outside
+     * the build height, a spectator or a dead player, else the camera
+     * section is ready (approximated by its chunk being loaded) */
+    bool ready = ticks > MC777_LP_LOAD_TIMEOUT_TICKS;
+    if (!ready) {
+        const Mc777BlockPos camera = mc777_block_pos_containing(
+            player->entity.position.x, mc777_entity_get_eye_y(player),
+            player->entity.position.z);
+        ready = mc777_world_is_outside_build_height(player->world, camera.y)
+            || mc777_player_is_spectator(player) || !mc777_living_is_alive(player)
+            || mc777_world_has_chunk_at(player->world, camera);
+    }
+    if (!ready) return;
+    (void)mc777_lp_set_load_stage(player, MC777_LOAD_NONE, false);
+    if (!player->local.has_client_loaded) {
+        unsigned char storage[1];
+        McPacket packet;
+        mc_packet_init(&packet, storage, sizeof(storage));
+        mc777_lp_send(player, MC777_SB_PLAYER_LOADED, &packet);
+        player->local.has_client_loaded = true;
+    }
+}
+
+/* FireworkRocketEntity.tick for rockets attached to the local player (they tick after it) */
+static void mc777_lp_tick_attached_fireworks(McLocalPlayer *player)
+{
+    McWorld *world = player->world;
+    if (world == NULL || world->entities == NULL) return;
+    /* ClientLevel ticks a non-player entity only in a ticking chunk; an
+     * attached rocket sits on the player */
+    if (!mc777_world_has_chunk_at(world, mc777_block_pos_containing(
+            player->entity.position.x, player->entity.position.y,
+            player->entity.position.z))) {
+        return;
+    }
+    for (size_t i = 0; i < world->entity_count; i++) {
+        Mc777TrackedEntity *rocket = &world->entities[i];
+        if (rocket->kind != (uint8_t)MC777_ENTITY_KIND_FIREWORK_ROCKET
+            || !rocket->alive || rocket->attached_entity_id < 0
+            || rocket->attached_entity_id != player->entity.id) {
+            continue;
+        }
+        if (mc777_living_is_fall_flying(player)) {
+            const Mc777Vec3 look_angle = mc777_entity_get_look_angle(player);
+            const Mc777Vec3 movement = player->entity.delta_movement;
+            mc777_entity_set_delta_movement(player, mc777_vec3_add_xyz(movement,
+                look_angle.x * 0.1 + (look_angle.x * 1.5 - movement.x) * 0.5,
+                look_angle.y * 0.1 + (look_angle.y * 1.5 - movement.y) * 0.5,
+                look_angle.z * 0.1 + (look_angle.z * 1.5 - movement.z) * 0.5));
+        }
+        if (rocket->life < INT32_MAX) rocket->life++;
+    }
 }
 
 /* Minecraft.tick (local player part, ends with ServerboundClientTickEndPacket) */
@@ -46919,212 +48110,1353 @@ static bool mc777_local_player_client_tick(McLocalPlayer *player,
     const McPlayerInput *input, McPacketOutFn out, void *userdata,
     McError *error)
 {
-    (void)player;
-    (void)input;
-    (void)out;
-    (void)userdata;
-    (void)error;
-    return false;
+    Mc777LocalFields *local = &player->local;
+    local->out = out != NULL ? out : mc777_lp_discard;
+    local->out_userdata = userdata;
+    local->out_failed = false;
+    /* Packets answered while handling clientbound packets went out before
+     * this tick (Minecraft.runTick processes packets, then ticks). */
+    mc777_lp_flush_pending(player);
+    /* Camera rotation of the previous frame (MouseHandler -> Entity.turn) */
+    mc777_entity_set_y_rot(player, input->yaw);
+    mc777_entity_set_x_rot(player, input->pitch);
+    mc777_lp_update_keyboard(player, input);
+    /* gameMode.tick() -> connection tick -> ClientPacketListener.tick */
+    mc777_lp_tick_level_load(player);
+    /* level.tickEntities(): Player.isAlwaysTicking, so the local player
+     * ticks even in an unloaded chunk (ClientLevel.tickNonPassenger) */
+    if (!player->entity.removed && !player->entity.is_passenger) {
+        mc777_entity_common_tick(player);
+        mc777_entity_tick(player);
+    }
+    mc777_lp_tick_attached_fireworks(player);
+    /* player.sendChanges() */
+    if (!player->entity.removed) mc777_lp_send_changes(player);
+    /* level.tick() */
+    mc777_world_tick(player->world);
+    /* ServerboundClientTickEndPacket */
+    unsigned char storage[1];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc777_lp_send(player, MC777_SB_CLIENT_TICK_END, &packet);
+    const bool failed = local->out_failed;
+    local->out = NULL;
+    local->out_userdata = NULL;
+    local->out_failed = false;
+    if (failed) {
+        mc777_set_error(error, MC_ERROR_BUFFER_LIMIT);
+        return false;
+    }
+    return true;
 }
 
-/* LocalPlayer.tick */
-static void mc777_local_player_tick(McLocalPlayer *player)
+/* ---- clientbound packets ---- */
+
+/* LpVec3.read (Vec3.LP_STREAM_CODEC) */
+static bool mc777_lp_read_lp_vec3(McReader *reader, Mc777Vec3 *out)
 {
-    (void)player;
+    uint8_t lowest = 0U, middle = 0U;
+    uint32_t highest = 0U;
+    if (!mc_reader_u8(reader, &lowest)) return false;
+    if (lowest == 0U) {
+        *out = mc777_lp_vec3(0.0, 0.0, 0.0);
+        return true;
+    }
+    if (!mc_reader_u8(reader, &middle) || !mc_reader_u32(reader, &highest)) {
+        return false;
+    }
+    const uint64_t buffer = (uint64_t)highest << 16 | (uint64_t)middle << 8
+        | (uint64_t)lowest;
+    uint64_t scale = (uint64_t)(lowest & 3U);
+    if ((lowest & 4U) != 0U) {
+        int32_t continuation = 0;
+        if (!mc_reader_varint(reader, &continuation)) return false;
+        scale |= ((uint64_t)(uint32_t)continuation) << 2;
+    }
+    /* LpVec3.unpack: Math.min((double)(value & 32767L), 32766.0) * 2.0 / 32766.0 - 1.0
+     * (both operands of Math.min are finite and non-negative) */
+    double components[3];
+    static const unsigned shifts[3] = {3U, 18U, 33U};
+    for (size_t i = 0; i < 3U; i++) {
+        const double raw = (double)((buffer >> shifts[i]) & 32767U);
+        const double clamped = raw < 32766.0 ? raw : 32766.0;
+        components[i] = (clamped * 2.0 / 32766.0 - 1.0) * (double)scale;
+    }
+    *out = mc777_lp_vec3(components[0], components[1], components[2]);
+    return true;
 }
 
-/* LocalPlayer.aiStep */
-static void mc777_local_player_ai_step(McLocalPlayer *player)
+/* PositionMoveRotation.calculateAbsolute */
+static void mc777_lp_calculate_absolute(Mc777Vec3 source_position,
+    Mc777Vec3 source_delta, float source_y_rot, float source_x_rot,
+    Mc777Vec3 change_position, Mc777Vec3 change_delta, float change_y_rot,
+    float change_x_rot, uint32_t relatives, Mc777Vec3 *out_position,
+    Mc777Vec3 *out_delta, float *out_y_rot, float *out_x_rot)
 {
-    (void)player;
+    const double offset_x = (relatives & MC777_RELATIVE_X) != 0U ? source_position.x : 0.0;
+    const double offset_y = (relatives & MC777_RELATIVE_Y) != 0U ? source_position.y : 0.0;
+    const double offset_z = (relatives & MC777_RELATIVE_Z) != 0U ? source_position.z : 0.0;
+    const float offset_y_rot = (relatives & MC777_RELATIVE_Y_ROT) != 0U ? source_y_rot : 0.0F;
+    const float offset_x_rot = (relatives & MC777_RELATIVE_X_ROT) != 0U ? source_x_rot : 0.0F;
+    *out_position = mc777_lp_vec3(offset_x + change_position.x,
+        offset_y + change_position.y, offset_z + change_position.z);
+    const float absolute_y_rot = offset_y_rot + change_y_rot;
+    const float absolute_x_rot = mc777_mth_clampf(offset_x_rot + change_x_rot,
+        -90.0F, 90.0F);
+    Mc777Vec3 rotated = source_delta;
+    if ((relatives & MC777_RELATIVE_ROTATE_DELTA) != 0U) {
+        const float diff_y_rot = source_y_rot - absolute_y_rot;
+        const float diff_x_rot = source_x_rot - absolute_x_rot;
+        rotated = mc777_vec3_x_rot(rotated,
+            (float)mc777_java_to_radians((double)diff_x_rot));
+        rotated = mc777_vec3_y_rot(rotated,
+            (float)mc777_java_to_radians((double)diff_y_rot));
+    }
+    /* calculateDelta */
+    *out_delta = mc777_lp_vec3(
+        (relatives & MC777_RELATIVE_DELTA_X) != 0U ? rotated.x + change_delta.x : change_delta.x,
+        (relatives & MC777_RELATIVE_DELTA_Y) != 0U ? rotated.y + change_delta.y : change_delta.y,
+        (relatives & MC777_RELATIVE_DELTA_Z) != 0U ? rotated.z + change_delta.z : change_delta.z);
+    *out_y_rot = absolute_y_rot;
+    *out_x_rot = absolute_x_rot;
 }
 
-/* LocalPlayer.applyInput */
-static void mc777_local_player_apply_input(McLocalPlayer *player)
+/* ClientPacketListener.handleMovePlayer (setValuesFromPositionPacket without interpolation) */
+static bool mc777_lp_handle_player_position(McLocalPlayer *player,
+    McReader *reader)
 {
-    (void)player;
+    int32_t teleport_id = 0;
+    Mc777Vec3 change_position, change_delta;
+    float change_y_rot = 0.0F, change_x_rot = 0.0F;
+    int32_t relative_bits = 0;
+    if (!mc_reader_varint(reader, &teleport_id)
+        || !mc_reader_double(reader, &change_position.x)
+        || !mc_reader_double(reader, &change_position.y)
+        || !mc_reader_double(reader, &change_position.z)
+        || !mc_reader_double(reader, &change_delta.x)
+        || !mc_reader_double(reader, &change_delta.y)
+        || !mc_reader_double(reader, &change_delta.z)
+        || !mc_reader_float(reader, &change_y_rot)
+        || !mc_reader_float(reader, &change_x_rot)
+        || !mc_reader_i32(reader, &relative_bits)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* Relative.unpack ignores bits without a Relative */
+    const uint32_t relatives = (uint32_t)relative_bits & 0x1FFU;
+    Mc777EntityFields *entity = &player->entity;
+    if (!entity->is_passenger) {
+        Mc777Vec3 position, delta;
+        float y_rot = 0.0F, x_rot = 0.0F;
+        /* PositionMoveRotation.of(entity): no interpolation target for the
+         * local player, getKnownMovement() is the delta movement */
+        mc777_lp_calculate_absolute(entity->position, entity->delta_movement,
+            entity->y_rot, entity->x_rot, change_position, change_delta,
+            change_y_rot, change_x_rot, relatives, &position, &delta, &y_rot,
+            &x_rot);
+        mc777_entity_set_pos(player, position);
+        mc777_entity_set_delta_movement(player, delta);
+        mc777_entity_set_y_rot(player, y_rot);
+        mc777_entity_set_x_rot(player, x_rot);
+        Mc777Vec3 old_position, unused_delta;
+        float old_y_rot = 0.0F, old_x_rot = 0.0F;
+        mc777_lp_calculate_absolute(mc777_lp_vec3(entity->x_old, entity->y_old,
+                entity->z_old), mc777_lp_vec3(0.0, 0.0, 0.0), entity->y_rot_o,
+            entity->x_rot_o, change_position, change_delta, change_y_rot,
+            change_x_rot, relatives, &old_position, &unused_delta, &old_y_rot,
+            &old_x_rot);
+        /* Entity.setOldPosAndRot(Vec3, float, float) */
+        entity->xo = entity->x_old = old_position.x;
+        entity->yo = entity->y_old = old_position.y;
+        entity->zo = entity->z_old = old_position.z;
+        entity->y_rot_o = old_y_rot;
+        entity->x_rot_o = old_x_rot;
+    }
+    unsigned char storage[40];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc_packet_varint(&packet, teleport_id);
+    mc_packet_double(&packet, entity->position.x);
+    mc_packet_double(&packet, entity->position.y);
+    mc_packet_double(&packet, entity->position.z);
+    mc_packet_float(&packet, entity->y_rot);
+    mc_packet_float(&packet, entity->x_rot);
+    mc777_lp_send(player, MC777_SB_ACCEPT_TELEPORTATION, &packet);
+    return true;
 }
 
-/* LocalPlayer.move (auto-jump) */
-static void mc777_local_player_move(McLocalPlayer *player,
-    Mc777MoverType mover_type, Mc777Vec3 movement)
+/* ClientPacketListener.handleRotatePlayer */
+static bool mc777_lp_handle_player_rotation(McLocalPlayer *player,
+    McReader *reader)
 {
-    (void)player;
-    (void)mover_type;
-    (void)movement;
+    float y_rot = 0.0F, x_rot = 0.0F;
+    bool relative_y = false, relative_x = false;
+    if (!mc_reader_float(reader, &y_rot) || !mc_reader_bool(reader, &relative_y)
+        || !mc_reader_float(reader, &x_rot)
+        || !mc_reader_bool(reader, &relative_x)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* Relative.rotation(relativeY, relativeX) */
+    const uint32_t relatives = (relative_y ? MC777_RELATIVE_Y_ROT : 0U)
+        | (relative_x ? MC777_RELATIVE_X_ROT : 0U);
+    Mc777EntityFields *entity = &player->entity;
+    Mc777Vec3 position, delta;
+    float new_y_rot = 0.0F, new_x_rot = 0.0F;
+    mc777_lp_calculate_absolute(entity->position, entity->delta_movement,
+        entity->y_rot, entity->x_rot, entity->position, entity->delta_movement,
+        y_rot, x_rot, relatives, &position, &delta, &new_y_rot, &new_x_rot);
+    mc777_entity_set_y_rot(player, new_y_rot);
+    mc777_entity_set_x_rot(player, new_x_rot);
+    /* Entity.setOldRot() */
+    entity->y_rot_o = entity->y_rot;
+    entity->x_rot_o = entity->x_rot;
+    mc777_lp_send_rot(player, entity->y_rot, entity->x_rot, false, false);
+    return true;
 }
 
-/* LocalPlayer.updateAutoJump */
-static void mc777_local_player_update_auto_jump(McLocalPlayer *player, float xa,
-    float za)
+/* LivingEntity.setHealth */
+static void mc777_lp_set_health(McLocalPlayer *player, float health)
 {
-    (void)player;
-    (void)xa;
-    (void)za;
+    const float max_health = (float)mc777_living_get_attribute_value(player,
+        MC777_ATTR_MAX_HEALTH);
+    player->living.health = mc777_mth_clampf(health, 0.0F, max_health);
 }
 
-/* LocalPlayer.isHorizontalCollisionMinor */
-static bool mc777_local_player_is_horizontal_collision_minor(const McLocalPlayer *player,
-    Mc777Vec3 movement)
+/* ClientPacketListener.handleSetHealth (LocalPlayer.hurtTo, FoodData) */
+static bool mc777_lp_handle_set_health(McLocalPlayer *player, McReader *reader)
 {
-    (void)player;
-    (void)movement;
-    return false;
+    float health = 0.0F, saturation = 0.0F;
+    int32_t food = 0;
+    if (!mc_reader_float(reader, &health) || !mc_reader_varint(reader, &food)
+        || !mc_reader_float(reader, &saturation)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* hurtTo: the hurt flash bookkeeping is presentation */
+    mc777_lp_set_health(player, health);
+    player->player.food_level = food;
+    player->player.saturation_level = saturation;
+    return true;
 }
 
-/* LocalPlayer.isShiftKeyDown */
-static bool mc777_local_player_is_shift_key_down(const McLocalPlayer *player)
+/* ClientPacketListener.handlePlayerAbilities */
+static bool mc777_lp_handle_player_abilities(McLocalPlayer *player,
+    McReader *reader)
 {
-    (void)player;
-    return false;
+    uint8_t flags = 0U;
+    float flying_speed = 0.0F, walking_speed = 0.0F;
+    if (!mc_reader_u8(reader, &flags) || !mc_reader_float(reader, &flying_speed)
+        || !mc_reader_float(reader, &walking_speed)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    mc777_player_set_abilities(player, flags, flying_speed, walking_speed);
+    return true;
 }
 
-/* LocalPlayer.isCrouching */
-static bool mc777_local_player_is_crouching(const McLocalPlayer *player)
+/* ClientPacketListener.handleGameEvent (CHANGE_GAME_MODE, LEVEL_CHUNKS_LOAD_START) */
+static bool mc777_lp_handle_game_event(McLocalPlayer *player, McReader *reader)
 {
-    (void)player;
-    return false;
+    uint8_t event = 0U;
+    float param_float = 0.0F;
+    if (!mc_reader_u8(reader, &event) || !mc_reader_float(reader, &param_float)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    if (event == MC777_GAME_EVENT_CHANGE_GAME_MODE) {
+        const int32_t param = mc777_mth_floorf(param_float + 0.5F);
+        /* GameType.byId: unknown ids fall back to SURVIVAL */
+        mc777_player_set_game_mode(player, param >= 0 && param <= 3 ? param : 0);
+    } else if (event == MC777_GAME_EVENT_LEVEL_CHUNKS_LOAD_START) {
+        /* LevelLoadTracker.loadingPacketsReceived */
+        if (mc777_lp_load_stage(player) == MC777_LOAD_WAITING_FOR_SERVER
+            && !mc777_lp_set_load_stage(player,
+                MC777_LOAD_WAITING_FOR_PLAYER_CHUNK, false)) {
+            player->local.out_failed = true;  /* side table full */
+        }
+    }
+    return true;
 }
 
-/* LocalPlayer.isMovingSlowly */
-static bool mc777_local_player_is_moving_slowly(const McLocalPlayer *player)
+/* ClientPacketListener.handleExplosion (player knockback part) */
+static bool mc777_lp_handle_explosion(McLocalPlayer *player, McReader *reader)
 {
-    (void)player;
-    return false;
+    double center[3];
+    float radius = 0.0F;
+    int32_t block_count = 0;
+    bool has_knockback = false;
+    if (!mc_reader_double(reader, &center[0]) || !mc_reader_double(reader, &center[1])
+        || !mc_reader_double(reader, &center[2]) || !mc_reader_float(reader, &radius)
+        || !mc_reader_i32(reader, &block_count)
+        || !mc_reader_bool(reader, &has_knockback)) {
+        return false;
+    }
+    if (has_knockback) {
+        Mc777Vec3 knockback;
+        if (!mc_reader_double(reader, &knockback.x)
+            || !mc_reader_double(reader, &knockback.y)
+            || !mc_reader_double(reader, &knockback.z)) {
+            return false;
+        }
+        /* Entity.pushFromExplosion -> Entity.push, which ignores a
+         * non-finite impulse */
+        if (isfinite(knockback.x) && isfinite(knockback.y)
+            && isfinite(knockback.z)) {
+            mc777_entity_push(player, knockback.x, knockback.y, knockback.z);
+        }
+    }
+    /* particles, sound and block particle list are presentation */
+    return true;
 }
 
-/* LocalPlayer.isUnderWater */
-static bool mc777_local_player_is_under_water(const McLocalPlayer *player)
+/* Identifier namespace/path character rules; "minecraft:" is implied */
+static bool mc777_lp_read_identifier(McReader *reader, char *out, size_t size,
+    bool *fits)
 {
-    (void)player;
-    return false;
+    McBytes text;
+    if (!mc_reader_string_bounded(reader, 32767U, &text)) return false;
+    size_t colon = text.size;
+    for (size_t i = 0; i < text.size; i++) {
+        if (text.data[i] == ':') {
+            colon = i;
+            break;
+        }
+    }
+    for (size_t i = 0; i < text.size; i++) {
+        const unsigned char c = text.data[i];
+        const bool common = c == '_' || c == '-' || c == '.'
+            || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (i == colon) continue;
+        if (i < colon && colon != text.size ? !common : !(common || c == '/')) {
+            reader->failed = true;   /* Identifier.parse throws */
+            return false;
+        }
+    }
+    /* Identifier.bySeparator: no separator, or an empty namespace, means
+     * the minecraft namespace */
+    const char *prefix = colon == text.size ? "minecraft:"
+                                            : (colon == 0U ? "minecraft" : "");
+    const size_t prefix_size = strlen(prefix);
+    *fits = prefix_size + text.size < size;
+    if (*fits) {
+        memcpy(out, prefix, prefix_size);
+        memcpy(out + prefix_size, text.data, text.size);
+        out[prefix_size + text.size] = '\0';
+    }
+    return true;
 }
 
-/* LocalPlayer.updateIsUnderwater */
-static bool mc777_local_player_update_is_underwater(McLocalPlayer *player)
+/* reads ClientboundUpdateAttributesPacket values, applying them when apply is set */
+static bool mc777_lp_read_attributes(McLocalPlayer *player, McReader *reader,
+    bool apply)
 {
-    (void)player;
-    return false;
+    int32_t count = 0;
+    if (!mc_reader_varint(reader, &count)) return false;
+    if (count < 0) {
+        reader->failed = true;
+        return false;
+    }
+    for (int32_t i = 0; i < count; i++) {
+        int32_t registry_id = 0, modifier_count = 0;
+        double base = 0.0;
+        if (!mc_reader_varint(reader, &registry_id)
+            || !mc_reader_double(reader, &base)
+            || !mc_reader_varint(reader, &modifier_count)) {
+            return false;
+        }
+        if (modifier_count < 0) {
+            reader->failed = true;
+            return false;
+        }
+        /* attributes MEDIUM does not model are skipped */
+        const int attribute = mc777_attribute_from_registry_id(registry_id);
+        if (apply && attribute >= 0) {
+            /* AttributeInstance.setBaseValue, removeModifiers */
+            mc777_attribute_set_base(player, (Mc777AttributeId)attribute, base);
+            mc777_attribute_remove_modifiers(player, (Mc777AttributeId)attribute);
+        }
+        for (int32_t j = 0; j < modifier_count; j++) {
+            char id[MC777_MODIFIER_ID_SIZE];
+            bool fits = false;
+            double amount = 0.0;
+            int32_t operation = 0;
+            if (!mc777_lp_read_identifier(reader, id, sizeof(id), &fits)
+                || !mc_reader_double(reader, &amount)
+                || !mc_reader_varint(reader, &operation)) {
+                return false;
+            }
+            /* AttributeModifier.Operation.BY_ID: out of range -> ADD_VALUE */
+            if (operation < 0 || operation > 2) operation = 0;
+            /* ids longer than MC777_MODIFIER_ID_SIZE - 1 are skipped */
+            if (apply && attribute >= 0 && fits) {
+                (void)mc777_attribute_add_or_update_modifier(player,
+                    (Mc777AttributeId)attribute, id, amount, (int)operation);
+            }
+        }
+    }
+    return mc_reader_remaining(reader) == 0U;
 }
 
-/* LocalPlayer.moveTowardsClosestSpace */
-static void mc777_local_player_move_towards_closest_space(McLocalPlayer *player,
-    double x, double z)
+/* ClientPacketListener.handleUpdateAttributes (entity already known to be the local player) */
+static bool mc777_lp_handle_update_attributes(McLocalPlayer *player,
+    McReader *reader)
 {
-    (void)player;
-    (void)x;
-    (void)z;
+    /* the packet is decoded completely before it is handled */
+    McReader check = *reader;
+    if (!mc777_lp_read_attributes(player, &check, false)) {
+        *reader = check;
+        return false;
+    }
+    return mc777_lp_read_attributes(player, reader, true);
 }
 
-/* LocalPlayer.suffocatesAt */
-static bool mc777_local_player_suffocates_at(const McLocalPlayer *player,
-    Mc777BlockPos pos)
+/* ClientPacketListener.handleUpdateMobEffect (entity already known to be the local player) */
+static bool mc777_lp_handle_update_mob_effect(McLocalPlayer *player,
+    McReader *reader)
 {
-    (void)player;
-    (void)pos;
-    return false;
+    int32_t effect_id = 0, amplifier = 0, duration = 0;
+    uint8_t flags = 0U;
+    if (!mc_reader_varint(reader, &effect_id) || !mc_reader_varint(reader, &amplifier)
+        || !mc_reader_varint(reader, &duration) || !mc_reader_u8(reader, &flags)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    const int effect = mc777_effect_from_registry_id(effect_id);
+    if (effect >= 0) {
+        (void)mc777_living_add_effect(player, (Mc777EffectId)effect, amplifier,
+            duration, (flags & 1U) != 0U, (flags & 2U) != 0U, (flags & 4U) != 0U);
+    }
+    return true;
 }
 
-/* LocalPlayer.sendPosition */
-static void mc777_local_player_send_position(McLocalPlayer *player)
+/* ClientPacketListener.handleRemoveMobEffect (entity already known to be the local player) */
+static bool mc777_lp_handle_remove_mob_effect(McLocalPlayer *player,
+    McReader *reader)
 {
-    (void)player;
+    int32_t effect_id = 0;
+    if (!mc_reader_varint(reader, &effect_id)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    const int effect = mc777_effect_from_registry_id(effect_id);
+    if (effect >= 0) mc777_living_remove_effect(player, (Mc777EffectId)effect);
+    return true;
 }
 
-/* LocalPlayer.sendIsSprintingIfNeeded */
-static void mc777_local_player_send_is_sprinting_if_needed(McLocalPlayer *player)
+/* LocalPlayer.startUsingItem / stopUsingItem driven by DATA_LIVING_ENTITY_FLAGS */
+static void mc777_lp_on_living_flags(McLocalPlayer *player)
 {
-    (void)player;
+    Mc777LocalFields *local = &player->local;
+    const uint8_t flags = player->living.living_flags;
+    const bool server_using_item = (flags & MC777_LIVING_FLAG_IS_USING) != 0U;
+    const int32_t server_hand = (flags & MC777_LIVING_FLAG_OFF_HAND) != 0U ? 1 : 0;
+    /* LivingEntity.onSyncedDataUpdated(DATA_LIVING_ENTITY_FLAGS) sees
+     * LocalPlayer.isUsingItem (startedUsingItem) */
+    if (!local->started_using_item && player->living.use_item.item_id != 0) {
+        memset(&player->living.use_item, 0, sizeof(player->living.use_item));
+        player->living.use_item_remaining = 0;
+    }
+    if (server_using_item && !local->started_using_item) {
+        const Mc777ItemStack *stack = &player->living.equipment[server_hand == 1
+            ? MC777_SLOT_OFFHAND : MC777_SLOT_MAINHAND];
+        if (stack->item_id != 0 && stack->count > 0) {
+            /* LivingEntity.startUsingItem on the client; the use duration
+             * of the item is not modelled */
+            player->living.use_item = *stack;
+            player->living.use_item_remaining = 0;
+            local->started_using_item = true;
+            local->using_item_hand = server_hand;
+        }
+    } else if (!server_using_item && local->started_using_item) {
+        /* LocalPlayer.stopUsingItem */
+        memset(&player->living.use_item, 0, sizeof(player->living.use_item));
+        player->living.use_item_remaining = 0;
+        local->started_using_item = false;
+    }
 }
 
-/* LocalPlayer.canStartSprinting */
-static bool mc777_local_player_can_start_sprinting(McLocalPlayer *player)
+/* skips one EntityDataSerializer value; false for a serializer MEDIUM cannot skip */
+static bool mc777_lp_skip_entity_data(McReader *reader, int32_t serializer)
 {
-    (void)player;
-    return false;
+    int32_t ignored_int = 0;
+    int64_t ignored_long = 0;
+    bool present = false;
+    McBytes ignored_bytes;
+    switch (serializer) {
+    case MC777_SER_BYTE:
+    case MC777_SER_BOOLEAN:
+        return mc_reader_skip(reader, 1U);
+    case MC777_SER_INT:
+    case MC777_SER_DIRECTION:
+    case MC777_SER_BLOCK_STATE:
+    case MC777_SER_OPTIONAL_BLOCK_STATE:
+    case MC777_SER_OPTIONAL_UNSIGNED_INT:
+    case MC777_SER_POSE:
+    case MC777_SER_HUMANOID_ARM:
+        return mc_reader_varint(reader, &ignored_int);
+    case MC777_SER_LONG:
+        return mc_reader_varlong(reader, &ignored_long);
+    case MC777_SER_FLOAT:
+        return mc_reader_skip(reader, 4U);
+    case MC777_SER_STRING:
+        return mc_reader_string(reader, &ignored_bytes);
+    case MC777_SER_COMPONENT:
+        return mc_reader_nbt(reader, false, NULL);
+    case MC777_SER_OPTIONAL_COMPONENT:
+        if (!mc_reader_bool(reader, &present)) return false;
+        return !present || mc_reader_nbt(reader, false, NULL);
+    case MC777_SER_ROTATIONS:
+    case MC777_SER_VECTOR3:
+        return mc_reader_skip(reader, 12U);
+    case MC777_SER_QUATERNION:
+        return mc_reader_skip(reader, 16U);
+    case MC777_SER_BLOCK_POS:
+        return mc_reader_skip(reader, 8U);
+    case MC777_SER_OPTIONAL_BLOCK_POS:
+        if (!mc_reader_bool(reader, &present)) return false;
+        return !present || mc_reader_skip(reader, 8U);
+    case MC777_SER_OPTIONAL_LIVING_ENTITY_REFERENCE:
+        if (!mc_reader_bool(reader, &present)) return false;
+        return !present || mc_reader_skip(reader, 16U);
+    default:
+        return false;
+    }
 }
 
-/* LocalPlayer.isSprintingPossible */
-static bool mc777_local_player_is_sprinting_possible(McLocalPlayer *player,
-    bool allow_shallow_water)
+/* ClientPacketListener.handleSetEntityData for the local player (SynchedEntityData.assignValues) */
+static bool mc777_lp_handle_set_entity_data(McLocalPlayer *player,
+    McReader *reader)
 {
-    (void)player;
-    (void)allow_shallow_water;
-    return false;
+    for (;;) {
+        uint8_t index = 0U;
+        int32_t serializer = 0;
+        if (!mc_reader_u8(reader, &index)) return false;
+        if (index == 0xFFU) return true;
+        if (!mc_reader_varint(reader, &serializer)) return false;
+        if (index == MC777_DATA_SHARED_FLAGS && serializer == MC777_SER_BYTE) {
+            uint8_t value = 0U;
+            if (!mc_reader_u8(reader, &value)) return false;
+            player->entity.shared_flags = value;
+        } else if (index == MC777_DATA_NO_GRAVITY
+            && serializer == MC777_SER_BOOLEAN) {
+            bool value = false;
+            if (!mc_reader_bool(reader, &value)) return false;
+            player->entity.no_gravity = value;
+        } else if (index == MC777_DATA_POSE && serializer == MC777_SER_POSE) {
+            int32_t value = 0;
+            if (!mc_reader_varint(reader, &value)) return false;
+            /* Pose.BY_ID (ZERO strategy); a change refreshes dimensions */
+            if (value < 0 || value > 17) value = 0;
+            if (value != player->entity.pose) mc777_entity_set_pose(player, value);
+        } else if (index == MC777_DATA_TICKS_FROZEN && serializer == MC777_SER_INT) {
+            int32_t value = 0;
+            if (!mc_reader_varint(reader, &value)) return false;
+            player->entity.ticks_frozen = value;
+        } else if (index == MC777_DATA_LIVING_ENTITY_FLAGS
+            && serializer == MC777_SER_BYTE) {
+            uint8_t value = 0U;
+            if (!mc_reader_u8(reader, &value)) return false;
+            if (value != player->living.living_flags) {
+                player->living.living_flags = value;
+                mc777_lp_on_living_flags(player);
+            }
+        } else if (index == MC777_DATA_HEALTH && serializer == MC777_SER_FLOAT) {
+            float value = 0.0F;
+            if (!mc_reader_float(reader, &value)) return false;
+            player->living.health = value;
+        } else if (index == MC777_DATA_SLEEPING_POS
+            && serializer == MC777_SER_OPTIONAL_BLOCK_POS) {
+            bool present = false;
+            if (!mc_reader_bool(reader, &present)) return false;
+            if (present && !mc_reader_skip(reader, 8U)) return false;
+            player->player.sleeping = present;
+        } else if (!mc777_lp_skip_entity_data(reader, serializer)) {
+            /* a value MEDIUM cannot decode: the remaining entries carry no
+             * state the local physics reads, stop here */
+            return true;
+        }
+    }
+}
+
+/* ClientboundSetEntityMotionPacket / Entity.lerpMotion (entity already known to be the local player) */
+static bool mc777_lp_handle_set_entity_motion(McLocalPlayer *player,
+    McReader *reader)
+{
+    Mc777Vec3 movement;
+    if (!mc777_lp_read_lp_vec3(reader, &movement)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* Entity.setDeltaMovement keeps the old value for a non-finite vector */
+    mc777_entity_set_delta_movement(player, movement);
+    return true;
+}
+
+/* CommonPlayerSpawnInfo plus the parts of login/respawn the local player reads */
+typedef struct {
+    int32_t entity_id;
+    int32_t dimension_type_id;
+    McBytes dimension;
+    int32_t game_mode;
+    uint8_t keep_data_mask;          /* respawn only */
+} Mc777LpSpawnInfo;
+
+/* McSession hook run when login/respawn starts a level (NULL for a standalone player) */
+typedef bool (*Mc777LpLevelHook)(void *context, McLocalPlayer *player,
+    const Mc777LpSpawnInfo *info, bool login, McError *error);
+
+/* CommonPlayerSpawnInfo.STREAM_CODEC */
+static bool mc777_lp_read_spawn_info(McReader *reader, Mc777LpSpawnInfo *info)
+{
+    int64_t seed = 0;
+    int32_t previous = 0, portal_cooldown = 0, sea_level = 0;
+    bool debug = false, flat = false, has_death_location = false;
+    McBytes death_dimension;
+    if (!mc_reader_varint(reader, &info->dimension_type_id)
+        || !mc_reader_string_bounded(reader, 32767U, &info->dimension)
+        || !mc_reader_i64(reader, &seed)
+        || !mc_reader_varint(reader, &info->game_mode)
+        || !mc_reader_varint(reader, &previous)
+        || !mc_reader_bool(reader, &debug) || !mc_reader_bool(reader, &flat)
+        || !mc_reader_bool(reader, &has_death_location)) {
+        return false;
+    }
+    if (has_death_location
+        && (!mc_reader_string_bounded(reader, 32767U, &death_dimension)
+            || !mc_reader_skip(reader, 8U))) {
+        return false;
+    }
+    if (!mc_reader_varint(reader, &portal_cooldown)
+        || !mc_reader_varint(reader, &sea_level)) {
+        return false;
+    }
+    /* GameType.byId: unknown ids fall back to SURVIVAL */
+    if (info->game_mode < 0 || info->game_mode > 3) info->game_mode = 0;
+    return true;
+}
+
+/* LocalPlayer.resetPos */
+static void mc777_lp_reset_pos(McLocalPlayer *player)
+{
+    mc777_entity_set_pose(player, MC777_POSE_STANDING);
+    const McWorld *world = player->world;
+    const double min_y = (double)mc777_world_min_y(world);
+    const double max_y = (double)mc777_world_max_y(world);
+    for (double test_y = player->entity.position.y;
+         test_y > min_y && test_y <= max_y; test_y++) {
+        mc777_entity_set_pos(player, mc777_lp_vec3(player->entity.position.x,
+            test_y, player->entity.position.z));
+        if (mc777_world_no_collision(world, player, player->entity.bb, false)) {
+            break;
+        }
+    }
+    mc777_entity_set_delta_movement(player, mc777_lp_vec3(0.0, 0.0, 0.0));
+    mc777_entity_set_x_rot(player, 0.0F);
+    mc777_lp_set_health(player, (float)mc777_living_get_attribute_value(player,
+        MC777_ATTR_MAX_HEALTH));
+    player->living.death_time = 0;
+}
+
+/* a new LocalPlayer replacing the old one (MultiPlayerGameMode.createPlayer), keeping id and options */
+static bool mc777_lp_recreate(McLocalPlayer *player, McError *error)
+{
+    const int32_t id = player->entity.id;
+    const Mc777Options options = player->local.options;
+    const bool shift_toggled = player->local.shift_toggled;
+    const bool sprint_toggled = player->local.sprint_toggled;
+    const bool shift_key_was_down = player->local.shift_key_was_down;
+    const bool sprint_key_was_down = player->local.sprint_key_was_down;
+    mc777_entity_free(player);
+    memset(&player->entity, 0, sizeof(player->entity));
+    memset(&player->living, 0, sizeof(player->living));
+    memset(&player->player, 0, sizeof(player->player));
+    if (!mc777_entity_init(player)) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    mc777_living_init(player);
+    mc777_player_init(player);
+    /* packets queued before the respawn still go out first */
+    mc777_lp_init_fields(player);
+    player->entity.id = id;
+    player->local.options = options;
+    player->local.shift_toggled = shift_toggled;
+    player->local.sprint_toggled = sprint_toggled;
+    player->local.shift_key_was_down = shift_key_was_down;
+    player->local.sprint_key_was_down = sprint_key_was_down;
+    return true;
+}
+
+/* ClientPacketListener.handleLogin (local player part) */
+static bool mc777_lp_handle_login(McLocalPlayer *player, McReader *reader,
+    Mc777LpLevelHook hook, void *hook_context, McError *error)
+{
+    Mc777LpSpawnInfo info;
+    memset(&info, 0, sizeof(info));
+    int32_t level_count = 0, max_players = 0, chunk_radius = 0, simulation = 0;
+    bool hardcore = false, reduced_debug = false, show_death = false;
+    bool limited_crafting = false, online_mode = false, secure_chat = false;
+    if (!mc_reader_i32(reader, &info.entity_id) || !mc_reader_bool(reader, &hardcore)
+        || !mc_reader_varint(reader, &level_count)) {
+        return false;
+    }
+    if (level_count < 0) {
+        reader->failed = true;
+        return false;
+    }
+    for (int32_t i = 0; i < level_count; i++) {
+        McBytes level;
+        if (!mc_reader_string_bounded(reader, 32767U, &level)) return false;
+    }
+    if (!mc_reader_varint(reader, &max_players)
+        || !mc_reader_varint(reader, &chunk_radius)
+        || !mc_reader_varint(reader, &simulation)
+        || !mc_reader_bool(reader, &reduced_debug)
+        || !mc_reader_bool(reader, &show_death)
+        || !mc_reader_bool(reader, &limited_crafting)
+        || !mc777_lp_read_spawn_info(reader, &info)
+        || !mc_reader_bool(reader, &online_mode)
+        || !mc_reader_bool(reader, &secure_chat)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* new ClientLevel */
+    if (hook != NULL && !hook(hook_context, player, &info, true, error)) {
+        return false;
+    }
+    /* setClientLoaded(false); resetPos; setId; adjustPlayer with the new
+     * MultiPlayerGameMode (SURVIVAL); startWaitingForNewLevel; setLocalMode */
+    player->local.has_client_loaded = false;
+    mc777_lp_reset_pos(player);
+    player->entity.id = info.entity_id;
+    mc777_player_set_game_mode(player, 0);
+    if (!mc777_lp_set_load_stage(player, MC777_LOAD_WAITING_FOR_SERVER, true)) {
+        mc777_set_error(error, MC_ERROR_BUFFER_LIMIT);
+        return false;
+    }
+    mc777_player_set_game_mode(player, info.game_mode);
+    return true;
+}
+
+/* ClientPacketListener.handleRespawn (local player part) */
+static bool mc777_lp_handle_respawn(McLocalPlayer *player, McReader *reader,
+    Mc777LpLevelHook hook, void *hook_context, McError *error)
+{
+    Mc777LpSpawnInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!mc777_lp_read_spawn_info(reader, &info)
+        || !mc_reader_u8(reader, &info.keep_data_mask)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    info.entity_id = player->entity.id;
+    /* new ClientLevel when the dimension changes */
+    if (hook != NULL && !hook(hook_context, player, &info, false, error)) {
+        return false;
+    }
+    const bool keep_entity_data = (info.keep_data_mask & 2U) != 0U;
+    const bool keep_attributes = (info.keep_data_mask & 1U) != 0U;
+    const int32_t old_game_mode = player->player.game_mode;
+    const Mc777Input last_sent_input = player->local.last_sent_input;
+    const bool was_sprinting = mc777_entity_is_sprinting(player);
+    /* the old player (the field structs are large: keep them off the stack) */
+    Mc777LivingFields *old_living = malloc(sizeof(*old_living));
+    if (old_living == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    *old_living = player->living;
+    const uint8_t old_shared_flags = player->entity.shared_flags;
+    const bool old_no_gravity = player->entity.no_gravity;
+    const int32_t old_ticks_frozen = player->entity.ticks_frozen;
+    const int32_t old_pose = player->entity.pose;
+    const Mc777Vec3 old_delta_movement = player->entity.delta_movement;
+    const float old_y_rot = player->entity.y_rot;
+    const float old_x_rot = player->entity.x_rot;
+    const float portal = player->local.portal_effect_intensity;
+    const float old_portal = player->local.o_portal_effect_intensity;
+    if (!mc777_lp_recreate(player, error)) {
+        free(old_living);
+        return false;
+    }
+    if (keep_entity_data) {
+        player->local.last_sent_input = last_sent_input;
+        player->local.was_sprinting = was_sprinting;
+        /* getEntityData().assignValues(oldPlayer non-default values) */
+        player->entity.shared_flags = old_shared_flags;
+        player->entity.no_gravity = old_no_gravity;
+        player->entity.ticks_frozen = old_ticks_frozen;
+        if (old_pose != player->entity.pose) {
+            mc777_entity_set_pose(player, old_pose);
+        }
+        player->living.living_flags = old_living->living_flags;
+        player->living.health = old_living->health;
+        mc777_entity_set_delta_movement(player, old_delta_movement);
+        mc777_entity_set_y_rot(player, old_y_rot);
+        mc777_entity_set_x_rot(player, old_x_rot);
+    } else {
+        mc777_lp_reset_pos(player);
+        mc777_entity_set_y_rot(player, -180.0F);
+    }
+    if (keep_attributes) {
+        /* AttributeMap.assignAllValues */
+        memcpy(player->living.attributes, old_living->attributes,
+            sizeof(player->living.attributes));
+    } else {
+        /* AttributeMap.assignBaseValues */
+        for (size_t i = 0; i < (size_t)MC777_ATTR_COUNT; i++) {
+            mc777_attribute_set_base(player, (Mc777AttributeId)i,
+                old_living->attributes[i].base_value);
+        }
+    }
+    free(old_living);
+    player->local.has_client_loaded = false;
+    if (!mc777_lp_set_load_stage(player, MC777_LOAD_WAITING_FOR_SERVER, true)) {
+        mc777_set_error(error, MC_ERROR_BUFFER_LIMIT);
+        return false;
+    }
+    /* gameMode.adjustPlayer(newPlayer) with the old local mode, portal
+     * effect carried over, then setLocalMode(spawnInfo.gameType()) */
+    mc777_player_set_game_mode(player, old_game_mode);
+    player->local.portal_effect_intensity = portal;
+    player->local.o_portal_effect_intensity = old_portal;
+    mc777_player_set_game_mode(player, info.game_mode);
+    return true;
+}
+
+/* entity id at the start of an entity-addressed packet, without consuming it */
+static bool mc777_lp_peek_entity_id(const unsigned char *payload, size_t size,
+    int32_t *entity_id)
+{
+    McReader reader;
+    mc_reader_init(&reader, payload, size);
+    return mc_reader_varint(&reader, entity_id);
+}
+
+/* ClientPacketListener.handle* for the local player; forwards world packets */
+static bool mc777_lp_apply(McLocalPlayer *player, int32_t packet_id,
+    const unsigned char *payload, size_t size, Mc777LpLevelHook hook,
+    void *hook_context, McError *error)
+{
+    static const unsigned char empty_payload[1] = {0};
+    if (payload == NULL) payload = empty_payload;
+    McReader reader;
+    mc_reader_init(&reader, payload, size);
+    bool ok = true;
+    int32_t entity_id = 0;
+    const bool addressed = (packet_id == MC777_CB_SET_ENTITY_DATA
+        || packet_id == MC777_CB_SET_ENTITY_MOTION
+        || packet_id == MC777_CB_UPDATE_ATTRIBUTES
+        || packet_id == MC777_CB_UPDATE_MOB_EFFECT
+        || packet_id == MC777_CB_REMOVE_MOB_EFFECT)
+        && mc777_lp_peek_entity_id(payload, size, &entity_id)
+        && entity_id == player->entity.id;
+    player->local.out_failed = false;
+    if (addressed) {
+        (void)mc_reader_varint(&reader, &entity_id);
+        switch (packet_id) {
+        case MC777_CB_SET_ENTITY_DATA:
+            ok = mc777_lp_handle_set_entity_data(player, &reader);
+            break;
+        case MC777_CB_SET_ENTITY_MOTION:
+            ok = mc777_lp_handle_set_entity_motion(player, &reader);
+            break;
+        case MC777_CB_UPDATE_ATTRIBUTES:
+            ok = mc777_lp_handle_update_attributes(player, &reader);
+            break;
+        case MC777_CB_UPDATE_MOB_EFFECT:
+            ok = mc777_lp_handle_update_mob_effect(player, &reader);
+            break;
+        default:
+            ok = mc777_lp_handle_remove_mob_effect(player, &reader);
+            break;
+        }
+    } else {
+        switch (packet_id) {
+        case MC777_CB_PLAYER_POSITION:
+            ok = mc777_lp_handle_player_position(player, &reader);
+            break;
+        case MC777_CB_PLAYER_ROTATION:
+            ok = mc777_lp_handle_player_rotation(player, &reader);
+            break;
+        case MC777_CB_SET_HEALTH:
+            ok = mc777_lp_handle_set_health(player, &reader);
+            break;
+        case MC777_CB_PLAYER_ABILITIES:
+            ok = mc777_lp_handle_player_abilities(player, &reader);
+            break;
+        case MC777_CB_GAME_EVENT:
+            ok = mc777_lp_handle_game_event(player, &reader);
+            break;
+        case MC777_CB_EXPLODE:
+            ok = mc777_lp_handle_explosion(player, &reader);
+            break;
+        case MC777_CB_LOGIN:
+            ok = mc777_lp_handle_login(player, &reader, hook, hook_context, error);
+            break;
+        case MC777_CB_RESPAWN:
+            ok = mc777_lp_handle_respawn(player, &reader, hook, hook_context, error);
+            break;
+        default:
+            /* world packets (chunks, blocks, border, other entities) */
+            return mc777_world_apply_packet(player->world, packet_id,
+                payload == empty_payload ? NULL : payload, size, error);
+        }
+    }
+    if (!ok) {
+        /* handlers read every field before changing anything; a complete
+         * body followed by more bytes is a trailing-bytes failure */
+        mc777_set_error(error, !reader.failed && mc_reader_remaining(&reader) != 0U
+            ? MC_ERROR_TRAILING_BYTES : MC_ERROR_INVALID_PACKET_BODY);
+        player->local.out_failed = false;
+        return false;
+    }
+    if (player->local.out_failed) {
+        player->local.out_failed = false;
+        mc777_set_error(error, MC_ERROR_BUFFER_LIMIT);
+        return false;
+    }
+    return true;
+}
+
+/* ClientPacketListener.handle* for the local player; forwards world packets */
+static bool mc777_local_player_apply_packet(McLocalPlayer *player,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error)
+{
+    return mc777_lp_apply(player, packet_id, payload, size, NULL, NULL, error);
+}
+
+/* TridentItem.releaseUsing, client branch with riptide (push, spin attack,
+ * lift off the ground). McPlayerInput has no use key, so nothing reaches it
+ * yet; reported for Task 11. */
+static void mc777_lp_release_using_riptide(McLocalPlayer *player,
+    const Mc777ItemStack *item, float riptide_strength) MC777_UNUSED;
+static void mc777_lp_release_using_riptide(McLocalPlayer *player,
+    const Mc777ItemStack *item, float riptide_strength)
+{
+    if (!(riptide_strength > 0.0F)) return;
+    const float y_rot = player->entity.y_rot;
+    const float x_rot = player->entity.x_rot;
+    float xd = -mc777_mth_sin((double)(y_rot * MC777_LP_DEG_TO_RAD))
+        * mc777_mth_cos((double)(x_rot * MC777_LP_DEG_TO_RAD));
+    float yd = -mc777_mth_sin((double)(x_rot * MC777_LP_DEG_TO_RAD));
+    float zd = mc777_mth_cos((double)(y_rot * MC777_LP_DEG_TO_RAD))
+        * mc777_mth_cos((double)(x_rot * MC777_LP_DEG_TO_RAD));
+    const float dist = mc777_mth_sqrt(xd * xd + yd * yd + zd * zd);
+    xd *= riptide_strength / dist;
+    yd *= riptide_strength / dist;
+    zd *= riptide_strength / dist;
+    mc777_entity_push(player, (double)xd, (double)yd, (double)zd);
+    mc777_living_start_auto_spin_attack(player, 20, 8.0F, item);
+    if (player->entity.on_ground) {
+        mc777_entity_move(player, MC777_MOVER_SELF,
+            mc777_lp_vec3(0.0, (double)1.1999999F, 0.0));
+    }
+}
+
+/* ---- McSession ---- */
+
+#define MC777_SESSION_MAX_DIMENSIONS 64
+#define MC777_SESSION_NAME_SIZE 128
+#define MC777_SESSION_FAILURE_SIZE 256
+
+typedef struct {                   /* one minecraft:dimension_type registry entry */
+    char name[MC777_SESSION_NAME_SIZE];
+    bool has_data;
+    int32_t min_y, height;
+    bool fast_lava;
+} Mc777SessionDimension;
+
+struct McSession {
+    McClient *client;
+    McWorld *world;
+    McLocalPlayer *player;
+    McCallbacks callbacks;
+    Mc777SessionDimension dimensions[MC777_SESSION_MAX_DIMENSIONS];
+    size_t dimension_count;
+    char dimension_key[MC777_SESSION_NAME_SIZE]; /* current ClientLevel dimension */
+    bool spawned;                    /* a login created the player */
+    bool failed;
+    char failure[MC777_SESSION_FAILURE_SIZE];
+};
+
+/* copies a borrowed string view into a NUL-terminated buffer (truncating) */
+static void mc777_session_copy_name(char *out, size_t size, McBytes name)
+{
+    const size_t length = name.size < size - 1U ? name.size : size - 1U;
+    if (length != 0U) memcpy(out, name.data, length);
+    out[length] = '\0';
+}
+
+/* records the first failure of a callback; reported by the next session call */
+static void mc777_session_fail(McSession *session, const char *message,
+    int32_t packet_id, McErrorCode code)
+{
+    if (session->failed) return;
+    session->failed = true;
+    (void)snprintf(session->failure, sizeof(session->failure),
+        "%s (packet %d: %s)", message, (int)packet_id, mc_error_name(code));
+}
+
+/* DimensionType bounds the world accepts (16-aligned, inside [-2032, 2031]) */
+static bool mc777_session_dimension_valid(int32_t min_y, int32_t height)
+{
+    return height >= 16 && height <= 4064 && min_y >= -2032 && min_y <= 2016
+        && (min_y % 16) == 0 && (height % 16) == 0 && min_y + height <= 2032;
+}
+
+/* reads the parts of a dimension_type entry the physics uses (min_y, height, gameplay/fast_lava) */
+static bool mc777_session_read_dimension(McReader *reader,
+    Mc777SessionDimension *dimension)
+{
+    uint8_t root = 0U;
+    if (!mc_reader_u8(reader, &root) || root != (uint8_t)MC_NBT_COMPOUND) {
+        return false;
+    }
+    bool has_min_y = false, has_height = false;
+    for (;;) {
+        uint8_t type = 0U;
+        McBytes name;
+        if (!mc_reader_u8(reader, &type)) return false;
+        if (type == (uint8_t)MC_NBT_END) break;
+        if (!mc_reader_nbt_name(reader, &name)) return false;
+        if (type == (uint8_t)MC_NBT_INT && name.size == 5U
+            && memcmp(name.data, "min_y", 5U) == 0) {
+            if (!mc_reader_i32(reader, &dimension->min_y)) return false;
+            has_min_y = true;
+        } else if (type == (uint8_t)MC_NBT_INT && name.size == 6U
+            && memcmp(name.data, "height", 6U) == 0) {
+            if (!mc_reader_i32(reader, &dimension->height)) return false;
+            has_height = true;
+        } else if (type == (uint8_t)MC_NBT_COMPOUND && name.size == 10U
+            && memcmp(name.data, "attributes", 10U) == 0) {
+            for (;;) {
+                uint8_t attribute_type = 0U;
+                McBytes attribute;
+                if (!mc_reader_u8(reader, &attribute_type)) return false;
+                if (attribute_type == (uint8_t)MC_NBT_END) break;
+                if (!mc_reader_nbt_name(reader, &attribute)) return false;
+                static const char fast_lava[] = "minecraft:gameplay/fast_lava";
+                if (attribute_type == (uint8_t)MC_NBT_BYTE
+                    && attribute.size == sizeof(fast_lava) - 1U
+                    && memcmp(attribute.data, fast_lava, attribute.size) == 0) {
+                    uint8_t value = 0U;
+                    if (!mc_reader_u8(reader, &value)) return false;
+                    dimension->fast_lava = value != 0U;
+                } else if (!mc_reader_nbt_value(reader,
+                               (McNbtType)attribute_type, NULL)) {
+                    return false;
+                }
+            }
+        } else if (!mc_reader_nbt_value(reader, (McNbtType)type, NULL)) {
+            return false;
+        }
+    }
+    dimension->has_data = has_min_y && has_height
+        && mc777_session_dimension_valid(dimension->min_y, dimension->height);
+    return true;
+}
+
+/* ClientboundRegistryDataPacket for minecraft:dimension_type (entry order = network id) */
+static void mc777_session_on_registry_data(McSession *session,
+    const unsigned char *payload, size_t size)
+{
+    McReader reader;
+    mc_reader_init(&reader, payload, size);
+    McBytes registry;
+    int32_t count = 0;
+    if (!mc_reader_string_bounded(&reader, 32767U, &registry)) return;
+    static const char dimension_type[] = "minecraft:dimension_type";
+    if (registry.size != sizeof(dimension_type) - 1U
+        || memcmp(registry.data, dimension_type, registry.size) != 0) {
+        return;
+    }
+    if (!mc_reader_varint(&reader, &count) || count < 0) return;
+    session->dimension_count = 0U;
+    for (int32_t i = 0; i < count; i++) {
+        Mc777SessionDimension dimension;
+        memset(&dimension, 0, sizeof(dimension));
+        McBytes key;
+        bool has_data = false;
+        if (!mc_reader_string_bounded(&reader, 32767U, &key)
+            || !mc_reader_bool(&reader, &has_data)) {
+            return;
+        }
+        mc777_session_copy_name(dimension.name, sizeof(dimension.name), key);
+        if (has_data && !mc777_session_read_dimension(&reader, &dimension)) {
+            return;
+        }
+        if (session->dimension_count < MC777_SESSION_MAX_DIMENSIONS) {
+            session->dimensions[session->dimension_count++] = dimension;
+        }
+    }
+}
+
+/* bounds of a dimension type: the synced data, else the vanilla built-in values */
+static void mc777_session_dimension_bounds(const McSession *session,
+    int32_t dimension_type_id, int32_t *min_y, int32_t *height,
+    bool *fast_lava)
+{
+    *min_y = -64;
+    *height = 384;
+    *fast_lava = false;
+    if (dimension_type_id < 0
+        || (size_t)dimension_type_id >= session->dimension_count) {
+        return;
+    }
+    const Mc777SessionDimension *dimension =
+        &session->dimensions[dimension_type_id];
+    if (dimension->has_data) {
+        *min_y = dimension->min_y;
+        *height = dimension->height;
+        *fast_lava = dimension->fast_lava;
+    } else if (strcmp(dimension->name, "minecraft:the_nether") == 0) {
+        *min_y = 0;
+        *height = 256;
+        *fast_lava = true;
+    } else if (strcmp(dimension->name, "minecraft:the_end") == 0) {
+        *min_y = 0;
+        *height = 256;
+    }
+}
+
+/* new ClientLevel for login and for a respawn into another dimension */
+static bool mc777_session_level_hook(void *context, McLocalPlayer *player,
+    const Mc777LpSpawnInfo *info, bool login, McError *error)
+{
+    McSession *session = context;
+    char key[MC777_SESSION_NAME_SIZE];
+    mc777_session_copy_name(key, sizeof(key), info->dimension);
+    if (login || strcmp(key, session->dimension_key) != 0) {
+        int32_t min_y = 0, height = 0;
+        bool fast_lava = false;
+        mc777_session_dimension_bounds(session, info->dimension_type_id, &min_y,
+            &height, &fast_lava);
+        McWorld *world = session->world;
+        mc777_world_free(world);
+        memset(world, 0, sizeof(*world));
+        world->min_y = min_y;
+        world->height = height;
+        world->columns_loaded_by_default = false;
+        if (!mc777_world_init(world, min_y, height, false, error)) {
+            mc777_set_error(error, MC_ERROR_INTERNAL);
+            return false;
+        }
+        world->fast_lava = fast_lava;
+        memcpy(session->dimension_key, key, sizeof(key));
+    }
+    if (login && !session->spawned) {
+        /* MultiPlayerGameMode.createPlayer, then setYRot(-180.0F) */
+        mc777_entity_set_y_rot(player, -180.0F);
+        session->spawned = true;
+    }
+    return true;
+}
+
+/* McPacketOutFn sending through the session client */
+static void mc777_session_send(void *userdata, int32_t packet_id,
+    const unsigned char *payload, size_t size)
+{
+    McSession *session = userdata;
+    if (session->failed) return;
+    char text[MC777_SESSION_FAILURE_SIZE];
+    text[0] = '\0';
+    if (mc_client_send(session->client, packet_id, payload, size, text,
+            sizeof(text)) != 0) {
+        session->failed = true;
+        (void)snprintf(session->failure, sizeof(session->failure),
+            "MEDIUM send of packet %d failed: %s", (int)packet_id, text);
+    }
+}
+
+/* passes the packets the player answered with to the client */
+static void mc777_session_flush(McSession *session)
+{
+    McLocalPlayer *player = session->player;
+    player->local.out = mc777_session_send;
+    player->local.out_userdata = session;
+    mc777_lp_flush_pending(player);
+    player->local.out = NULL;
+    player->local.out_userdata = NULL;
+}
+
+/* McCallbacks.on_packet of the session client */
+static void mc777_session_on_packet(void *userdata, McState state,
+    int32_t packet_id, const unsigned char *payload, size_t payload_size)
+{
+    McSession *session = userdata;
+    if (session->failed) return;
+    if (state == MC_STATE_CONFIGURATION && packet_id == MC777_CFG_REGISTRY_DATA) {
+        mc777_session_on_registry_data(session, payload, payload_size);
+        return;
+    }
+    if (state != MC_STATE_PLAY) return;
+    McError error;
+    mc_error_clear(&error);
+    McLocalPlayer *player = session->player;
+    player->sim = (uint8_t)MC777_SIM_LOCAL_PLAYER;
+    /* Answers (accept_teleportation, rotation replies) leave from inside
+     * the handler, as connection.send does on the client thread; LOW sends
+     * on fresh buffers, so the payload being handled stays intact. */
+    mc777_session_flush(session);
+    player->local.out = mc777_session_send;
+    player->local.out_userdata = session;
+    const bool applied = mc777_lp_apply(player, packet_id, payload,
+        payload_size, mc777_session_level_hook, session, &error);
+    player->local.out = NULL;
+    player->local.out_userdata = NULL;
+    if (!applied) {
+        mc777_session_fail(session, "MEDIUM could not apply a PLAY packet",
+            packet_id, error.code == MC_ERROR_NONE ? MC_ERROR_INTERNAL
+                                                   : error.code);
+    }
+}
+
+/* reports and clears a recorded failure */
+static int mc777_session_report(McSession *session, char *error,
+    size_t error_size)
+{
+    if (!session->failed) return 0;
+    set_error(error, error_size, "%s", session->failure);
+    session->failed = false;
+    return -1;
 }
 
 /* McSession: McClient on protocol 777 plus world and local player */
 static McSession *mc777_session_create(char *error, size_t error_size)
 {
-    (void)error;
-    (void)error_size;
-    set_error(error, error_size, "%s", "MEDIUM session not implemented yet");
-    return NULL;
+    McSession *session = calloc(1U, sizeof(*session));
+    if (session == NULL) {
+        set_error(error, error_size, "%s", "Out of memory creating the MEDIUM session");
+        return NULL;
+    }
+    session->callbacks.on_state = NULL;
+    session->callbacks.on_packet = mc777_session_on_packet;
+    session->client = mc_client_create(MC777_PROTOCOL, &session->callbacks,
+        session, error, error_size);
+    if (session->client == NULL) {
+        free(session);
+        return NULL;
+    }
+    /* MEDIUM answers player_position (accept_teleportation) and sends
+     * player_loaded itself; LOW keeps keepalives and chunk batches. */
+    if (mc_client_set_automatic_replies(session->client,
+            (uint32_t)MC_AUTOMATIC_KEEP_ALIVE | (uint32_t)MC_AUTOMATIC_CHUNK_BATCH,
+            error, error_size) != 0) {
+        mc_client_destroy(session->client);
+        free(session);
+        return NULL;
+    }
+    McError mc_error;
+    mc_error_clear(&mc_error);
+    session->world = calloc(1U, sizeof(*session->world));
+    if (session->world != NULL) {
+        session->world->min_y = -64;
+        session->world->height = 384;
+        session->world->columns_loaded_by_default = false;
+        if (!mc777_world_init(session->world, -64, 384, false, &mc_error)) {
+            mc777_world_free(session->world);
+            free(session->world);
+            session->world = NULL;
+        }
+    }
+    if (session->world != NULL) {
+        session->player = mc_local_player_create(session->world, &mc_error);
+    }
+    if (session->world == NULL || session->player == NULL) {
+        set_error(error, error_size, "MEDIUM session setup failed: %s",
+            mc_error_name(mc_error.code == MC_ERROR_NONE ? MC_ERROR_OUT_OF_MEMORY
+                                                         : mc_error.code));
+        mc777_session_destroy(session);
+        return NULL;
+    }
+    return session;
 }
 
 /* mc_client_connect, then world/player setup from login */
 static int mc777_session_connect(McSession *session, const char *host,
     uint16_t port, const char *username, char *error, size_t error_size)
 {
-    (void)session;
-    (void)host;
-    (void)port;
-    (void)username;
-    (void)error;
-    (void)error_size;
-    set_error(error, error_size, "%s", "MEDIUM session not implemented yet");
-    return -1;
+    session->failed = false;
+    if (mc_client_connect(session->client, host, port, username, error,
+            error_size) != 0) {
+        return -1;
+    }
+    return mc777_session_report(session, error, error_size);
 }
 
 /* mc_client_poll, feeding PLAY packets to the world and player */
 static int mc777_session_poll(McSession *session, uint32_t timeout_ms,
     char *error, size_t error_size)
 {
-    (void)session;
-    (void)timeout_ms;
-    (void)error;
-    (void)error_size;
-    set_error(error, error_size, "%s", "MEDIUM session not implemented yet");
-    return -1;
+    session->failed = false;
+    const int result = mc_client_poll(session->client, (unsigned int)timeout_ms,
+        error, error_size);
+    if (result < 0) return -1;
+    if (mc777_session_report(session, error, error_size) != 0) return -1;
+    /* anything a handler queued after the player was recreated (respawn) */
+    mc777_session_flush(session);
+    if (mc777_session_report(session, error, error_size) != 0) return -1;
+    return result;
 }
 
 /* one Minecraft.tick sending through the client */
 static int mc777_session_tick(McSession *session, const McPlayerInput *input,
     char *error, size_t error_size)
 {
-    (void)session;
-    (void)input;
-    (void)error;
-    (void)error_size;
-    set_error(error, error_size, "%s", "MEDIUM session not implemented yet");
-    return -1;
+    if (mc_client_state(session->client) != MC_STATE_PLAY) {
+        set_error(error, error_size, "%s", "MEDIUM session is not in PLAY");
+        return -1;
+    }
+    /* Minecraft.tick without a level (before login) ticks no player and
+     * sends no client_tick_end. */
+    if (!session->spawned) return 0;
+    session->failed = false;
+    McError mc_error;
+    mc_error_clear(&mc_error);
+    session->player->sim = (uint8_t)MC777_SIM_LOCAL_PLAYER;
+    const bool ok = mc777_local_player_client_tick(session->player, input,
+        mc777_session_send, session, &mc_error);
+    if (mc777_session_report(session, error, error_size) != 0) return -1;
+    if (!ok) {
+        set_error(error, error_size, "MEDIUM tick failed: %s",
+            mc_error_name(mc_error.code == MC_ERROR_NONE ? MC_ERROR_INTERNAL
+                                                         : mc_error.code));
+        return -1;
+    }
+    return 0;
 }
 
 /* session accessor */
 static McClient *mc777_session_client(McSession *session)
 {
-    (void)session;
-    return NULL;
+    return session->client;
 }
 
 /* session accessor */
 static McWorld *mc777_session_world(McSession *session)
 {
-    (void)session;
-    return NULL;
+    return session->world;
 }
 
 /* session accessor */
 static McLocalPlayer *mc777_session_player(McSession *session)
 {
-    (void)session;
-    return NULL;
+    return session->player;
 }
 
 /* releases the session, its client, world and player */
 static void mc777_session_destroy(McSession *session)
 {
-    (void)session;
+    if (session->client != NULL) mc_client_destroy(session->client);
+    if (session->player != NULL) {
+        mc777_lp_side_purge(session->player);
+        mc_local_player_destroy(session->player);
+    }
+    if (session->world != NULL) mc_world_destroy(session->world);
+    free(session);
 }
 
 /* ===== MEDIUM LOCAL-PLAYER END ===== */

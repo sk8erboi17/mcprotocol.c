@@ -1,0 +1,683 @@
+mcphys 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the v1 parser ignores.
+# Elytra: walk off a 20-block tower, press jump in the air to start gliding (START_FALL_FLYING), glide down and land.
+scenario elytra_start
+source o2
+protocol 777
+world -64 384
+#@ region 2556 -64 2 2580 -36 148
+fill 2556 -64 2 2580 -64 148 88  # minecraft:bedrock
+fill 2556 -63 2 2580 -62 148 10  # minecraft:dirt
+fill 2556 -61 2 2580 -61 148 9  # minecraft:grass_block[snowy=false]
+fill 2567 -60 7 2569 -41 9 1  # minecraft:stone
+#@ region-lines 4
+gamemode 0
+abilities 0x00 3d4ccccd 3dcccccd
+option autoJump false
+option toggleCrouch false
+option toggleSprint false
+option sprintWindow 7
+border 0000000000000000 0000000000000000 418c9c3700000000
+#@ hidden positionReminder=0 xLast=40a4110000000000 yLast=c044000000000000 zLast=4021000000000000 yRotLast=00000000 xRotLast=00000000 lastOnGround=true lastHorizontalCollision=false wasSprinting=false lastSentInput=Input[forward=false, backward=false, left=false, right=false, jump=false, shift=false, sprint=false] sprintTriggerTime=0 autoJumpTime=0 jumpTriggerTime=0 noJumpDelay=0 wasTouchingWater=false wasEyeInWater=false food=20
+#@ inventory selected=0 mainhand=0 minecraft:air chest=1 minecraft:elytra food=20
+start 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 1
+#@ start-state 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 0000000000000000 0 5
+tick 1 keys 0000000 00000000 00000000
+state 1 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 0000000000000000 0 5
+send 1 13 -  # client_tick_end
+tick 2 keys 0000000 00000000 00000000
+state 2 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 0000000000000000 0 5
+send 2 13 -  # client_tick_end
+tick 3 keys 0000000 00000000 00000000
+state 3 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 0000000000000000 0 5
+send 3 13 -  # client_tick_end
+tick 4 keys 1000000 00000000 00000000
+state 4 40a4110000000000 c044000000000000 4021322d0e72f1aa 0000000000000000 bfb41205c28f5c29 3fab6566d154a819 00000000 00000000 0000000000000000 0 5
+send 4 43 01  # player_input
+send 4 30 40a4110000000000c0440000000000004021322d0e72f1aa01  # move_player_pos
+send 4 13 -  # client_tick_end
+tick 5 keys 1000000 00000000 00000000
+state 5 40a4110000000000 c044000000000000 40217fbf83b737fc 0000000000000000 bfb41205c28f5c29 3fb52d5c143a3384 00000000 00000000 0000000000000000 0 5
+send 5 30 40a4110000000000c04400000000000040217fbf83b737fc01  # move_player_pos
+send 5 13 -  # client_tick_end
+tick 6 keys 1000000 00000000 00000000
+state 6 40a4110000000000 c044000000000000 4021dc474a529e0d 0000000000000000 bfb41205c28f5c29 3fb942c377cf5c63 00000000 00000000 0000000000000000 0 5
+send 6 30 40a4110000000000c0440000000000004021dc474a529e0d01  # move_player_pos
+send 6 13 -  # client_tick_end
+tick 7 keys 1000000 00000000 00000000
+state 7 40a4110000000000 c044000000000000 402240f9dfb52e70 0000000000000000 bfb41205c28f5c29 3fbb7d8ddaf99fb0 00000000 00000000 0000000000000000 0 5
+send 7 30 40a4110000000000c044000000000000402240f9dfb52e7001  # move_player_pos
+send 7 13 -  # client_tick_end
+tick 8 keys 1000000 00000000 00000000
+state 8 40a4110000000000 c044000000000000 4022aa2209de1359 0000000000000000 bfb41205c28f5c29 3fbcb534b029e061 00000000 00000000 0000000000000000 0 5
+send 8 30 40a4110000000000c0440000000000004022aa2209de135901  # move_player_pos
+send 8 13 -  # client_tick_end
+tick 9 keys 1000000 00000000 00000000
+state 9 40a4110000000000 c044000000000000 402315b981b158c4 0000000000000000 bfb41205c28f5c29 3fbd5f5e1eb11990 00000000 00000000 0000000000000000 0 5
+send 9 30 40a4110000000000c044000000000000402315b981b158c401  # move_player_pos
+send 9 13 -  # client_tick_end
+tick 10 keys 1000000 00000000 00000000
+state 10 40a4110000000000 c044000000000000 402382a54c61aca1 0000000000000000 bfb41205c28f5c29 3fbdbc46aa155c2a 00000000 00000000 0000000000000000 0 5
+send 10 30 40a4110000000000c044000000000000402382a54c61aca101  # move_player_pos
+send 10 13 -  # client_tick_end
+tick 11 keys 1000000 00000000 00000000
+state 11 40a4110000000000 c044000000000000 4023f04ae828c903 0000000000000000 bfb41205c28f5c29 3fbdef0106f61fe5 00000000 00000000 0000000000000000 0 5
+send 11 30 40a4110000000000c0440000000000004023f04ae828c90301  # move_player_pos
+send 11 13 -  # client_tick_end
+tick 12 keys 1000000 00000000 00000000
+state 12 40a4110000000000 c044000000000000 40245e55f8a9a6ed 0000000000000000 bfb41205c28f5c29 3fbe0ab395050752 00000000 00000000 0000000000000000 0 5
+send 12 30 40a4110000000000c04400000000000040245e55f8a9a6ed01  # move_player_pos
+send 12 13 -  # client_tick_end
+tick 13 keys 1000000 00000000 00000000
+state 13 40a4110000000000 c044000000000000 4024cc986e46a2a6 0000000000000000 bfb41205c28f5c29 3fbe19d30689de4a 00000000 00000000 0000000000000000 0 5
+send 13 30 40a4110000000000c0440000000000004024cc986e46a2a601  # move_player_pos
+send 13 13 -  # client_tick_end
+tick 14 keys 1000000 00000000 00000000
+state 14 40a4110000000000 c0440a0902e147ae 40253af922c6a80d 0000000000000000 bfc3dea46f587d71 3fbe2214d57a8db2 00000000 00000000 3fb41205c0000000 0 0
+send 14 30 40a4110000000000c0440a0902e147ae40253af922c6a80d00  # move_player_pos
+send 14 13 -  # client_tick_end
+tick 15 keys 1000000 00000000 00000000
+state 15 40a4110000000000 c0441de7a750a02b 402581464f4f2175 0000000000000000 bfcd81ebbb2834ac 3fbffcb6e20ac760 00000000 00000000 3fcde7a740000000 0 0
+send 15 30 40a4110000000000c0441de7a750a02b402581464f4f217500  # move_player_pos
+send 15 13 -  # client_tick_end
+tick 16 keys 1000000 00000000 00000000
+state 16 40a4110000000000 c0443b69930bc860 4025cb48bff0bb51 0000000000000000 bfd379ed49635e3f 3fc0d650b206789f 00000000 00000000 3fddb4c980000000 0 0
+send 16 30 40a4110000000000c0443b69930bc8604025cb48bff0bb5100  # move_player_pos
+send 16 13 -  # client_tick_end
+tick 17 keys 1000000 00000000 00000000
+state 17 40a4110000000000 c044625d6d9e8f1c 402618ab05965980 0000000000000000 bfd81ab6ce271e0e 3fc19ad647267a25 00000000 00000000 3fe8975b60000000 0 0
+send 17 30 40a4110000000000c044625d6d9e8f1c402618ab0596598000  # move_player_pos
+send 17 13 -  # client_tick_end
+tick 18 keys 0000000 00000000 00000000
+state 18 40a4110000000000 c0449292db3add58 40265f165eb2f369 0000000000000000 bfdca3ce3824a4c1 3fc00538c87e2eb7 00000000 00000000 3ff2525b60000000 0 0
+send 18 43 00  # player_input
+send 18 30 40a4110000000000c0449292db3add5840265f165eb2f36900  # move_player_pos
+send 18 13 -  # client_tick_end
+tick 19 keys 0000000 00000000 00000000
+state 19 40a4110000000000 c044cbda77ab26a2 40269f2b41d4ec24 0000000000000000 bfe08ad66ce47bf7 3fbd28395208f7a1 00000000 00000000 3ff97b4ef0000000 0 0
+send 19 30 40a4110000000000c044cbda77ab26a240269f2b41d4ec2400  # move_player_pos
+send 19 13 -  # client_tick_end
+tick 20 keys 0000000 00000000 00000000
+state 20 40a4110000000000 c0450e05d15eb892 4026d97bb478fe13 0000000000000000 bfe2b864cc2b1005 3fba8871a6d74c7c 00000000 00000000 4000e05d10000000 0 0
+send 20 30 40a4110000000000c0450e05d15eb8924026d97bb478fe1300  # move_player_pos
+send 20 13 -  # client_tick_end
+tick 21 keys 0000000 00000000 00000000
+state 21 40a4110000000000 c04558e7648f64d2 40270e8c97c6acac 0000000000000000 bfe4dacc7c27c46f 3fb8251fc9e65b73 00000000 00000000 40058e7640000000 0 0
+send 21 30 40a4110000000000c04558e7648f64d240270e8c97c6acac00  # move_player_pos
+send 21 13 -  # client_tick_end
+tick 22 keys 0000100 00000000 00000000
+state 22 40a4110000000000 c045a4bcb3e8b3d5 40275cffc7e02621 0000000000000000 bfe2f553d653c0b9 3fc39ccc065e5d59 00000000 00000000 400a4bcb38000000 1 80
+send 22 42 010600  # player_command
+send 22 43 10  # player_input
+send 22 30 40a4110000000000c045a4bcb3e8b3d540275cffc7e0262100  # move_player_pos
+send 22 13 -  # client_tick_end
+server 23 101 01000080ff  # set_entity_data
+tick 23 keys 0000000 00000000 00000000
+state 23 40a4110000000000 c045e9e1451fbea2 4027c69a9c6aeffb 0000000000000000 bfe149244dc2b347 3fca66b522b27699 00000000 00000000 400e9e1448000000 1 80
+send 23 43 00  # player_input
+send 23 30 40a4110000000000c045e9e1451fbea24027c69a9c6aeffb00  # move_player_pos
+send 23 13 -  # client_tick_end
+server 24 101 01061401ff  # set_entity_data
+tick 24 keys 0000000 00000000 00000000
+state 24 40a4110000000000 c046291f32babba7 402848b5254f1ce4 0000000000000000 bfdf9ef6cd7e824f 3fd043511c859d2f 00000000 00000000 401148f990000000 1 80
+send 24 30 40a4110000000000c046291f32babba7402848b5254f1ce400  # move_player_pos
+send 24 13 -  # client_tick_end
+tick 25 keys 0000000 00000000 00000000
+state 25 40a4110000000000 c0466328be1ac434 4028e0f646b49ed9 0000000000000000 bfdd04c5b004464b 3fd308242cb03eaa 00000000 00000000 3ff7413170000000 1 80
+send 25 30 40a4110000000000c0466328be1ac4344028e0f646b49ed900  # move_player_pos
+send 25 13 -  # client_tick_end
+tick 26 keys 0000000 00000000 00000000
+state 26 40a4110000000000 c046989b1fe405ca 40298d4a6f56394d 0000000000000000 bfdab930e4a0cae7 3fd58a8514334e79 00000000 00000000 3ff6ae4c38000000 1 80
+send 26 30 40a4110000000000c046989b1fe405ca40298d4a6f56394d00  # move_player_pos
+send 26 13 -  # client_tick_end
+tick 27 keys 0000000 00000000 00000000
+state 27 40a4110000000000 c046ca010363e636 402a4bdb675c13f6 0000000000000000 bfd8b2f1bff035c8 3fd7d21f00bb5519 00000000 00000000 3ff62cbc70000000 1 80
+send 27 30 40a4110000000000c046ca010363e636402a4bdb675c13f600  # move_player_pos
+send 27 13 -  # client_tick_end
+tick 28 keys 0000000 00000000 00000000
+state 28 40a4110000000000 c046f7d4b6fd066c 402b1b0916a3c7aa 0000000000000000 bfd6e9d9cc901af3 3fd9e5b5e8f67679 00000000 00000000 3ff5ba7670000000 1 80
+send 28 30 40a4110000000000c046f7d4b6fd066c402b1b0916a3c7aa00  # move_player_pos
+send 28 13 -  # client_tick_end
+tick 29 keys 0000000 00000000 00000000
+state 29 40a4110000000000 c04722821a720c58 402bf9632543b18a 0000000000000000 bfd556b1ba82f63d 3fdbcb41d3fd3bfa 00000000 00000000 3ff555ac70000000 1 80
+send 29 30 40a4110000000000c04722821a720c58402bf9632543b18a00  # move_player_pos
+send 29 13 -  # client_tick_end
+tick 30 keys 0000000 00000000 00000000
+state 30 40a4110000000000 c0474a6852dcd985 402ce5a35c894d2f 0000000000000000 bfd3f31c3566969c 3fdd8806e8b37495 00000000 00000000 3ff4fcc710000000 1 80
+send 30 30 40a4110000000000c0474a6852dcd985402ce5a35c894d2f00  # move_player_pos
+send 30 13 -  # client_tick_end
+tick 31 keys 0000000 00000000 00000000
+state 31 40a4110000000000 c0476fdb4b341b8a 402ddea8b1bc38e1 0000000000000000 bfd2b97c2ba102b9 3fdf20aaa65d7637 00000000 00000000 3ff4ae5f08000000 1 80
+send 31 30 40a4110000000000c0476fdb4b341b8a402ddea8b1bc38e100  # move_player_pos
+send 31 13 -  # client_tick_end
+tick 32 keys 0000000 00000000 00000000
+state 32 40a4110000000000 c047932507713afa 402ee372e69d9eeb 0000000000000000 bfd1a4de1e8fb816 3fe04ca34e16609f 00000000 00000000 3ff4693788000000 1 80
+send 32 30 40a4110000000000c047932507713afa402ee372e69d9eeb00  # move_player_pos
+send 32 13 -  # client_tick_end
+tick 33 keys 0000000 00000000 00000000
+state 33 40a4110000000000 c047b486cfb14dbc 402ff31eadf8e19e 0000000000000000 bfd0b0e4200960cd 3fe0fabc75b42b2d 00000000 00000000 3ff42c3908000000 1 80
+send 33 30 40a4110000000000c047b486cfb14dbc402ff31eadf8e19e00  # move_player_pos
+send 33 13 -  # client_tick_end
+tick 34 keys 0000000 00000000 00000000
+state 34 40a4110000000000 c047d43a3809f552 4030867122581117 0000000000000000 bfcfb36858a79595 3fe19c396b74090e 00000000 00000000 3ff3f66d0c000000 1 80
+send 34 30 40a4110000000000c047d43a3809f552403086712258111700  # move_player_pos
+send 34 13 -  # client_tick_end
+#@ skipped 35 forget_level_chunk chunk 149 -6 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 150 -7 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 151 -9 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 152 -9 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 153 -10 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 154 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 155 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 156 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 157 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 158 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 159 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 160 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 161 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 162 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 163 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 164 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 165 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 166 -11 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 167 -10 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 168 -9 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 169 -9 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 170 -7 (outside the region)
+#@ skipped 35 forget_level_chunk chunk 171 -6 (outside the region)
+tick 35 keys 0000000 00000000 00000000
+state 35 40a4110000000000 c047f272093c6ae1 4031180538c2fd2d 0000000000000000 bfce37d132758f09 3fe23282cd5d82b1 00000000 00000000 3ff3c6fa28000000 1 80
+send 35 30 40a4110000000000c047f272093c6ae14031180538c2fd2d00  # move_player_pos
+send 35 13 -  # client_tick_end
+#@ skipped 36 level_chunk_with_light chunk 152 10 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 168 10 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 150 8 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 167 11 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 153 11 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 170 8 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 171 7 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 149 7 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 151 10 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 169 10 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 160 12 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 161 12 (outside the region)
+#@ skipped 36 level_chunk_with_light chunk 162 12 (outside the region)
+tick 36 keys 0000000 00000000 00000000
+state 36 40a4110000000000 c0480f5b0df3294c 4031adfbefc27a03 0000000000000000 bfcce904b6be6b0c 3fe2bed6dfef9acf 00000000 00000000 3ff39d2098000000 1 80
+send 36 30 40a4110000000000c0480f5b0df3294c4031adfbefc27a0300  # move_player_pos
+send 36 13 -  # client_tick_end
+tick 37 keys 0000000 00000000 00000000
+state 37 40a4110000000000 c0482b1cc7c7acee 4032480e6429bf93 0000000000000000 bfcbc1b9d483a255 3fe3424e8ce8b206 00000000 00000000 3ff378373c000000 1 80
+send 37 30 40a4110000000000c0482b1cc7c7acee4032480e6429bf9300  # move_player_pos
+send 37 13 -  # client_tick_end
+#@ skipped 38 level_chunk_with_light chunk 159 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 158 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 157 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 163 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 156 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 164 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 155 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 165 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 166 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 154 12 (outside the region)
+tick 38 keys 0000000 00000000 00000000
+state 38 40a4110000000000 c04845da0eebdffe 4032e5fd7283124e 0000000000000000 bfcabd4724330ff6 3fe3bde1cb2a576d 00000000 00000000 3ff357a8e4000000 1 80
+send 38 30 40a4110000000000c04845da0eebdffe4032e5fd7283124e00  # move_player_pos
+send 38 13 -  # client_tick_end
+tick 39 keys 0000000 00000000 00000000
+state 39 40a4110000000000 c0485fb19efc76be 40338790ce8f4b4a 0000000000000000 bfc9d7901096bfc0 3fe4326b81871f71 00000000 00000000 3ff33af204000000 1 80
+send 39 30 40a4110000000000c0485fb19efc76be40338790ce8f4b4a00  # move_player_pos
+send 39 13 -  # client_tick_end
+tick 40 keys 0000000 00000000 00000000
+state 40 40a4110000000000 c04878be93355a8e 40342c963630c144 0000000000000000 bfc90cf438e3cf8a 3fe4a0acf42ebf44 00000000 00000000 3ff3219e88000000 1 80
+send 40 30 40a4110000000000c04878be93355a8e40342c963630c14400  # move_player_pos
+send 40 13 -  # client_tick_end
+tick 41 keys 0000000 00000000 00000000
+state 41 40a4110000000000 c0489118d3fe1aed 4034d4e0bc855382 0000000000000000 bfc85a40c8c05f2d 3fe50950ca9247b3 00000000 00000000 3ff30b4818000000 1 80
+send 41 30 40a4110000000000c0489118d3fe1aed4034d4e0bc85538200  # move_player_pos
+send 41 13 -  # client_tick_end
+tick 42 keys 0000000 00000000 00000000
+state 42 40a4110000000000 c048a8d577892020 403580482a55130b 0000000000000000 bfc7bca38b053367 3fe56cedb9f7f117 00000000 00000000 3ff2f79470000000 1 80
+send 42 30 40a4110000000000c048a8d577892020403580482a55130b00  # move_player_pos
+send 42 13 -  # client_tick_end
+tick 43 keys 0000000 00000000 41c80000
+state 43 40a4110000000000 c048c1b8c98874d1 40362e0594100f99 0000000000000000 bfc8e351ff54b165 3fe5b7ad375f91b3 00000000 41c80000 3ff31c6a40000000 1 80
+send 43 31 40a4110000000000c048c1b8c98874d140362e0594100f990000000041c8000000  # move_player_pos_rot
+send 43 13 -  # client_tick_end
+server 44 20 000d000601ce0701000301  # container_set_slot
+tick 44 keys 0000000 00000000 41c80000
+state 44 40a4110000000000 c048dba52cadaf5b 4036de3e20faef45 0000000000000000 bfc9ec63253a8a77 3fe607119d5bf58f 00000000 41c80000 3ff33d8c64000000 1 80
+send 44 30 40a4110000000000c048dba52cadaf5b4036de3e20faef4500  # move_player_pos
+send 44 13 -  # client_tick_end
+tick 45 keys 0000000 00000000 41c80000
+state 45 40a4110000000000 c048f67ffd8f99b4 40379112438be6e8 0000000000000000 bfcadad0e1ea5920 3fe65a84521ef45a 00000000 41c80000 3ff35b5a1c000000 1 80
+send 45 30 40a4110000000000c048f67ffd8f99b440379112438be6e800  # move_player_pos
+send 45 13 -  # client_tick_end
+tick 46 keys 0000000 00000000 41c80000
+state 46 40a4110000000000 c04912314618d17b 4038469e34fc4218 0000000000000000 bfcbb1488937c718 3fe6b17e2e0b660d 00000000 41c80000 3ff3762910000000 1 80
+send 46 30 40a4110000000000c04912314618d17b4038469e34fc421800  # move_player_pos
+send 46 13 -  # client_tick_end
+tick 47 keys 0000000 00000000 41c80000
+state 47 40a4110000000000 c0492ea378a84704 4038fefa64687bde 0000000000000000 bfcc72328f758956 3fe70b85ed8738c9 00000000 41c80000 3ff38e4650000000 1 80
+send 47 30 40a4110000000000c0492ea378a847044038fefa64687bde00  # move_player_pos
+send 47 13 -  # client_tick_end
+tick 48 keys 0000000 00000000 41c80000
+state 48 40a4110000000000 c0494bc3321da443 4039ba3bdabf1878 0000000000000000 bfcd1fb9755d3eb5 3fe7682ecad39330 00000000 41c80000 3ff3a3f730000000 1 80
+send 48 30 40a4110000000000c0494bc3321da4434039ba3bdabf187800  # move_player_pos
+send 48 13 -  # client_tick_end
+tick 49 keys 0000000 00000000 41c80000
+state 49 40a4110000000000 c049697f021f8988 403a7874949e42dd 0000000000000000 bfcdbbd001e54508 3fe7c7173be54ca5 00000000 41c80000 3ff3b77a00000000 1 80
+send 49 30 40a4110000000000c049697f021f8988403a7874949e42dd00  # move_player_pos
+send 49 13 -  # client_tick_end
+tick 50 keys 0000000 00000000 41c80000
+state 50 40a4110000000000 c04987c738fb734a 403b39b3d3233ee1 0000000000000000 bfce4836dbe9c230 3fe827e7d09f8078 00000000 41c80000 3ff3c906dc000000 1 80
+send 50 30 40a4110000000000c04987c738fb734a403b39b3d3233ee100  # move_player_pos
+send 50 13 -  # client_tick_end
+tick 51 keys 0000000 00000000 41c80000
+state 51 40a4110000000000 c049a68dba8f3503 403bfe066494b794 0000000000000000 bfcec68193c1b8b5 3fe88a522e2f165b 00000000 41c80000 3ff3d8d034000000 1 80
+send 51 30 40a4110000000000c049a68dba8f3503403bfe066494b79400  # move_player_pos
+send 51 13 -  # client_tick_end
+tick 52 keys 0000000 00000000 41c80000
+state 52 40a4110000000000 c049c5c5d5ba6fe1 403cc576e5b9863b 0000000000000000 bfcf381b2b3addec 3fe8ee102499d4ea 00000000 41c80000 3ff3e70364000000 1 80
+send 52 30 40a4110000000000c049c5c5d5ba6fe1403cc576e5b9863b00  # move_player_pos
+send 52 13 -  # client_tick_end
+tick 53 keys 0000000 00000000 41c80000
+state 53 40a4110000000000 c049e5641fe37246 403d900dfc987d58 0000000000000000 bfcf9e4a290264b1 3fe952e2dbdee3a5 00000000 41c80000 3ff3f3c944000000 1 80
+send 53 30 40a4110000000000c049e5641fe37246403d900dfc987d5800  # move_player_pos
+send 53 13 -  # client_tick_end
+tick 54 keys 0000000 00000000 41c80000
+state 54 40a4110000000000 c04a055e5426a422 403e5dd28d4ad05b 0000000000000000 bfcffa344331dc6e 3fe9b892164a6060 00000000 41c80000 3ff3ff4688000000 1 80
+send 54 30 40a4110000000000c04a055e5426a422403e5dd28d4ad05b00  # move_player_pos
+send 54 13 -  # client_tick_end
+tick 55 keys 0000000 00000000 41c80000
+state 55 40a4110000000000 c04a25ab35d22dff 403f2ec9e979a53d 0000000000000000 bfd02670d5c4ee9f 3fea1eeb85da9c45 00000000 41c80000 3ff4099c38000000 1 80
+send 55 30 40a4110000000000c04a25ab35d22dff403f2ec9e979a53d00  # move_player_pos
+send 55 13 -  # client_tick_end
+tick 56 keys 0000000 00000000 41c80000
+state 56 40a4110000000000 c04a464275d9031c 4040017bfd880431 0000000000000000 bfd04ba0036a8ebb 3fea85c232cc648f 00000000 41c80000 3ff412e800000000 1 80
+send 56 30 40a4110000000000c04a464275d9031c4040017bfd88043100  # move_player_pos
+send 56 13 -  # client_tick_end
+#@ skipped 57 forget_level_chunk chunk 149 -5 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 150 -6 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 151 -8 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 152 -8 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 153 -9 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 154 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 155 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 156 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 157 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 158 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 159 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 160 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 161 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 162 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 163 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 164 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 165 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 166 -10 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 167 -9 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 168 -8 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 169 -8 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 170 -6 (outside the region)
+#@ skipped 57 forget_level_chunk chunk 171 -5 (outside the region)
+tick 57 keys 0000000 00000000 41c80000
+state 57 40a4110000000000 c04a671c9af0fdcb 40406d2fb54e5856 0000000000000000 bfd06d128bfd5789 3feaecedf195093b 00000000 41c80000 3ff41b44a0000000 1 80
+send 57 30 40a4110000000000c04a671c9af0fdcb40406d2fb54e585600  # move_player_pos
+send 57 13 -  # client_tick_end
+#@ skipped 58 level_chunk_with_light chunk 152 11 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 168 11 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 153 12 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 167 12 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 150 9 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 170 9 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 149 8 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 171 8 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 151 11 (outside the region)
+#@ skipped 58 level_chunk_with_light chunk 169 11 (outside the region)
+tick 58 keys 0000000 00000000 41c80000
+state 58 40a4110000000000 c04a8832ec176893 4040da80e0e94d0b 0000000000000000 bfd08b28933563e5 3feb544ae6bd2d5d 00000000 41c80000 3ff422ca28000000 1 80
+send 58 30 40a4110000000000c04a8832ec1768934040da80e0e94d0b00  # move_player_pos
+send 58 13 -  # client_tick_end
+#@ skipped 59 level_chunk_with_light chunk 160 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 159 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 161 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 158 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 162 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 163 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 157 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 156 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 164 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 165 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 155 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 166 13 (outside the region)
+#@ skipped 59 level_chunk_with_light chunk 154 13 (outside the region)
+tick 59 keys 0000000 00000000 41c80000
+state 59 40a4110000000000 c04aa97f5d3e34b9 4041496fc5462a51 0000000000000000 bfd0a63893661336 3febbbb917375176 00000000 41c80000 3ff4298e28000000 1 80
+send 59 30 40a4110000000000c04aa97f5d3e34b94041496fc5462a5100  # move_player_pos
+send 59 13 -  # client_tick_end
+tick 60 keys 0000000 00000000 41c80000
+state 60 40a4110000000000 c04acafc7dea5365 4041b9fc3555edfa 0000000000000000 bfd0be90560f55fc 3fec231c03f0ea2d 00000000 41c80000 3ff42fa418000000 1 80
+send 60 30 40a4110000000000c04acafc7dea53654041b9fc3555edfa00  # move_player_pos
+send 60 13 -  # client_tick_end
+tick 61 keys 0000000 00000000 41c80000
+state 61 40a4110000000000 c04aeca569913b7e 40422c259e93e26e 0000000000000000 bfd0d475d3740ca5 3fec8a5a4f7d1cf7 00000000 41c80000 3ff4351d78000000 1 80
+send 61 30 40a4110000000000c04aeca569913b7e40422c259e93e26e00  # move_player_pos
+send 61 13 -  # client_tick_end
+tick 62 keys 0000000 00000000 41c80000
+state 62 40a4110000000000 c04b0e75b988abc6 40429feb14473781 0000000000000000 bfd0e827fbb823c3 3fecf15d6cd544d2 00000000 41c80000 3ff43a0a00000000 1 80
+send 62 30 40a4110000000000c04b0e75b988abc640429feb1447378100  # move_player_pos
+send 62 13 -  # client_tick_end
+server 63 20 000e000601ce0701000302  # container_set_slot
+tick 63 keys 0000000 00000000 41c80000
+state 63 40a4110000000000 c04b306978603ccc 4043154b59a04d7c 0000000000000000 bfd0f9df6bc882c3 3fed581156457edf 00000000 41c80000 3ff43e77d8000000 1 80
+send 63 30 40a4110000000000c04b306978603ccc4043154b59a04d7c00  # move_player_pos
+send 63 13 -  # client_tick_end
+tick 64 keys 0000000 00000000 41c80000
+state 64 40a4110000000000 c04b527d16806660 40438c44eacf196e 0000000000000000 bfd109cf1014c9dc 3fedbe644bb2fc64 00000000 41c80000 3ff44273c8000000 1 80
+send 64 30 40a4110000000000c04b527d1680666040438c44eacf196e00  # move_player_pos
+send 64 13 -  # client_tick_end
+tick 65 keys 0000000 00000000 41c80000
+state 65 40a4110000000000 c04b74ad5fee4394 404404d6052d1553 0000000000000000 bfd11824b6ee9a1a 3fee2446977ef944 00000000 41c80000 3ff4460930000000 1 80
+send 65 30 40a4110000000000c04b74ad5fee4394404404d6052d155300  # move_player_pos
+send 65 13 -  # client_tick_end
+tick 66 keys 0000000 00000000 41c80000
+state 66 40a4110000000000 c04b96f77316a9d6 40447efcae928632 0000000000000000 bfd1250994332129 3fee89aa595c37aa 00000000 41c80000 3ff4494268000000 1 80
+send 66 30 40a4110000000000c04b96f77316a9d640447efcae92863200  # move_player_pos
+send 66 13 -  # client_tick_end
+tick 67 keys 0000000 00000000 41c80000
+state 67 40a4110000000000 c04bb958b8861c8b 4044fab6bbec7e1c 0000000000000000 bfd130a2b7b95a5f 3feeee83567dfa7f 00000000 41c80000 3ff44c28b0000000 1 80
+send 67 30 40a4110000000000c04bb958b8861c8b4044fab6bbec7e1c00  # move_player_pos
+send 67 13 -  # client_tick_end
+tick 68 keys 0000000 00000000 41c80000
+state 68 40a4110000000000 c04bdbcedb75cf68 40457801d726d981 0000000000000000 bfd13b1177d96e54 3fef52c6ce96d929 00000000 41c80000 3ff44ec460000000 1 80
+send 68 30 40a4110000000000c04bdbcedb75cf6840457801d726d98100  # move_player_pos
+send 68 13 -  # client_tick_end
+tick 69 keys 0000000 00000000 41c80000
+state 69 40a4110000000000 c04bfe57c3184e31 4045f6db847b87f3 0000000000000000 bfd14473d13f647c 3fefb66b552b9c6c 00000000 41c80000 3ff4511cf8000000 1 80
+send 69 30 40a4110000000000c04bfe57c3184e314045f6db847b87f300  # move_player_pos
+send 69 13 -  # client_tick_end
+tick 70 keys 0000000 00000000 41c80000
+state 70 40a4110000000000 c04c20f18c92875a 404677412736b309 0000000000000000 bfd14ce4bd1c9491 3ff00cb4576562c9 00000000 41c80000 3ff4533930000000 1 80
+send 70 30 40a4110000000000c04c20f18c92875a404677412736b30900  # move_player_pos
+send 70 13 -  # client_tick_end
+tick 71 keys 0000000 00000000 41c80000
+state 71 40a4110000000000 c04c439a858fe689 4046f93005fdc553 0000000000000000 bfd1547c7eaf97a1 3ff03ddbd8e24935 00000000 41c80000 3ff4551f20000000 1 80
+send 71 30 40a4110000000000c04c439a858fe6894046f93005fdc55300  # move_player_pos
+send 71 13 -  # client_tick_end
+tick 72 keys 0000000 00000000 41c80000
+state 72 40a4110000000000 c04c66512761e9ae 40477ca54ea5eada 0000000000000000 bfd15b50e90192a8 3ff06ea91504b0e6 00000000 41c80000 3ff456d438000000 1 80
+send 72 30 40a4110000000000c04c66512761e9ae40477ca54ea5eada00  # move_player_pos
+send 72 13 -  # client_tick_end
+tick 73 keys 0000000 00000000 41c80000
+state 73 40a4110000000000 c04c8914129d2c4d 4048019e19a56086 0000000000000000 bfd161759da14f58 3ff09f195feeb578 00000000 41c80000 3ff4585d68000000 1 80
+send 73 30 40a4110000000000c04c8914129d2c4d4048019e19a5608600  # move_player_pos
+send 73 13 -  # client_tick_end
+#@ skipped 74 forget_level_chunk chunk 149 -4 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 150 -5 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 151 -7 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 152 -7 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 153 -8 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 154 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 155 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 156 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 157 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 158 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 159 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 160 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 161 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 162 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 163 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 164 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 165 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 166 -9 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 167 -8 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 168 -7 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 169 -7 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 170 -5 (outside the region)
+#@ skipped 74 forget_level_chunk chunk 171 -4 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 152 12 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 168 12 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 150 10 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 167 13 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 153 13 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 170 10 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 171 9 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 149 9 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 169 12 (outside the region)
+#@ skipped 74 level_chunk_with_light chunk 151 12 (outside the region)
+tick 74 keys 0000000 00000000 41c80000
+state 74 40a4110000000000 c04cabe20b274d32 404888176d29c402 0000000000000000 bfd166fc45107286 3ff0cf2a708c6f77 00000000 41c80000 3ff459bf10000000 1 80
+send 74 30 40a4110000000000c04cabe20b274d32404888176d29c40200  # move_player_pos
+send 74 13 -  # client_tick_end
+tick 75 keys 0000000 00000000 41c80000
+state 75 40a4110000000000 c04cceb9f4aa5734 4049100e3fdc8f81 0000000000000000 bfd16bf4c18500cb 3ff0feda56596fd4 00000000 41c80000 3ff45afd30000000 1 80
+send 75 30 40a4110000000000c04cceb9f4aa57344049100e3fdc8f8100  # move_player_pos
+send 75 13 -  # client_tick_end
+#@ skipped 76 level_chunk_with_light chunk 160 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 159 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 161 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 158 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 162 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 163 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 157 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 156 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 164 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 155 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 154 14 (outside the region)
+tick 76 keys 0000000 00000000 41c80000
+state 76 40a4110000000000 c04cf19acf63795f 4049997f7b5e00bb 0000000000000000 bfd1706d5c91155a 3ff12e27702e2748 00000000 41c80000 3ff45c1b58000000 1 80
+send 76 30 40a4110000000000c04cf19acf63795f4049997f7b5e00bb00  # move_player_pos
+send 76 13 -  # client_tick_end
+tick 77 keys 0000000 00000000 41c80000
+state 77 40a4110000000000 c04d1483b543e16a 404a2467fe7dd649 0000000000000000 bfd17472f0340587 3ff15d1063fab1ca 00000000 41c80000 3ff45d1cc0000000 1 80
+send 77 30 40a4110000000000c04d1483b543e16a404a2467fe7dd64900  # move_player_pos
+send 77 13 -  # client_tick_end
+#@ skipped 78 level_chunk_with_light chunk 165 14 (outside the region)
+#@ skipped 78 level_chunk_with_light chunk 166 14 (outside the region)
+tick 78 keys 0000000 00000000 41c80000
+state 78 40a4110000000000 c04d3773d75b7761 404ab0c49f388f8f 0000000000000000 bfd178110bcafb82 3ff18b94175728b1 00000000 41c80000 3ff45e0440000000 1 80
+send 78 30 40a4110000000000c04d3773d75b7761404ab0c49f388f8f00  # move_player_pos
+send 78 13 -  # client_tick_end
+tick 79 keys 0000000 00000000 41c80000
+state 79 40a4110000000000 c04d5a6a7b860dcd 404b3e922c7f2fb0 0000000000000000 bfd17b52154b35db 3ff1b9b1a8d4042f 00000000 41c80000 3ff45ed488000000 1 80
+send 79 30 40a4110000000000c04d5a6a7b860dcd404b3e922c7f2fb000  # move_player_pos
+send 79 13 -  # client_tick_end
+tick 80 keys 0000000 00000000 41c80000
+state 80 40a4110000000000 c04d7d66fa5458a8 404bcdcd6fcee999 0000000000000000 bfd17e3f67256db4 3ff1e76869f73d1d 00000000 41c80000 3ff45f8fd8000000 1 80
+send 80 30 40a4110000000000c04d7d66fa5458a8404bcdcd6fcee99900  # move_player_pos
+send 80 13 -  # client_tick_end
+tick 81 keys 0000000 00000000 41c80000
+state 81 40a4110000000000 c04da068bd2aa941 404c5e732e9d901f 0000000000000000 bfd180e16b284c7a 3ff214b7d9d4d0c7 00000000 41c80000 3ff4603858000000 1 80
+send 81 30 40a4110000000000c04da068bd2aa941404c5e732e9d901f00  # move_player_pos
+send 81 13 -  # client_tick_end
+tick 82 keys 0000000 00000000 41c80000
+state 82 40a4110000000000 c04dc36f3c9007b0 404cf0802b9f2859 0000000000000000 bfd1833fb2af37b9 3ff2419fa033074a 00000000 41c80000 3ff460cff0000000 1 80
+send 82 30 40a4110000000000c04dc36f3c9007b0404cf0802b9f285900  # move_player_pos
+send 82 13 -  # client_tick_end
+tick 83 keys 0000000 00000000 41c80000
+state 83 40a4110000000000 c04de679fea8cd9b 404d83f127e88bd2 0000000000000000 bfd185610c62f58d 3ff26e1f892c6f14 00000000 41c80000 3ff4615840000000 1 80
+send 83 30 40a4110000000000c04de679fea8cd9b404d83f127e88bd200  # move_player_pos
+send 83 13 -  # client_tick_end
+server 84 20 000f000601ce0701000303  # container_set_slot
+tick 84 keys 0000000 00000000 41c80000
+state 84 40a4110000000000 c04e000000000000 404e18c2e3f2a31e 0000000000000000 0000000000000000 3ff29a378142e987 00000000 41c80000 0000000000000000 1 85
+send 84 30 40a4110000000000c04e000000000000404e18c2e3f2a31e01  # move_player_pos
+send 84 13 -  # client_tick_end
+tick 85 keys 0000000 00000000 41c80000
+state 85 40a4110000000000 c04e000000000000 404eac614f96edda 0000000000000000 0000000000000000 3ff273cd7489578a 00000000 41c80000 0000000000000000 1 85
+send 85 30 40a4110000000000c04e000000000000404eac614f96edda01  # move_player_pos
+send 85 13 -  # client_tick_end
+server 86 8 000282000003bfc309  # block_update
+server 86 8 000282000003cfc309  # block_update
+server 86 101 01000000061400ff  # set_entity_data
+tick 86 keys 0000000 00000000 41c80000
+state 86 40a4110000000000 c04e000000000000 404f3fffbb3b3896 0000000000000000 bfb41205c28f5c29 3fe426649b42ad61 00000000 41c80000 0000000000000000 0 0
+send 86 30 40a4110000000000c04e000000000000404f3fffbb3b389600  # move_player_pos
+send 86 13 -  # client_tick_end
+tick 87 keys 0000000 00000000 41c80000
+state 87 40a4110000000000 c04e000000000000 404f90994da8434c 0000000000000000 bfb41205c28f5c29 3fe25623443ba634 00000000 41c80000 0000000000000000 0 5
+send 87 30 40a4110000000000c04e000000000000404f90994da8434c01  # move_player_pos
+send 87 13 -  # client_tick_end
+tick 88 keys 0000000 00000000 41c80000
+state 88 40a4110000000000 c04e000000000000 404fd9f1dab931e5 0000000000000000 bfb41205c28f5c29 3fd405ffc060e2d8 00000000 41c80000 0000000000000000 0 5
+send 88 30 40a4110000000000c04e000000000000404fd9f1dab931e501  # move_player_pos
+send 88 13 -  # client_tick_end
+tick 89 keys 0000000 00000000 41c80000
+state 89 40a4110000000000 c04e000000000000 405000feed1cf9d5 0000000000000000 bfb41205c28f5c29 3fc5dd9772727835 00000000 41c80000 0000000000000000 0 5
+send 89 30 40a4110000000000c04e000000000000405000feed1cf9d501  # move_player_pos
+send 89 13 -  # client_tick_end
+#@ skipped 90 forget_level_chunk chunk 149 -3 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 150 -4 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 151 -6 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 152 -6 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 153 -7 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 154 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 155 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 156 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 157 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 158 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 159 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 160 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 161 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 162 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 163 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 164 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 165 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 166 -8 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 167 -7 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 168 -6 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 169 -6 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 170 -4 (outside the region)
+#@ skipped 90 forget_level_chunk chunk 171 -3 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 152 13 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 168 13 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 150 11 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 167 14 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 153 14 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 170 11 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 171 10 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 149 10 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 151 13 (outside the region)
+#@ skipped 90 level_chunk_with_light chunk 169 13 (outside the region)
+tick 90 keys 0000000 00000000 41c80000
+state 90 40a4110000000000 c04e000000000000 40500bedb8d63311 0000000000000000 bfb41205c28f5c29 3fb7e0921b1f4cb7 00000000 41c80000 0000000000000000 0 5
+send 90 30 40a4110000000000c04e00000000000040500bedb8d6331101  # move_player_pos
+send 90 13 -  # client_tick_end
+tick 91 keys 0000000 00000000 41c80000
+state 91 40a4110000000000 c04e000000000000 405011e5dd5cfae4 0000000000000000 bfb41205c28f5c29 3faa12ed91f6d989 00000000 41c80000 0000000000000000 0 5
+send 91 30 40a4110000000000c04e000000000000405011e5dd5cfae401  # move_player_pos
+send 91 13 -  # client_tick_end
+tick 92 keys 0000000 00000000 41c80000
+state 92 40a4110000000000 c04e000000000000 405015283b0f39bf 0000000000000000 bfb41205c28f5c29 3f9c7905b0fd84cb 00000000 41c80000 0000000000000000 0 5
+send 92 30 40a4110000000000c04e000000000000405015283b0f39bf01  # move_player_pos
+send 92 13 -  # client_tick_end
+#@ skipped 93 level_chunk_with_light chunk 158 15 (outside the region)
+#@ skipped 93 level_chunk_with_light chunk 157 15 (outside the region)
+#@ skipped 93 level_chunk_with_light chunk 156 15 (outside the region)
+#@ skipped 93 level_chunk_with_light chunk 155 15 (outside the region)
+#@ skipped 93 level_chunk_with_light chunk 154 15 (outside the region)
+tick 93 keys 0000000 00000000 41c80000
+state 93 40a4110000000000 c04e000000000000 405016efcb6a4997 0000000000000000 bfb41205c28f5c29 3f8f179cfaca9a0d 00000000 41c80000 0000000000000000 0 5
+send 93 30 40a4110000000000c04e000000000000405016efcb6a499701  # move_player_pos
+send 93 13 -  # client_tick_end
+#@ skipped 94 level_chunk_with_light chunk 160 15 (outside the region)
+#@ skipped 94 level_chunk_with_light chunk 159 15 (outside the region)
+#@ skipped 94 level_chunk_with_light chunk 161 15 (outside the region)
+#@ skipped 94 level_chunk_with_light chunk 162 15 (outside the region)
+#@ skipped 94 level_chunk_with_light chunk 163 15 (outside the region)
+#@ skipped 94 level_chunk_with_light chunk 164 15 (outside the region)
+#@ skipped 94 level_chunk_with_light chunk 165 15 (outside the region)
+#@ skipped 94 level_chunk_with_light chunk 166 15 (outside the region)
+tick 94 keys 0000000 00000000 41c80000
+state 94 40a4110000000000 c04e000000000000 405017e888521fec 0000000000000000 bfb41205c28f5c29 3f80f9f3062c9be8 00000000 41c80000 0000000000000000 0 5
+send 94 30 40a4110000000000c04e000000000000405017e888521fec01  # move_player_pos
+send 94 13 -  # client_tick_end
+tick 95 keys 0000000 00000000 41c80000
+state 95 40a4110000000000 c04e000000000000 4050187057ea5151 0000000000000000 bfb41205c28f5c29 3f7289c6f6a4dc76 00000000 41c80000 0000000000000000 0 5
+send 95 30 40a4110000000000c04e0000000000004050187057ea515101  # move_player_pos
+send 95 13 -  # client_tick_end
+tick 96 keys 0000000 00000000 41c80000
+state 96 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 3f643e63a9854013 00000000 41c80000 0000000000000000 0 5
+send 96 30 40a4110000000000c04e000000000000405018ba7f062be401  # move_player_pos
+send 96 13 -  # client_tick_end
+tick 97 keys 0000000 00000000 41c80000
+state 97 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 97 13 -  # client_tick_end
+tick 98 keys 0000000 00000000 41c80000
+state 98 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 98 13 -  # client_tick_end
+tick 99 keys 0000000 00000000 41c80000
+state 99 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 99 13 -  # client_tick_end
+tick 100 keys 0000000 00000000 41c80000
+state 100 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 100 13 -  # client_tick_end
+tick 101 keys 0000000 00000000 41c80000
+state 101 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 101 13 -  # client_tick_end
+tick 102 keys 0000000 00000000 41c80000
+state 102 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 102 13 -  # client_tick_end
+tick 103 keys 0000000 00000000 41c80000
+state 103 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 103 13 -  # client_tick_end
+tick 104 keys 0000000 00000000 41c80000
+state 104 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 104 13 -  # client_tick_end
+tick 105 keys 0000000 00000000 41c80000
+state 105 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 105 13 -  # client_tick_end
+tick 106 keys 0000000 00000000 41c80000
+state 106 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 106 13 -  # client_tick_end
+tick 107 keys 0000000 00000000 41c80000
+state 107 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 107 13 -  # client_tick_end
+tick 108 keys 0000000 00000000 41c80000
+state 108 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 108 13 -  # client_tick_end
+tick 109 keys 0000000 00000000 41c80000
+state 109 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 109 13 -  # client_tick_end
+tick 110 keys 0000000 00000000 41c80000
+state 110 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 110 13 -  # client_tick_end
+tick 111 keys 0000000 00000000 41c80000
+state 111 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 111 13 -  # client_tick_end
+tick 112 keys 0000000 00000000 41c80000
+state 112 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 112 13 -  # client_tick_end
+tick 113 keys 0000000 00000000 41c80000
+state 113 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 113 13 -  # client_tick_end
+tick 114 keys 0000000 00000000 41c80000
+state 114 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 114 13 -  # client_tick_end
+tick 115 keys 0000000 00000000 41c80000
+state 115 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 115 13 -  # client_tick_end
+tick 116 keys 0000000 00000000 41c80000
+state 116 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 116 30 40a4110000000000c04e000000000000405018ba7f062be401  # move_player_pos
+send 116 13 -  # client_tick_end
+tick 117 keys 0000000 00000000 41c80000
+state 117 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 117 13 -  # client_tick_end
+tick 118 keys 0000000 00000000 41c80000
+state 118 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 118 13 -  # client_tick_end
+tick 119 keys 0000000 00000000 41c80000
+state 119 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 119 13 -  # client_tick_end
+tick 120 keys 0000000 00000000 41c80000
+state 120 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 120 13 -  # client_tick_end
+tick 121 keys 0000000 00000000 41c80000
+state 121 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 121 13 -  # client_tick_end
+tick 122 keys 0000000 00000000 41c80000
+state 122 40a4110000000000 c04e000000000000 405018ba7f062be4 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 41c80000 0000000000000000 0 5
+send 122 13 -  # client_tick_end
+end
