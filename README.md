@@ -190,6 +190,7 @@ Available symmetric field codecs are:
 | `uuid` | 16 network bytes | player IDs, profiles and resource packs |
 | `position` | Release-aware packed block position | block use, digging and block updates |
 | `block_change` | Complete release-aware block-change body | authoritative block-state observations from 1.7 through current |
+| `map_chunk_bulk` | 1.7/1.8 bulk column metadata, explicit sky-light flag and exactly sized column data (borrowed for 1.8, validated zlib for 1.7) | iterating legacy bulk columns through the chunk section iterator |
 | `clientbound_block_event` | Signed legacy or packed block position, two unsigned event bytes and release BLOCK registry ID | observing chest/shulker lid events across all supported releases |
 | `clientbound_player_position` | Release-aware correction body with normalized 1.7 feet Y, teleport/dismount boundaries and modern velocity deltas | observing authoritative movement and teleport responses |
 | `clientbound_respawn` | Release-aware dimension identity, world, spawn info, last-death location, portal/sea-level and keep-data fields | observing authoritative respawn and dimension-change projections |
@@ -249,14 +250,19 @@ packets. Family-based codecs cover the declared cross-version Tier A/Tier B
 surface without adding another production source file.
 
 Protocol 777 (26.3) has no minecraft-data schema yet. Its packet tables and
-hand-written codec branches follow the cited ViaVersion 5.12.0/PacketEvents
-2.14.0 delta in `schema/derived/26.3-wire-delta.md`; its Slot validator is
-compiled by the same `ComponentValidatorCompiler` from
+hand-written codec branches follow the cited delta in
+`schema/derived/26.3-wire-delta.md`, first derived from ViaVersion
+5.12.0/PacketEvents 2.14.0 and re-verified against ViaVersion
+5.12.3/PacketEvents 2.15.0 (its §H lists every relevant change). Its Slot
+validator is compiled by the same `ComponentValidatorCompiler` from
 `schema/derived/777-protocol.json` and lives just after the generated region,
 so the 776 manifest hashes stay meaningful. The same evidence corrected the
-776 particle IDs (26.2 inserted seven particles). Both 776 and 777 fully
-validate `sulfur_cube_content`, including its nested ItemStackTemplate patch;
-there is no opaque item-component tail.
+776 particle IDs (26.2 inserted seven particles). The re-verification also made
+two 777-only corrections: chunk sections accept the 16-bit direct block-state
+palette (26.3 has 35723 block states; 26.2 stays at 15 bits), and the
+`consumable` animation accepts the 12-value 1.21.11+ list (5 `trident`,
+11 `spear`). Both 776 and 777 fully validate `sulfur_cube_content`, including
+its nested ItemStackTemplate patch; there is no opaque item-component tail.
 
 With `minecraft-data` checked out next to this repository:
 
@@ -493,6 +499,37 @@ all 52 supported protocols. Inventory items, metadata, chunk sections and
 large lists are borrowed views or iterators; normal packet decode does not
 allocate.
 
+Chunk sections are read after the `map_chunk` envelope decode, for every
+supported protocol. From 1.9, `mc_chunk_section_iterator_init` walks palette
+sections for a caller-supplied section count. 1.7 and 1.8 columns use
+`mc_chunk_section_iterator_init_legacy`. Vanilla groups their fixed arrays by
+kind across the sections of the primary bitmask. For 1.8 that is all
+little-endian u16 block arrays, then all block light, then all sky light,
+then biomes. For 1.7 the order is block IDs, metadata, block light, sky
+light, the add arrays of add-mask sections, then biomes. The data must have
+exactly that size.
+
+1.8 views borrow the packet. A 1.7 column is inflated into caller-owned
+scratch whose size `mc_chunk_legacy_scratch_size` reports before anything is
+inflated, at most `MC_MAX_LEGACY_CHUNK_DATA_SIZE` (196,864 bytes). Neither
+release sends a sky-light flag in `map_chunk`. Pass the dimension's layout,
+or `MC_CHUNK_SKY_LIGHT_AUTO` to infer it from the exact data size; the
+inference is unambiguous.
+
+`mc_chunk_section_block_state` returns the release's global state ID for
+palette sections and `(block_id << 4) | metadata` for legacy sections, the
+same normalization `mc_reader_block_change` uses. 1.7 block IDs include the
+add nibble. `map_chunk_bulk` (1.7/1.8 only) is decoded by
+`mc_reader_map_chunk_bulk`. `mc_chunk_bulk_iterator_*` then yields each
+column with a ready section iterator; 1.7 bulk data is inflated into
+caller-owned scratch of at least `data_size` bytes, a size the reader computes
+from the column metadata.
+
+Through 1.13.2 the palette iterator still assumes the overworld layout, with
+a sky-light array in every section. `make coverage-matrix` checks all of this
+per protocol: it decodes a chunk (and, through 1.8, a bulk packet) and reads
+back a known block state.
+
 `McCanonicalHeader` retains protocol, direction, packet ID, family and the
 complete raw payload. Family-specific canonical decoders normalize movement,
 actions, inventory and block changes while preserving presence bits, raw flags
@@ -598,6 +635,7 @@ mc_error_name                  stable structured decode error identifier
 mc_packet_family/decode_packet exact typed dispatch without allocation
 mc_decode_canonical_*          family-specific cross-version projections
 mc_reader_item_stack and bounded borrowed inventory/chunk iterators
+mc_chunk_section_*/bulk_*      palette and 1.7/1.8 chunk sections and bulk columns
 mc_replay_reader_*             deterministic bounded binary-trace replay
 mc_stream_decoder_*            pure incremental framing and decompression
 mc_uuid_* / mc_offline_uuid    UUID conversion and offline player UUIDs
@@ -909,7 +947,8 @@ fixtures. `make test-differential` independently decodes and re-encodes that
 same corpus with `node-minecraft-protocol`; Node.js is tooling-only and is not
 part of `make test` or the library. Eight libFuzzer targets compile as exactly
 `target.c + api.c`, and the coverage target emits both LLVM source coverage and
-a 51-protocol family matrix.
+a 52-protocol family matrix whose chunk columns are executed round-trip
+probes.
 
 The public API has been exercised against Perry using all 51 supported
 revisions for session/login, movement correction, inventory translation and

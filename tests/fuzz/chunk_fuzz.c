@@ -50,6 +50,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             }
         }
     }
+    if (first_result == 0 && protocol == 47) {
+        McChunkSectionIterator iterator;
+        if (mc_chunk_section_iterator_init_legacy(&first.chunk, protocol,
+                (McChunkSkyLight)(data[0] / 6U % 3U), NULL, 0U, &iterator,
+                NULL)) {
+            McChunkSectionView section;
+            while (mc_chunk_section_iterator_next(&iterator, &section)) {
+                int32_t state = 0;
+                assert(mc_chunk_section_block_state(&section, 0U, &state));
+                assert(mc_chunk_section_block_state(&section, 4095U, &state));
+            }
+            assert(mc_reader_remaining(&iterator.reader)
+                == (first.chunk.ground_up ? 256U : 0U));
+        }
+    }
     return 0;
 }
 

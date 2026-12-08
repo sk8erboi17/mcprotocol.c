@@ -1988,9 +1988,10 @@ static const char *const packet_names_29_play_clientbound[] = {
 
 /* Protocol 777 (26.3). No minecraft-data schema exists for this release yet;
  * the tables are the 776 tables with the insertions and removals published in
- * ViaVersion 5.12.0 ClientboundPackets26_3, ServerboundPackets26_3 and
+ * ViaVersion ClientboundPackets26_3, ServerboundPackets26_3 and
  * ClientboundConfigurationPackets26_3 (enum ordinal == wire ID), cross-checked
- * against PacketEvents 2.14.0. Serverbound SWING is gone: 26.3 clients send
+ * against PacketEvents; taken from ViaVersion 5.12.0/PacketEvents 2.14.0 and
+ * unchanged in 5.12.3/2.15.0. Serverbound SWING is gone: 26.3 clients send
  * PUNCH and the server answers with SWING_ANIMATION. */
 static const char *const packet_names_30_login_serverbound[] = {
     "login_start", "encryption_begin", "login_plugin_response", "login_acknowledged",
@@ -21076,13 +21077,17 @@ static bool mc_generated_skip_slot_component_type(McReader *reader,
  * schema/derived/777-protocol.json = minecraft-data 26.1 (protocol.json sha256
  * a5fda872e2d425d1f35a8ab7e042148f4944ac1a7f0c3c5380b64b06d383bc0d) with the
  * 26.2/26.3 component deltas listed in schema/derived/26.3-wire-delta.md §B:
- * 122 component IDs; sulfur_cube_content (26.2) is a full Slot; swing_animation
- * and map_color removed; attack/interact animation, block_transformer,
- * villager_food, compostable, cooking/brewing fuel, mob_visibility,
- * provides_pottery_pattern, sign_text_front/back, waxed and cushion/color added;
- * new codecs for consumable/death_protection (teleport_randomly + Bool), trim
- * and provides_trim_material (palette id), instrument (durability damage, single
- * source: ViaVersion only) and pot_decorations (four optional templates).
+ * 122 component IDs; sulfur_cube_content (26.2) is an ItemStackTemplate;
+ * swing_animation and map_color removed; attack/interact animation,
+ * block_transformer, villager_food, compostable, cooking/brewing fuel,
+ * mob_visibility, provides_pottery_pattern, sign_text_front/back, waxed and
+ * cushion/color added; new codecs for consumable/death_protection
+ * (teleport_randomly + Bool), trim and provides_trim_material (palette id),
+ * instrument (durability damage) and pot_decorations (four optional
+ * templates). The consumable animation is the 12-value 1.21.11+ enum
+ * (5 trident, 11 spear); the minecraft-data 26.1 base still had the older
+ * 11-value list. Re-verified against ViaVersion 5.12.3 and PacketEvents
+ * 2.15.0.
  * Regenerate with tools/schema_compiler.py ComponentValidatorCompiler(doc, 777)
  * and the mc_generated_777 -> mc_derived_777 prefix rename. */
 /* Complete bounded Slot component validator for protocol 777. */
@@ -22113,7 +22118,7 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
         }
         int32_t mc_animation_72 = 0;
         if (!mc_reader_varint(reader, &mc_animation_72)) return false;
-        if (mc_animation_72 != 0 && mc_animation_72 != 1 && mc_animation_72 != 2 && mc_animation_72 != 3 && mc_animation_72 != 4 && mc_animation_72 != 5 && mc_animation_72 != 6 && mc_animation_72 != 7 && mc_animation_72 != 8 && mc_animation_72 != 9 && mc_animation_72 != 10) {
+        if (mc_animation_72 != 0 && mc_animation_72 != 1 && mc_animation_72 != 2 && mc_animation_72 != 3 && mc_animation_72 != 4 && mc_animation_72 != 5 && mc_animation_72 != 6 && mc_animation_72 != 7 && mc_animation_72 != 8 && mc_animation_72 != 9 && mc_animation_72 != 10 && mc_animation_72 != 11) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
         if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
@@ -25475,7 +25480,7 @@ static McParticleProfile typed_particle_profile(int protocol)
         113, 14, 15, 21, 47, 38, 103, 48, 49, 36, 8, 16, 46, 42};
     /* 26.2 (776) inserted seven particles before falling_dust and 26.3
      * (777) three poplar-leaves particles at 43-45; both lists come from the
-     * ViaVersion 5.12.0 identifiers, matching PacketEvents 2.14.0. */
+     * ViaVersion 5.12.0-5.12.3 identifiers, matching PacketEvents 2.14.0-2.15.0. */
     if (protocol == 775) return (McParticleProfile){116, 1, 2, 29, 111, 115,
         14, 15, 21, 47, 38, 105, 48, 49, 36, 8, 16, 46, 42};
     if (protocol == 776) return (McParticleProfile){124, 1, 2, 36, 118, 122,
@@ -27415,6 +27420,61 @@ static bool typed_decode_respawn(McReader *reader, int protocol,
     return true;
 }
 
+/* Inflates one complete zlib stream that must consume every input byte and
+ * produce at most capacity bytes. With output == NULL the bytes only pass
+ * through a bounded stack window (validation); otherwise they are written to
+ * the caller-owned output[0, capacity), which must not exceed UINT_MAX. */
+static McErrorCode inflate_bounded(McBytes compressed, unsigned char *output,
+    size_t capacity, size_t *produced)
+{
+    *produced = 0U;
+    if (compressed.data == NULL || compressed.size == 0U
+        || compressed.size > (size_t)UINT_MAX
+        || (output != NULL && capacity > (size_t)UINT_MAX)) {
+        return MC_ERROR_ZLIB;
+    }
+    z_stream stream = {0};
+    unsigned char window[4096];
+    unsigned char empty = 0U;
+    stream.next_in = (Bytef *)(uintptr_t)compressed.data;
+    stream.avail_in = (uInt)compressed.size;
+    const int initialized = inflateInit(&stream);
+    if (initialized != Z_OK) {
+        return initialized == Z_MEM_ERROR
+            ? MC_ERROR_OUT_OF_MEMORY : MC_ERROR_ZLIB;
+    }
+    McErrorCode code = MC_ERROR_NONE;
+    size_t total = 0U;
+    for (;;) {
+        const size_t space = output != NULL
+            ? capacity - total : sizeof(window);
+        /* zlib rejects a NULL output pointer even with zero space, which is
+         * the legitimate state of a full or zero-capacity caller buffer. */
+        stream.next_out = output != NULL
+            ? (space != 0U ? output + total : &empty) : window;
+        stream.avail_out = (uInt)space;
+        const int result = inflate(&stream, Z_NO_FLUSH);
+        const size_t chunk = space - (size_t)stream.avail_out;
+        if (chunk > capacity - total) {
+            code = MC_ERROR_DECOMPRESSED_TOO_LARGE;
+            break;
+        }
+        total += chunk;
+        if (result == Z_STREAM_END) {
+            if (stream.avail_in != 0U) code = MC_ERROR_ZLIB;
+            break;
+        }
+        if (result == Z_OK) continue;
+        code = result == Z_BUF_ERROR && output != NULL && space == 0U
+            ? MC_ERROR_DECOMPRESSED_TOO_LARGE
+            : result == Z_MEM_ERROR ? MC_ERROR_OUT_OF_MEMORY : MC_ERROR_ZLIB;
+        break;
+    }
+    (void)inflateEnd(&stream);
+    *produced = total;
+    return code;
+}
+
 static bool typed_validate_zlib_blob(McReader *reader, McBytes compressed,
     size_t maximum_output)
 {
@@ -27422,34 +27482,11 @@ static bool typed_validate_zlib_blob(McReader *reader, McBytes compressed,
         || compressed.size > (size_t)UINT_MAX) {
         return typed_invalid(reader);
     }
-    z_stream stream = {0};
-    unsigned char output[4096];
-    stream.next_in = (Bytef *)(uintptr_t)compressed.data;
-    stream.avail_in = (uInt)compressed.size;
-    if (inflateInit(&stream) != Z_OK) {
-        return reader_fail(reader, MC_ERROR_ZLIB, reader->offset);
-    }
-    int result = Z_OK;
     size_t produced = 0U;
-    while (result == Z_OK) {
-        stream.next_out = output;
-        stream.avail_out = (uInt)sizeof(output);
-        result = inflate(&stream, Z_NO_FLUSH);
-        const size_t chunk = sizeof(output) - (size_t)stream.avail_out;
-        if (chunk > maximum_output - produced) {
-            (void)inflateEnd(&stream);
-            return reader_fail(reader, MC_ERROR_DECOMPRESSED_TOO_LARGE,
-                reader->offset);
-        }
-        produced += chunk;
-        if (stream.avail_out != 0U && stream.avail_in == 0U
-            && result == Z_OK) {
-            break;
-        }
-    }
-    const bool valid = result == Z_STREAM_END && stream.avail_in == 0U;
-    (void)inflateEnd(&stream);
-    return valid ? true : reader_fail(reader, MC_ERROR_ZLIB, reader->offset);
+    const McErrorCode code = inflate_bounded(compressed, NULL,
+        maximum_output, &produced);
+    return code == MC_ERROR_NONE
+        ? true : reader_fail(reader, code, reader->offset);
 }
 
 static bool typed_read_nbt_array(McReader *reader, int protocol,
@@ -27625,6 +27662,7 @@ static bool typed_decode_chunk(McReader *reader, int protocol,
         decoded.section_mask = mask;
         decoded.section_mask_word_count = 1U;
         decoded.ignore_old_data = add_mask != 0U;
+        decoded.add_section_mask = add_mask;
         *value = decoded;
         return true;
     }
@@ -27810,6 +27848,280 @@ static bool typed_read_palette(McReader *reader, uint32_t entry_count,
     return true;
 }
 
+/* 1.7/1.8 columns are fixed arrays grouped by kind across the sections of
+ * the primary bitmask (ViaVersion ChunkType1_8, ViaLegacy 1.7 ChunkType):
+ *   1.8: n*8192 u16 LE blocks, n*2048 block light, [n*2048 sky], [256 biomes]
+ *   1.7: n*4096 block IDs, n*2048 metadata, n*2048 block light,
+ *        [n*2048 sky], a*2048 add nibbles, [256 biomes]
+ * where n and a are the primary and add mask population counts. */
+#define MC_LEGACY_CHUNK_BLOCKS 4096U
+#define MC_LEGACY_CHUNK_NIBBLES 2048U
+#define MC_LEGACY_CHUNK_BIOMES 256U
+
+static bool legacy_chunk_protocol(int protocol)
+{
+    return protocol == 4 || protocol == 5 || protocol == 47;
+}
+
+static uint32_t legacy_chunk_popcount(uint32_t value)
+{
+    uint32_t count = 0U;
+    while (value != 0U) {
+        value &= value - 1U;
+        ++count;
+    }
+    return count;
+}
+
+/* Masks are validated to 16 bits first, so every product here is bounded by
+ * MC_MAX_LEGACY_CHUNK_DATA_SIZE. */
+static bool legacy_chunk_masks_valid(int protocol, uint64_t section_mask,
+    uint32_t add_mask)
+{
+    if (section_mask > UINT64_C(0xffff) || add_mask > UINT32_C(0xffff)) {
+        return false;
+    }
+    /* 1.8 has no add arrays. Vanilla 1.7 only flags add arrays of sections
+     * it also sends; an add array without block data has no section to
+     * belong to, so it is rejected rather than skipped. */
+    return protocol == 47
+        ? add_mask == 0U : (add_mask & ~(uint32_t)section_mask) == 0U;
+}
+
+static size_t legacy_chunk_data_size(int protocol, uint32_t section_mask,
+    uint32_t add_mask, bool ground_up, bool sky_light)
+{
+    const size_t sections = (size_t)legacy_chunk_popcount(section_mask);
+    size_t size = protocol == 47
+        ? sections * (2U * MC_LEGACY_CHUNK_BLOCKS + MC_LEGACY_CHUNK_NIBBLES)
+        : sections * (MC_LEGACY_CHUNK_BLOCKS + 2U * MC_LEGACY_CHUNK_NIBBLES)
+            + (size_t)legacy_chunk_popcount(add_mask) * MC_LEGACY_CHUNK_NIBBLES;
+    if (sky_light) size += sections * MC_LEGACY_CHUNK_NIBBLES;
+    if (ground_up) size += MC_LEGACY_CHUNK_BIOMES;
+    return size;
+}
+
+/* The two candidate sizes differ by n*2048, so an exact size selects at most
+ * one layout; with no sections there is no light at all. */
+static bool legacy_chunk_resolve_sky(int protocol, uint32_t section_mask,
+    uint32_t add_mask, bool ground_up, McChunkSkyLight sky_light, size_t size,
+    bool *resolved)
+{
+    const size_t without = legacy_chunk_data_size(protocol, section_mask,
+        add_mask, ground_up, false);
+    const size_t with = legacy_chunk_data_size(protocol, section_mask,
+        add_mask, ground_up, true);
+    if (sky_light != MC_CHUNK_SKY_LIGHT_PRESENT && size == without) {
+        *resolved = false;
+        return true;
+    }
+    if (sky_light != MC_CHUNK_SKY_LIGHT_ABSENT && size == with) {
+        *resolved = with != without;
+        return true;
+    }
+    return false;
+}
+
+/* data has already been checked to have the exact legacy size. */
+static void legacy_chunk_sections_setup(McChunkSectionIterator *iterator,
+    int protocol, McBytes data, uint32_t section_mask, uint32_t add_mask,
+    bool sky_light)
+{
+    const uint32_t count = legacy_chunk_popcount(section_mask);
+    *iterator = (McChunkSectionIterator){
+        .protocol = protocol,
+        .remaining = count,
+        .legacy_data = data,
+        .legacy_section_mask = section_mask,
+        .legacy_add_mask = add_mask,
+        .legacy_section_count = count,
+        .legacy = true,
+        .legacy_sky_light = sky_light,
+    };
+    mc_reader_init_mode(&iterator->reader, data.data, data.size,
+        MC_DECODE_STRICT, NULL);
+    iterator->reader.offset = legacy_chunk_data_size(protocol, section_mask,
+        add_mask, false, sky_light);
+}
+
+bool mc_chunk_legacy_scratch_size(const McChunkEnvelope *chunk, int protocol,
+    McChunkSkyLight sky_light, size_t *size)
+{
+    if (chunk == NULL || size == NULL || !legacy_chunk_protocol(protocol)
+        || (sky_light != MC_CHUNK_SKY_LIGHT_AUTO
+            && sky_light != MC_CHUNK_SKY_LIGHT_ABSENT
+            && sky_light != MC_CHUNK_SKY_LIGHT_PRESENT)
+        || !legacy_chunk_masks_valid(protocol, chunk->section_mask,
+            chunk->add_section_mask)) {
+        return false;
+    }
+    *size = protocol == 47 ? 0U : legacy_chunk_data_size(protocol,
+        (uint32_t)chunk->section_mask, chunk->add_section_mask,
+        chunk->ground_up, sky_light != MC_CHUNK_SKY_LIGHT_ABSENT);
+    return true;
+}
+
+bool mc_chunk_section_iterator_init_legacy(const McChunkEnvelope *chunk,
+    int protocol, McChunkSkyLight sky_light, void *scratch,
+    size_t scratch_size, McChunkSectionIterator *iterator, McError *error)
+{
+    mc_error_clear(error);
+    if (error != NULL) error->protocol = protocol;
+    if (chunk == NULL || iterator == NULL
+        || (chunk->chunk_data.size != 0U && chunk->chunk_data.data == NULL)) {
+        record_error(error, MC_ERROR_INVALID_ARGUMENT, MC_ERROR_OFFSET_UNKNOWN);
+        return false;
+    }
+    if (!legacy_chunk_protocol(protocol)) {
+        record_error(error, MC_ERROR_UNSUPPORTED_PROTOCOL,
+            MC_ERROR_OFFSET_UNKNOWN);
+        return false;
+    }
+    if (sky_light != MC_CHUNK_SKY_LIGHT_AUTO
+        && sky_light != MC_CHUNK_SKY_LIGHT_ABSENT
+        && sky_light != MC_CHUNK_SKY_LIGHT_PRESENT) {
+        record_error(error, MC_ERROR_INVALID_ARGUMENT, MC_ERROR_OFFSET_UNKNOWN);
+        return false;
+    }
+    size_t required = 0U;
+    if (!mc_chunk_legacy_scratch_size(chunk, protocol, sky_light, &required)) {
+        record_error(error, MC_ERROR_INVALID_PACKET_BODY,
+            MC_ERROR_OFFSET_UNKNOWN);
+        return false;
+    }
+    const uint32_t section_mask = (uint32_t)chunk->section_mask;
+    const uint32_t add_mask = chunk->add_section_mask;
+    McBytes data = chunk->chunk_data;
+    if (protocol != 47) {
+        if (scratch_size < required || (scratch == NULL && required != 0U)) {
+            record_error(error, MC_ERROR_BUFFER_LIMIT, MC_ERROR_OFFSET_UNKNOWN);
+            return false;
+        }
+        /* Inflate at most the largest valid layout, never scratch_size. */
+        size_t produced = 0U;
+        const McErrorCode code = inflate_bounded(chunk->chunk_data, scratch,
+            required, &produced);
+        if (code != MC_ERROR_NONE) {
+            record_error(error, code, MC_ERROR_OFFSET_UNKNOWN);
+            return false;
+        }
+        data = (McBytes){scratch, produced};
+    }
+    bool has_sky_light = false;
+    if (!legacy_chunk_resolve_sky(protocol, section_mask, add_mask,
+            chunk->ground_up, sky_light, data.size, &has_sky_light)) {
+        record_error(error, MC_ERROR_INVALID_LENGTH, data.size);
+        return false;
+    }
+    legacy_chunk_sections_setup(iterator, protocol, data, section_mask,
+        add_mask, has_sky_light);
+    return true;
+}
+
+/* A legacy view is rebuilt from the iterator fields with explicit bounds, so a
+ * caller-modified iterator cannot produce a view outside legacy_data. */
+static bool legacy_chunk_section_next(McChunkSectionIterator *iterator,
+    McChunkSectionView *section)
+{
+    const uint32_t mask = iterator->legacy_section_mask;
+    uint32_t y = iterator->legacy_next_section;
+    while (y < 16U && (mask & (UINT32_C(1) << y)) == 0U) ++y;
+    if (y >= 16U || mask > UINT32_C(0xffff)
+        || iterator->legacy_add_mask > UINT32_C(0xffff)) {
+        return false;
+    }
+    const uint32_t below = (UINT32_C(1) << y) - 1U;
+    const size_t ordinal = (size_t)legacy_chunk_popcount(mask & below);
+    const size_t add_ordinal = (size_t)legacy_chunk_popcount(
+        iterator->legacy_add_mask & below);
+    const size_t count = (size_t)legacy_chunk_popcount(mask);
+    const bool has_add = (iterator->legacy_add_mask & (UINT32_C(1) << y)) != 0U;
+    const bool sky = iterator->legacy_sky_light;
+    const bool modern = iterator->protocol == 47;
+    const size_t block_size = modern
+        ? 2U * MC_LEGACY_CHUNK_BLOCKS : MC_LEGACY_CHUNK_BLOCKS;
+    const size_t light_base = modern
+        ? count * block_size : count * (block_size + MC_LEGACY_CHUNK_NIBBLES);
+    const size_t sky_base = light_base + count * MC_LEGACY_CHUNK_NIBBLES;
+    const size_t add_base = sky_base + (sky ? count * MC_LEGACY_CHUNK_NIBBLES : 0U);
+    const McBytes data = iterator->legacy_data;
+    const size_t end = add_base + (modern ? 0U
+        : (size_t)legacy_chunk_popcount(iterator->legacy_add_mask)
+            * MC_LEGACY_CHUNK_NIBBLES);
+    if (count != iterator->legacy_section_count || data.data == NULL
+        || data.size < end || (modern && has_add)) {
+        return false;
+    }
+    McChunkSectionView decoded = {0};
+    decoded.format = modern
+        ? MC_CHUNK_SECTION_LEGACY_U16 : MC_CHUNK_SECTION_LEGACY_NIBBLE;
+    decoded.section_y = y;
+    decoded.legacy_blocks = (McBytes){data.data + ordinal * block_size,
+        block_size};
+    if (!modern) {
+        decoded.legacy_metadata = (McBytes){data.data + count * block_size
+            + ordinal * MC_LEGACY_CHUNK_NIBBLES, MC_LEGACY_CHUNK_NIBBLES};
+    }
+    decoded.block_light = (McBytes){data.data + light_base
+        + ordinal * MC_LEGACY_CHUNK_NIBBLES, MC_LEGACY_CHUNK_NIBBLES};
+    decoded.has_block_light = true;
+    if (sky) {
+        decoded.sky_light = (McBytes){data.data + sky_base
+            + ordinal * MC_LEGACY_CHUNK_NIBBLES, MC_LEGACY_CHUNK_NIBBLES};
+        decoded.has_sky_light = true;
+    }
+    if (has_add) {
+        decoded.legacy_add = (McBytes){data.data + add_base
+            + add_ordinal * MC_LEGACY_CHUNK_NIBBLES, MC_LEGACY_CHUNK_NIBBLES};
+        decoded.has_legacy_add = true;
+    }
+    decoded.encoded = (McBytes){data.data, 0U};
+    iterator->legacy_next_section = y + 1U;
+    --iterator->remaining;
+    *section = decoded;
+    return true;
+}
+
+static uint32_t legacy_chunk_nibble(McBytes nibbles, uint32_t index)
+{
+    const unsigned char packed = nibbles.data[index >> 1U];
+    return (index & 1U) != 0U
+        ? (uint32_t)(packed >> 4U) : (uint32_t)(packed & 0x0fU);
+}
+
+static bool legacy_chunk_block_state(const McChunkSectionView *section,
+    uint32_t block_index, int32_t *state_id)
+{
+    if (section->format == MC_CHUNK_SECTION_LEGACY_U16) {
+        if (section->legacy_blocks.data == NULL
+            || section->legacy_blocks.size != 2U * MC_LEGACY_CHUNK_BLOCKS) {
+            return false;
+        }
+        const unsigned char *value = section->legacy_blocks.data
+            + (size_t)block_index * 2U;
+        *state_id = (int32_t)((uint32_t)value[0]
+            | ((uint32_t)value[1] << 8U));
+        return true;
+    }
+    if (section->legacy_blocks.data == NULL
+        || section->legacy_blocks.size != MC_LEGACY_CHUNK_BLOCKS
+        || section->legacy_metadata.data == NULL
+        || section->legacy_metadata.size != MC_LEGACY_CHUNK_NIBBLES
+        || (section->has_legacy_add
+            && (section->legacy_add.data == NULL
+                || section->legacy_add.size != MC_LEGACY_CHUNK_NIBBLES))) {
+        return false;
+    }
+    uint32_t block_id = section->legacy_blocks.data[block_index];
+    if (section->has_legacy_add) {
+        block_id |= legacy_chunk_nibble(section->legacy_add, block_index) << 8U;
+    }
+    const uint32_t metadata = legacy_chunk_nibble(section->legacy_metadata,
+        block_index);
+    *state_id = (int32_t)((block_id << 4U) | metadata);
+    return true;
+}
+
 bool mc_chunk_section_iterator_init(const McChunkEnvelope *chunk, int protocol,
     uint32_t section_count, McChunkSectionIterator *iterator)
 {
@@ -27834,6 +28146,7 @@ bool mc_chunk_section_iterator_next(McChunkSectionIterator *iterator,
     if (iterator == NULL || section == NULL || iterator->remaining == 0U) {
         return false;
     }
+    if (iterator->legacy) return legacy_chunk_section_next(iterator, section);
     const size_t start = iterator->reader.offset;
     McChunkSectionView decoded = {0};
     McTypedPalette blocks = {0};
@@ -27842,6 +28155,11 @@ bool mc_chunk_section_iterator_next(McChunkSectionIterator *iterator,
     const bool has_fluid_count = iterator->protocol >= 775;
     const bool block_storage_padded = iterator->protocol >= 735;
     const bool fixed_storage = iterator->protocol >= 770;
+    /* The direct (global) block palette is ceil(log2(block-state count))
+     * bits wide: 26.2 has 32366 states (15 bits), 26.3 has 35723 (16 bits;
+     * schema/derived/26.3-wire-delta.md, "Chunk sections"). With padded
+     * fixed storage both widths still pack 4 values per long. */
+    const uint8_t block_direct_max_bits = iterator->protocol >= 777 ? 16U : 15U;
     if ((has_non_air_block_count
             && (!mc_reader_u16(&iterator->reader,
                     &decoded.non_air_block_count)
@@ -27849,8 +28167,9 @@ bool mc_chunk_section_iterator_next(McChunkSectionIterator *iterator,
         || (has_fluid_count
             && (!mc_reader_u16(&iterator->reader, &decoded.fluid_count)
                 || decoded.fluid_count > 4096U))
-        || !typed_read_palette(&iterator->reader, 4096U, 8U, 15U,
-            block_storage_padded, fixed_storage, &blocks)) {
+        || !typed_read_palette(&iterator->reader, 4096U, 8U,
+            block_direct_max_bits, block_storage_padded, fixed_storage,
+            &blocks)) {
         return typed_invalid(&iterator->reader);
     }
     if (iterator->protocol <= 404) {
@@ -27916,8 +28235,17 @@ static bool typed_palette_entry(McBytes palette, uint32_t index,
 bool mc_chunk_section_block_state(const McChunkSectionView *section,
     uint32_t block_index, int32_t *state_id)
 {
-    if (section == NULL || state_id == NULL || block_index >= 4096U
-        || section->block_bits_per_entry > 15U) {
+    if (section == NULL || state_id == NULL || block_index >= 4096U) {
+        return false;
+    }
+    if (section->format == MC_CHUNK_SECTION_LEGACY_U16
+        || section->format == MC_CHUNK_SECTION_LEGACY_NIBBLE) {
+        return legacy_chunk_block_state(section, block_index, state_id);
+    }
+    /* 16 is the 26.3 (777) direct palette width; the iterator never yields
+     * it for older protocols, which stop at 15. */
+    if (section->format != MC_CHUNK_SECTION_PALETTE
+        || section->block_bits_per_entry > 16U) {
         return false;
     }
     if (section->block_bits_per_entry == 0U) {
@@ -27965,6 +28293,198 @@ bool mc_chunk_section_block_state(const McChunkSectionView *section,
     }
     if (raw >= section->block_palette_count) return false;
     return typed_palette_entry(section->block_palette, raw, state_id);
+}
+
+/* Bulk column metadata is x:i32, z:i32, mask:u16 (and add:u16 for 1.7). Every
+ * bulk column is ground-up; the count bound keeps the sum below 2^28. */
+static bool legacy_bulk_data_size(int protocol, McBytes columns,
+    uint32_t count, bool sky_light, size_t *size)
+{
+    const size_t entry = protocol == 47 ? 10U : 12U;
+    if (count > MC_MAX_CHUNK_BULK_COLUMNS
+        || columns.size != (size_t)count * entry
+        || (columns.size != 0U && columns.data == NULL)) {
+        return false;
+    }
+    size_t total = 0U;
+    for (uint32_t index = 0U; index < count; ++index) {
+        const unsigned char *column = columns.data + (size_t)index * entry;
+        const uint32_t mask = ((uint32_t)column[8] << 8U) | column[9];
+        const uint32_t add = protocol == 47
+            ? 0U : ((uint32_t)column[10] << 8U) | column[11];
+        if (!legacy_chunk_masks_valid(protocol, mask, add)) return false;
+        total += legacy_chunk_data_size(protocol, mask, add, true,
+            sky_light && mask != 0U);
+    }
+    *size = total;
+    return true;
+}
+
+bool mc_reader_map_chunk_bulk(McReader *reader, int protocol,
+    McChunkBulkPacket *value)
+{
+    McChunkBulkPacket decoded = {0};
+    if (reader == NULL) return false;
+    if (reader->failed) return false;
+    if (value == NULL) {
+        return reader_fail(reader, MC_ERROR_INVALID_ARGUMENT, reader->offset);
+    }
+    if (!legacy_chunk_protocol(protocol) || !mc_protocol_supported(protocol)) {
+        return reader_fail_protocol(reader, MC_ERROR_UNSUPPORTED_PROTOCOL,
+            reader->offset, protocol);
+    }
+    if (protocol == 47) {
+        int32_t count = -1;
+        if (!mc_reader_bool(reader, &decoded.sky_light)
+            || !mc_reader_varint(reader, &count)
+            || !typed_count(reader, count, MC_MAX_CHUNK_BULK_COLUMNS)
+            || !mc_reader_bytes(reader, (size_t)count * 10U,
+                &decoded.columns)) {
+            return false;
+        }
+        decoded.column_count = (uint32_t)count;
+    } else {
+        int16_t count = -1;
+        int32_t compressed_size = -1;
+        if (!mc_reader_i16(reader, &count)
+            || !typed_count(reader, (int32_t)count, MC_MAX_CHUNK_BULK_COLUMNS)
+            || !mc_reader_i32(reader, &compressed_size)
+            || !typed_count(reader, compressed_size, (uint32_t)INT32_MAX)
+            || !mc_reader_bool(reader, &decoded.sky_light)
+            || !mc_reader_bytes(reader, (size_t)compressed_size,
+                &decoded.chunk_data)
+            || !mc_reader_bytes(reader, (size_t)count * 12U,
+                &decoded.columns)) {
+            return false;
+        }
+        decoded.column_count = (uint32_t)count;
+    }
+    if (!legacy_bulk_data_size(protocol, decoded.columns,
+            decoded.column_count, decoded.sky_light, &decoded.data_size)) {
+        return typed_invalid(reader);
+    }
+    if (protocol == 47) {
+        if (!mc_reader_bytes(reader, decoded.data_size, &decoded.chunk_data)) {
+            return false;
+        }
+    } else {
+        if (decoded.data_size > MC_DEFAULT_MAX_DECOMPRESSED_SIZE) {
+            return reader_fail(reader, MC_ERROR_DECOMPRESSED_TOO_LARGE,
+                reader->offset);
+        }
+        size_t produced = 0U;
+        const McErrorCode code = inflate_bounded(decoded.chunk_data, NULL,
+            decoded.data_size, &produced);
+        if (code != MC_ERROR_NONE) {
+            return reader_fail(reader, code, reader->offset);
+        }
+        if (produced != decoded.data_size) {
+            return reader_fail(reader, MC_ERROR_INVALID_LENGTH,
+                reader->offset);
+        }
+    }
+    *value = decoded;
+    return true;
+}
+
+bool mc_chunk_bulk_iterator_init(const McChunkBulkPacket *packet,
+    int protocol, void *scratch, size_t scratch_size,
+    McChunkBulkIterator *iterator, McError *error)
+{
+    mc_error_clear(error);
+    if (error != NULL) error->protocol = protocol;
+    if (packet == NULL || iterator == NULL
+        || (packet->chunk_data.size != 0U && packet->chunk_data.data == NULL)) {
+        record_error(error, MC_ERROR_INVALID_ARGUMENT, MC_ERROR_OFFSET_UNKNOWN);
+        return false;
+    }
+    if (!legacy_chunk_protocol(protocol)) {
+        record_error(error, MC_ERROR_UNSUPPORTED_PROTOCOL,
+            MC_ERROR_OFFSET_UNKNOWN);
+        return false;
+    }
+    /* Recompute from the borrowed metadata instead of trusting data_size. */
+    size_t data_size = 0U;
+    if (!legacy_bulk_data_size(protocol, packet->columns, packet->column_count,
+            packet->sky_light, &data_size)
+        || data_size != packet->data_size) {
+        record_error(error, MC_ERROR_INVALID_PACKET_BODY,
+            MC_ERROR_OFFSET_UNKNOWN);
+        return false;
+    }
+    McBytes data = packet->chunk_data;
+    if (protocol == 47) {
+        if (data.size != data_size) {
+            record_error(error, MC_ERROR_INVALID_LENGTH, data.size);
+            return false;
+        }
+    } else {
+        if (data_size > MC_DEFAULT_MAX_DECOMPRESSED_SIZE) {
+            record_error(error, MC_ERROR_DECOMPRESSED_TOO_LARGE,
+                MC_ERROR_OFFSET_UNKNOWN);
+            return false;
+        }
+        if (scratch_size < data_size || (scratch == NULL && data_size != 0U)) {
+            record_error(error, MC_ERROR_BUFFER_LIMIT, MC_ERROR_OFFSET_UNKNOWN);
+            return false;
+        }
+        size_t produced = 0U;
+        const McErrorCode code = inflate_bounded(packet->chunk_data, scratch,
+            data_size, &produced);
+        if (code != MC_ERROR_NONE || produced != data_size) {
+            record_error(error, code != MC_ERROR_NONE
+                ? code : MC_ERROR_INVALID_LENGTH, MC_ERROR_OFFSET_UNKNOWN);
+            return false;
+        }
+        data = (McBytes){scratch, produced};
+    }
+    *iterator = (McChunkBulkIterator){
+        .data = data,
+        .protocol = protocol,
+        .remaining = packet->column_count,
+        .sky_light = packet->sky_light,
+    };
+    mc_reader_init_mode(&iterator->columns, packet->columns.data,
+        packet->columns.size, MC_DECODE_STRICT, NULL);
+    return true;
+}
+
+bool mc_chunk_bulk_iterator_next(McChunkBulkIterator *iterator,
+    McChunkBulkColumn *column, McChunkSectionIterator *sections)
+{
+    if (iterator == NULL || column == NULL || iterator->remaining == 0U
+        || !legacy_chunk_protocol(iterator->protocol)) {
+        return false;
+    }
+    McChunkBulkColumn decoded = {0};
+    McReader columns = iterator->columns;
+    if (!mc_reader_i32(&columns, &decoded.chunk_x)
+        || !mc_reader_i32(&columns, &decoded.chunk_z)
+        || !mc_reader_u16(&columns, &decoded.section_mask)
+        || (iterator->protocol != 47
+            && !mc_reader_u16(&columns, &decoded.add_section_mask))
+        || !legacy_chunk_masks_valid(iterator->protocol, decoded.section_mask,
+            decoded.add_section_mask)) {
+        return false;
+    }
+    const bool sky_light = iterator->sky_light && decoded.section_mask != 0U;
+    const size_t size = legacy_chunk_data_size(iterator->protocol,
+        decoded.section_mask, decoded.add_section_mask, true, sky_light);
+    if (iterator->data.data == NULL
+        || iterator->data_offset > iterator->data.size
+        || size > iterator->data.size - iterator->data_offset) {
+        return false;
+    }
+    decoded.data = (McBytes){iterator->data.data + iterator->data_offset, size};
+    if (sections != NULL) {
+        legacy_chunk_sections_setup(sections, iterator->protocol, decoded.data,
+            decoded.section_mask, decoded.add_section_mask, sky_light);
+    }
+    iterator->columns = columns;
+    iterator->data_offset += size;
+    --iterator->remaining;
+    *column = decoded;
+    return true;
 }
 
 typedef union {

@@ -441,6 +441,10 @@ static void official_component_streams_are_fully_validated(void)
         {777, 1145, 114, "cat collar", "0b"},
         {777, 1145, 116, "shulker color", "01"},
         {777, 1145, 80, "sulfur nested template", "f407020101060800064e657374656415"},
+        /* 1.21.11+ ItemUseAnimation: 5 trident, 11 spear (ViaVersion 5.12.3
+         * EnumTypes.ITEM_USE_ANIMATION, PacketEvents ItemConsumable). */
+        {777, 1145, 24, "consumable trident animation", "3fcccccd05050100"},
+        {777, 1145, 24, "consumable spear animation", "3fcccccd0b050100"},
     };
     unsigned failures = 0U;
     for (size_t index = 0U; index < sizeof(vectors) / sizeof(vectors[0]); ++index) {

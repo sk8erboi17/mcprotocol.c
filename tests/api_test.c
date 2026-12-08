@@ -394,7 +394,7 @@ static void clientbound_block_events_are_versioned(void)
     /* Independent golden bodies derived from the archived packet serializers;
      * provenance and SHA-256 hashes are in fixtures/block_event_sources.tsv.
      * Protocol 777 (26.3) has no archived client sources: ViaVersion 5.12.0
-     * only re-IDs this packet, so its body keeps the 776 packed_xzy layout
+     * through 5.12.3 only re-IDs this packet, so its body keeps the 776 packed_xzy layout
      * (schema/derived/26.3-wire-delta.md, "Packet bodies that changed"). */
     static const unsigned char legacy[] = {
         0xffU,0xffU,0xffU,0xf7U,0x00U,0x40U,0x00U,0x00U,0x00U,0x08U,
@@ -479,7 +479,7 @@ static void container_data_bodies_are_versioned(void)
 {
     /* Independent signed-short/unsigned-ID golden bodies. The archived
      * sources and buffer hashes are in fixtures/container_data_sources.tsv.
-     * Protocol 777 (26.3) only re-IDs this packet in ViaVersion 5.12.0, so it
+     * Protocol 777 (26.3) only re-IDs this packet in ViaVersion 5.12.0-5.12.3, so it
      * keeps the 776 VarInt container ID (schema/derived/26.3-wire-delta.md). */
     static const unsigned char byte_id[] = {0xc8U,0xffU,0xfeU,0x80U,0x00U};
     static const unsigned char varint_id[] = {0xc8U,0x01U,0xffU,0xfeU,0x80U,0x00U};
@@ -2797,6 +2797,20 @@ static void protocol_777_payloads_are_decoded(void)
     assert(mc_reader_item_stack(&reader, 777, MC_ITEM_WIRE_FULL, &item)
         && mc_reader_finish(&reader));
 
+    /* consumable(24): the 1.21.11+ use animation enum ends at 11 (spear). */
+    for (int32_t animation = 10; animation <= 12; ++animation) {
+        mc_packet_init(&packet, storage, sizeof(storage));
+        assert(mc_packet_varint(&packet, 1) && mc_packet_varint(&packet, 42)
+            && mc_packet_varint(&packet, 1) && mc_packet_varint(&packet, 0)
+            && mc_packet_varint(&packet, 24));
+        assert(mc_packet_float(&packet, 1.6F) && mc_packet_varint(&packet, animation)
+            && mc_packet_varint(&packet, 5) && mc_packet_bool(&packet, true)
+            && mc_packet_varint(&packet, 0));
+        mc_reader_init_mode(&reader, packet.data, packet.length, MC_DECODE_STRICT, NULL);
+        assert(mc_reader_item_stack(&reader, 777, MC_ITEM_WIRE_FULL, &item)
+            == (animation <= 11));
+    }
+
     /* Entity metadata: 43 dye_color and 42 humanoid_arm are VarInts in 777. */
     mc_packet_init(&packet, storage, sizeof(storage));
     assert(mc_packet_varint(&packet, 12));
@@ -2850,6 +2864,21 @@ static void protocol_777_payloads_are_decoded(void)
         assert(mc_decode_packet(777, MC_STATE_PLAY, MC_PACKET_CLIENTBOUND, id,
             packet.data, packet.length, MC_DECODE_STRICT, &teleport,
             sizeof(teleport), &family, &error) != 0);
+
+        /* The shape ViaVersion 5.12.3 emits for every 26.2 sync: stepped,
+         * one point, 3 interpolation ticks (2 for allays and mannequins). */
+        mc_packet_init(&packet, storage, sizeof(storage));
+        assert(mc_packet_varint(&packet, 5) && mc_packet_varint(&packet, 1)
+            && mc_packet_varint(&packet, 1));
+        assert(mc_packet_double(&packet, 7.5) && mc_packet_double(&packet, 64.0)
+            && mc_packet_double(&packet, -2.25) && mc_packet_varint(&packet, 3));
+        assert(mc_packet_float(&packet, 90.0F) && mc_packet_float(&packet, 10.0F)
+            && mc_packet_bool(&packet, true));
+        assert(mc_decode_packet(777, MC_STATE_PLAY, MC_PACKET_CLIENTBOUND, id,
+            packet.data, packet.length, MC_DECODE_STRICT, &teleport,
+            sizeof(teleport), &family, &error) == 0);
+        assert(teleport.step_count == 1U && teleport.x == 7.5 && teleport.y == 64.0
+            && teleport.z == -2.25 && teleport.on_ground);
     }
 
     /* Packet tables: inserted clientbound packets shift the join-game ID. */
