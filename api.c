@@ -33145,6 +33145,9 @@ static void mc777_entity_move_relative(McLocalPlayer *player, float speed,
 /* [T7 MOVE] Entity.move (virtual: LocalPlayer.move) */
 static void mc777_entity_move(McLocalPlayer *player, Mc777MoverType mover_type,
     Mc777Vec3 movement) MC777_UNUSED;
+/* [T7 MOVE] Entity.move (non-virtual body; LocalPlayer.move calls it as super.move) */
+static void mc777_entity_move_base(McLocalPlayer *player, Mc777MoverType mover_type,
+    Mc777Vec3 delta) MC777_UNUSED;
 /* [T7 MOVE] Entity.collide */
 static Mc777Vec3 mc777_entity_collide(McLocalPlayer *player,
     Mc777Vec3 movement) MC777_UNUSED;
@@ -55534,27 +55537,16 @@ static void mc777_local_player_tick(McLocalPlayer *player)
     mc777_player_tick(player);
 }
 
-/* Entity.move without the LocalPlayer.move dispatch (super.move of
- * LocalPlayer.move). MISSING PROTOTYPE, reported to Task 11: MOVE has to
- * export its non-virtual Entity.move body under this name and this
- * definition must go. Until then it runs the virtual entry point as a
- * Player, which cannot recurse into LocalPlayer.move. */
-static void mc777_entity_move_super(McLocalPlayer *player,
-    Mc777MoverType mover_type, Mc777Vec3 movement)
-{
-    const uint8_t sim = player->sim;
-    player->sim = (uint8_t)MC777_SIM_PLAYER;
-    mc777_entity_move(player, mover_type, movement);
-    player->sim = sim;
-}
-
 /* LocalPlayer.move (auto-jump) */
 static void mc777_local_player_move(McLocalPlayer *player,
     Mc777MoverType mover_type, Mc777Vec3 movement)
 {
     const double prev_x = player->entity.position.x;
     const double prev_z = player->entity.position.z;
-    mc777_entity_move_super(player, mover_type, movement);
+    /* super.move: the non-virtual Entity.move body (MOVE), so the
+     * LocalPlayer overrides it reaches (isShiftKeyDown, isCrouching,
+     * isHorizontalCollisionMinor) stay in effect */
+    mc777_entity_move_base(player, mover_type, movement);
     const float delta_x = (float)(player->entity.position.x - prev_x);
     const float delta_z = (float)(player->entity.position.z - prev_z);
     mc777_local_player_update_auto_jump(player, delta_x, delta_z);
