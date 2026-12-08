@@ -259,6 +259,7 @@
 #define mc_world_get_block                        fluidtest_mc_world_get_block
 #define mc_world_set_block                        fluidtest_mc_world_set_block
 #define mc_world_set_border                       fluidtest_mc_world_set_border
+#define mc_world_set_prediction_sequence          fluidtest_mc_world_set_prediction_sequence
 #include "api.c"
 
 #include <inttypes.h>

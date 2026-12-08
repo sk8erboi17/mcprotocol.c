@@ -2553,10 +2553,15 @@ typedef struct McSession McSession;
 /* Keys held during one client tick (LocalPlayer level, KeyboardInput):
  * forward/backward/left/right are the movement keys, jump the jump key,
  * shift the sneak key and sprint the sprint key. yaw and pitch are the
- * rotation the camera applies before the tick, in degrees. */
+ * rotation the camera applies before the tick, in degrees. use is the use
+ * key (right mouse button): pressing it is a click, holding it repeats the
+ * use every 4 ticks and keeps an item in use (shield, trident) until it is
+ * released. The use key acts on the held item as if no block or entity were
+ * targeted. */
 typedef struct {
     bool forward, backward, left, right, jump, shift, sprint;
     float yaw, pitch;
+    bool use;
 } McPlayerInput;
 
 /* Direct Player-level input (the O1 oracle level): the values LivingEntity
@@ -2636,6 +2641,11 @@ bool mc_world_apply_packet(McWorld *world, int32_t packet_id,
     const unsigned char *payload, size_t size, McError *error);
 void mc_world_set_border(McWorld *world, double center_x, double center_z,
     double size);
+/* The level's block-state prediction sequence: every use_item a player in
+ * this world sends carries the next value. A new world starts at 0, as a
+ * new client level does; set it when the simulation takes over a
+ * connection whose level already used some. */
+void mc_world_set_prediction_sequence(McWorld *world, int32_t sequence);
 
 /* Local player. The world must outlive the player. reset places the player
  * at the given state and clears transient movement state; attributes,
@@ -2644,7 +2654,10 @@ void mc_world_set_border(McWorld *world, double center_x, double center_z,
  * world packets are forwarded to its world, unrelated ids are ignored.
  * tick runs one LocalPlayer client tick (Minecraft.tick order) and passes
  * every serverbound packet to out; tick_move runs one Player.tick with
- * the given Player-level input and sends nothing. set_attribute_base and
+ * the given Player-level input and sends nothing. The player's inventory
+ * (hotbar, armor, offhand, selected slot) comes from the inventory packets
+ * (container_set_content and container_set_slot of container 0,
+ * set_player_inventory, set_held_slot). set_attribute_base and
  * add_effect take namespaced ids ("minecraft:gravity", "minecraft:speed")
  * and return false for ids MEDIUM does not model. set_option takes a client
  * option name as in options.txt (autoJump, toggleCrouch, toggleSprint,

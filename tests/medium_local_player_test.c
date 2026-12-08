@@ -243,6 +243,7 @@
 #define mc_world_get_block t10_mc_world_get_block
 #define mc_world_set_block t10_mc_world_set_block
 #define mc_world_set_border t10_mc_world_set_border
+#define mc_world_set_prediction_sequence t10_mc_world_set_prediction_sequence
 #include "../api.c"
 
 #include <sys/wait.h>
@@ -1086,6 +1087,144 @@ static void t10_test_fireworks(bool world_live)
     puts("ok fireworks");
 }
 
+/* runs one client tick with the given use key state */
+static bool t10_tick_use(McLocalPlayer *player, T10Capture *capture, bool use)
+{
+    McPlayerInput input;
+    memset(&input, 0, sizeof(input));
+    input.yaw = player->entity.y_rot;
+    input.pitch = player->entity.x_rot;
+    input.use = use;
+    capture->count = 0U;
+    McError error;
+    mc_error_clear(&error);
+    return mc_local_player_tick(player, &input, t10_capture, capture, &error);
+}
+
+static bool t10_apply_hex(McLocalPlayer *player, int32_t id, const char *hex)
+{
+    T10Bytes body = {{0}, 0U};
+    t10_put_hex(&body, hex);
+    McError error;
+    return t10_apply(player, id, &body, &error);
+}
+
+/* Inventory packets, MultiPlayerGameMode.useItem/releaseUsingItem and the
+ * use key (payloads encoded with the 26.3 codecs) */
+static void t10_test_inventory_and_use(void)
+{
+    McWorld *world = t10_world(true);
+    McLocalPlayer *player = t10_player(world);
+    T10Capture capture;
+    memset(&capture, 0, sizeof(capture));
+    t10_place(player, 0.5, 64.0, 0.5, 0.0F, 0.0F, true, false);
+    player->entity.no_gravity = true;
+    player->entity.id = 7;
+
+    /* set_player_inventory(40, shield): the offhand */
+    CHECK(t10_apply_hex(player, 110, "2801a60b0000"));
+    const Mc777ItemStack *offhand = &player->living.equipment[MC777_SLOT_OFFHAND];
+    CHECK(offhand->item_id == 1446 && offhand->count == 1 && offhand->blocks_attacks
+        && offhand->max_damage == 336 && offhand->equippable_slot == MC777_SLOT_OFFHAND);
+
+    /* container_set_slot(0, 0, 36, trident with riptide 3): hotbar 0 */
+    CHECK(t10_apply_hex(player, 20, "0000002401cb0b01000d012003"));
+    CHECK(player->player.inventory[0].item_id == 1483
+        && player->player.inventory[0].spin_attack_strength == 3.0F
+        && player->living.equipment[MC777_SLOT_MAINHAND].item_id == 1483);
+    /* another container is decoded and ignored; a bad item fails the packet */
+    CHECK(t10_apply_hex(player, 20, "0300002401a60b0000"));
+    CHECK(player->player.inventory[0].item_id == 1483);
+    CHECK(!t10_apply_hex(player, 20, "00000024019f8d060000"));
+    CHECK(!t10_apply_hex(player, 20, "0000002401a60b000000"));
+    CHECK(player->player.inventory[0].item_id == 1483);
+    /* container_set_slot(0, 0, 6, elytra with damage 431): chest */
+    CHECK(t10_apply_hex(player, 20, "0000000601ce07010003af03"));
+    CHECK(player->living.equipment[MC777_SLOT_CHEST].glider
+        && player->living.equipment[MC777_SLOT_CHEST].damage == 431);
+
+    /* set_held_slot: 9 is not a hotbar slot, 3 is (an empty hand) */
+    CHECK(t10_apply_hex(player, 107, "09"));
+    CHECK(player->player.selected_slot == 0);
+    CHECK(t10_apply_hex(player, 107, "03"));
+    CHECK(player->player.selected_slot == 3
+        && player->living.equipment[MC777_SLOT_MAINHAND].item_id == 0);
+
+    /* a press: ensureHasSentCarriedItem, then the empty main hand passes and
+     * the shield in the offhand starts (use_item OFF_HAND, sequence 1) */
+    CHECK(t10_tick_use(player, &capture, true));
+    CHECK(capture.count >= 3U);
+    CHECK(t10_packet_hex(&capture.packets[0], 54, "0003"));
+    CHECK(t10_packet_hex(&capture.packets[1], 67, "01010000000000000000"));
+    CHECK(capture.packets[capture.count - 1U].id == 13);
+    CHECK(player->local.started_using_item && player->local.using_item_hand == 1
+        && player->living.use_item.item_id == 1446
+        && player->living.use_item_remaining == 71999
+        && player->local.right_click_delay == 4 && world->prediction_sequence == 1);
+
+    /* held: nothing new while the shield is in use */
+    CHECK(t10_tick_use(player, &capture, true));
+    CHECK(t10_count_id(&capture, 67) == 0U && t10_count_id(&capture, 54) == 0U);
+    CHECK(player->living.use_item_remaining == 71998);
+
+    /* released: RELEASE_USE_ITEM, then LivingEntity.releaseUsingItem */
+    CHECK(t10_tick_use(player, &capture, false));
+    CHECK(t10_packet_hex(&capture.packets[0], 41, "0600000000000000000000"));
+    CHECK(!player->local.started_using_item && player->living.use_item.item_id == 0);
+
+    /* the server's living flags start the use of its hand (getUseDuration) */
+    CHECK(t10_apply_hex(player, 101, "07080003ff"));
+    CHECK(player->local.started_using_item && player->local.using_item_hand == 1
+        && player->living.use_item_remaining == 72000);
+    CHECK(t10_apply_hex(player, 101, "07080000ff"));
+    CHECK(!player->local.started_using_item && player->living.use_item.item_id == 0);
+
+    /* a riptide trident out of water fails; the offhand shield then starts */
+    CHECK(t10_apply_hex(player, 107, "00"));
+    CHECK(t10_tick_use(player, &capture, false));
+    CHECK(t10_packet_hex(&capture.packets[0], 54, "0000"));
+    for (int i = 0; i < 3; i++) CHECK(t10_tick_use(player, &capture, false));
+    CHECK(player->local.right_click_delay == 0);
+    CHECK(t10_tick_use(player, &capture, true));
+    CHECK(t10_packet_hex(&capture.packets[0], 67, "00020000000000000000"));
+    CHECK(t10_packet_hex(&capture.packets[1], 67, "01030000000000000000"));
+    CHECK(player->local.started_using_item && player->local.using_item_hand == 1);
+
+    /* a registry where riptide has another id: the same enchantment is not riptide */
+    player->local.riptide_enchantment_id = 5;
+    CHECK(t10_apply_hex(player, 20, "0000002401cb0b01000d012003"));
+    CHECK(player->player.inventory[0].spin_attack_strength == 0.0F);
+
+    t10_player_free(player);
+    t10_world_free(world);
+
+    /* the session takes the id of minecraft:riptide from the registry data */
+    char error[256] = {0};
+    McSession *session = mc_session_create(error, sizeof(error));
+    CHECK(session != NULL);
+    T10Bytes registry = {{0}, 0U};
+    t10_put_string(&registry, "minecraft:enchantment");
+    t10_put_varint(&registry, 3);
+    t10_put_string(&registry, "minecraft:aqua_affinity");
+    t10_put_u8(&registry, 0U);
+    t10_put_string(&registry, "minecraft:riptide");
+    t10_put_u8(&registry, 1U);
+    t10_put_hex(&registry, "0a010001610000");        /* {a: 0b} */
+    t10_put_string(&registry, "minecraft:sharpness");
+    t10_put_u8(&registry, 0U);
+    mc777_session_on_registry_data(session, registry.bytes, registry.size);
+    CHECK(mc_session_player(session)->local.riptide_enchantment_id == 1);
+    registry.size = 0U;
+    t10_put_string(&registry, "minecraft:enchantment");
+    t10_put_varint(&registry, 1);
+    t10_put_string(&registry, "minecraft:sharpness");
+    t10_put_u8(&registry, 0U);
+    mc777_session_on_registry_data(session, registry.bytes, registry.size);
+    CHECK(mc_session_player(session)->local.riptide_enchantment_id == -1);
+    mc_session_destroy(session);
+    puts("ok inventory and use");
+}
+
 /* Options defaults, set_option and ToggleKeyMapping */
 static void t10_test_options(void)
 {
@@ -1544,6 +1683,7 @@ int main(void)
     t10_test_velocity(move_live, world_live);
     t10_test_unloaded_chunk(travel_live, world_live);
     t10_test_fireworks(world_live);
+    t10_test_inventory_and_use();
     t10_test_options();
     t10_test_input_math(math_live);
     t10_test_entity_packets();

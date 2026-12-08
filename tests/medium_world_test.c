@@ -268,6 +268,7 @@
 #define mc_world_get_block                         worldtest_mc_world_get_block
 #define mc_world_set_block                         worldtest_mc_world_set_block
 #define mc_world_set_border                        worldtest_mc_world_set_border
+#define mc_world_set_prediction_sequence           worldtest_mc_world_set_prediction_sequence
 #include "api.c"
 
 /* ---- expected values (computed by running Mojang 26.3 code) ---- */

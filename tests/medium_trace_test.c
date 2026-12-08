@@ -23,7 +23,16 @@
  *   client sent while handling the server packets before tick n, such as
  *   accept_teleportation) is an expected send of tick n, ahead of the
  *   tick's own sends: MEDIUM queues those answers and sends them first in
- *   the next mc_local_player_tick. Other "#@" annotations are ignored;
+ *   the next mc_local_player_tick;
+ * - the recorder annotation "#@ use n 1", right after tick n, holds the use
+ *   key (McPlayerInput.use) during tick n (o2 only);
+ * - the setup annotations "#@ setup-packet <id> <hex>" (a clientbound 777
+ *   packet applied with mc_local_player_apply_packet, such as the
+ *   container_set_content of the start inventory) and
+ *   "#@ prediction-sequence n" (mc_world_set_prediction_sequence: the
+ *   recording client level's sequence, which the use_item sends carry) are
+ *   setup directives, applied in file order with the others. Other "#@"
+ *   annotations are ignored;
  * - both oracles' player has entity id 1 (O1: the oracle's player, O2: the
  *   first entity of the fresh local server), so the replay logs the player
  *   in with entity id 1 (a 777 login packet) before the setup directives.
@@ -65,6 +74,8 @@ typedef enum {
     SETUP_ATTRIBUTE,
     SETUP_EFFECT,
     SETUP_OPTION,
+    SETUP_PACKET,
+    SETUP_SEQUENCE,
     SETUP_START
 } SetupKind;
 
@@ -76,6 +87,8 @@ typedef struct {
     float floats[2];
     char name[TRACE_NAME_SIZE];
     McPlayerState start;
+    unsigned char *payload;          /* SETUP_PACKET */
+    size_t size;
 } SetupOp;
 
 typedef struct {
@@ -141,6 +154,9 @@ static void free_packets(PacketLine *items, size_t count)
 
 static void trace_free(Trace *trace)
 {
+    for (size_t i = 0; i < trace->setup_count; i++) {
+        free(trace->setup[i].payload);
+    }
     free(trace->setup);
     free(trace->ticks);
     free(trace->states);
@@ -357,19 +373,32 @@ static bool trace_parse(char *text, Trace *trace, char *message,
         line_number++;
         size_t length = strlen(line);
         if (length > 0U && line[length - 1U] == '\r') line[length - 1U] = '\0';
-        /* "#@ between n send <id> <hex>": parsed as the token list
-         * "between n send <id> <hex>" */
-        static const char between_prefix[] = "#@ between ";
-        const bool between = strncmp(line, between_prefix,
-            sizeof(between_prefix) - 1U) == 0;
+        /* The annotations the replay uses ("#@ between n send <id> <hex>",
+         * "#@ use n 1", "#@ setup-packet <id> <hex>",
+         * "#@ prediction-sequence n") are parsed as the token list after
+         * "#@ "; the others are comments. */
+        static const char *const used_annotations[] = {
+            "between ", "use ", "setup-packet ", "prediction-sequence "
+        };
+        bool annotation = false;
+        if (strncmp(line, "#@ ", 3U) == 0) {
+            for (size_t i = 0; i < sizeof(used_annotations)
+                    / sizeof(used_annotations[0]); i++) {
+                if (strncmp(line + 3, used_annotations[i],
+                        strlen(used_annotations[i])) == 0) {
+                    annotation = true;
+                }
+            }
+        }
         char *tokens[TRACE_MAX_TOKENS];
-        const size_t count = tokenize(between ? line + 3 : line, tokens);
+        const size_t count = tokenize(annotation ? line + 3 : line, tokens);
         if (count == 0U) continue;
         if (count > TRACE_MAX_TOKENS) {
             return parse_error(message, message_size, line_number,
                 "too many tokens");
         }
         const char *word = tokens[0];
+        const bool between = annotation && strcmp(word, "between") == 0;
         if (phase == PHASE_END) {
             return parse_error(message, message_size, line_number,
                 "content after end");
@@ -494,6 +523,15 @@ static bool trace_parse(char *text, Trace *trace, char *message,
                 else if (strcmp(tokens[2], "false") == 0) op.ints[0] = 0;
                 else ok = parse_i32(tokens[2], &op.ints[0]);
             }
+        } else if (annotation && strcmp(word, "setup-packet") == 0) {
+            op.kind = SETUP_PACKET;
+            ok = (count == 2U || count == 3U)
+                && parse_i32(tokens[1], &op.ints[0]) && op.ints[0] >= 0
+                && parse_payload(count == 3U ? tokens[2] : "-", &op.payload,
+                    &op.size);
+        } else if (annotation && strcmp(word, "prediction-sequence") == 0) {
+            op.kind = SETUP_SEQUENCE;
+            ok = count == 2U && parse_i32(tokens[1], &op.ints[0]);
         } else if (strcmp(word, "start") == 0) {
             op.kind = SETUP_START;
             bool on_ground = false;
@@ -515,14 +553,17 @@ static bool trace_parse(char *text, Trace *trace, char *message,
         }
         if (is_setup) {
             if (!ok) {
+                free(op.payload);
                 return parse_error(message, message_size, line_number,
                     "malformed setup directive");
             }
             if (phase != PHASE_SETUP) {
+                free(op.payload);
                 return parse_error(message, message_size, line_number,
                     "setup directive after the first tick");
             }
             if (!add_setup(trace, &op)) {
+                free(op.payload);
                 return parse_error(message, message_size, line_number,
                     "out of memory");
             }
@@ -605,6 +646,20 @@ static bool trace_parse(char *text, Trace *trace, char *message,
                     "out of memory");
             }
             trace->states[trace->state_count++] = state;
+            continue;
+        }
+        if (annotation && strcmp(word, "use") == 0) {
+            bool held = false;
+            if (trace->source != 2 || count != 3U
+                || !parse_bool01(tokens[2], &held)) {
+                return parse_error(message, message_size, line_number,
+                    "malformed #@ use line (o2 only: #@ use n 0|1)");
+            }
+            if ((size_t)n != trace->tick_count || n < 1) {
+                return parse_error(message, message_size, line_number,
+                    "#@ use n must follow tick n");
+            }
+            trace->ticks[n - 1].keys.use = held;
             continue;
         }
         if (between) {
@@ -963,6 +1018,18 @@ static bool apply_setup(const Trace *trace, McWorld *world,
                 return false;
             }
             break;
+        case SETUP_PACKET:
+            if (!mc_local_player_apply_packet(player, op->ints[0], op->payload,
+                    op->size, &error)) {
+                snprintf(message, message_size,
+                    "line %d: setup packet 0x%02x rejected (%s)", op->line,
+                    (unsigned)op->ints[0], mc_error_name(error.code));
+                return false;
+            }
+            break;
+        case SETUP_SEQUENCE:
+            mc_world_set_prediction_sequence(world, op->ints[0]);
+            break;
         case SETUP_START:
             mc_local_player_reset(player, &op->start);
             break;
@@ -1176,6 +1243,9 @@ static const char self_test_o2[] =
     "effect minecraft:speed 1 200\n"
     "option autoJump true\n"
     "option sprintWindow 7\n"
+    "#@ inventory selected=0 (ignored annotation)\n"
+    "#@ prediction-sequence 5\n"
+    "#@ setup-packet 107 03  # set_held_slot\n"
     "start 3fe0000000000000 0000000000000000 bfe0000000000000 "
     "0000000000000000 bfb3ae7d566cf41f 0000000000000000 42b40000 c1200000 1\n"
     "server 1 46 0a0b0c   # trailing comment\n"
@@ -1185,9 +1255,9 @@ static const char self_test_o2[] =
     "0000000000000000 0 803\n"
     "send 1 29 ff00\n"
     "send 1 12 -\n"
-    "#@ use 2 1\n"
     "#@ between 2 send 0 33  # accept_teleportation\n"
     "tick 2 keys 0000000 80000000 3f800000\n"
+    "#@ use 2 1\n"
     "send 2 12\n"
     "end\n";
 
@@ -1216,7 +1286,7 @@ static void self_test(void)
         self_check(strcmp(trace.scenario, "self_test_o2") == 0, "o2 scenario");
         self_check(trace.source == 2, "o2 source");
         self_check(trace.min_y == -64 && trace.height == 384, "o2 world");
-        self_check(trace.setup_count == 10U, "o2 setup count");
+        self_check(trace.setup_count == 12U, "o2 setup count");
         self_check(trace.setup[0].kind == SETUP_FILL
             && trace.setup[0].ints[0] == -2 && trace.setup[0].ints[4] == -1
             && trace.setup[0].ints[6] == 1, "o2 fill");
@@ -1237,8 +1307,13 @@ static void self_test(void)
         self_check(trace.setup[7].kind == SETUP_OPTION
             && trace.setup[7].ints[0] == 1 && trace.setup[8].ints[0] == 7,
             "o2 options");
-        const McPlayerState *start = &trace.setup[9].start;
-        self_check(trace.setup[9].kind == SETUP_START && start->x == 0.5
+        self_check(trace.setup[9].kind == SETUP_SEQUENCE
+            && trace.setup[9].ints[0] == 5, "o2 prediction sequence");
+        self_check(trace.setup[10].kind == SETUP_PACKET
+            && trace.setup[10].ints[0] == 107 && trace.setup[10].size == 1U
+            && trace.setup[10].payload[0] == 0x03, "o2 setup packet");
+        const McPlayerState *start = &trace.setup[11].start;
+        self_check(trace.setup[11].kind == SETUP_START && start->x == 0.5
             && start->y == 0.0 && start->z == -0.5
             && double_bits(start->motion_y) == 0xbfb3ae7d566cf41fULL
             && start->yaw == 90.0F && start->pitch == -10.0F
@@ -1251,6 +1326,8 @@ static void self_test(void)
             && trace.ticks[0].keys.yaw == 90.0F, "o2 keys");
         self_check(double_bits((double)trace.ticks[1].keys.yaw) == double_bits(-0.0)
             && trace.ticks[1].keys.pitch == 1.0F, "o2 negative zero yaw");
+        self_check(!trace.ticks[0].keys.use && trace.ticks[1].keys.use,
+            "o2 #@ use holds the use key of its tick");
         self_check(trace.state_count == 1U && trace.states[0].state.x == 0.5
             && trace.states[0].state.flags == 0x803U, "o2 state");
         self_check(trace.server_count == 1U && trace.server[0].n == 1
@@ -1340,6 +1417,31 @@ static void self_test(void)
         "0000000000000000 0000000000000000 0000000000000000 00000000 "
         "00000000 0\n#@ between 2 send 0 33\ntick 1 keys 0000000 00000000 "
         "00000000\nend\n",
+        "mcphys 1\nscenario a\nsource o2\nprotocol 777\nworld 0 256\n"
+        "start 0000000000000000 0000000000000000 0000000000000000 "
+        "0000000000000000 0000000000000000 0000000000000000 00000000 "
+        "00000000 0\n#@ use 1 1\ntick 1 keys 0000000 00000000 "
+        "00000000\nend\n",
+        "mcphys 1\nscenario a\nsource o1\nprotocol 777\nworld 0 256\n"
+        "start 0000000000000000 0000000000000000 0000000000000000 "
+        "0000000000000000 0000000000000000 0000000000000000 00000000 "
+        "00000000 0\ntick 1 move 00000000 00000000 0 0 0 00000000 "
+        "00000000\n#@ use 1 1\nend\n",
+        "mcphys 1\nscenario a\nsource o2\nprotocol 777\nworld 0 256\n"
+        "start 0000000000000000 0000000000000000 0000000000000000 "
+        "0000000000000000 0000000000000000 0000000000000000 00000000 "
+        "00000000 0\ntick 1 keys 0000000 00000000 00000000\n"
+        "#@ setup-packet 107 03\nend\n",
+        "mcphys 1\nscenario a\nsource o2\nprotocol 777\nworld 0 256\n"
+        "#@ setup-packet 107 0\n"
+        "start 0000000000000000 0000000000000000 0000000000000000 "
+        "0000000000000000 0000000000000000 0000000000000000 00000000 "
+        "00000000 0\nend\n",
+        "mcphys 1\nscenario a\nsource o2\nprotocol 777\nworld 0 256\n"
+        "#@ prediction-sequence x\n"
+        "start 0000000000000000 0000000000000000 0000000000000000 "
+        "0000000000000000 0000000000000000 0000000000000000 00000000 "
+        "00000000 0\nend\n",
     };
     for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); i++) {
         Trace bad;

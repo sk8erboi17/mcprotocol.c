@@ -265,6 +265,7 @@
 #define mc_world_get_block                        movetest_mc_world_get_block
 #define mc_world_set_block                        movetest_mc_world_set_block
 #define mc_world_set_border                       movetest_mc_world_set_border
+#define mc_world_set_prediction_sequence          movetest_mc_world_set_prediction_sequence
 #include "api.c"
 
 #include <stdio.h>

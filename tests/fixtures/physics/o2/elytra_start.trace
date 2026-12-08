@@ -21,6 +21,11 @@ option sprintWindow 7
 border 0000000000000000 0000000000000000 418c9c3700000000
 #@ hidden positionReminder=0 xLast=40a4110000000000 yLast=c044000000000000 zLast=4021000000000000 yRotLast=00000000 xRotLast=00000000 lastOnGround=true lastHorizontalCollision=false wasSprinting=false lastSentInput=Input[forward=false, backward=false, left=false, right=false, jump=false, shift=false, sprint=false] sprintTriggerTime=0 autoJumpTime=0 jumpTriggerTime=0 noJumpDelay=0 wasTouchingWater=false wasEyeInWater=false food=20
 #@ inventory selected=0 mainhand=0 minecraft:air chest=1 minecraft:elytra food=20
+# Added after recording (the recorder now writes these lines itself): the
+# start inventory as container_set_content of container 0 (stateId 0, not
+# recorded), rebuilt from the scenario setup (clear, then item replace) and
+# encoded with the 26.3 codecs.
+#@ setup-packet 18 00002e00000000000001ce07000000000000000000000000000000000000000000000000000000000000000000000000000000000000  # container_set_content
 start 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 1
 #@ start-state 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 0000000000000000 0 5
 tick 1 keys 0000000 00000000 00000000
