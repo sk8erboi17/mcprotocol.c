@@ -1988,9 +1988,10 @@ static const char *const packet_names_29_play_clientbound[] = {
 
 /* Protocol 777 (26.3). No minecraft-data schema exists for this release yet;
  * the tables are the 776 tables with the insertions and removals published in
- * ViaVersion 5.12.0 ClientboundPackets26_3, ServerboundPackets26_3 and
+ * ViaVersion ClientboundPackets26_3, ServerboundPackets26_3 and
  * ClientboundConfigurationPackets26_3 (enum ordinal == wire ID), cross-checked
- * against PacketEvents 2.14.0. Serverbound SWING is gone: 26.3 clients send
+ * against PacketEvents; taken from ViaVersion 5.12.0/PacketEvents 2.14.0 and
+ * unchanged in 5.12.3/2.15.0. Serverbound SWING is gone: 26.3 clients send
  * PUNCH and the server answers with SWING_ANIMATION. */
 static const char *const packet_names_30_login_serverbound[] = {
     "login_start", "encryption_begin", "login_plugin_response", "login_acknowledged",
@@ -21076,13 +21077,17 @@ static bool mc_generated_skip_slot_component_type(McReader *reader,
  * schema/derived/777-protocol.json = minecraft-data 26.1 (protocol.json sha256
  * a5fda872e2d425d1f35a8ab7e042148f4944ac1a7f0c3c5380b64b06d383bc0d) with the
  * 26.2/26.3 component deltas listed in schema/derived/26.3-wire-delta.md §B:
- * 122 component IDs; sulfur_cube_content (26.2) is a full Slot; swing_animation
- * and map_color removed; attack/interact animation, block_transformer,
- * villager_food, compostable, cooking/brewing fuel, mob_visibility,
- * provides_pottery_pattern, sign_text_front/back, waxed and cushion/color added;
- * new codecs for consumable/death_protection (teleport_randomly + Bool), trim
- * and provides_trim_material (palette id), instrument (durability damage, single
- * source: ViaVersion only) and pot_decorations (four optional templates).
+ * 122 component IDs; sulfur_cube_content (26.2) is an ItemStackTemplate;
+ * swing_animation and map_color removed; attack/interact animation,
+ * block_transformer, villager_food, compostable, cooking/brewing fuel,
+ * mob_visibility, provides_pottery_pattern, sign_text_front/back, waxed and
+ * cushion/color added; new codecs for consumable/death_protection
+ * (teleport_randomly + Bool), trim and provides_trim_material (palette id),
+ * instrument (durability damage) and pot_decorations (four optional
+ * templates). The consumable animation is the 12-value 1.21.11+ enum
+ * (5 trident, 11 spear); the minecraft-data 26.1 base still had the older
+ * 11-value list. Re-verified against ViaVersion 5.12.3 and PacketEvents
+ * 2.15.0.
  * Regenerate with tools/schema_compiler.py ComponentValidatorCompiler(doc, 777)
  * and the mc_generated_777 -> mc_derived_777 prefix rename. */
 /* Complete bounded Slot component validator for protocol 777. */
@@ -22113,7 +22118,7 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
         }
         int32_t mc_animation_72 = 0;
         if (!mc_reader_varint(reader, &mc_animation_72)) return false;
-        if (mc_animation_72 != 0 && mc_animation_72 != 1 && mc_animation_72 != 2 && mc_animation_72 != 3 && mc_animation_72 != 4 && mc_animation_72 != 5 && mc_animation_72 != 6 && mc_animation_72 != 7 && mc_animation_72 != 8 && mc_animation_72 != 9 && mc_animation_72 != 10) {
+        if (mc_animation_72 != 0 && mc_animation_72 != 1 && mc_animation_72 != 2 && mc_animation_72 != 3 && mc_animation_72 != 4 && mc_animation_72 != 5 && mc_animation_72 != 6 && mc_animation_72 != 7 && mc_animation_72 != 8 && mc_animation_72 != 9 && mc_animation_72 != 10 && mc_animation_72 != 11) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
         if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
@@ -25475,7 +25480,7 @@ static McParticleProfile typed_particle_profile(int protocol)
         113, 14, 15, 21, 47, 38, 103, 48, 49, 36, 8, 16, 46, 42};
     /* 26.2 (776) inserted seven particles before falling_dust and 26.3
      * (777) three poplar-leaves particles at 43-45; both lists come from the
-     * ViaVersion 5.12.0 identifiers, matching PacketEvents 2.14.0. */
+     * ViaVersion 5.12.0-5.12.3 identifiers, matching PacketEvents 2.14.0-2.15.0. */
     if (protocol == 775) return (McParticleProfile){116, 1, 2, 29, 111, 115,
         14, 15, 21, 47, 38, 105, 48, 49, 36, 8, 16, 46, 42};
     if (protocol == 776) return (McParticleProfile){124, 1, 2, 36, 118, 122,
@@ -27842,6 +27847,11 @@ bool mc_chunk_section_iterator_next(McChunkSectionIterator *iterator,
     const bool has_fluid_count = iterator->protocol >= 775;
     const bool block_storage_padded = iterator->protocol >= 735;
     const bool fixed_storage = iterator->protocol >= 770;
+    /* The direct (global) block palette is ceil(log2(block-state count))
+     * bits wide: 26.2 has 32366 states (15 bits), 26.3 has 35723 (16 bits;
+     * schema/derived/26.3-wire-delta.md, "Chunk sections"). With padded
+     * fixed storage both widths still pack 4 values per long. */
+    const uint8_t block_direct_max_bits = iterator->protocol >= 777 ? 16U : 15U;
     if ((has_non_air_block_count
             && (!mc_reader_u16(&iterator->reader,
                     &decoded.non_air_block_count)
@@ -27849,8 +27859,9 @@ bool mc_chunk_section_iterator_next(McChunkSectionIterator *iterator,
         || (has_fluid_count
             && (!mc_reader_u16(&iterator->reader, &decoded.fluid_count)
                 || decoded.fluid_count > 4096U))
-        || !typed_read_palette(&iterator->reader, 4096U, 8U, 15U,
-            block_storage_padded, fixed_storage, &blocks)) {
+        || !typed_read_palette(&iterator->reader, 4096U, 8U,
+            block_direct_max_bits, block_storage_padded, fixed_storage,
+            &blocks)) {
         return typed_invalid(&iterator->reader);
     }
     if (iterator->protocol <= 404) {
@@ -27916,8 +27927,10 @@ static bool typed_palette_entry(McBytes palette, uint32_t index,
 bool mc_chunk_section_block_state(const McChunkSectionView *section,
     uint32_t block_index, int32_t *state_id)
 {
+    /* 16 is the 26.3 (777) direct palette width; the iterator never yields
+     * it for older protocols, which stop at 15. */
     if (section == NULL || state_id == NULL || block_index >= 4096U
-        || section->block_bits_per_entry > 15U) {
+        || section->block_bits_per_entry > 16U) {
         return false;
     }
     if (section->block_bits_per_entry == 0U) {

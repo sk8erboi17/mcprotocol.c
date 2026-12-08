@@ -244,14 +244,19 @@ packets. Family-based codecs cover the declared cross-version Tier A/Tier B
 surface without adding another production source file.
 
 Protocol 777 (26.3) has no minecraft-data schema yet. Its packet tables and
-hand-written codec branches follow the cited ViaVersion 5.12.0/PacketEvents
-2.14.0 delta in `schema/derived/26.3-wire-delta.md`; its Slot validator is
-compiled by the same `ComponentValidatorCompiler` from
+hand-written codec branches follow the cited delta in
+`schema/derived/26.3-wire-delta.md`, first derived from ViaVersion
+5.12.0/PacketEvents 2.14.0 and re-verified against ViaVersion
+5.12.3/PacketEvents 2.15.0 (its §H lists every relevant change). Its Slot
+validator is compiled by the same `ComponentValidatorCompiler` from
 `schema/derived/777-protocol.json` and lives just after the generated region,
 so the 776 manifest hashes stay meaningful. The same evidence corrected the
-776 particle IDs (26.2 inserted seven particles). Both 776 and 777 fully
-validate `sulfur_cube_content`, including its nested ItemStackTemplate patch;
-there is no opaque item-component tail.
+776 particle IDs (26.2 inserted seven particles). The re-verification also made
+two 777-only corrections: chunk sections accept the 16-bit direct block-state
+palette (26.3 has 35723 block states; 26.2 stays at 15 bits), and the
+`consumable` animation accepts the 12-value 1.21.11+ list (5 `trident`,
+11 `spear`). Both 776 and 777 fully validate `sulfur_cube_content`, including
+its nested ItemStackTemplate patch; there is no opaque item-component tail.
 
 With `minecraft-data` checked out next to this repository:
 

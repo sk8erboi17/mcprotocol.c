@@ -624,6 +624,77 @@ static void test_indirect_chunk_palette_indexing(void)
     }
 }
 
+/* One 1.21.5+ (fixed storage, fluid count) section whose block states use the
+ * direct palette: no palette entries, 1024 longs of padded values. Only the
+ * first word is non-zero. */
+static void encode_direct_block_section(McPacket *packet, uint8_t bits,
+    uint64_t first_word)
+{
+    assert(mc_packet_u16(packet, 4096U));
+    assert(mc_packet_u16(packet, 0U));
+    assert(mc_packet_u8(packet, bits));
+    for (uint32_t word = 0U; word < 1024U; ++word) {
+        assert(mc_packet_u64(packet, word == 0U ? first_word : 0U));
+    }
+    assert(mc_packet_u8(packet, 0U));
+    assert(mc_packet_varint(packet, 39));
+}
+
+/* 26.3 (777) has 35723 block states, so its direct block palette is 16 bits
+ * wide (ViaVersion 5.12.3 sizes it as ceilLog2 of the mapped state count;
+ * PacketEvents 2.15.0 GlobalPalette.BITS_PER_ENTRY = 16). 26.2 (776) has
+ * 32366 states and stays at 15 bits. */
+static void test_777_direct_block_palette(void)
+{
+    static unsigned char bytes[8448];
+    McPacket packet;
+    McChunkSectionIterator iterator;
+    McChunkSectionView section;
+    int32_t state_id = -1;
+
+    mc_packet_init(&packet, bytes, sizeof(bytes));
+    encode_direct_block_section(&packet, 16U,
+        (UINT64_C(32768) << 16U) | UINT64_C(35722));
+    McChunkEnvelope chunk = {.chunk_data = {packet.data, packet.length}};
+    assert(mc_chunk_section_iterator_init(&chunk, 777, 1U, &iterator));
+    assert(mc_chunk_section_iterator_next(&iterator, &section));
+    assert(section.block_bits_per_entry == 16U);
+    assert(section.block_palette_count == 0U);
+    assert(section.block_long_count == 1024U);
+    assert(mc_chunk_section_block_state(&section, 0U, &state_id)
+        && state_id == 35722);
+    assert(mc_chunk_section_block_state(&section, 1U, &state_id)
+        && state_id == 32768);
+    assert(mc_chunk_section_block_state(&section, 4U, &state_id)
+        && state_id == 0);
+    assert(mc_reader_finish(&iterator.reader));
+
+    /* 776 tops out at 15 bits: the same section is rejected... */
+    assert(mc_chunk_section_iterator_init(&chunk, 776, 1U, &iterator));
+    assert(!mc_chunk_section_iterator_next(&iterator, &section));
+
+    /* ...and its own 15-bit direct section still decodes. */
+    mc_packet_init(&packet, bytes, sizeof(bytes));
+    encode_direct_block_section(&packet, 15U,
+        (UINT64_C(1) << 15U) | UINT64_C(32365));
+    chunk = (McChunkEnvelope){.chunk_data = {packet.data, packet.length}};
+    assert(mc_chunk_section_iterator_init(&chunk, 776, 1U, &iterator));
+    assert(mc_chunk_section_iterator_next(&iterator, &section));
+    assert(section.block_bits_per_entry == 15U);
+    assert(mc_chunk_section_block_state(&section, 0U, &state_id)
+        && state_id == 32365);
+    assert(mc_chunk_section_block_state(&section, 1U, &state_id)
+        && state_id == 1);
+    assert(mc_reader_finish(&iterator.reader));
+
+    /* 17 bits is past the 26.3 global palette. */
+    mc_packet_init(&packet, bytes, sizeof(bytes));
+    encode_direct_block_section(&packet, 17U, 0U);
+    chunk = (McChunkEnvelope){.chunk_data = {packet.data, packet.length}};
+    assert(mc_chunk_section_iterator_init(&chunk, 777, 1U, &iterator));
+    assert(!mc_chunk_section_iterator_next(&iterator, &section));
+}
+
 static bool bytes_equal_value(McBytes bytes, unsigned char value)
 {
     for (size_t index = 0U; index < bytes.size; ++index) {
@@ -708,6 +779,7 @@ int main(void)
     test_chunk_envelopes_and_sections();
     test_777_light_masks();
     test_indirect_chunk_palette_indexing();
+    test_777_direct_block_palette();
     test_legacy_chunk_section_views();
     puts("PASS bounded Tier B envelopes and exact metadata decoding");
     return 0;
