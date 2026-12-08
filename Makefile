@@ -32,6 +32,12 @@ FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
 	medium_fluid medium_local_player medium_blockdata
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
+MEDIUM_INVENTORY_TESTS = medium_itemdata medium_hash medium_inventory \
+	medium_menus medium_gamemode medium_light
+MEDIUM_INVENTORY_TEST_BINARIES = \
+	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INVENTORY_TESTS)))
+MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
+	tests/medium_light_trace_test
 
 .PHONY: all clean shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
@@ -39,6 +45,7 @@ MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces \
+	test-medium-inventory test-medium-inventory-traces \
 	fuzz-build fuzz-smoke check
 
 all: libmcprotocol.a
@@ -162,6 +169,15 @@ test-medium: $(MEDIUM_TEST_BINARIES)
 test-medium-traces: tests/medium_trace_test
 	./tests/medium_trace_test
 
+# MEDIUM inventory, containers, offhand and light. Not yet part of `test`:
+# INV-INT adds both targets there once the slots are integrated.
+test-medium-inventory: $(MEDIUM_INVENTORY_TEST_BINARIES)
+	@for test in $(MEDIUM_INVENTORY_TEST_BINARIES); do ./$$test || exit 1; done
+
+test-medium-inventory-traces: $(MEDIUM_INVENTORY_TRACE_BINARIES)
+	./tests/medium_inventory_trace_test
+	./tests/medium_light_trace_test
+
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py
 
@@ -240,9 +256,16 @@ tests/connect_profile_test: tests/connect_profile_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/connect_profile_test.c api.c -lz -o $@
 
-$(MEDIUM_TEST_BINARIES) tests/medium_trace_test: tests/%: tests/%.c api.c api.h
+$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
+	$(MEDIUM_INVENTORY_TRACE_BINARIES): tests/%: tests/%.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. $< api.c -lz -o $@
+
+# The inventory unit tests include api.c (to reach the static internals)
+# and are not linked with a second copy, so they need no shadow defines.
+$(MEDIUM_INVENTORY_TEST_BINARIES): tests/%: tests/%.c api.c api.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+		-I. $< -lz -o $@
 
 build/fuzz/%: tests/fuzz/%_fuzz.c tests/fuzz/fuzz_common.h api.c api.h
 	@mkdir -p build/fuzz
@@ -253,5 +276,6 @@ clean:
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \
-		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test
+		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
+		$(MEDIUM_INVENTORY_TEST_BINARIES) $(MEDIUM_INVENTORY_TRACE_BINARIES)
 	rm -rf build

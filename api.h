@@ -2686,6 +2686,268 @@ McWorld *mc_session_world(McSession *session);
 McLocalPlayer *mc_session_player(McSession *session);
 void mc_session_destroy(McSession *session);
 
+/* ------------------------------------------------------------
+ * MEDIUM: inventory, containers, offhand, light
+ *
+ * The client side of the 26.3 inventory: the player Inventory, the
+ * InventoryMenu and the menu the server opened, clicks applied as the
+ * vanilla client applies them (same local result, same container_click
+ * bytes), the hand keys (hotbar, swap offhand, drop, use, pick) and the
+ * client light engine. Like the rest of MEDIUM it speaks protocol 777 only.
+ * ------------------------------------------------------------ */
+
+/* An owned item stack. components holds the stack's DataComponentPatch
+ * exactly as the protocol 777 PLAY stream codec writes it: VarInt added
+ * count, VarInt removed count, each added entry (VarInt type id, then the
+ * value), then each removed type id. An empty patch is NULL/0. The empty
+ * stack is item_id 0 (minecraft:air) or count <= 0; its components are
+ * NULL/0. Stacks returned by the getters below are borrowed from the
+ * inventory and valid until the next call that changes it. Stacks a caller
+ * fills with mc_item_stack_set/copy/read own their bytes until
+ * mc_item_stack_clear. */
+typedef struct {
+    int32_t item_id;
+    int32_t count;
+    unsigned char *components;
+    size_t components_size;
+} McItemStack;
+
+/* init: the empty stack, owning nothing. set: copies the patch, which must
+ * be a valid 777 patch for the item. copy: deep copy into dst (dst must be
+ * initialized; its old bytes are released). clear: releases the bytes and
+ * leaves the empty stack. read: ItemStack.OPTIONAL_STREAM_CODEC.decode from
+ * reader into an initialized stack; write: its encode. max_stack_size is
+ * ItemStack.getMaxStackSize, same_item_same_components and matches are the
+ * ItemStack methods of the same name (component values compare as Java
+ * equals, not as bytes). */
+void mc_item_stack_init(McItemStack *stack);
+bool mc_item_stack_set(McItemStack *stack, int32_t item_id, int32_t count,
+    const unsigned char *components, size_t components_size, McError *error);
+bool mc_item_stack_copy(McItemStack *dst, const McItemStack *src,
+    McError *error);
+void mc_item_stack_clear(McItemStack *stack);
+bool mc_item_stack_is_empty(const McItemStack *stack);
+bool mc_item_stack_read(McItemStack *stack, McReader *reader, McError *error);
+bool mc_item_stack_write(const McItemStack *stack, McPacket *packet);
+int32_t mc_item_stack_max_stack_size(const McItemStack *stack);
+bool mc_item_stack_same_item_same_components(const McItemStack *a,
+    const McItemStack *b);
+bool mc_item_stack_matches(const McItemStack *a, const McItemStack *b);
+
+/* Player Inventory slots (net.minecraft.world.entity.player.Inventory):
+ * 0-8 hotbar, 9-35 main, then Inventory.EQUIPMENT_SLOT_MAPPING. */
+#define MC_INVENTORY_HOTBAR_SIZE 9
+#define MC_INVENTORY_MAIN_SIZE 36
+#define MC_INVENTORY_SLOT_FEET 36
+#define MC_INVENTORY_SLOT_LEGS 37
+#define MC_INVENTORY_SLOT_CHEST 38
+#define MC_INVENTORY_SLOT_HEAD 39
+#define MC_INVENTORY_SLOT_OFFHAND 40
+#define MC_INVENTORY_SLOT_BODY 41
+#define MC_INVENTORY_SLOT_SADDLE 42
+#define MC_INVENTORY_SIZE 43
+
+/* InventoryMenu (container id 0) slots: 0 craft result, 1-4 craft grid,
+ * 5-8 head/chest/legs/feet, 9-35 main, 36-44 hotbar, 45 offhand. */
+#define MC_CONTAINER_ID_INVENTORY 0
+#define MC_INVENTORY_MENU_SLOT_RESULT 0
+#define MC_INVENTORY_MENU_SLOT_OFFHAND 45
+#define MC_INVENTORY_MENU_SIZE 46
+
+/* ContainerInput ids (the click type of container_click). */
+#define MC_CONTAINER_INPUT_PICKUP 0
+#define MC_CONTAINER_INPUT_QUICK_MOVE 1
+#define MC_CONTAINER_INPUT_SWAP 2
+#define MC_CONTAINER_INPUT_CLONE 3
+#define MC_CONTAINER_INPUT_THROW 4
+#define MC_CONTAINER_INPUT_QUICK_CRAFT 5
+#define MC_CONTAINER_INPUT_PICKUP_ALL 6
+
+/* AbstractContainerMenu.SLOT_CLICKED_OUTSIDE, and the SWAP button that
+ * names the offhand instead of a hotbar slot (0-8). */
+#define MC_SLOT_CLICKED_OUTSIDE (-999)
+#define MC_SWAP_BUTTON_OFFHAND 40
+
+/* Menu types: the minecraft:menu registry ids of 26.3, plus the menus that
+ * have no registry id. */
+#define MC_MENU_INVENTORY (-1)        /* InventoryMenu: no other menu open */
+#define MC_MENU_HORSE (-2)            /* HorseInventoryMenu (mount_screen_open) */
+#define MC_MENU_NAUTILUS (-3)         /* NautilusInventoryMenu (mount_screen_open) */
+#define MC_MENU_GENERIC_9X1 0
+#define MC_MENU_GENERIC_9X2 1
+#define MC_MENU_GENERIC_9X3 2
+#define MC_MENU_GENERIC_9X4 3
+#define MC_MENU_GENERIC_9X5 4
+#define MC_MENU_GENERIC_9X6 5
+#define MC_MENU_GENERIC_3X3 6         /* dispenser, dropper */
+#define MC_MENU_CRAFTER_3X3 7
+#define MC_MENU_ANVIL 8
+#define MC_MENU_BEACON 9
+#define MC_MENU_BLAST_FURNACE 10
+#define MC_MENU_BREWING_STAND 11
+#define MC_MENU_CRAFTING 12
+#define MC_MENU_ENCHANTMENT 13
+#define MC_MENU_FURNACE 14
+#define MC_MENU_GRINDSTONE 15
+#define MC_MENU_HOPPER 16
+#define MC_MENU_LECTERN 17
+#define MC_MENU_LOOM 18
+#define MC_MENU_MERCHANT 19
+#define MC_MENU_SHULKER_BOX 20
+#define MC_MENU_SMITHING 21
+#define MC_MENU_SMOKER 22
+#define MC_MENU_CARTOGRAPHY_TABLE 23
+#define MC_MENU_STONECUTTER 24
+
+/* The player's containerMenu: the open menu, or the InventoryMenu (id 0,
+ * MC_MENU_INVENTORY) when none is open. state_id is the menu's stateId,
+ * slot_count its slots (player inventory slots included) and data_count its
+ * ContainerData properties (container_set_data). */
+typedef struct {
+    int32_t container_id;
+    int32_t menu_type;
+    int32_t state_id;
+    int32_t slot_count;
+    int32_t data_count;
+} McMenuInfo;
+
+typedef struct McInventory McInventory;
+
+/* Inventory of one local player: Inventory, InventoryMenu, the open menu,
+ * the carried stack and the MultiPlayerGameMode state the hand keys use.
+ * The player (and its world) must outlive the inventory; the inventory
+ * reads the player's game mode, abilities and rotation, and keeps the
+ * player's hand and armor items, which the physics reads, in step with its
+ * slots.
+ *
+ * apply_packet consumes protocol 777 PLAY clientbound packets (container
+ * contents, slots, data, open/close, cursor, held slot, player inventory,
+ * cooldowns, merchant offers, recipes, tags, login and respawn); ids it
+ * does not use are accepted and ignored, and a malformed payload fails
+ * without changing the inventory. Feed every PLAY packet to both the player
+ * and the inventory. apply_configuration_packet consumes CONFIGURATION
+ * clientbound packets (registry_data, update_tags, update_enabled_features):
+ * the item component hashes name dynamic registry entries by key.
+ *
+ * Getters: item returns Inventory.getItem(slot) (0 <= slot <
+ * MC_INVENTORY_SIZE); slot returns a slot of container_id (0 for the
+ * InventoryMenu, or the open menu's id); carried is the menu's carried
+ * stack. They return NULL for a slot or container that does not exist. */
+McInventory *mc_inventory_create(McLocalPlayer *player, McError *error);
+void mc_inventory_destroy(McInventory *inventory);
+bool mc_inventory_apply_packet(McInventory *inventory, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error);
+bool mc_inventory_apply_configuration_packet(McInventory *inventory,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error);
+const McItemStack *mc_inventory_item(const McInventory *inventory,
+    int32_t slot);
+int32_t mc_inventory_selected_slot(const McInventory *inventory);
+void mc_inventory_menu(const McInventory *inventory, McMenuInfo *info);
+const McItemStack *mc_inventory_slot(const McInventory *inventory,
+    int32_t container_id, int32_t slot);
+const McItemStack *mc_inventory_carried(const McInventory *inventory);
+bool mc_inventory_data(const McInventory *inventory, int32_t index,
+    int32_t *value);
+
+/* Actions. Each one does what the vanilla client does locally and passes
+ * the serverbound packets it sends to out, in send order. out may be NULL
+ * only for the inventory of an McSession (the packets then go through the
+ * session client). Invalid arguments fail with MC_ERROR_INVALID_ARGUMENT
+ * before anything is sent or changed; a click on a container that is not
+ * the containerMenu is ignored as the client ignores it (true, nothing
+ * sent).
+ *
+ * click: MultiPlayerGameMode.handleContainerInput. container_id must be the
+ * containerMenu's id, input a MC_CONTAINER_INPUT_* id; the click runs
+ * AbstractContainerMenu.clicked and sends one container_click with the
+ * changed slots and the carried stack as HashedStack values.
+ * click_button: the screen button paths (enchantment, stonecutter, loom,
+ * lectern, beacon and others): clickMenuButton, then container_button_click.
+ * close: LocalPlayer.closeContainer (container_close, then the client-side
+ * close; id 0 when only the player inventory screen is open).
+ * select_trade, rename_item, set_beacon and set_slot_state are the merchant,
+ * anvil, beacon and crafter screen actions. tick is MultiPlayerGameMode.tick
+ * (set_carried_item when the selected slot changed); call it once at the
+ * start of each client tick, before the hand keys and before
+ * mc_local_player_tick.
+ *
+ * Hand keys (Minecraft.handleKeybinds, no menu but the InventoryMenu open):
+ * select_hotbar is a hotbar key (the slot is sent by the next tick),
+ * swap_offhand the swap key (player_action SWAP_ITEM_WITH_OFFHAND), drop the
+ * drop key (DROP_ITEM, or DROP_ALL_ITEMS when full_stack), use_item the use
+ * key with nothing targeted (MAIN_HAND, then OFF_HAND, as
+ * Minecraft.startUseItem), release_use_item the release of the use key while
+ * an item is in use, pick_block and pick_entity the pick key (no local
+ * prediction). creative_set_slot is
+ * MultiPlayerGameMode.handleCreativeModeItemAdd (slot -1 is
+ * handleCreativeModeItemDrop) and needs infinite materials. */
+bool mc_inventory_click(McInventory *inventory, int32_t container_id,
+    int32_t slot, int32_t button, int32_t input, McPacketOutFn out,
+    void *userdata, McError *error);
+bool mc_inventory_click_button(McInventory *inventory, int32_t container_id,
+    int32_t button, McPacketOutFn out, void *userdata, McError *error);
+bool mc_inventory_close(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error);
+bool mc_inventory_select_trade(McInventory *inventory, int32_t index,
+    McPacketOutFn out, void *userdata, McError *error);
+bool mc_inventory_rename_item(McInventory *inventory, const char *name,
+    McPacketOutFn out, void *userdata, McError *error);
+bool mc_inventory_set_beacon(McInventory *inventory, int32_t primary_effect,
+    int32_t secondary_effect, McPacketOutFn out, void *userdata,
+    McError *error);
+bool mc_inventory_set_slot_state(McInventory *inventory, int32_t slot,
+    bool enabled, McPacketOutFn out, void *userdata, McError *error);
+bool mc_inventory_tick(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error);
+bool mc_inventory_select_hotbar(McInventory *inventory, int32_t slot,
+    McError *error);
+bool mc_inventory_swap_offhand(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error);
+bool mc_inventory_drop(McInventory *inventory, bool full_stack,
+    McPacketOutFn out, void *userdata, McError *error);
+bool mc_inventory_use_item(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error);
+bool mc_inventory_release_use_item(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error);
+bool mc_inventory_pick_block(McInventory *inventory, int32_t x, int32_t y,
+    int32_t z, bool include_data, McPacketOutFn out, void *userdata,
+    McError *error);
+bool mc_inventory_pick_entity(McInventory *inventory, int32_t entity_id,
+    bool include_data, McPacketOutFn out, void *userdata, McError *error);
+bool mc_inventory_creative_set_slot(McInventory *inventory, int32_t slot,
+    const McItemStack *stack, McPacketOutFn out, void *userdata,
+    McError *error);
+
+/* The HashOps CRC32C hash the client sends for one data component value
+ * (type is the minecraft:data_component_type id, value its 777 stream codec
+ * bytes), as HashedPatchMap builds it for container_click. Registry
+ * entries hash by key, so dynamic registries must have been received. */
+bool mc_inventory_component_hash(const McInventory *inventory,
+    int32_t component_type, const unsigned char *value, size_t size,
+    int32_t *hash, McError *error);
+
+/* Light: the client LevelLightEngine of the world. mc_world_light stores
+ * the sky and block light (0-15) at a position, as
+ * LevelLightEngine.getLayerListener(...).getLightValue; sky is 0 in a
+ * dimension without sky light. It returns false for a NULL world or a y
+ * outside the light sections. Light data from chunk and light_update
+ * packets and the checks of block changes are queued; mc_world_light_update
+ * runs the light part of ClientLevel.update (pollLightUpdates, then
+ * runLightUpdates), which the client runs once per frame: call it at least
+ * once per client tick. A world from mc_world_create starts lit as an
+ * all-air world with sky light; mc_world_set_sky_light sets
+ * DimensionType.hasSkyLight for it and relights. The world of an McSession
+ * follows the dimension type of its level. */
+bool mc_world_light(const McWorld *world, int32_t x, int32_t y, int32_t z,
+    int32_t *sky, int32_t *block);
+bool mc_world_light_update(McWorld *world, McError *error);
+bool mc_world_set_sky_light(McWorld *world, bool has_sky_light,
+    McError *error);
+
+/* The inventory of the session's local player (owned by the session). */
+McInventory *mc_session_inventory(McSession *session);
+
 #endif /* MC_MEDIUM_AVAILABLE */
 
 /* ============================================================

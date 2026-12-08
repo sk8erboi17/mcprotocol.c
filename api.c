@@ -49736,4 +49736,2635 @@ void mc_session_destroy(McSession *session)
 
 /* ===== MEDIUM PUBLIC END ===== */
 
+/* ----- MEDIUM slot boundary: PUBLIC | INV-PROTOTYPES ----- */
+
+/* ===== MEDIUM INV-PROTOTYPES BEGIN ===== */
+/* Owner: INV-SKEL (contracts; INV-INT reconciles). */
+/*
+ * MEDIUM sub-projects 2 and 3: inventory, containers, offhand and light.
+ * Owner: INV-SKEL (written once) and INV-INT (reconciliation). No other task
+ * edits this slot; see docs/superpowers/plans/medium-inventory-slot-ownership.md.
+ * A task that needs a cross-slot function missing here declares it in its
+ * own slot and reports it.
+ *
+ * Rules for every slot from here to INV-PUBLIC, on top of the MEDIUM
+ * PROTOTYPES rules (one-line Mojang Class.method comment on every ported
+ * function, Java types and operation order, no libm, no copied code):
+ * - The slots follow the physics PUBLIC slot so feat/medium-physics and
+ *   feat/medium-inventory-light merge without conflicts. No physics slot is
+ *   edited on this branch: the integration hooks at the end of this slot
+ *   are called from WORLD, LOCAL-PLAYER and PROTOTYPES only by INV-INT.
+ * - An item stack is an McItemStack that owns its DataComponentPatch bytes
+ *   (777 PLAY stream form, counts included; NULL/0 for an empty patch).
+ *   Copy with mc777_stack_copy, never by struct assignment, and release
+ *   with mc777_stack_clear. A count <= 0 or item 0 is ItemStack.EMPTY.
+ * - Component values compare as Java equals (mc777_component_equals), never
+ *   as raw bytes: maps and sets may encode in different orders. Patches
+ *   received from the server are normalized against the Item prototype
+ *   (PatchedDataComponentMap drops entries equal to the default); patches
+ *   built locally go through mc777_patch_set, which keeps that invariant
+ *   and Reference2ObjectArrayMap insertion order.
+ * - container_click: changedSlots is written in Int2ObjectOpenHashMap
+ *   iteration order (mc777_gm_changed_slot_order), which is deterministic.
+ *   HashedPatchMap entries (IdentityHashMap / identity set in vanilla, so
+ *   any order is valid) are written in ascending component type id;
+ *   traces compare them sorted.
+ * - Tags (update_tags), recipe property sets and stonecutter recipes
+ *   (update_recipes), enabled features (update_enabled_features) and
+ *   dynamic registry keys (registry_data) start empty, as on a vanilla
+ *   client before the server sends them. Nothing falls back to vanilla
+ *   data except the static registries and Item prototypes generated in
+ *   GENERATED-777-ITEMS (and the enchantment definitions of the vanilla
+ *   known pack).
+ * - Every serverbound packet leaves through mc777_inv_send, which writes to
+ *   the McPacketOutFn of the running action or, when that is NULL, to the
+ *   session sender (mc777_inv_set_default_out).
+ * - Every public entry point that may change Inventory items ends with
+ *   mc777_inv_sync_equipment, so the physics sees the hands and armor.
+ */
+
+#define MC777_INV_HOTBAR_SIZE 9            /* Inventory.getSelectionSize() */
+#define MC777_INV_MAIN_SIZE 36             /* Inventory.INVENTORY_SIZE */
+#define MC777_INV_SLOT_FEET 36             /* Inventory.EQUIPMENT_SLOT_MAPPING */
+#define MC777_INV_SLOT_LEGS 37
+#define MC777_INV_SLOT_CHEST 38
+#define MC777_INV_SLOT_HEAD 39
+#define MC777_INV_SLOT_OFFHAND 40          /* Inventory.SLOT_OFFHAND */
+#define MC777_INV_SLOT_BODY 41
+#define MC777_INV_SLOT_SADDLE 42
+#define MC777_INV_SIZE 43                  /* Inventory.getContainerSize() */
+#define MC777_INV_MENU_SIZE 46             /* InventoryMenu slots */
+#define MC777_INV_MENU_SLOT_OFFHAND 45     /* InventoryMenu.SHIELD_SLOT */
+#define MC777_CONTAINER_ID_INVENTORY 0     /* InventoryMenu.CONTAINER_ID */
+#define MC777_MENU_MAX_SLOTS 90            /* generic_9x6: 54 + 36 player slots */
+#define MC777_MENU_CONTAINERS 3            /* containers a menu owns besides the player Inventory */
+#define MC777_MENU_CONTAINER_MAX 54        /* largest menu-owned container (generic_9x6) */
+#define MC777_MENU_MAX_DATA 10             /* crafter_3x3 and enchantment ContainerData */
+#define MC777_MENU_TYPE_COUNT 25           /* BuiltInRegistries.MENU.size() in 26.3 */
+#define MC777_SLOT_CLICKED_OUTSIDE (-999)  /* AbstractContainerMenu.SLOT_CLICKED_OUTSIDE */
+#define MC777_STATE_ID_MASK 32767          /* AbstractContainerMenu.incrementStateId mask */
+#define MC777_CLICK_MAX_CHANGED_SLOTS 128  /* ServerboundContainerClickPacket.MAX_SLOT_COUNT */
+#define MC777_HASHED_PATCH_MAX 256         /* HashedPatchMap.STREAM_CODEC map/set limit */
+#define MC777_ANVIL_NAME_MAX 50            /* AnvilMenu.MAX_NAME_LENGTH (UTF-16 units) */
+#define MC777_SWAP_BUTTON_OFFHAND 40       /* SWAP button naming Inventory.SLOT_OFFHAND */
+
+/* ContainerInput ids */
+#define MC777_INPUT_PICKUP 0
+#define MC777_INPUT_QUICK_MOVE 1
+#define MC777_INPUT_SWAP 2
+#define MC777_INPUT_CLONE 3
+#define MC777_INPUT_THROW 4
+#define MC777_INPUT_QUICK_CRAFT 5
+#define MC777_INPUT_PICKUP_ALL 6
+
+/* AbstractContainerMenu quickcraft header (mask & 3) and type ((mask >> 2) & 3) */
+#define MC777_QUICKCRAFT_HEADER_START 0
+#define MC777_QUICKCRAFT_HEADER_CONTINUE 1
+#define MC777_QUICKCRAFT_HEADER_END 2
+#define MC777_QUICKCRAFT_TYPE_CHARITABLE 0
+#define MC777_QUICKCRAFT_TYPE_GREEDY 1
+#define MC777_QUICKCRAFT_TYPE_CLONE 2
+
+/* ServerboundPlayerActionPacket.Action ordinals (26.3 adds CHANGE_DESTROY_DIRECTION) */
+#define MC777_PLAYER_ACTION_DROP_ALL_ITEMS 4
+#define MC777_PLAYER_ACTION_DROP_ITEM 5
+#define MC777_PLAYER_ACTION_RELEASE_USE_ITEM 6
+#define MC777_PLAYER_ACTION_SWAP_ITEM_WITH_OFFHAND 7
+
+/* InteractionHand ordinals */
+#define MC777_HAND_MAIN 0
+#define MC777_HAND_OFF 1
+
+/* Protocol 777 packet ids used by these slots (Mojang 26.3 registration
+ * order; the prefix keeps them apart from the LOCAL-PLAYER constants). */
+#define MC777_INV_SB_CONTAINER_BUTTON_CLICK 17
+#define MC777_INV_SB_CONTAINER_CLICK 18
+#define MC777_INV_SB_CONTAINER_CLOSE 19
+#define MC777_INV_SB_CONTAINER_SLOT_STATE_CHANGED 20
+#define MC777_INV_SB_PICK_ITEM_FROM_BLOCK 36
+#define MC777_INV_SB_PICK_ITEM_FROM_ENTITY 37
+#define MC777_INV_SB_PLAYER_ACTION 41
+#define MC777_INV_SB_RENAME_ITEM 49
+#define MC777_INV_SB_SELECT_TRADE 52
+#define MC777_INV_SB_SET_BEACON 53
+#define MC777_INV_SB_SET_CARRIED_ITEM 54
+#define MC777_INV_SB_SET_CREATIVE_MODE_SLOT 57
+#define MC777_INV_SB_USE_ITEM 67
+#define MC777_INV_CB_BLOCK_UPDATE 8
+#define MC777_INV_CB_CONTAINER_CLOSE 17
+#define MC777_INV_CB_CONTAINER_SET_CONTENT 18
+#define MC777_INV_CB_CONTAINER_SET_DATA 19
+#define MC777_INV_CB_CONTAINER_SET_SLOT 20
+#define MC777_INV_CB_COOLDOWN 22
+#define MC777_INV_CB_FORGET_LEVEL_CHUNK 38
+#define MC777_INV_CB_GAME_EVENT 39
+#define MC777_INV_CB_MOUNT_SCREEN_OPEN 42
+#define MC777_INV_CB_LEVEL_CHUNK_WITH_LIGHT 46
+#define MC777_INV_CB_LIGHT_UPDATE 49
+#define MC777_INV_CB_LOGIN 50
+#define MC777_INV_CB_MERCHANT_OFFERS 53
+#define MC777_INV_CB_OPEN_SCREEN 60
+#define MC777_INV_CB_RESPAWN 84
+#define MC777_INV_CB_SECTION_BLOCKS_UPDATE 86
+#define MC777_INV_CB_SET_CURSOR_ITEM 98
+#define MC777_INV_CB_SET_HELD_SLOT 107
+#define MC777_INV_CB_SET_PLAYER_INVENTORY 110
+#define MC777_INV_CB_UPDATE_RECIPES 136
+#define MC777_INV_CB_UPDATE_TAGS 137
+#define MC777_INV_CFG_REGISTRY_DATA 7
+#define MC777_INV_CFG_UPDATE_ENABLED_FEATURES 13
+#define MC777_INV_CFG_UPDATE_TAGS 14
+
+/* FeatureFlags of 26.3 (bits of McInventory.enabled_features) */
+#define MC777_FEATURE_VANILLA (1U << 0)
+#define MC777_FEATURE_TRADE_REBALANCE (1U << 1)
+#define MC777_FEATURE_REDSTONE_EXPERIMENTS (1U << 2)
+#define MC777_FEATURE_MINECART_IMPROVEMENTS (1U << 3)
+
+/* minecraft:data_component_type registry ids of 26.3 (122 types). */
+#define MC777_DC_CUSTOM_DATA                       0
+#define MC777_DC_MAX_STACK_SIZE                    1
+#define MC777_DC_MAX_DAMAGE                        2
+#define MC777_DC_DAMAGE                            3
+#define MC777_DC_UNBREAKABLE                       4
+#define MC777_DC_USE_EFFECTS                       5
+#define MC777_DC_CUSTOM_NAME                       6
+#define MC777_DC_MINIMUM_ATTACK_CHARGE             7
+#define MC777_DC_DAMAGE_TYPE                       8
+#define MC777_DC_ITEM_NAME                         9
+#define MC777_DC_ITEM_MODEL                       10
+#define MC777_DC_LORE                             11
+#define MC777_DC_RARITY                           12
+#define MC777_DC_ENCHANTMENTS                     13
+#define MC777_DC_CAN_PLACE_ON                     14
+#define MC777_DC_CAN_BREAK                        15
+#define MC777_DC_ATTRIBUTE_MODIFIERS              16
+#define MC777_DC_CUSTOM_MODEL_DATA                17
+#define MC777_DC_TOOLTIP_DISPLAY                  18
+#define MC777_DC_REPAIR_COST                      19
+#define MC777_DC_CREATIVE_SLOT_LOCK               20  /* transient */
+#define MC777_DC_ENCHANTMENT_GLINT_OVERRIDE       21
+#define MC777_DC_INTANGIBLE_PROJECTILE            22
+#define MC777_DC_FOOD                             23
+#define MC777_DC_CONSUMABLE                       24
+#define MC777_DC_USE_REMAINDER                    25
+#define MC777_DC_USE_COOLDOWN                     26
+#define MC777_DC_DAMAGE_RESISTANT                 27
+#define MC777_DC_TOOL                             28
+#define MC777_DC_WEAPON                           29
+#define MC777_DC_ATTACK_RANGE                     30
+#define MC777_DC_ENCHANTABLE                      31
+#define MC777_DC_EQUIPPABLE                       32
+#define MC777_DC_REPAIRABLE                       33
+#define MC777_DC_GLIDER                           34
+#define MC777_DC_TOOLTIP_STYLE                    35
+#define MC777_DC_DEATH_PROTECTION                 36
+#define MC777_DC_BLOCKS_ATTACKS                   37
+#define MC777_DC_PIERCING_WEAPON                  38
+#define MC777_DC_KINETIC_WEAPON                   39
+#define MC777_DC_ATTACK_ANIMATION                 40
+#define MC777_DC_INTERACT_ANIMATION               41
+#define MC777_DC_ADDITIONAL_TRADE_COST            42  /* transient */
+#define MC777_DC_BLOCK_TRANSFORMER                43
+#define MC777_DC_VILLAGER_FOOD                    44
+#define MC777_DC_STORED_ENCHANTMENTS              45
+#define MC777_DC_DYE                              46
+#define MC777_DC_DYED_COLOR                       47
+#define MC777_DC_MAP_ID                           48
+#define MC777_DC_MAP_DECORATIONS                  49
+#define MC777_DC_MAP_POST_PROCESSING              50  /* transient */
+#define MC777_DC_CHARGED_PROJECTILES              51
+#define MC777_DC_BUNDLE_CONTENTS                  52
+#define MC777_DC_POTION_CONTENTS                  53
+#define MC777_DC_POTION_DURATION_SCALE            54
+#define MC777_DC_SUSPICIOUS_STEW_EFFECTS          55
+#define MC777_DC_WRITABLE_BOOK_CONTENT            56
+#define MC777_DC_WRITTEN_BOOK_CONTENT             57
+#define MC777_DC_TRIM                             58
+#define MC777_DC_DEBUG_STICK_STATE                59
+#define MC777_DC_ENTITY_DATA                      60
+#define MC777_DC_BUCKET_ENTITY_DATA               61
+#define MC777_DC_BLOCK_ENTITY_DATA                62
+#define MC777_DC_INSTRUMENT                       63
+#define MC777_DC_PROVIDES_TRIM_MATERIAL           64
+#define MC777_DC_OMINOUS_BOTTLE_AMPLIFIER         65
+#define MC777_DC_JUKEBOX_PLAYABLE                 66
+#define MC777_DC_PROVIDES_BANNER_PATTERNS         67
+#define MC777_DC_RECIPES                          68
+#define MC777_DC_LODESTONE_TRACKER                69
+#define MC777_DC_FIREWORK_EXPLOSION               70
+#define MC777_DC_FIREWORKS                        71
+#define MC777_DC_PROFILE                          72
+#define MC777_DC_NOTE_BLOCK_SOUND                 73
+#define MC777_DC_BANNER_PATTERNS                  74
+#define MC777_DC_BASE_COLOR                       75
+#define MC777_DC_POT_DECORATIONS                  76
+#define MC777_DC_CONTAINER                        77
+#define MC777_DC_BLOCK_STATE                      78
+#define MC777_DC_BEES                             79
+#define MC777_DC_SULFUR_CUBE_CONTENT              80
+#define MC777_DC_LOCK                             81
+#define MC777_DC_CONTAINER_LOOT                   82
+#define MC777_DC_BREAK_SOUND                      83
+#define MC777_DC_COMPOSTABLE                      84
+#define MC777_DC_COOKING_FUEL                     85
+#define MC777_DC_BREWING_FUEL                     86
+#define MC777_DC_MOB_VISIBILITY                   87
+#define MC777_DC_VILLAGER_VARIANT                 88
+#define MC777_DC_WOLF_VARIANT                     89
+#define MC777_DC_WOLF_SOUND_VARIANT               90
+#define MC777_DC_WOLF_COLLAR                      91
+#define MC777_DC_FOX_VARIANT                      92
+#define MC777_DC_SALMON_SIZE                      93
+#define MC777_DC_PARROT_VARIANT                   94
+#define MC777_DC_TROPICAL_FISH_PATTERN            95
+#define MC777_DC_TROPICAL_FISH_BASE_COLOR         96
+#define MC777_DC_TROPICAL_FISH_PATTERN_COLOR      97
+#define MC777_DC_MOOSHROOM_VARIANT                98
+#define MC777_DC_RABBIT_VARIANT                   99
+#define MC777_DC_PIG_VARIANT                     100
+#define MC777_DC_PIG_SOUND_VARIANT               101
+#define MC777_DC_COW_VARIANT                     102
+#define MC777_DC_COW_SOUND_VARIANT               103
+#define MC777_DC_CHICKEN_VARIANT                 104
+#define MC777_DC_CHICKEN_SOUND_VARIANT           105
+#define MC777_DC_ZOMBIE_NAUTILUS_VARIANT         106
+#define MC777_DC_FROG_VARIANT                    107
+#define MC777_DC_HORSE_VARIANT                   108
+#define MC777_DC_PAINTING_VARIANT                109
+#define MC777_DC_LLAMA_VARIANT                   110
+#define MC777_DC_AXOLOTL_VARIANT                 111
+#define MC777_DC_CAT_VARIANT                     112
+#define MC777_DC_CAT_SOUND_VARIANT               113
+#define MC777_DC_CAT_COLLAR                      114
+#define MC777_DC_SHEEP_COLOR                     115
+#define MC777_DC_SHULKER_COLOR                   116
+#define MC777_DC_PROVIDES_POTTERY_PATTERN        117
+#define MC777_DC_SIGN_TEXT_FRONT                 118
+#define MC777_DC_SIGN_TEXT_BACK                  119
+#define MC777_DC_WAXED                           120
+#define MC777_DC_CUSHION_COLOR                   121
+#define MC777_DC_TYPE_COUNT 122
+
+typedef enum {                     /* RecipePropertySet keys (update_recipes itemSets) */
+    MC777_RECIPE_SET_SMITHING_BASE = 0,
+    MC777_RECIPE_SET_SMITHING_TEMPLATE,
+    MC777_RECIPE_SET_SMITHING_ADDITION,
+    MC777_RECIPE_SET_FURNACE_INPUT,
+    MC777_RECIPE_SET_BLAST_FURNACE_INPUT,
+    MC777_RECIPE_SET_SMOKER_INPUT,
+    MC777_RECIPE_SET_CAMPFIRE_INPUT,
+    MC777_RECIPE_SET_BREWING_INPUT,
+    MC777_RECIPE_SET_BREWING_REAGENT,
+    MC777_RECIPE_SET_COUNT
+} Mc777RecipeSet;
+
+typedef enum {                     /* Slot subclasses and anonymous Slot overrides of 26.3 */
+    MC777_SLOT_KIND_PLAIN = 0,       /* Slot */
+    MC777_SLOT_KIND_RESULT,          /* ResultSlot (InventoryMenu, CraftingMenu) */
+    MC777_SLOT_KIND_ARMOR,           /* ArmorSlot (InventoryMenu armor, mount saddle and body) */
+    MC777_SLOT_KIND_OFFHAND,         /* InventoryMenu slot 45 (anonymous Slot) */
+    MC777_SLOT_KIND_FURNACE_FUEL,    /* FurnaceFuelSlot */
+    MC777_SLOT_KIND_FURNACE_RESULT,  /* FurnaceResultSlot */
+    MC777_SLOT_KIND_SHULKER_BOX,     /* ShulkerBoxSlot */
+    MC777_SLOT_KIND_CRAFTER,         /* CrafterSlot */
+    MC777_SLOT_KIND_NON_INTERACTIVE_RESULT, /* NonInteractiveResultSlot (crafter) */
+    MC777_SLOT_KIND_MERCHANT_RESULT, /* MerchantResultSlot */
+    MC777_SLOT_KIND_BEACON_PAYMENT,  /* BeaconMenu.PaymentSlot */
+    MC777_SLOT_KIND_BREWING_POTION,  /* BrewingStandMenu.PotionSlot */
+    MC777_SLOT_KIND_BREWING_INGREDIENT, /* BrewingStandMenu.IngredientsSlot */
+    MC777_SLOT_KIND_BREWING_FUEL,    /* BrewingStandMenu.FuelSlot */
+    MC777_SLOT_KIND_ENCHANT_ITEM,    /* EnchantmentMenu slot 0 */
+    MC777_SLOT_KIND_ENCHANT_LAPIS,   /* EnchantmentMenu slot 1 */
+    MC777_SLOT_KIND_GRINDSTONE_INPUT, /* GrindstoneMenu slots 0 and 1 */
+    MC777_SLOT_KIND_GRINDSTONE_RESULT, /* GrindstoneMenu slot 2 */
+    MC777_SLOT_KIND_STONECUTTER_RESULT, /* StonecutterMenu result slot */
+    MC777_SLOT_KIND_LOOM_BANNER,     /* LoomMenu.bannerSlot */
+    MC777_SLOT_KIND_LOOM_DYE,        /* LoomMenu.dyeSlot */
+    MC777_SLOT_KIND_LOOM_PATTERN,    /* LoomMenu.patternSlot */
+    MC777_SLOT_KIND_LOOM_RESULT,     /* LoomMenu.resultSlot */
+    MC777_SLOT_KIND_CARTOGRAPHY_MAP, /* CartographyTableMenu slot 0 */
+    MC777_SLOT_KIND_CARTOGRAPHY_ADDITIONAL, /* CartographyTableMenu slot 1 */
+    MC777_SLOT_KIND_CARTOGRAPHY_RESULT, /* CartographyTableMenu slot 2 */
+    MC777_SLOT_KIND_COMBINER_INPUT,  /* ItemCombinerMenu input slots (anvil, smithing) */
+    MC777_SLOT_KIND_COMBINER_RESULT, /* ItemCombinerMenu result slot */
+    MC777_SLOT_KIND_LECTERN,         /* LecternMenu slot */
+    MC777_SLOT_KIND_COUNT
+} Mc777SlotKind;
+
+typedef enum {                     /* the container a menu slot reads */
+    MC777_SLOT_CONTAINER_PLAYER = 0, /* the player Inventory (McInventory.items) */
+    MC777_SLOT_CONTAINER_MENU_0,     /* Mc777Menu.containers[0..2], in the order */
+    MC777_SLOT_CONTAINER_MENU_1,     /* the menu constructor creates them */
+    MC777_SLOT_CONTAINER_MENU_2
+} Mc777SlotContainer;
+
+typedef struct {                   /* Slot */
+    uint8_t container;               /* Mc777SlotContainer */
+    uint8_t kind;                    /* Mc777SlotKind */
+    int8_t equipment_slot;           /* ArmorSlot EquipmentSlot (Mc777EquipmentSlot), -1 otherwise */
+    int16_t index;                   /* Slot.slot: index inside that container */
+} Mc777MenuSlot;
+
+typedef struct {                   /* SimpleContainer / block entity container as the client holds it */
+    int32_t size;
+    McItemStack items[MC777_MENU_CONTAINER_MAX];
+} Mc777Container;
+
+typedef struct {                   /* MerchantOffer as ClientboundMerchantOffersPacket sends it */
+    McItemStack cost_a;              /* ItemCost: item, count and exact component predicate (added entries only) */
+    McItemStack cost_b;              /* empty when absent */
+    McItemStack result;
+    bool out_of_stock;
+    int32_t uses, max_uses, xp, special_price_diff, demand;
+    float price_multiplier;
+} Mc777MerchantOffer;
+
+typedef struct {                   /* AbstractContainerMenu and the client state of its subclass */
+    int32_t container_id;            /* AbstractContainerMenu.containerId */
+    int32_t menu_type;               /* MC_MENU_* */
+    int32_t state_id;                /* AbstractContainerMenu.stateId */
+    int32_t slot_count;
+    Mc777MenuSlot slots[MC777_MENU_MAX_SLOTS];
+    Mc777Container containers[MC777_MENU_CONTAINERS];
+    McItemStack carried;             /* AbstractContainerMenu.carried */
+    int32_t data_count;
+    int32_t data[MC777_MENU_MAX_DATA]; /* DataSlot / ContainerData values */
+    int32_t quickcraft_status;       /* AbstractContainerMenu.quickcraftStatus */
+    int32_t quickcraft_type;         /* AbstractContainerMenu.quickcraftType */
+    uint8_t quickcraft_slots[(MC777_MENU_MAX_SLOTS + 7) / 8]; /* quickcraftSlots (a HashSet: order never matters) */
+    /* subclass state */
+    int32_t mount_entity_id;         /* mount_screen_open entity id, -1 otherwise */
+    int32_t mount_columns;           /* mount_screen_open inventory columns */
+    bool anvil_has_item_name;        /* AnvilMenu.itemName != null */
+    char anvil_item_name[4U * MC777_ANVIL_NAME_MAX + 1U]; /* AnvilMenu.itemName (UTF-8) */
+    int32_t merchant_selection;      /* MerchantScreen.shopItem / MerchantMenu selection hint */
+    int32_t merchant_level, merchant_xp; /* MerchantMenu.setMerchantLevel / setXp */
+    bool merchant_show_progress, merchant_can_restock;
+    Mc777MerchantOffer *offers;      /* ClientSideMerchant offers (owned) */
+    size_t offer_count;
+    McItemStack stonecutter_input;   /* StonecutterMenu.input (last input stack seen) */
+    int32_t *stonecutter_recipes;    /* StonecutterMenu.recipesForInput: indices into McInventory.stonecutter (owned) */
+    size_t stonecutter_recipe_count;
+} Mc777Menu;
+
+typedef struct {                   /* one tag of a registry (update_tags) */
+    char *name;                      /* "minecraft:beacon_payment_items" (owned) */
+    int32_t *ids;                    /* registry ids (owned) */
+    size_t count;
+} Mc777Tag;
+
+typedef struct {                   /* synced names and tags of one registry */
+    char *registry;                  /* "minecraft:enchantment" (owned) */
+    char **keys;                     /* registry_data entry keys in id order, dynamic registries only (owned) */
+    size_t key_count;
+    Mc777Tag *tags;                  /* update_tags (owned) */
+    size_t tag_count;
+} Mc777Registry;
+
+typedef struct {                   /* ItemCooldowns.CooldownInstance */
+    char *group;                     /* cooldown group identifier (owned) */
+    int32_t start_time, end_time;
+} Mc777Cooldown;
+
+typedef struct {                   /* Ingredient as a HolderSet<Item> */
+    char *tag;                       /* tag name when the set is a tag, NULL otherwise (owned) */
+    int32_t *items;                  /* direct item ids (owned) */
+    size_t count;
+} Mc777Ingredient;
+
+typedef struct {                   /* RecipePropertySet */
+    int32_t *items;                  /* item ids (owned) */
+    size_t count;
+    bool present;                    /* sent by update_recipes */
+} Mc777ItemSet;
+
+struct McInventory {
+    McLocalPlayer *player;
+    McItemStack items[MC777_INV_SIZE]; /* Inventory: 0-35 items, 36-42 EQUIPMENT_SLOT_MAPPING */
+    int32_t selected;                /* Inventory.selected */
+    Mc777Menu inventory_menu;        /* Player.inventoryMenu (container id 0) */
+    Mc777Menu open_menu;             /* the menu open_screen or mount_screen_open created */
+    bool menu_open;                  /* Player.containerMenu == open_menu */
+    /* MultiPlayerGameMode */
+    int32_t carried_index;           /* MultiPlayerGameMode.carriedIndex */
+    int32_t prediction_sequence;     /* BlockStatePredictionHandler.currentSequenceNr */
+    /* ItemCooldowns */
+    Mc777Cooldown *cooldowns;
+    size_t cooldown_count, cooldown_capacity;
+    int32_t cooldown_tick_count;     /* ItemCooldowns.tickCount */
+    /* data the server synced */
+    Mc777Registry *registries;
+    size_t registry_count;
+    uint32_t enabled_features;       /* MC777_FEATURE_* (update_enabled_features) */
+    Mc777ItemSet recipe_sets[MC777_RECIPE_SET_COUNT];
+    Mc777Ingredient *stonecutter;    /* update_recipes stonecutterRecipes inputs, in packet order */
+    size_t stonecutter_count;
+    /* packet sinks */
+    McPacketOutFn out;               /* McPacketOutFn of the running action */
+    void *out_userdata;
+    McPacketOutFn default_out;       /* session sender, used when out is NULL */
+    void *default_userdata;
+    bool out_failed;                 /* a packet of the running action could not be sent */
+};
+
+typedef struct {                   /* Enchantment.Definition fields the menus read (vanilla known pack) */
+    const char *key;                 /* "minecraft:sharpness" */
+    int32_t max_level;
+    int32_t anvil_cost;
+    int32_t weight;
+    const char *supported_items;     /* item tag of supportedItems (without '#') */
+    const char *primary_items;       /* item tag of primaryItems, NULL when absent */
+    const char *exclusive_set;       /* enchantment tag of exclusiveSet, NULL when absent */
+    uint32_t slots;                  /* EquipmentSlotGroup ordinals as a bit mask */
+} Mc777EnchantmentDef;
+
+/* ---- Light (LIGHTDATA, LIGHT) ---- */
+
+#define MC777_LIGHT_FLAG_CAN_OCCLUDE (1U << 0)        /* BlockState.canOcclude */
+#define MC777_LIGHT_FLAG_USE_SHAPE (1U << 1)          /* BlockState.useShapeForLightOcclusion */
+#define MC777_LIGHT_FLAG_SKYLIGHT_DOWN (1U << 2)      /* BlockState.propagatesSkylightDown */
+#define MC777_LIGHT_FACE_EMPTY 0U                     /* face shape id of Shapes.empty() */
+#define MC777_LIGHT_FACE_BLOCK 1U                     /* face shape id of Shapes.block() */
+
+typedef struct {                   /* per block state light properties */
+    uint8_t emission;                /* BlockState.getLightEmission */
+    uint8_t dampening;               /* BlockState.getLightDampening */
+    uint8_t flags;                   /* MC777_LIGHT_FLAG_* */
+    uint16_t face_shape[6];          /* BlockState.getFaceOcclusionShape(Direction) as a face shape id, Direction ordinal order */
+} Mc777BlockLight;
+
+typedef struct {                   /* LightChunkGetter + BlockGetter the light engine reads */
+    const McWorld *world;
+    bool (*has_chunk)(const McWorld *world, int32_t chunk_x, int32_t chunk_z);
+    int32_t (*block_state)(const McWorld *world, Mc777BlockPos pos);
+} Mc777LightChunkGetter;
+
+/* LevelLightEngine (block engine plus the optional sky engine, their
+ * section storages and queues). Defined and owned by the LIGHT slot. */
+typedef struct Mc777LightEngine Mc777LightEngine;
+
+/* Cross-slot functions. [KEY SLOT] names the owning task key and slot. */
+
+/* ---- GENERATED-777-ITEMS (ITEMDATA) ---- */
+
+/* [ITEMDATA GENERATED-777-ITEMS] BuiltInRegistries.ITEM key ("minecraft:stone"), NULL out of range */
+static const char *mc777_item_key(int32_t item_id) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] BuiltInRegistries.ITEM id of a key, -1 when unknown */
+static int32_t mc777_item_by_key(const char *key) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] Item.components() lookup: the prototype value of type (777 stream bytes) */
+static bool mc777_item_prototype(int32_t item_id, int32_t type,
+    McBytes *value) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] Item.requiredFeatures() as MC777_FEATURE_* bits */
+static uint32_t mc777_item_required_features(int32_t item_id) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] BuiltInRegistries.DATA_COMPONENT_TYPE key, NULL out of range */
+static const char *mc777_component_type_key(int32_t type) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] DataComponentType.isTransient */
+static bool mc777_component_type_transient(int32_t type) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] key of entry id in a built-in (static) registry such as "minecraft:item", NULL when unknown */
+static const char *mc777_static_registry_key(const char *registry,
+    int32_t id) MC777_UNUSED;
+/* [ITEMDATA GENERATED-777-ITEMS] Enchantment definition of the vanilla known pack by key, NULL when unknown */
+static const Mc777EnchantmentDef *mc777_enchantment_def(const char *key) MC777_UNUSED;
+
+/* ---- GENERATED-777-LIGHT (LIGHTDATA) ---- */
+
+/* [LIGHTDATA GENERATED-777-LIGHT] light properties of a block state, never NULL (air for an invalid id) */
+static const Mc777BlockLight *mc777_block_light(int32_t state_id) MC777_UNUSED;
+/* [LIGHTDATA GENERATED-777-LIGHT] Shapes.faceShapeOccludes over two face shape ids */
+static bool mc777_light_faces_occlude(uint16_t face_a,
+    uint16_t face_b) MC777_UNUSED;
+
+/* ---- HASH: DataComponentPatch, component values, HashOps ---- */
+
+/* [HASH HASH] DataComponentPatch.get: the patch entry of type; *removed for a removed entry; false when absent */
+static bool mc777_patch_find(const McItemStack *stack, int32_t type,
+    McBytes *value, bool *removed) MC777_UNUSED;
+/* [HASH HASH] DataComponentHolder.get on an ItemStack (patch, then Item prototype); false when absent */
+static bool mc777_stack_component(const McItemStack *stack, int32_t type,
+    McBytes *value) MC777_UNUSED;
+/* [HASH HASH] DataComponentPatch.STREAM_CODEC.decode bounds: validates a whole patch for the item */
+static bool mc777_patch_validate(int32_t item_id, const unsigned char *patch,
+    size_t size, McError *error) MC777_UNUSED;
+/* [HASH HASH] TypedDataComponent value codec: consumes exactly one value of type from reader */
+static bool mc777_component_skip(int32_t type, McReader *reader) MC777_UNUSED;
+/* [HASH HASH] Objects.equals of two values of the same component type */
+static bool mc777_component_equals(int32_t type, McBytes a,
+    McBytes b) MC777_UNUSED;
+/* [HASH HASH] DataComponentPatch.equals (same entries in any order, values by mc777_component_equals) */
+static bool mc777_patch_equals(const McItemStack *a,
+    const McItemStack *b) MC777_UNUSED;
+/* [HASH HASH] PatchedDataComponentMap.set on the stack's patch (drops a value equal to the prototype) */
+static bool mc777_patch_set(McItemStack *stack, int32_t type, McBytes value,
+    McError *error) MC777_UNUSED;
+/* [HASH HASH] PatchedDataComponentMap.remove on the stack's patch */
+static bool mc777_patch_remove(McItemStack *stack, int32_t type,
+    McError *error) MC777_UNUSED;
+/* [HASH HASH] TypedDataComponent.encodeValue(RegistryOps(HashOps.CRC32C_INSTANCE)).asInt() */
+static bool mc777_component_hash(const McInventory *inventory, int32_t type,
+    McBytes value, int32_t *hash, McError *error) MC777_UNUSED;
+/* [HASH HASH] HashedStack.create + HashedStack.STREAM_CODEC.encode (HashedPatchMap in ascending type id) */
+static bool mc777_hashed_stack_write(const McInventory *inventory,
+    const McItemStack *stack, McPacket *packet, McError *error) MC777_UNUSED;
+
+/* ---- INVENTORY: ItemStack, Inventory, McInventory, packets ---- */
+
+/* [INVENTORY INVENTORY] ItemStack.isEmpty */
+static bool mc777_stack_is_empty(const McItemStack *stack) MC777_UNUSED;
+/* [INVENTORY INVENTORY] releases the patch bytes and leaves ItemStack.EMPTY */
+static void mc777_stack_clear(McItemStack *stack) MC777_UNUSED;
+/* [INVENTORY INVENTORY] new ItemStack(item, count, patch) (copies and validates the patch) */
+static bool mc777_stack_set(McItemStack *stack, int32_t item_id, int32_t count,
+    const unsigned char *patch, size_t size, McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.copy into dst (dst's old bytes released; src == dst allowed) */
+static bool mc777_stack_copy(McItemStack *dst, const McItemStack *src,
+    McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.copyWithCount */
+static bool mc777_stack_copy_with_count(McItemStack *dst,
+    const McItemStack *src, int32_t count, McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.split: removes up to amount into out */
+static bool mc777_stack_split(McItemStack *stack, int32_t amount,
+    McItemStack *out, McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.setCount (count <= 0 empties the stack) */
+static void mc777_stack_set_count(McItemStack *stack,
+    int32_t count) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.getMaxStackSize */
+static int32_t mc777_stack_max_size(const McItemStack *stack) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.isSameItem */
+static bool mc777_stack_same_item(const McItemStack *a,
+    const McItemStack *b) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.isSameItemSameComponents */
+static bool mc777_stack_same_item_same_components(const McItemStack *a,
+    const McItemStack *b) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.matches */
+static bool mc777_stack_matches(const McItemStack *a,
+    const McItemStack *b) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.OPTIONAL_STREAM_CODEC.decode into an initialized stack */
+static bool mc777_stack_read(McItemStack *stack, McReader *reader,
+    McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.OPTIONAL_STREAM_CODEC.encode */
+static bool mc777_stack_write(const McItemStack *stack,
+    McPacket *packet) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC.encode (length-prefixed values) */
+static bool mc777_stack_write_untrusted(const McItemStack *stack,
+    McPacket *packet) MC777_UNUSED;
+/* [INVENTORY INVENTORY] physics view (Mc777ItemStack) of a stack */
+static void mc777_inv_project_stack(const McItemStack *stack,
+    Mc777ItemStack *out) MC777_UNUSED;
+
+/* [INVENTORY INVENTORY] new Inventory, InventoryMenu and MultiPlayerGameMode for the player */
+static bool mc777_inv_init(McInventory *inventory, McLocalPlayer *player,
+    McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] releases every owned stack, menu, tag and cooldown */
+static void mc777_inv_free(McInventory *inventory) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ClientPacketListener.handleRespawn/handleLogin: a new LocalPlayer (Inventory, InventoryMenu) */
+static void mc777_inv_reset_player(McInventory *inventory) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ClientPacketListener.handle* for the PLAY packets listed in api.h */
+static bool mc777_inv_apply_packet(McInventory *inventory, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ClientConfigurationPacketListenerImpl: registry_data keys, update_tags, update_enabled_features */
+static bool mc777_inv_apply_configuration_packet(McInventory *inventory,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] Inventory.getItem (NULL out of range) */
+static McItemStack *mc777_inv_item(McInventory *inventory,
+    int32_t slot) MC777_UNUSED;
+/* [INVENTORY INVENTORY] Inventory.setItem */
+static bool mc777_inv_set_item(McInventory *inventory, int32_t slot,
+    const McItemStack *stack, McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] Inventory.setSelectedSlot */
+static void mc777_inv_set_selected(McInventory *inventory,
+    int32_t slot) MC777_UNUSED;
+/* [INVENTORY INVENTORY] Inventory.removeFromSelected */
+static bool mc777_inv_remove_from_selected(McInventory *inventory, bool all,
+    McItemStack *removed, McError *error) MC777_UNUSED;
+/* [INVENTORY INVENTORY] Player.containerMenu (the open menu or the InventoryMenu) */
+static Mc777Menu *mc777_inv_container_menu(McInventory *inventory) MC777_UNUSED;
+/* [INVENTORY INVENTORY] menu by container id: 0 the InventoryMenu, else the open menu with that id, NULL otherwise */
+static Mc777Menu *mc777_inv_menu_by_id(McInventory *inventory,
+    int32_t container_id) MC777_UNUSED;
+/* [INVENTORY INVENTORY] McMenuInfo of Player.containerMenu */
+static void mc777_inv_menu_info(const McInventory *inventory,
+    McMenuInfo *info) MC777_UNUSED;
+/* [INVENTORY INVENTORY] getSlot(slot).getItem() of a menu by container id, NULL when absent */
+static const McItemStack *mc777_inv_slot(const McInventory *inventory,
+    int32_t container_id, int32_t slot) MC777_UNUSED;
+/* [INVENTORY INVENTORY] AbstractContainerMenu.getCarried of Player.containerMenu */
+static const McItemStack *mc777_inv_carried(const McInventory *inventory) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ContainerData value of Player.containerMenu */
+static bool mc777_inv_data(const McInventory *inventory, int32_t index,
+    int32_t *value) MC777_UNUSED;
+/* [INVENTORY INVENTORY] key of id in a registry: registry_data keys first, then mc777_static_registry_key */
+static const char *mc777_inv_registry_key(const McInventory *inventory,
+    const char *registry, int32_t id) MC777_UNUSED;
+/* [INVENTORY INVENTORY] Holder.is(TagKey) with the tags of update_tags */
+static bool mc777_inv_tag_contains(const McInventory *inventory,
+    const char *registry, const char *tag, int32_t id) MC777_UNUSED;
+/* [INVENTORY INVENTORY] RecipePropertySet.test of an update_recipes item set */
+static bool mc777_inv_recipe_set_contains(const McInventory *inventory,
+    Mc777RecipeSet set, int32_t item_id) MC777_UNUSED;
+/* [INVENTORY INVENTORY] Ingredient.test of a HolderSet<Item> (tags from update_tags) */
+static bool mc777_inv_ingredient_test(const McInventory *inventory,
+    const Mc777Ingredient *ingredient, const McItemStack *stack) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemStack.isItemEnabled(FeatureFlagSet) */
+static bool mc777_inv_item_enabled(const McInventory *inventory,
+    int32_t item_id) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemCooldowns.isOnCooldown */
+static bool mc777_inv_on_cooldown(const McInventory *inventory,
+    const McItemStack *stack) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ItemCooldowns.tick (the Player.tick step; called by INV-INT) */
+static void mc777_inv_player_tick(McInventory *inventory) MC777_UNUSED;
+/* [INVENTORY INVENTORY] Connection.send of one serverbound packet to the current sink */
+static void mc777_inv_send(McInventory *inventory, int32_t packet_id,
+    const McPacket *packet) MC777_UNUSED;
+/* [INVENTORY INVENTORY] installs the sink used when an action passes out == NULL (session sender) */
+static void mc777_inv_set_default_out(McInventory *inventory,
+    McPacketOutFn out, void *userdata) MC777_UNUSED;
+/* [INVENTORY INVENTORY] LivingEntity equipment view the physics reads (hands from selected/offhand, armor) */
+static void mc777_inv_sync_equipment(McInventory *inventory) MC777_UNUSED;
+
+/* ---- MENUS-A: AbstractContainerMenu, Slot, storage menus ---- */
+
+/* [MENUS-A MENUS-A] InventoryMenu constructor (container id 0) */
+static bool mc777_menu_init_inventory(McInventory *inventory, Mc777Menu *menu,
+    McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] MenuType.create(containerId, inventory) for every menu type (B types via mc777_menus_b_build) */
+static bool mc777_menu_open(McInventory *inventory, Mc777Menu *menu,
+    int32_t container_id, int32_t menu_type, McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] HorseInventoryMenu / NautilusInventoryMenu (mount_screen_open) */
+static bool mc777_menu_open_mount(McInventory *inventory, Mc777Menu *menu,
+    int32_t container_id, int32_t columns, int32_t entity_id,
+    McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] releases a menu's stacks and owned arrays (leaves it zeroed) */
+static void mc777_menu_free(Mc777Menu *menu) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.removed (client side) */
+static bool mc777_menu_removed(McInventory *inventory, Mc777Menu *menu,
+    McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] Slot.getItem (storage inside the slot's container), NULL out of range */
+static McItemStack *mc777_menu_slot_stack(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot) MC777_UNUSED;
+/* [MENUS-A MENUS-A] Slot.set (copies, then Slot.setChanged) */
+static bool mc777_menu_slot_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.setItem (container_set_slot) */
+static bool mc777_menu_set_item(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t state_id, const McItemStack *stack,
+    McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.initializeContents (container_set_content) */
+static bool mc777_menu_initialize_contents(McInventory *inventory,
+    Mc777Menu *menu, int32_t state_id, const McItemStack *items, size_t count,
+    const McItemStack *carried, McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.setData (container_set_data) */
+static void mc777_menu_set_data(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, int32_t value) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.setCarried */
+static bool mc777_menu_set_carried(Mc777Menu *menu, const McItemStack *stack,
+    McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.clicked (doClick for every ContainerInput) */
+static bool mc777_menu_clicked(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, int32_t input, McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.quickMoveStack dispatch over menu types (B types via mc777_menus_b_quick_move_stack) */
+static bool mc777_menu_quick_move_stack(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out,
+    McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.moveItemStackTo */
+static bool mc777_menu_move_item_stack_to(McInventory *inventory,
+    Mc777Menu *menu, McItemStack *stack, int32_t start, int32_t end,
+    bool backwards, bool *moved, McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] Slot.mayPlace dispatch over Mc777SlotKind */
+static bool mc777_slot_may_place(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack) MC777_UNUSED;
+/* [MENUS-A MENUS-A] Slot.mayPickup dispatch over Mc777SlotKind */
+static bool mc777_slot_may_pickup(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot) MC777_UNUSED;
+/* [MENUS-A MENUS-A] Slot.getMaxStackSize(ItemStack) dispatch over Mc777SlotKind */
+static int32_t mc777_slot_max_stack_size(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack) MC777_UNUSED;
+/* [MENUS-A MENUS-A] Slot.onTake dispatch over Mc777SlotKind */
+static bool mc777_slot_on_take(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] Container.setChanged -> AbstractContainerMenu.slotsChanged dispatch (B types via mc777_menus_b_slots_changed) */
+static bool mc777_menu_slots_changed(McInventory *inventory, Mc777Menu *menu,
+    int32_t container, McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] AbstractContainerMenu.clickMenuButton dispatch (B types via mc777_menus_b_click_menu_button) */
+static bool mc777_menu_click_menu_button(McInventory *inventory,
+    Mc777Menu *menu, int32_t button, bool *accepted,
+    McError *error) MC777_UNUSED;
+/* [MENUS-A MENUS-A] CrafterMenu.setSlotState */
+static bool mc777_menu_set_slot_state(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, bool enabled, McError *error) MC777_UNUSED;
+
+/* ---- MENUS-B: workstation menus ---- */
+
+/* [MENUS-B MENUS-B] client constructors of anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone, lectern, loom, merchant, smithing, stonecutter */
+static bool mc777_menus_b_build(McInventory *inventory, Mc777Menu *menu,
+    McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] quickMoveStack of the B menus */
+static bool mc777_menus_b_quick_move_stack(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out,
+    McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] mayPlace of the B slot kinds */
+static bool mc777_menus_b_slot_may_place(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack) MC777_UNUSED;
+/* [MENUS-B MENUS-B] mayPickup of the B slot kinds */
+static bool mc777_menus_b_slot_may_pickup(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot) MC777_UNUSED;
+/* [MENUS-B MENUS-B] getMaxStackSize(ItemStack) of the B slot kinds */
+static int32_t mc777_menus_b_slot_max_stack_size(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack) MC777_UNUSED;
+/* [MENUS-B MENUS-B] onTake of the B slot kinds (MerchantResultSlot, ItemCombinerMenu result, ...) */
+static bool mc777_menus_b_slot_on_take(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] slotsChanged / createResult of the B menus (anvil, grindstone, loom, cartography, merchant, stonecutter, smithing) */
+static bool mc777_menus_b_slots_changed(McInventory *inventory,
+    Mc777Menu *menu, int32_t container, McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] clickMenuButton of the B menus (enchantment, stonecutter, loom, lectern) */
+static bool mc777_menus_b_click_menu_button(McInventory *inventory,
+    Mc777Menu *menu, int32_t button, bool *accepted,
+    McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] MerchantMenu.setSelectionHint + MerchantMenu.tryMoveItems */
+static bool mc777_menus_b_select_trade(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, McError *error) MC777_UNUSED;
+/* [MENUS-B MENUS-B] AnvilMenu.setItemName (*changed when the packet must be sent) */
+static bool mc777_menus_b_set_item_name(McInventory *inventory,
+    Mc777Menu *menu, const char *name, bool *changed,
+    McError *error) MC777_UNUSED;
+
+/* ---- GAMEMODE: MultiPlayerGameMode, screens, hand keys ---- */
+
+/* [GAMEMODE GAMEMODE] MultiPlayerGameMode.handleContainerInput */
+static bool mc777_gm_handle_container_input(McInventory *inventory,
+    int32_t container_id, int32_t slot, int32_t button, int32_t input,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] Int2ObjectOpenHashMap iteration order of changed slot ids (ordered gets the same ids) */
+static void mc777_gm_changed_slot_order(const int32_t *slots, size_t count,
+    int32_t *ordered) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] screen button path: clickMenuButton, then MultiPlayerGameMode.handleInventoryButtonClick */
+static bool mc777_gm_click_button(McInventory *inventory, int32_t container_id,
+    int32_t button, McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] LocalPlayer.closeContainer */
+static bool mc777_gm_close_container(McInventory *inventory,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] LocalPlayer.clientSideCloseContainer (container_close from the server) */
+static bool mc777_gm_client_side_close(McInventory *inventory,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] MultiPlayerGameMode.tick (ensureHasSentCarriedItem) */
+static bool mc777_gm_tick(McInventory *inventory, McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] new MultiPlayerGameMode at login (carriedIndex 0, prediction handler reset) */
+static void mc777_gm_on_login(McInventory *inventory) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] Minecraft.handleKeybinds hotbar key */
+static bool mc777_gm_select_hotbar(McInventory *inventory, int32_t slot,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] Minecraft.handleKeybinds keySwapOffhand */
+static bool mc777_gm_swap_offhand(McInventory *inventory,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] MultiPlayerGameMode.dropItem */
+static bool mc777_gm_drop_item(McInventory *inventory, bool all,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] Minecraft.startUseItem with a MISS hit result (MultiPlayerGameMode.useItem per hand) */
+static bool mc777_gm_start_use_item(McInventory *inventory,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] MultiPlayerGameMode.releaseUsingItem */
+static bool mc777_gm_release_using_item(McInventory *inventory,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] MultiPlayerGameMode.handlePickItemFromBlock */
+static bool mc777_gm_pick_block(McInventory *inventory, Mc777BlockPos pos,
+    bool include_data, McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] MultiPlayerGameMode.handlePickItemFromEntity */
+static bool mc777_gm_pick_entity(McInventory *inventory, int32_t entity_id,
+    bool include_data, McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] MultiPlayerGameMode.handleCreativeModeItemAdd / handleCreativeModeItemDrop (slot -1) */
+static bool mc777_gm_creative_set_slot(McInventory *inventory, int32_t slot,
+    const McItemStack *stack, McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] MerchantScreen.postButtonClick */
+static bool mc777_gm_select_trade(McInventory *inventory, int32_t index,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] AnvilScreen.onNameChanged */
+static bool mc777_gm_rename_item(McInventory *inventory, const char *name,
+    McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] BeaconScreen confirm button (set_beacon, then LocalPlayer.closeContainer) */
+static bool mc777_gm_set_beacon(McInventory *inventory, int32_t primary_effect,
+    int32_t secondary_effect, McError *error) MC777_UNUSED;
+/* [GAMEMODE GAMEMODE] CrafterScreen slot toggle: CrafterMenu.setSlotState + MultiPlayerGameMode.handleSlotStateChanged */
+static bool mc777_gm_slot_state_changed(McInventory *inventory, int32_t slot,
+    bool enabled, McError *error) MC777_UNUSED;
+
+/* ---- LIGHT: LevelLightEngine and the ClientLevel light glue ---- */
+
+/* [LIGHT LIGHT] new LevelLightEngine(chunkGetter, true, hasSkyLight) over a world's section range */
+static Mc777LightEngine *mc777_light_engine_create(const Mc777LightChunkGetter *getter,
+    int32_t min_y, int32_t height, bool has_sky_light,
+    McError *error) MC777_UNUSED;
+/* [LIGHT LIGHT] releases a light engine */
+static void mc777_light_engine_destroy(Mc777LightEngine *engine) MC777_UNUSED;
+/* [LIGHT LIGHT] the light engine of a world (NULL before mc777_light_world_init) */
+static Mc777LightEngine *mc777_light_world(const McWorld *world) MC777_UNUSED;
+/* [LIGHT LIGHT] ClientLevel.update light part: pollLightUpdates, then LevelLightEngine.runLightUpdates */
+static bool mc777_light_update(McWorld *world, McError *error) MC777_UNUSED;
+/* [LIGHT LIGHT] LevelLightEngine.getLayerListener(SKY/BLOCK).getLightValue */
+static bool mc777_light_get(const McWorld *world, Mc777BlockPos pos,
+    int32_t *sky, int32_t *block) MC777_UNUSED;
+/* [LIGHT LIGHT] DimensionType.hasSkyLight change: new engine, relit as an all-air arena (standalone worlds) */
+static bool mc777_light_set_sky(McWorld *world, bool has_sky_light,
+    McError *error) MC777_UNUSED;
+
+/* ---- Integration hooks (wired into physics slots by INV-INT) ----
+ * Call sites INV-INT adds; until then nothing in the physics slots calls
+ * these, so they stay unused on this branch:
+ * - WORLD mc777_world_init / mc777_world_free: mc777_light_world_init /
+ *   mc777_light_world_free (the session passes DimensionType.hasSkyLight).
+ * - WORLD mc777_world_set_block_state (LevelChunk.setBlockState): after the
+ *   section is updated, mc777_light_on_block_changed with the old and new
+ *   state and the section emptiness before and after.
+ * - WORLD mc777_world_apply_packet: level_chunk_with_light (after the
+ *   column is replaced), light_update and forget_level_chunk (before the
+ *   column is dropped) also go to mc777_light_apply_packet.
+ * - LOCAL-PLAYER McSession: an McInventory per session (created with the
+ *   player, destroyed before it), CONFIGURATION packets 7/13/14 and every
+ *   PLAY packet (after mc777_lp_apply) to the inventory, mc777_gm_tick
+ *   before mc777_local_player_client_tick and mc777_light_update after it,
+ *   mc777_inv_set_default_out with the session sender.
+ * - PROTOTYPES/LOCAL-PLAYER Player.tick: mc777_inv_player_tick at the
+ *   ItemCooldowns.tick step (McLocalPlayer gains an McInventory pointer). */
+
+/* [LIGHT LIGHT] world light engine setup (hook of mc777_world_init) */
+static bool mc777_light_world_init(McWorld *world, bool has_sky_light,
+    McError *error) MC777_UNUSED;
+/* [LIGHT LIGHT] world light engine release (hook of mc777_world_free) */
+static void mc777_light_world_free(McWorld *world) MC777_UNUSED;
+/* [LIGHT LIGHT] LevelChunk.setBlockState light part (updateSectionStatus, skyLightSources.update, checkBlock) */
+static void mc777_light_on_block_changed(McWorld *world, Mc777BlockPos pos,
+    int32_t old_state, int32_t new_state, bool section_was_empty,
+    bool section_is_empty) MC777_UNUSED;
+/* [LIGHT LIGHT] ClientPacketListener light parts of level_chunk_with_light, light_update and forget_level_chunk */
+static bool mc777_light_apply_packet(McWorld *world, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error) MC777_UNUSED;
+/* [INV-INT INV-PUBLIC] the inventory of a session (NULL until INV-INT gives McSession its inventory) */
+static McInventory *mc777_inv_session_inventory(McSession *session) MC777_UNUSED;
+
+/* ===== MEDIUM INV-PROTOTYPES END ===== */
+
+/* ----- MEDIUM slot boundary: INV-PROTOTYPES | GENERATED-777-ITEMS ----- */
+
+/* ===== MEDIUM GENERATED-777-ITEMS BEGIN ===== */
+/* Owner: ITEMDATA (generated by tools/inventory_extractor; do not edit by hand). */
+
+/* Item registry keys and prototype components, data component type keys,
+ * the static registry keys component values reference and the vanilla
+ * known-pack enchantment definitions of 26.3. Stubs until ITEMDATA
+ * generates the tables. */
+
+/* BuiltInRegistries.ITEM key ("minecraft:stone"), NULL out of range */
+static const char *mc777_item_key(int32_t item_id)
+{
+    (void)item_id;
+    return NULL;
+}
+
+/* BuiltInRegistries.ITEM id of a key, -1 when unknown */
+static int32_t mc777_item_by_key(const char *key)
+{
+    (void)key;
+    return -1;
+}
+
+/* Item.components() lookup: the prototype value of type (777 stream bytes) */
+static bool mc777_item_prototype(int32_t item_id, int32_t type,
+    McBytes *value)
+{
+    (void)item_id;
+    (void)type;
+    (void)value;
+    return false;
+}
+
+/* Item.requiredFeatures() as MC777_FEATURE_* bits */
+static uint32_t mc777_item_required_features(int32_t item_id)
+{
+    (void)item_id;
+    return 0U;
+}
+
+/* BuiltInRegistries.DATA_COMPONENT_TYPE key, NULL out of range */
+static const char *mc777_component_type_key(int32_t type)
+{
+    (void)type;
+    return NULL;
+}
+
+/* DataComponentType.isTransient */
+static bool mc777_component_type_transient(int32_t type)
+{
+    (void)type;
+    return false;
+}
+
+/* key of entry id in a built-in (static) registry such as "minecraft:item", NULL when unknown */
+static const char *mc777_static_registry_key(const char *registry,
+    int32_t id)
+{
+    (void)registry;
+    (void)id;
+    return NULL;
+}
+
+/* Enchantment definition of the vanilla known pack by key, NULL when unknown */
+static const Mc777EnchantmentDef *mc777_enchantment_def(const char *key)
+{
+    (void)key;
+    return NULL;
+}
+
+/* ===== MEDIUM GENERATED-777-ITEMS END ===== */
+
+/* ----- MEDIUM slot boundary: GENERATED-777-ITEMS | GENERATED-777-LIGHT ----- */
+
+/* ===== MEDIUM GENERATED-777-LIGHT BEGIN ===== */
+/* Owner: LIGHTDATA (generated by tools/inventory_extractor; do not edit by hand). */
+
+/* Light emission, dampening, occlusion flags and face occlusion shape ids
+ * of every block state, and Shapes.faceShapeOccludes over face shape ids.
+ * Stubs until LIGHTDATA generates the tables. */
+
+/* light properties of a block state, never NULL (air for an invalid id) */
+static const Mc777BlockLight *mc777_block_light(int32_t state_id)
+{
+    (void)state_id;
+    return NULL;
+}
+
+/* Shapes.faceShapeOccludes over two face shape ids */
+static bool mc777_light_faces_occlude(uint16_t face_a,
+    uint16_t face_b)
+{
+    (void)face_a;
+    (void)face_b;
+    return false;
+}
+
+/* ===== MEDIUM GENERATED-777-LIGHT END ===== */
+
+/* ----- MEDIUM slot boundary: GENERATED-777-LIGHT | HASH ----- */
+
+/* ===== MEDIUM HASH BEGIN ===== */
+/* Owner: HASH (DataComponentPatch, component values, HashOps CRC32C, HashedStack). */
+
+/* Patch lookup and editing with vanilla map semantics, the 777 value
+ * codec of every component type, Java equals over values, and the
+ * registry-aware CRC32C HashOps encoding the client sends in
+ * container_click. */
+
+/* DataComponentPatch.get: the patch entry of type; *removed for a removed entry; false when absent */
+static bool mc777_patch_find(const McItemStack *stack, int32_t type,
+    McBytes *value, bool *removed)
+{
+    (void)stack;
+    (void)type;
+    (void)value;
+    (void)removed;
+    return false;
+}
+
+/* DataComponentHolder.get on an ItemStack (patch, then Item prototype); false when absent */
+static bool mc777_stack_component(const McItemStack *stack, int32_t type,
+    McBytes *value)
+{
+    (void)stack;
+    (void)type;
+    (void)value;
+    return false;
+}
+
+/* DataComponentPatch.STREAM_CODEC.decode bounds: validates a whole patch for the item */
+static bool mc777_patch_validate(int32_t item_id, const unsigned char *patch,
+    size_t size, McError *error)
+{
+    (void)item_id;
+    (void)patch;
+    (void)size;
+    (void)error;
+    return false;
+}
+
+/* TypedDataComponent value codec: consumes exactly one value of type from reader */
+static bool mc777_component_skip(int32_t type, McReader *reader)
+{
+    (void)type;
+    (void)reader;
+    return false;
+}
+
+/* Objects.equals of two values of the same component type */
+static bool mc777_component_equals(int32_t type, McBytes a,
+    McBytes b)
+{
+    (void)type;
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* DataComponentPatch.equals (same entries in any order, values by mc777_component_equals) */
+static bool mc777_patch_equals(const McItemStack *a,
+    const McItemStack *b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* PatchedDataComponentMap.set on the stack's patch (drops a value equal to the prototype) */
+static bool mc777_patch_set(McItemStack *stack, int32_t type, McBytes value,
+    McError *error)
+{
+    (void)stack;
+    (void)type;
+    (void)value;
+    (void)error;
+    return false;
+}
+
+/* PatchedDataComponentMap.remove on the stack's patch */
+static bool mc777_patch_remove(McItemStack *stack, int32_t type,
+    McError *error)
+{
+    (void)stack;
+    (void)type;
+    (void)error;
+    return false;
+}
+
+/* TypedDataComponent.encodeValue(RegistryOps(HashOps.CRC32C_INSTANCE)).asInt() */
+static bool mc777_component_hash(const McInventory *inventory, int32_t type,
+    McBytes value, int32_t *hash, McError *error)
+{
+    (void)inventory;
+    (void)type;
+    (void)value;
+    (void)hash;
+    (void)error;
+    return false;
+}
+
+/* HashedStack.create + HashedStack.STREAM_CODEC.encode (HashedPatchMap in ascending type id) */
+static bool mc777_hashed_stack_write(const McInventory *inventory,
+    const McItemStack *stack, McPacket *packet, McError *error)
+{
+    (void)inventory;
+    (void)stack;
+    (void)packet;
+    (void)error;
+    return false;
+}
+
+/* ===== MEDIUM HASH END ===== */
+
+/* ----- MEDIUM slot boundary: HASH | INVENTORY ----- */
+
+/* ===== MEDIUM INVENTORY BEGIN ===== */
+/* Owner: INVENTORY (ItemStack, Inventory, McInventory, clientbound packets). */
+
+/* ItemStack operations, the player Inventory, McInventory lifetime, the
+ * clientbound PLAY and CONFIGURATION packets, synced registries, tags,
+ * recipe sets and features, ItemCooldowns, the packet sink and the
+ * equipment view the physics reads. */
+
+/* ItemStack.isEmpty */
+static bool mc777_stack_is_empty(const McItemStack *stack)
+{
+    (void)stack;
+    return false;
+}
+
+/* releases the patch bytes and leaves ItemStack.EMPTY */
+static void mc777_stack_clear(McItemStack *stack)
+{
+    (void)stack;
+}
+
+/* new ItemStack(item, count, patch) (copies and validates the patch) */
+static bool mc777_stack_set(McItemStack *stack, int32_t item_id, int32_t count,
+    const unsigned char *patch, size_t size, McError *error)
+{
+    (void)stack;
+    (void)item_id;
+    (void)count;
+    (void)patch;
+    (void)size;
+    (void)error;
+    return false;
+}
+
+/* ItemStack.copy into dst (dst's old bytes released; src == dst allowed) */
+static bool mc777_stack_copy(McItemStack *dst, const McItemStack *src,
+    McError *error)
+{
+    (void)dst;
+    (void)src;
+    (void)error;
+    return false;
+}
+
+/* ItemStack.copyWithCount */
+static bool mc777_stack_copy_with_count(McItemStack *dst,
+    const McItemStack *src, int32_t count, McError *error)
+{
+    (void)dst;
+    (void)src;
+    (void)count;
+    (void)error;
+    return false;
+}
+
+/* ItemStack.split: removes up to amount into out */
+static bool mc777_stack_split(McItemStack *stack, int32_t amount,
+    McItemStack *out, McError *error)
+{
+    (void)stack;
+    (void)amount;
+    (void)out;
+    (void)error;
+    return false;
+}
+
+/* ItemStack.setCount (count <= 0 empties the stack) */
+static void mc777_stack_set_count(McItemStack *stack,
+    int32_t count)
+{
+    (void)stack;
+    (void)count;
+}
+
+/* ItemStack.getMaxStackSize */
+static int32_t mc777_stack_max_size(const McItemStack *stack)
+{
+    (void)stack;
+    return 0;
+}
+
+/* ItemStack.isSameItem */
+static bool mc777_stack_same_item(const McItemStack *a,
+    const McItemStack *b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* ItemStack.isSameItemSameComponents */
+static bool mc777_stack_same_item_same_components(const McItemStack *a,
+    const McItemStack *b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* ItemStack.matches */
+static bool mc777_stack_matches(const McItemStack *a,
+    const McItemStack *b)
+{
+    (void)a;
+    (void)b;
+    return false;
+}
+
+/* ItemStack.OPTIONAL_STREAM_CODEC.decode into an initialized stack */
+static bool mc777_stack_read(McItemStack *stack, McReader *reader,
+    McError *error)
+{
+    (void)stack;
+    (void)reader;
+    (void)error;
+    return false;
+}
+
+/* ItemStack.OPTIONAL_STREAM_CODEC.encode */
+static bool mc777_stack_write(const McItemStack *stack,
+    McPacket *packet)
+{
+    (void)stack;
+    (void)packet;
+    return false;
+}
+
+/* ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC.encode (length-prefixed values) */
+static bool mc777_stack_write_untrusted(const McItemStack *stack,
+    McPacket *packet)
+{
+    (void)stack;
+    (void)packet;
+    return false;
+}
+
+/* physics view (Mc777ItemStack) of a stack */
+static void mc777_inv_project_stack(const McItemStack *stack,
+    Mc777ItemStack *out)
+{
+    (void)stack;
+    (void)out;
+}
+
+/* new Inventory, InventoryMenu and MultiPlayerGameMode for the player */
+static bool mc777_inv_init(McInventory *inventory, McLocalPlayer *player,
+    McError *error)
+{
+    (void)inventory;
+    (void)player;
+    (void)error;
+    return true;
+}
+
+/* releases every owned stack, menu, tag and cooldown */
+static void mc777_inv_free(McInventory *inventory)
+{
+    (void)inventory;
+}
+
+/* ClientPacketListener.handleRespawn/handleLogin: a new LocalPlayer (Inventory, InventoryMenu) */
+static void mc777_inv_reset_player(McInventory *inventory)
+{
+    (void)inventory;
+}
+
+/* ClientPacketListener.handle* for the PLAY packets listed in api.h */
+static bool mc777_inv_apply_packet(McInventory *inventory, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    (void)inventory;
+    (void)packet_id;
+    (void)payload;
+    (void)size;
+    (void)error;
+    return false;
+}
+
+/* ClientConfigurationPacketListenerImpl: registry_data keys, update_tags, update_enabled_features */
+static bool mc777_inv_apply_configuration_packet(McInventory *inventory,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error)
+{
+    (void)inventory;
+    (void)packet_id;
+    (void)payload;
+    (void)size;
+    (void)error;
+    return false;
+}
+
+/* Inventory.getItem (NULL out of range) */
+static McItemStack *mc777_inv_item(McInventory *inventory,
+    int32_t slot)
+{
+    (void)inventory;
+    (void)slot;
+    return NULL;
+}
+
+/* Inventory.setItem */
+static bool mc777_inv_set_item(McInventory *inventory, int32_t slot,
+    const McItemStack *stack, McError *error)
+{
+    (void)inventory;
+    (void)slot;
+    (void)stack;
+    (void)error;
+    return false;
+}
+
+/* Inventory.setSelectedSlot */
+static void mc777_inv_set_selected(McInventory *inventory,
+    int32_t slot)
+{
+    (void)inventory;
+    (void)slot;
+}
+
+/* Inventory.removeFromSelected */
+static bool mc777_inv_remove_from_selected(McInventory *inventory, bool all,
+    McItemStack *removed, McError *error)
+{
+    (void)inventory;
+    (void)all;
+    (void)removed;
+    (void)error;
+    return false;
+}
+
+/* Player.containerMenu (the open menu or the InventoryMenu) */
+static Mc777Menu *mc777_inv_container_menu(McInventory *inventory)
+{
+    (void)inventory;
+    return NULL;
+}
+
+/* menu by container id: 0 the InventoryMenu, else the open menu with that id, NULL otherwise */
+static Mc777Menu *mc777_inv_menu_by_id(McInventory *inventory,
+    int32_t container_id)
+{
+    (void)inventory;
+    (void)container_id;
+    return NULL;
+}
+
+/* McMenuInfo of Player.containerMenu */
+static void mc777_inv_menu_info(const McInventory *inventory,
+    McMenuInfo *info)
+{
+    (void)inventory;
+    (void)info;
+}
+
+/* getSlot(slot).getItem() of a menu by container id, NULL when absent */
+static const McItemStack *mc777_inv_slot(const McInventory *inventory,
+    int32_t container_id, int32_t slot)
+{
+    (void)inventory;
+    (void)container_id;
+    (void)slot;
+    return NULL;
+}
+
+/* AbstractContainerMenu.getCarried of Player.containerMenu */
+static const McItemStack *mc777_inv_carried(const McInventory *inventory)
+{
+    (void)inventory;
+    return NULL;
+}
+
+/* ContainerData value of Player.containerMenu */
+static bool mc777_inv_data(const McInventory *inventory, int32_t index,
+    int32_t *value)
+{
+    (void)inventory;
+    (void)index;
+    (void)value;
+    return false;
+}
+
+/* key of id in a registry: registry_data keys first, then mc777_static_registry_key */
+static const char *mc777_inv_registry_key(const McInventory *inventory,
+    const char *registry, int32_t id)
+{
+    (void)inventory;
+    (void)registry;
+    (void)id;
+    return NULL;
+}
+
+/* Holder.is(TagKey) with the tags of update_tags */
+static bool mc777_inv_tag_contains(const McInventory *inventory,
+    const char *registry, const char *tag, int32_t id)
+{
+    (void)inventory;
+    (void)registry;
+    (void)tag;
+    (void)id;
+    return false;
+}
+
+/* RecipePropertySet.test of an update_recipes item set */
+static bool mc777_inv_recipe_set_contains(const McInventory *inventory,
+    Mc777RecipeSet set, int32_t item_id)
+{
+    (void)inventory;
+    (void)set;
+    (void)item_id;
+    return false;
+}
+
+/* Ingredient.test of a HolderSet<Item> (tags from update_tags) */
+static bool mc777_inv_ingredient_test(const McInventory *inventory,
+    const Mc777Ingredient *ingredient, const McItemStack *stack)
+{
+    (void)inventory;
+    (void)ingredient;
+    (void)stack;
+    return false;
+}
+
+/* ItemStack.isItemEnabled(FeatureFlagSet) */
+static bool mc777_inv_item_enabled(const McInventory *inventory,
+    int32_t item_id)
+{
+    (void)inventory;
+    (void)item_id;
+    return false;
+}
+
+/* ItemCooldowns.isOnCooldown */
+static bool mc777_inv_on_cooldown(const McInventory *inventory,
+    const McItemStack *stack)
+{
+    (void)inventory;
+    (void)stack;
+    return false;
+}
+
+/* ItemCooldowns.tick (the Player.tick step; called by INV-INT) */
+static void mc777_inv_player_tick(McInventory *inventory)
+{
+    (void)inventory;
+}
+
+/* Connection.send of one serverbound packet to the current sink */
+static void mc777_inv_send(McInventory *inventory, int32_t packet_id,
+    const McPacket *packet)
+{
+    (void)inventory;
+    (void)packet_id;
+    (void)packet;
+}
+
+/* installs the sink used when an action passes out == NULL (session sender) */
+static void mc777_inv_set_default_out(McInventory *inventory,
+    McPacketOutFn out, void *userdata)
+{
+    (void)inventory;
+    (void)out;
+    (void)userdata;
+}
+
+/* LivingEntity equipment view the physics reads (hands from selected/offhand, armor) */
+static void mc777_inv_sync_equipment(McInventory *inventory)
+{
+    (void)inventory;
+}
+
+/* ===== MEDIUM INVENTORY END ===== */
+
+/* ----- MEDIUM slot boundary: INVENTORY | MENUS-A ----- */
+
+/* ===== MEDIUM MENUS-A BEGIN ===== */
+/* Owner: MENUS-A (AbstractContainerMenu, Slot, storage menus). */
+
+/* AbstractContainerMenu.clicked for every ContainerInput, moveItemStackTo,
+ * the Slot dispatch, menu construction and quickMoveStack of InventoryMenu,
+ * generic_9x1..9x6, generic_3x3 (dispenser, dropper), crafter_3x3,
+ * crafting, furnace, blast_furnace, smoker, hopper, shulker_box and the
+ * mount menus. */
+
+/* InventoryMenu constructor (container id 0) */
+static bool mc777_menu_init_inventory(McInventory *inventory, Mc777Menu *menu,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)error;
+    return false;
+}
+
+/* MenuType.create(containerId, inventory) for every menu type (B types via mc777_menus_b_build) */
+static bool mc777_menu_open(McInventory *inventory, Mc777Menu *menu,
+    int32_t container_id, int32_t menu_type, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)container_id;
+    (void)menu_type;
+    (void)error;
+    return false;
+}
+
+/* HorseInventoryMenu / NautilusInventoryMenu (mount_screen_open) */
+static bool mc777_menu_open_mount(McInventory *inventory, Mc777Menu *menu,
+    int32_t container_id, int32_t columns, int32_t entity_id,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)container_id;
+    (void)columns;
+    (void)entity_id;
+    (void)error;
+    return false;
+}
+
+/* releases a menu's stacks and owned arrays (leaves it zeroed) */
+static void mc777_menu_free(Mc777Menu *menu)
+{
+    (void)menu;
+}
+
+/* AbstractContainerMenu.removed (client side) */
+static bool mc777_menu_removed(McInventory *inventory, Mc777Menu *menu,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)error;
+    return false;
+}
+
+/* Slot.getItem (storage inside the slot's container), NULL out of range */
+static McItemStack *mc777_menu_slot_stack(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    return NULL;
+}
+
+/* Slot.set (copies, then Slot.setChanged) */
+static bool mc777_menu_slot_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)stack;
+    (void)error;
+    return false;
+}
+
+/* AbstractContainerMenu.setItem (container_set_slot) */
+static bool mc777_menu_set_item(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t state_id, const McItemStack *stack,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)state_id;
+    (void)stack;
+    (void)error;
+    return false;
+}
+
+/* AbstractContainerMenu.initializeContents (container_set_content) */
+static bool mc777_menu_initialize_contents(McInventory *inventory,
+    Mc777Menu *menu, int32_t state_id, const McItemStack *items, size_t count,
+    const McItemStack *carried, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)state_id;
+    (void)items;
+    (void)count;
+    (void)carried;
+    (void)error;
+    return false;
+}
+
+/* AbstractContainerMenu.setData (container_set_data) */
+static void mc777_menu_set_data(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, int32_t value)
+{
+    (void)inventory;
+    (void)menu;
+    (void)index;
+    (void)value;
+}
+
+/* AbstractContainerMenu.setCarried */
+static bool mc777_menu_set_carried(Mc777Menu *menu, const McItemStack *stack,
+    McError *error)
+{
+    (void)menu;
+    (void)stack;
+    (void)error;
+    return false;
+}
+
+/* AbstractContainerMenu.clicked (doClick for every ContainerInput) */
+static bool mc777_menu_clicked(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, int32_t input, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)button;
+    (void)input;
+    (void)error;
+    return false;
+}
+
+/* AbstractContainerMenu.quickMoveStack dispatch over menu types (B types via mc777_menus_b_quick_move_stack) */
+static bool mc777_menu_quick_move_stack(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)out;
+    (void)error;
+    return false;
+}
+
+/* AbstractContainerMenu.moveItemStackTo */
+static bool mc777_menu_move_item_stack_to(McInventory *inventory,
+    Mc777Menu *menu, McItemStack *stack, int32_t start, int32_t end,
+    bool backwards, bool *moved, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)stack;
+    (void)start;
+    (void)end;
+    (void)backwards;
+    (void)moved;
+    (void)error;
+    return false;
+}
+
+/* Slot.mayPlace dispatch over Mc777SlotKind */
+static bool mc777_slot_may_place(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)stack;
+    return false;
+}
+
+/* Slot.mayPickup dispatch over Mc777SlotKind */
+static bool mc777_slot_may_pickup(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    return false;
+}
+
+/* Slot.getMaxStackSize(ItemStack) dispatch over Mc777SlotKind */
+static int32_t mc777_slot_max_stack_size(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)stack;
+    return 0;
+}
+
+/* Slot.onTake dispatch over Mc777SlotKind */
+static bool mc777_slot_on_take(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)stack;
+    (void)error;
+    return false;
+}
+
+/* Container.setChanged -> AbstractContainerMenu.slotsChanged dispatch (B types via mc777_menus_b_slots_changed) */
+static bool mc777_menu_slots_changed(McInventory *inventory, Mc777Menu *menu,
+    int32_t container, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)container;
+    (void)error;
+    return false;
+}
+
+/* AbstractContainerMenu.clickMenuButton dispatch (B types via mc777_menus_b_click_menu_button) */
+static bool mc777_menu_click_menu_button(McInventory *inventory,
+    Mc777Menu *menu, int32_t button, bool *accepted,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)button;
+    (void)accepted;
+    (void)error;
+    return false;
+}
+
+/* CrafterMenu.setSlotState */
+static bool mc777_menu_set_slot_state(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, bool enabled, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)enabled;
+    (void)error;
+    return false;
+}
+
+/* ===== MEDIUM MENUS-A END ===== */
+
+/* ----- MEDIUM slot boundary: MENUS-A | MENUS-B ----- */
+
+/* ===== MEDIUM MENUS-B BEGIN ===== */
+/* Owner: MENUS-B (workstation menus). */
+
+/* anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone,
+ * lectern, loom, merchant, smithing and stonecutter: construction, slot
+ * rules, quickMoveStack, client-side results and menu buttons. */
+
+/* client constructors of anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone, lectern, loom, merchant, smithing, stonecutter */
+static bool mc777_menus_b_build(McInventory *inventory, Mc777Menu *menu,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)error;
+    return false;
+}
+
+/* quickMoveStack of the B menus */
+static bool mc777_menus_b_quick_move_stack(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)out;
+    (void)error;
+    return false;
+}
+
+/* mayPlace of the B slot kinds */
+static bool mc777_menus_b_slot_may_place(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)stack;
+    return false;
+}
+
+/* mayPickup of the B slot kinds */
+static bool mc777_menus_b_slot_may_pickup(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    return false;
+}
+
+/* getMaxStackSize(ItemStack) of the B slot kinds */
+static int32_t mc777_menus_b_slot_max_stack_size(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)stack;
+    return 0;
+}
+
+/* onTake of the B slot kinds (MerchantResultSlot, ItemCombinerMenu result, ...) */
+static bool mc777_menus_b_slot_on_take(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)slot;
+    (void)stack;
+    (void)error;
+    return false;
+}
+
+/* slotsChanged / createResult of the B menus (anvil, grindstone, loom, cartography, merchant, stonecutter, smithing) */
+static bool mc777_menus_b_slots_changed(McInventory *inventory,
+    Mc777Menu *menu, int32_t container, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)container;
+    (void)error;
+    return false;
+}
+
+/* clickMenuButton of the B menus (enchantment, stonecutter, loom, lectern) */
+static bool mc777_menus_b_click_menu_button(McInventory *inventory,
+    Mc777Menu *menu, int32_t button, bool *accepted,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)button;
+    (void)accepted;
+    (void)error;
+    return false;
+}
+
+/* MerchantMenu.setSelectionHint + MerchantMenu.tryMoveItems */
+static bool mc777_menus_b_select_trade(McInventory *inventory, Mc777Menu *menu,
+    int32_t index, McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)index;
+    (void)error;
+    return false;
+}
+
+/* AnvilMenu.setItemName (*changed when the packet must be sent) */
+static bool mc777_menus_b_set_item_name(McInventory *inventory,
+    Mc777Menu *menu, const char *name, bool *changed,
+    McError *error)
+{
+    (void)inventory;
+    (void)menu;
+    (void)name;
+    (void)changed;
+    (void)error;
+    return false;
+}
+
+/* ===== MEDIUM MENUS-B END ===== */
+
+/* ----- MEDIUM slot boundary: MENUS-B | GAMEMODE ----- */
+
+/* ===== MEDIUM GAMEMODE BEGIN ===== */
+/* Owner: GAMEMODE (MultiPlayerGameMode, screens, hand keys). */
+
+/* handleContainerInput and the container_click packet, button clicks,
+ * close, tick, hotbar, swap offhand, drop, use and release, pick, creative
+ * slots, the screen actions and the prediction sequence. */
+
+/* MultiPlayerGameMode.handleContainerInput */
+static bool mc777_gm_handle_container_input(McInventory *inventory,
+    int32_t container_id, int32_t slot, int32_t button, int32_t input,
+    McError *error)
+{
+    (void)inventory;
+    (void)container_id;
+    (void)slot;
+    (void)button;
+    (void)input;
+    (void)error;
+    return false;
+}
+
+/* Int2ObjectOpenHashMap iteration order of changed slot ids (ordered gets the same ids) */
+static void mc777_gm_changed_slot_order(const int32_t *slots, size_t count,
+    int32_t *ordered)
+{
+    (void)slots;
+    (void)count;
+    (void)ordered;
+}
+
+/* screen button path: clickMenuButton, then MultiPlayerGameMode.handleInventoryButtonClick */
+static bool mc777_gm_click_button(McInventory *inventory, int32_t container_id,
+    int32_t button, McError *error)
+{
+    (void)inventory;
+    (void)container_id;
+    (void)button;
+    (void)error;
+    return false;
+}
+
+/* LocalPlayer.closeContainer */
+static bool mc777_gm_close_container(McInventory *inventory,
+    McError *error)
+{
+    (void)inventory;
+    (void)error;
+    return false;
+}
+
+/* LocalPlayer.clientSideCloseContainer (container_close from the server) */
+static bool mc777_gm_client_side_close(McInventory *inventory,
+    McError *error)
+{
+    (void)inventory;
+    (void)error;
+    return false;
+}
+
+/* MultiPlayerGameMode.tick (ensureHasSentCarriedItem) */
+static bool mc777_gm_tick(McInventory *inventory, McError *error)
+{
+    (void)inventory;
+    (void)error;
+    return false;
+}
+
+/* new MultiPlayerGameMode at login (carriedIndex 0, prediction handler reset) */
+static void mc777_gm_on_login(McInventory *inventory)
+{
+    (void)inventory;
+}
+
+/* Minecraft.handleKeybinds hotbar key */
+static bool mc777_gm_select_hotbar(McInventory *inventory, int32_t slot,
+    McError *error)
+{
+    (void)inventory;
+    (void)slot;
+    (void)error;
+    return false;
+}
+
+/* Minecraft.handleKeybinds keySwapOffhand */
+static bool mc777_gm_swap_offhand(McInventory *inventory,
+    McError *error)
+{
+    (void)inventory;
+    (void)error;
+    return false;
+}
+
+/* MultiPlayerGameMode.dropItem */
+static bool mc777_gm_drop_item(McInventory *inventory, bool all,
+    McError *error)
+{
+    (void)inventory;
+    (void)all;
+    (void)error;
+    return false;
+}
+
+/* Minecraft.startUseItem with a MISS hit result (MultiPlayerGameMode.useItem per hand) */
+static bool mc777_gm_start_use_item(McInventory *inventory,
+    McError *error)
+{
+    (void)inventory;
+    (void)error;
+    return false;
+}
+
+/* MultiPlayerGameMode.releaseUsingItem */
+static bool mc777_gm_release_using_item(McInventory *inventory,
+    McError *error)
+{
+    (void)inventory;
+    (void)error;
+    return false;
+}
+
+/* MultiPlayerGameMode.handlePickItemFromBlock */
+static bool mc777_gm_pick_block(McInventory *inventory, Mc777BlockPos pos,
+    bool include_data, McError *error)
+{
+    (void)inventory;
+    (void)pos;
+    (void)include_data;
+    (void)error;
+    return false;
+}
+
+/* MultiPlayerGameMode.handlePickItemFromEntity */
+static bool mc777_gm_pick_entity(McInventory *inventory, int32_t entity_id,
+    bool include_data, McError *error)
+{
+    (void)inventory;
+    (void)entity_id;
+    (void)include_data;
+    (void)error;
+    return false;
+}
+
+/* MultiPlayerGameMode.handleCreativeModeItemAdd / handleCreativeModeItemDrop (slot -1) */
+static bool mc777_gm_creative_set_slot(McInventory *inventory, int32_t slot,
+    const McItemStack *stack, McError *error)
+{
+    (void)inventory;
+    (void)slot;
+    (void)stack;
+    (void)error;
+    return false;
+}
+
+/* MerchantScreen.postButtonClick */
+static bool mc777_gm_select_trade(McInventory *inventory, int32_t index,
+    McError *error)
+{
+    (void)inventory;
+    (void)index;
+    (void)error;
+    return false;
+}
+
+/* AnvilScreen.onNameChanged */
+static bool mc777_gm_rename_item(McInventory *inventory, const char *name,
+    McError *error)
+{
+    (void)inventory;
+    (void)name;
+    (void)error;
+    return false;
+}
+
+/* BeaconScreen confirm button (set_beacon, then LocalPlayer.closeContainer) */
+static bool mc777_gm_set_beacon(McInventory *inventory, int32_t primary_effect,
+    int32_t secondary_effect, McError *error)
+{
+    (void)inventory;
+    (void)primary_effect;
+    (void)secondary_effect;
+    (void)error;
+    return false;
+}
+
+/* CrafterScreen slot toggle: CrafterMenu.setSlotState + MultiPlayerGameMode.handleSlotStateChanged */
+static bool mc777_gm_slot_state_changed(McInventory *inventory, int32_t slot,
+    bool enabled, McError *error)
+{
+    (void)inventory;
+    (void)slot;
+    (void)enabled;
+    (void)error;
+    return false;
+}
+
+/* ===== MEDIUM GAMEMODE END ===== */
+
+/* ----- MEDIUM slot boundary: GAMEMODE | LIGHT ----- */
+
+/* ===== MEDIUM LIGHT BEGIN ===== */
+/* Owner: LIGHT (client light engine). */
+
+/* LevelLightEngine, BlockLightEngine, SkyLightEngine, their section
+ * storages, ChunkSkyLightSources and the ClientLevel light queue
+ * (queueLightUpdate, pollLightUpdates). */
+
+/* new LevelLightEngine(chunkGetter, true, hasSkyLight) over a world's section range */
+static Mc777LightEngine *mc777_light_engine_create(const Mc777LightChunkGetter *getter,
+    int32_t min_y, int32_t height, bool has_sky_light,
+    McError *error)
+{
+    (void)getter;
+    (void)min_y;
+    (void)height;
+    (void)has_sky_light;
+    (void)error;
+    return NULL;
+}
+
+/* releases a light engine */
+static void mc777_light_engine_destroy(Mc777LightEngine *engine)
+{
+    (void)engine;
+}
+
+/* the light engine of a world (NULL before mc777_light_world_init) */
+static Mc777LightEngine *mc777_light_world(const McWorld *world)
+{
+    (void)world;
+    return NULL;
+}
+
+/* ClientLevel.update light part: pollLightUpdates, then LevelLightEngine.runLightUpdates */
+static bool mc777_light_update(McWorld *world, McError *error)
+{
+    (void)world;
+    (void)error;
+    return false;
+}
+
+/* LevelLightEngine.getLayerListener(SKY/BLOCK).getLightValue */
+static bool mc777_light_get(const McWorld *world, Mc777BlockPos pos,
+    int32_t *sky, int32_t *block)
+{
+    (void)world;
+    (void)pos;
+    (void)sky;
+    (void)block;
+    return false;
+}
+
+/* DimensionType.hasSkyLight change: new engine, relit as an all-air arena (standalone worlds) */
+static bool mc777_light_set_sky(McWorld *world, bool has_sky_light,
+    McError *error)
+{
+    (void)world;
+    (void)has_sky_light;
+    (void)error;
+    return false;
+}
+
+/* world light engine setup (hook of mc777_world_init) */
+static bool mc777_light_world_init(McWorld *world, bool has_sky_light,
+    McError *error)
+{
+    (void)world;
+    (void)has_sky_light;
+    (void)error;
+    return true;
+}
+
+/* world light engine release (hook of mc777_world_free) */
+static void mc777_light_world_free(McWorld *world)
+{
+    (void)world;
+}
+
+/* LevelChunk.setBlockState light part (updateSectionStatus, skyLightSources.update, checkBlock) */
+static void mc777_light_on_block_changed(McWorld *world, Mc777BlockPos pos,
+    int32_t old_state, int32_t new_state, bool section_was_empty,
+    bool section_is_empty)
+{
+    (void)world;
+    (void)pos;
+    (void)old_state;
+    (void)new_state;
+    (void)section_was_empty;
+    (void)section_is_empty;
+}
+
+/* ClientPacketListener light parts of level_chunk_with_light, light_update and forget_level_chunk */
+static bool mc777_light_apply_packet(McWorld *world, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    (void)world;
+    (void)packet_id;
+    (void)payload;
+    (void)size;
+    (void)error;
+    return false;
+}
+
+/* ===== MEDIUM LIGHT END ===== */
+
+/* ----- MEDIUM slot boundary: LIGHT | INV-PUBLIC ----- */
+
+/* ===== MEDIUM INV-PUBLIC BEGIN ===== */
+/* Owner: INV-SKEL (thin public wrappers; the slots above implement the internals they call). */
+
+/* Public entry points validate arguments and delegate to the internals
+ * declared in INV-PROTOTYPES, like the physics PUBLIC slot. An action
+ * installs its packet sink for the duration of the call; a packet that
+ * cannot be encoded is reported as MC_ERROR_INTERNAL. INV-INT implements
+ * mc777_inv_session_inventory, the only internal this slot owns. */
+
+/* the inventory of a session: INV-INT replaces this with session->inventory */
+static McInventory *mc777_inv_session_inventory(McSession *session)
+{
+    (void)session;
+    return NULL;
+}
+
+/* installs the sink of one action; false (nothing done) when there is none */
+static bool mc777_inv_action_begin(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error)
+{
+    if (out == NULL && inventory->default_out == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    inventory->out = out;
+    inventory->out_userdata = userdata;
+    inventory->out_failed = false;
+    return true;
+}
+
+/* removes the sink and keeps the physics equipment view in step */
+static bool mc777_inv_action_end(McInventory *inventory, bool ok,
+    McError *error)
+{
+    inventory->out = NULL;
+    inventory->out_userdata = NULL;
+    mc777_inv_sync_equipment(inventory);
+    if (ok && inventory->out_failed) ok = false;
+    inventory->out_failed = false;
+    return mc777_public_result(ok, error);
+}
+
+void mc_item_stack_init(McItemStack *stack)
+{
+    if (stack == NULL) return;
+    memset(stack, 0, sizeof(*stack));
+}
+
+bool mc_item_stack_set(McItemStack *stack, int32_t item_id, int32_t count,
+    const unsigned char *components, size_t components_size, McError *error)
+{
+    mc_error_clear(error);
+    if (stack == NULL || (components == NULL && components_size != 0U)
+        || item_id < 0 || item_id >= MC777_GEN_ITEM_COUNT) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(mc777_stack_set(stack, item_id, count,
+        components, components_size, error), error);
+}
+
+bool mc_item_stack_copy(McItemStack *dst, const McItemStack *src,
+    McError *error)
+{
+    mc_error_clear(error);
+    if (dst == NULL || src == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(mc777_stack_copy(dst, src, error), error);
+}
+
+void mc_item_stack_clear(McItemStack *stack)
+{
+    if (stack == NULL) return;
+    mc777_stack_clear(stack);
+}
+
+bool mc_item_stack_is_empty(const McItemStack *stack)
+{
+    return stack == NULL || mc777_stack_is_empty(stack);
+}
+
+bool mc_item_stack_read(McItemStack *stack, McReader *reader, McError *error)
+{
+    mc_error_clear(error);
+    if (stack == NULL || reader == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(mc777_stack_read(stack, reader, error), error);
+}
+
+bool mc_item_stack_write(const McItemStack *stack, McPacket *packet)
+{
+    if (stack == NULL || packet == NULL) return false;
+    return mc777_stack_write(stack, packet);
+}
+
+int32_t mc_item_stack_max_stack_size(const McItemStack *stack)
+{
+    return stack == NULL ? 0 : mc777_stack_max_size(stack);
+}
+
+bool mc_item_stack_same_item_same_components(const McItemStack *a,
+    const McItemStack *b)
+{
+    if (a == NULL || b == NULL) return false;
+    return mc777_stack_same_item_same_components(a, b);
+}
+
+bool mc_item_stack_matches(const McItemStack *a, const McItemStack *b)
+{
+    if (a == NULL || b == NULL) return false;
+    return mc777_stack_matches(a, b);
+}
+
+McInventory *mc_inventory_create(McLocalPlayer *player, McError *error)
+{
+    mc_error_clear(error);
+    if (player == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return NULL;
+    }
+    McInventory *inventory = calloc(1U, sizeof(*inventory));
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    if (!mc777_public_result(mc777_inv_init(inventory, player, error),
+            error)) {
+        mc777_inv_free(inventory);
+        free(inventory);
+        return NULL;
+    }
+    mc777_inv_sync_equipment(inventory);
+    return inventory;
+}
+
+void mc_inventory_destroy(McInventory *inventory)
+{
+    if (inventory == NULL) return;
+    mc777_inv_free(inventory);
+    free(inventory);
+}
+
+bool mc_inventory_apply_packet(McInventory *inventory, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL || (payload == NULL && size != 0U) || packet_id < 0) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    const bool ok = mc777_inv_apply_packet(inventory, packet_id, payload,
+        size, error);
+    mc777_inv_sync_equipment(inventory);
+    return mc777_public_result(ok, error);
+}
+
+bool mc_inventory_apply_configuration_packet(McInventory *inventory,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL || (payload == NULL && size != 0U) || packet_id < 0) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(mc777_inv_apply_configuration_packet(inventory,
+        packet_id, payload, size, error), error);
+}
+
+const McItemStack *mc_inventory_item(const McInventory *inventory,
+    int32_t slot)
+{
+    if (inventory == NULL || slot < 0 || slot >= MC777_INV_SIZE) return NULL;
+    return &inventory->items[slot];
+}
+
+int32_t mc_inventory_selected_slot(const McInventory *inventory)
+{
+    return inventory == NULL ? -1 : inventory->selected;
+}
+
+void mc_inventory_menu(const McInventory *inventory, McMenuInfo *info)
+{
+    if (info == NULL) return;
+    memset(info, 0, sizeof(*info));
+    info->container_id = MC777_CONTAINER_ID_INVENTORY;
+    info->menu_type = MC_MENU_INVENTORY;
+    if (inventory == NULL) return;
+    mc777_inv_menu_info(inventory, info);
+}
+
+const McItemStack *mc_inventory_slot(const McInventory *inventory,
+    int32_t container_id, int32_t slot)
+{
+    if (inventory == NULL || slot < 0) return NULL;
+    return mc777_inv_slot(inventory, container_id, slot);
+}
+
+const McItemStack *mc_inventory_carried(const McInventory *inventory)
+{
+    return inventory == NULL ? NULL : mc777_inv_carried(inventory);
+}
+
+bool mc_inventory_data(const McInventory *inventory, int32_t index,
+    int32_t *value)
+{
+    if (inventory == NULL || value == NULL || index < 0) return false;
+    return mc777_inv_data(inventory, index, value);
+}
+
+bool mc_inventory_click(McInventory *inventory, int32_t container_id,
+    int32_t slot, int32_t button, int32_t input, McPacketOutFn out,
+    void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    /* ServerboundContainerClickPacket: Shorts.checkedCast(slot),
+     * SignedBytes.checkedCast(button) */
+    if (inventory == NULL || slot < INT16_MIN || slot > INT16_MAX
+        || button < INT8_MIN || button > INT8_MAX
+        || input < MC777_INPUT_PICKUP || input > MC777_INPUT_PICKUP_ALL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory, mc777_gm_handle_container_input(
+        inventory, container_id, slot, button, input, error), error);
+}
+
+bool mc_inventory_click_button(McInventory *inventory, int32_t container_id,
+    int32_t button, McPacketOutFn out, void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory, mc777_gm_click_button(inventory,
+        container_id, button, error), error);
+}
+
+bool mc_inventory_close(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_close_container(inventory, error), error);
+}
+
+bool mc_inventory_select_trade(McInventory *inventory, int32_t index,
+    McPacketOutFn out, void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL || index < 0) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_select_trade(inventory, index, error), error);
+}
+
+bool mc_inventory_rename_item(McInventory *inventory, const char *name,
+    McPacketOutFn out, void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL || name == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_rename_item(inventory, name, error), error);
+}
+
+bool mc_inventory_set_beacon(McInventory *inventory, int32_t primary_effect,
+    int32_t secondary_effect, McPacketOutFn out, void *userdata,
+    McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL || primary_effect < -1 || secondary_effect < -1) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory, mc777_gm_set_beacon(inventory,
+        primary_effect, secondary_effect, error), error);
+}
+
+bool mc_inventory_set_slot_state(McInventory *inventory, int32_t slot,
+    bool enabled, McPacketOutFn out, void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL || slot < 0) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_slot_state_changed(inventory, slot, enabled, error), error);
+}
+
+bool mc_inventory_tick(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory, mc777_gm_tick(inventory, error),
+        error);
+}
+
+bool mc_inventory_select_hotbar(McInventory *inventory, int32_t slot,
+    McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL || slot < 0 || slot >= MC777_INV_HOTBAR_SIZE) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    const bool ok = mc777_gm_select_hotbar(inventory, slot, error);
+    mc777_inv_sync_equipment(inventory);
+    return mc777_public_result(ok, error);
+}
+
+bool mc_inventory_swap_offhand(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_swap_offhand(inventory, error), error);
+}
+
+bool mc_inventory_drop(McInventory *inventory, bool full_stack,
+    McPacketOutFn out, void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_drop_item(inventory, full_stack, error), error);
+}
+
+bool mc_inventory_use_item(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_start_use_item(inventory, error), error);
+}
+
+bool mc_inventory_release_use_item(McInventory *inventory, McPacketOutFn out,
+    void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_release_using_item(inventory, error), error);
+}
+
+bool mc_inventory_pick_block(McInventory *inventory, int32_t x, int32_t y,
+    int32_t z, bool include_data, McPacketOutFn out, void *userdata,
+    McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory, mc777_gm_pick_block(inventory,
+        mc777_block_pos(x, y, z), include_data, error), error);
+}
+
+bool mc_inventory_pick_entity(McInventory *inventory, int32_t entity_id,
+    bool include_data, McPacketOutFn out, void *userdata, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory, mc777_gm_pick_entity(inventory,
+        entity_id, include_data, error), error);
+}
+
+bool mc_inventory_creative_set_slot(McInventory *inventory, int32_t slot,
+    const McItemStack *stack, McPacketOutFn out, void *userdata,
+    McError *error)
+{
+    mc_error_clear(error);
+    /* ServerboundSetCreativeModeSlotPacket writes the slot as a short */
+    if (inventory == NULL || stack == NULL || slot < -1 || slot > INT16_MAX) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_inv_action_begin(inventory, out, userdata, error)) return false;
+    return mc777_inv_action_end(inventory,
+        mc777_gm_creative_set_slot(inventory, slot, stack, error), error);
+}
+
+bool mc_inventory_component_hash(const McInventory *inventory,
+    int32_t component_type, const unsigned char *value, size_t size,
+    int32_t *hash, McError *error)
+{
+    mc_error_clear(error);
+    if (inventory == NULL || hash == NULL || (value == NULL && size != 0U)
+        || component_type < 0 || component_type >= MC777_DC_TYPE_COUNT) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    const McBytes bytes = { value, size };
+    return mc777_public_result(mc777_component_hash(inventory, component_type,
+        bytes, hash, error), error);
+}
+
+bool mc_world_light(const McWorld *world, int32_t x, int32_t y, int32_t z,
+    int32_t *sky, int32_t *block)
+{
+    if (world == NULL || sky == NULL || block == NULL) return false;
+    return mc777_light_get(world, mc777_block_pos(x, y, z), sky, block);
+}
+
+bool mc_world_light_update(McWorld *world, McError *error)
+{
+    mc_error_clear(error);
+    if (world == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(mc777_light_update(world, error), error);
+}
+
+bool mc_world_set_sky_light(McWorld *world, bool has_sky_light,
+    McError *error)
+{
+    mc_error_clear(error);
+    if (world == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_public_result(mc777_light_set_sky(world, has_sky_light,
+        error), error);
+}
+
+McInventory *mc_session_inventory(McSession *session)
+{
+    return session == NULL ? NULL : mc777_inv_session_inventory(session);
+}
+
+/* ===== MEDIUM INV-PUBLIC END ===== */
+
 #endif /* MC_MEDIUM_AVAILABLE */
