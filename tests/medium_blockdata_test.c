@@ -262,6 +262,7 @@
 #define mc_world_get_block blockdata_shadow_mc_world_get_block
 #define mc_world_set_block blockdata_shadow_mc_world_set_block
 #define mc_world_set_border blockdata_shadow_mc_world_set_border
+#define mc_world_set_prediction_sequence blockdata_shadow_mc_world_set_prediction_sequence
 
 #include "api.c"
 
@@ -968,8 +969,9 @@ typedef struct {
     const char *name;
 } ExpectedItem;
 
-/* ItemStack(item) default components: GLIDER, MAX_DAMAGE, EQUIPPABLE slot,
- * USE_EFFECTS speedMultiplier/canSprint (UseEffects.DEFAULT when absent). */
+/* ItemStack(item) default components: GLIDER, BLOCKS_ATTACKS, KINETIC_WEAPON,
+ * MAX_DAMAGE, EQUIPPABLE slot, USE_EFFECTS speedMultiplier/canSprint
+ * (UseEffects.DEFAULT when absent). */
 static const ExpectedItem expected_items[] = {
     {0, 0U, 0, -1, 0.2F, false, "minecraft:air"},
     {1, 0U, 0, -1, 0.2F, false, "minecraft:stone"},
@@ -978,11 +980,11 @@ static const ExpectedItem expected_items[] = {
     {1483, MC777_ITEM_TRIDENT, 250, -1, 0.2F, false, "minecraft:trident"},
     {1393, MC777_ITEM_FIREWORK_ROCKET, 0, -1, 0.2F, false, "minecraft:firework_rocket"},
     {1084, 0U, 363, MC777_SLOT_HEAD, 0.2F, false, "minecraft:diamond_helmet"},
-    {1446, 0U, 336, MC777_SLOT_OFFHAND, 0.2F, false, "minecraft:shield"},
+    {1446, MC777_ITEM_BLOCKS_ATTACKS, 336, MC777_SLOT_OFFHAND, 0.2F, false, "minecraft:shield"},
     {1008, 0U, 384, -1, 0.2F, false, "minecraft:bow"},
     {1491, 0U, 465, -1, 0.2F, false, "minecraft:crossbow"},
     {431, 0U, 0, MC777_SLOT_HEAD, 0.2F, false, "minecraft:carved_pumpkin"},
-    {1450, 0U, 250, -1, 1.0F, true, "minecraft:iron_spear"},
+    {1450, MC777_ITEM_KINETIC_WEAPON, 250, -1, 1.0F, true, "minecraft:iron_spear"},
 };
 
 /* every item whose default USE_EFFECTS has canSprint (the seven spears) */

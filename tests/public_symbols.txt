@@ -237,3 +237,4 @@ mc_world_destroy
 mc_world_get_block
 mc_world_set_block
 mc_world_set_border
+mc_world_set_prediction_sequence

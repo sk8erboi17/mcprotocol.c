@@ -1036,6 +1036,12 @@ public final class Extract777 {
             if (components.has(DataComponents.UNBREAKABLE)) {
                 flags.add("unbreakable");
             }
+            if (components.has(DataComponents.BLOCKS_ATTACKS)) {
+                flags.add("blocks_attacks");
+            }
+            if (components.has(DataComponents.KINETIC_WEAPON)) {
+                flags.add("kinetic_weapon");
+            }
             Equippable equippable = components.get(DataComponents.EQUIPPABLE);
             UseEffects useEffects = components.getOrDefault(DataComponents.USE_EFFECTS, UseEffects.DEFAULT);
             sb.append("    [").append(q(BuiltInRegistries.ITEM.getKey(item).toString()));

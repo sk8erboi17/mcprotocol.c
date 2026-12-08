@@ -32046,6 +32046,8 @@ typedef struct {
 #define MC777_ITEM_TRIDENT (1U << 2)         /* Items.TRIDENT */
 #define MC777_ITEM_FIREWORK_ROCKET (1U << 3) /* Items.FIREWORK_ROCKET */
 #define MC777_ITEM_UNBREAKABLE (1U << 4)     /* default DataComponents.UNBREAKABLE */
+#define MC777_ITEM_BLOCKS_ATTACKS (1U << 5)  /* default DataComponents.BLOCKS_ATTACKS */
+#define MC777_ITEM_KINETIC_WEAPON (1U << 6)  /* default DataComponents.KINETIC_WEAPON */
 
 typedef struct {                   /* default components of an Item prototype */
     uint32_t flags;                  /* MC777_ITEM_* */
@@ -32262,6 +32264,7 @@ struct McWorld {
     struct Mc777ChunkStore *chunks;
     Mc777TrackedEntity *entities;
     size_t entity_count, entity_capacity;
+    int32_t prediction_sequence;     /* BlockStatePredictionHandler.currentSequenceNr */
 };
 
 /* ---- Player state (MOVE, TRAVEL, FLUID, LOCAL-PLAYER) ---- */
@@ -32331,6 +32334,9 @@ typedef struct {                   /* ItemStack fields the physics reads */
     bool unbreakable;                /* has DataComponents.UNBREAKABLE */
     float use_speed_multiplier;      /* DataComponents.USE_EFFECTS speedMultiplier */
     float spin_attack_strength;      /* EnchantmentHelper.getTridentSpinAttackStrength (riptide) */
+    bool use_can_sprint;             /* DataComponents.USE_EFFECTS canSprint */
+    bool blocks_attacks;             /* has DataComponents.BLOCKS_ATTACKS */
+    bool kinetic_weapon;             /* has DataComponents.KINETIC_WEAPON */
 } Mc777ItemStack;
 
 typedef struct {                   /* Abilities */
@@ -32430,6 +32436,8 @@ typedef struct {                   /* LivingEntity */
     Mc777ItemStack equipment[MC777_SLOT_COUNT];
 } Mc777LivingFields;
 
+#define MC777_INVENTORY_SIZE 36    /* Inventory.INVENTORY_SIZE */
+
 typedef struct {                   /* Player / Avatar */
     int32_t jump_trigger_time;
     bool was_underwater;
@@ -32439,6 +32447,11 @@ typedef struct {                   /* Player / Avatar */
     float saturation_level;
     bool sleeping;                   /* LivingEntity.isSleeping (sleeping position present) */
     int32_t sleep_counter;
+    /* Inventory.items; PlayerEquipment keeps living.equipment[MAINHAND]
+     * equal to inventory[selected_slot], the other equipment slots are
+     * Inventory.equipment */
+    Mc777ItemStack inventory[MC777_INVENTORY_SIZE];
+    int32_t selected_slot;           /* Inventory.selected (0..8) */
 } Mc777PlayerFields;
 
 typedef struct {                   /* LocalPlayer, ClientInput, Options, Minecraft.tick glue */
@@ -32466,6 +32479,11 @@ typedef struct {                   /* LocalPlayer, ClientInput, Options, Minecra
     bool has_client_loaded;          /* ClientPacketListener.hasClientLoaded */
     bool shift_toggled, sprint_toggled;           /* ToggleKeyMapping state */
     bool shift_key_was_down, sprint_key_was_down; /* edge detection for toggles */
+    bool use_key_down;               /* Options.keyUse.isDown() */
+    int32_t use_clicks;              /* Options.keyUse clickCount */
+    int32_t right_click_delay;       /* Minecraft.rightClickDelay */
+    int32_t carried_index;           /* MultiPlayerGameMode.carriedIndex */
+    int32_t riptide_enchantment_id;  /* registry id of minecraft:riptide, -1 if absent */
     Mc777Options options;
     McPacketOutFn out;               /* serverbound sink during mc_local_player_tick */
     void *out_userdata;
@@ -43313,8 +43331,8 @@ static const Mc777ItemPhys mc777_gen_items[MC777_GEN_ITEM_COUNT] = {
     {0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},
     {0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},
     {0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},
-    {0x00U,336,1,0.2F},{0x00U,59,-1,1.0F},{0x00U,131,-1,1.0F},{0x00U,190,-1,1.0F},{0x00U,250,-1,1.0F},{0x00U,32,-1,1.0F},
-    {0x00U,1561,-1,1.0F},{0x00U,2031,-1,1.0F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},
+    {0x20U,336,1,0.2F},{0x40U,59,-1,1.0F},{0x40U,131,-1,1.0F},{0x40U,190,-1,1.0F},{0x40U,250,-1,1.0F},{0x40U,32,-1,1.0F},
+    {0x40U,1561,-1,1.0F},{0x40U,2031,-1,1.0F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},
     {0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},
     {0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},
     {0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},{0x00U,0,-1,0.2F},
@@ -47025,9 +47043,11 @@ static void mc777_aabb_list_free(Mc777AabbList *list)
 #define MC777_WORLD_DATA_HEALTH 9U             /* LivingEntity.DATA_HEALTH_ID */
 #define MC777_WORLD_DATA_ATTACH_FACE 16U       /* Shulker.DATA_ATTACH_FACE_ID */
 #define MC777_WORLD_DATA_PEEK 17U              /* Shulker.DATA_PEEK_ID */
+#define MC777_WORLD_DATA_ATTACHED_TO_TARGET 9U /* FireworkRocketEntity.DATA_ATTACHED_TO_TARGET */
 #define MC777_WORLD_SERIALIZER_BYTE 0
 #define MC777_WORLD_SERIALIZER_FLOAT 3
 #define MC777_WORLD_SERIALIZER_DIRECTION 12
+#define MC777_WORLD_SERIALIZER_OPTIONAL_UNSIGNED_INT 19
 
 /* Relative bit indices (Relative.SET_STREAM_CODEC). */
 #define MC777_WORLD_RELATIVE_X (1U << 0)
@@ -48002,6 +48022,7 @@ static bool mc777_world_init(McWorld *world, int32_t min_y, int32_t height,
     world->entities = NULL;
     world->entity_count = 0U;
     world->entity_capacity = 0U;
+    world->prediction_sequence = 0;  /* a new ClientLevel's BlockStatePredictionHandler */
     mc777_border_init(&world->border);
     return true;
 }
@@ -49903,7 +49924,8 @@ static bool mc777_world_handle_add_entity(McWorld *world, McReader *reader, McEr
     if (previous != SIZE_MAX) mc777_world_entity_remove_at(world, previous);
     const Mc777EntityTypeInfo *info = mc777_entity_type_info(spawn.entity_type);
     if (info == NULL || (info->kind != (uint8_t)MC777_ENTITY_KIND_BOAT
-            && info->kind != (uint8_t)MC777_ENTITY_KIND_SHULKER)) {
+            && info->kind != (uint8_t)MC777_ENTITY_KIND_SHULKER
+            && info->kind != (uint8_t)MC777_ENTITY_KIND_FIREWORK_ROCKET)) {
         return true;
     }
     if (!mc777_world_entity_reserve(world)) {
@@ -50158,13 +50180,17 @@ static bool mc777_world_handle_teleport_entity(McWorld *world, McReader *reader)
     return true;
 }
 
-/* ClientboundSetEntityDataPacket: SynchedEntityData.assignValues for the tracked Shulker fields */
+/* ClientboundSetEntityDataPacket: SynchedEntityData.assignValues for the
+ * tracked Shulker and FireworkRocketEntity fields */
 static bool mc777_world_handle_entity_data(McWorld *world, McReader *reader)
 {
     int32_t id = 0;
     if (!mc_reader_varint(reader, &id)) return false;
     size_t index = mc777_world_entity_find(world, id);
-    if (index == SIZE_MAX || world->entities[index].kind != (uint8_t)MC777_ENTITY_KIND_SHULKER) {
+    if (index == SIZE_MAX
+        || (world->entities[index].kind != (uint8_t)MC777_ENTITY_KIND_SHULKER
+            && world->entities[index].kind
+                != (uint8_t)MC777_ENTITY_KIND_FIREWORK_ROCKET)) {
         return true;
     }
     McEntityMetadataPacket packet;
@@ -50187,6 +50213,17 @@ static bool mc777_world_handle_entity_data(McWorld *world, McReader *reader)
         McReader value;
         mc_reader_init_mode(&value, entry.value.data, entry.value.size,
             MC_DECODE_VANILLA_COMPAT, NULL);
+        if (entity->kind == (uint8_t)MC777_ENTITY_KIND_FIREWORK_ROCKET) {
+            int32_t target = 0;
+            /* EntityDataSerializers.OPTIONAL_UNSIGNED_INT: 0 empty, else id + 1 */
+            if (entry.index == MC777_WORLD_DATA_ATTACHED_TO_TARGET
+                && entry.serializer == MC777_WORLD_SERIALIZER_OPTIONAL_UNSIGNED_INT
+                && mc_reader_varint(&value, &target)) {
+                entity->attached_entity_id = target == 0 ? -1
+                    : (int32_t)((uint32_t)target - 1U);
+            }
+            continue;
+        }
         if (entry.index == MC777_WORLD_DATA_ATTACH_FACE
             && entry.serializer == MC777_WORLD_SERIALIZER_DIRECTION) {
             int32_t face = 0;
@@ -54755,9 +54792,14 @@ static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
 #define MC777_SB_MOVE_PLAYER_ROT 32
 #define MC777_SB_MOVE_PLAYER_STATUS_ONLY 33
 #define MC777_SB_PLAYER_ABILITIES 40
+#define MC777_SB_PLAYER_ACTION 41
 #define MC777_SB_PLAYER_COMMAND 42
 #define MC777_SB_PLAYER_INPUT 43
 #define MC777_SB_PLAYER_LOADED 44
+#define MC777_SB_SET_CARRIED_ITEM 54
+#define MC777_SB_USE_ITEM 67
+#define MC777_CB_CONTAINER_SET_CONTENT 18
+#define MC777_CB_CONTAINER_SET_SLOT 20
 #define MC777_CB_EXPLODE 36
 #define MC777_CB_GAME_EVENT 39
 #define MC777_CB_LOGIN 50
@@ -54769,9 +54811,33 @@ static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
 #define MC777_CB_SET_ENTITY_DATA 101
 #define MC777_CB_SET_ENTITY_MOTION 103
 #define MC777_CB_SET_HEALTH 106
+#define MC777_CB_SET_HELD_SLOT 107
+#define MC777_CB_SET_PLAYER_INVENTORY 110
 #define MC777_CB_UPDATE_ATTRIBUTES 134
 #define MC777_CB_UPDATE_MOB_EFFECT 135
 #define MC777_CFG_REGISTRY_DATA 7
+
+/* ServerboundPlayerActionPacket.Action ordinal */
+#define MC777_PLAYER_ACTION_RELEASE_USE_ITEM 6
+
+/* DataComponents registry ids (BuiltInRegistries.DATA_COMPONENT_TYPE) read
+ * from item patches */
+#define MC777_COMPONENT_MAX_DAMAGE 2
+#define MC777_COMPONENT_DAMAGE 3
+#define MC777_COMPONENT_UNBREAKABLE 4
+#define MC777_COMPONENT_USE_EFFECTS 5
+#define MC777_COMPONENT_ENCHANTMENTS 13
+#define MC777_COMPONENT_EQUIPPABLE 32
+#define MC777_COMPONENT_GLIDER 34
+#define MC777_COMPONENT_BLOCKS_ATTACKS 37
+#define MC777_COMPONENT_KINETIC_WEAPON 39
+
+/* minecraft:riptide in the vanilla enchantment registry (data-driven: the
+ * session takes the id from the server's registry data) */
+#define MC777_RIPTIDE_VANILLA_ID 32
+
+#define MC777_INVENTORY_MENU_SLOTS 46  /* InventoryMenu: crafting, armor, 36 slots, offhand */
+#define MC777_USE_DURATION_HELD 72000  /* Item/TridentItem.getUseDuration of held uses */
 
 /* ServerboundPlayerCommandPacket.Action ordinals */
 #define MC777_COMMAND_START_SPRINTING 1
@@ -55077,6 +55143,7 @@ static void mc777_lp_init_fields(McLocalPlayer *player)
     player->local.options.toggle_crouch = false;
     player->local.options.toggle_sprint = false;
     player->local.options.sprint_window = 7;
+    player->local.riptide_enchantment_id = MC777_RIPTIDE_VANILLA_ID;
     /* A standalone player starts in a loaded level; login and respawn
      * start the LevelLoadTracker. */
     player->local.has_client_loaded = true;
@@ -55098,13 +55165,25 @@ static void mc777_local_player_reset_client(McLocalPlayer *player)
     const bool sprint_toggled = local->sprint_toggled;
     const bool shift_key_was_down = local->shift_key_was_down;
     const bool sprint_key_was_down = local->sprint_key_was_down;
+    const bool use_key_down = local->use_key_down;
+    const int32_t use_clicks = local->use_clicks;
+    const int32_t right_click_delay = local->right_click_delay;
+    const int32_t carried_index = local->carried_index;
+    const int32_t riptide_enchantment_id = local->riptide_enchantment_id;
     mc777_local_player_init(player);
-    /* options and the physical key state are not player state */
+    /* options, the physical key state, Minecraft.rightClickDelay,
+     * MultiPlayerGameMode.carriedIndex and the registries are not player
+     * state */
     local->options = options;
     local->shift_toggled = shift_toggled;
     local->sprint_toggled = sprint_toggled;
     local->shift_key_was_down = shift_key_was_down;
     local->sprint_key_was_down = sprint_key_was_down;
+    local->use_key_down = use_key_down;
+    local->use_clicks = use_clicks;
+    local->right_click_delay = right_click_delay;
+    local->carried_index = carried_index;
+    local->riptide_enchantment_id = riptide_enchantment_id;
     local->x_last = player->entity.position.x;
     local->y_last = player->entity.position.y;
     local->z_last = player->entity.position.z;
@@ -55199,12 +55278,10 @@ static float mc777_lp_item_use_speed_multiplier(const McLocalPlayer *player)
 /* LocalPlayer.isSlowDueToUsingItem */
 static bool mc777_lp_is_slow_due_to_using_item(const McLocalPlayer *player)
 {
-    /* UseEffects.canSprint: the only vanilla UseEffects that allows sprinting
-     * is the spear's (true, false, 1.0F); Mc777ItemStack has no canSprint
-     * field (reported), so it is derived from the speed multiplier. */
+    /* getUseItem().getOrDefault(USE_EFFECTS, UseEffects.DEFAULT).canSprint() */
     const Mc777ItemStack *item = &player->living.use_item;
     const bool can_sprint = item->item_id != 0 && item->count > 0
-        && item->use_speed_multiplier == 1.0F;
+        && item->use_can_sprint;
     return mc777_lp_is_using_item(player) && !can_sprint;
 }
 
@@ -55861,6 +55938,537 @@ static void mc777_lp_send_changes(McLocalPlayer *player)
     }
 }
 
+/* ---- inventory and item use ---- */
+
+/* ItemStack.isEmpty */
+static bool mc777_lp_stack_is_empty(const Mc777ItemStack *stack)
+{
+    return stack->item_id == 0 || stack->count <= 0;
+}
+
+/* ItemStack.getItem registry id: AIR (0) for an empty stack */
+static int32_t mc777_lp_stack_item(const Mc777ItemStack *stack)
+{
+    return mc777_lp_stack_is_empty(stack) ? 0 : stack->item_id;
+}
+
+/* new ItemStack(item, count): the prototype components of the item */
+static bool mc777_lp_item_stack_create(int32_t item_id, int32_t count,
+    Mc777ItemStack *out)
+{
+    memset(out, 0, sizeof(*out));
+    const Mc777ItemPhys *item = mc777_item_phys(item_id);
+    if (item == NULL) return false;
+    out->item_id = item_id;
+    out->count = count;
+    out->max_damage = item->max_damage;
+    out->equippable_slot = item->equippable_slot;
+    out->glider = (item->flags & MC777_ITEM_GLIDER) != 0U;
+    out->unbreakable = (item->flags & MC777_ITEM_UNBREAKABLE) != 0U;
+    out->blocks_attacks = (item->flags & MC777_ITEM_BLOCKS_ATTACKS) != 0U;
+    out->kinetic_weapon = (item->flags & MC777_ITEM_KINETIC_WEAPON) != 0U;
+    out->use_speed_multiplier = item->use_speed_multiplier;
+    out->use_can_sprint = mc777_item_use_can_sprint(item_id);
+    return true;
+}
+
+/* EquipmentSlot.BY_ID (ByIdMap.continuous, OutOfBoundsStrategy.ZERO) as an ordinal */
+static int8_t mc777_lp_equipment_slot_by_id(int32_t id)
+{
+    /* ids: MAINHAND 0, FEET 1, LEGS 2, CHEST 3, HEAD 4, OFFHAND 5, BODY 6, SADDLE 7 */
+    static const int8_t ordinals[8] = {
+        (int8_t)MC777_SLOT_MAINHAND, (int8_t)MC777_SLOT_FEET,
+        (int8_t)MC777_SLOT_LEGS, (int8_t)MC777_SLOT_CHEST,
+        (int8_t)MC777_SLOT_HEAD, (int8_t)MC777_SLOT_OFFHAND,
+        (int8_t)MC777_SLOT_BODY, (int8_t)MC777_SLOT_SADDLE
+    };
+    return id >= 0 && id < 8 ? ordinals[id] : (int8_t)MC777_SLOT_MAINHAND;
+}
+
+/* EnchantmentHelper.getTridentSpinAttackStrength over ItemEnchantments.STREAM_CODEC
+ * (riptide: AddValue(LevelBasedValue.perLevel(1.5F, 0.75F))) */
+static bool mc777_lp_read_enchantments(McReader *reader, int32_t riptide_id,
+    float *spin_attack_strength)
+{
+    int32_t count = 0;
+    if (!mc_reader_varint(reader, &count) || count < 0) return false;
+    bool has_riptide = false;
+    int32_t riptide_level = 0;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t enchantment = 0, level = 0;
+        if (!mc_reader_varint(reader, &enchantment)
+            || !mc_reader_varint(reader, &level)) {
+            return false;
+        }
+        /* ItemEnchantments: a level outside [0, 255] is rejected */
+        if (level < 0 || level > 255) return false;
+        if (riptide_id >= 0 && enchantment == riptide_id) {
+            has_riptide = true;
+            riptide_level = level;
+        }
+    }
+    float strength = 0.0F;
+    if (has_riptide) {
+        /* LevelBasedValue.Linear.calculate, then AddValue.process */
+        strength = strength + (1.5F + 0.75F * (float)(riptide_level - 1));
+    }
+    *spin_attack_strength = strength;
+    return true;
+}
+
+/* DataComponentPatch entry applied to the components the physics reads */
+static bool mc777_lp_apply_item_component(const McLocalPlayer *player,
+    Mc777ItemStack *stack, const McItemComponentView *component)
+{
+    McReader value;
+    mc_reader_init(&value, component->data.data, component->data.size);
+    const bool removed = component->removed;
+    switch (component->type_id) {
+    case MC777_COMPONENT_MAX_DAMAGE:
+        /* getOrDefault(MAX_DAMAGE, 0): without it the stack is not damageable */
+        stack->max_damage = 0;
+        return removed || mc_reader_varint(&value, &stack->max_damage);
+    case MC777_COMPONENT_DAMAGE:
+        stack->damage = 0;
+        return removed || mc_reader_varint(&value, &stack->damage);
+    case MC777_COMPONENT_UNBREAKABLE:
+        stack->unbreakable = !removed;
+        return true;
+    case MC777_COMPONENT_USE_EFFECTS:
+        if (removed) {
+            /* UseEffects.DEFAULT */
+            stack->use_can_sprint = false;
+            stack->use_speed_multiplier = 0.2F;
+            return true;
+        } else {
+            bool interact_vibrations = false;
+            return mc_reader_bool(&value, &stack->use_can_sprint)
+                && mc_reader_bool(&value, &interact_vibrations)
+                && mc_reader_float(&value, &stack->use_speed_multiplier);
+        }
+    case MC777_COMPONENT_ENCHANTMENTS:
+        stack->spin_attack_strength = 0.0F;
+        return removed || mc777_lp_read_enchantments(&value,
+            player->local.riptide_enchantment_id, &stack->spin_attack_strength);
+    case MC777_COMPONENT_EQUIPPABLE: {
+        /* Equippable.STREAM_CODEC starts with EquipmentSlot.STREAM_CODEC */
+        int32_t slot = 0;
+        stack->equippable_slot = -1;
+        if (removed) return true;
+        if (!mc_reader_varint(&value, &slot)) return false;
+        stack->equippable_slot = mc777_lp_equipment_slot_by_id(slot);
+        return true;
+    }
+    case MC777_COMPONENT_GLIDER:
+        stack->glider = !removed;
+        return true;
+    case MC777_COMPONENT_BLOCKS_ATTACKS:
+        stack->blocks_attacks = !removed;
+        return true;
+    case MC777_COMPONENT_KINETIC_WEAPON:
+        stack->kinetic_weapon = !removed;
+        return true;
+    default:
+        return true;
+    }
+}
+
+/* ItemStack.OPTIONAL_STREAM_CODEC, keeping the components the physics reads */
+static bool mc777_lp_read_item_stack(const McLocalPlayer *player,
+    McReader *reader, Mc777ItemStack *out)
+{
+    McItemStackView view;
+    memset(out, 0, sizeof(*out));
+    if (!mc_reader_item_stack(reader, MC777_PROTOCOL, MC_ITEM_WIRE_FULL, &view)) {
+        return false;
+    }
+    if (!view.present) return true;
+    /* Item.STREAM_CODEC: an id outside the item registry fails the decode */
+    if (!mc777_lp_item_stack_create(view.item_id, view.count, out)) {
+        reader->failed = true;
+        return false;
+    }
+    McItemComponentIterator it;
+    McItemComponentView component;
+    if (!mc_item_components_iterator(&view, MC777_PROTOCOL, &it)) {
+        reader->failed = true;
+        return false;
+    }
+    while (mc_item_component_iterator_next(&it, &component)) {
+        if (!mc777_lp_apply_item_component(player, out, &component)) {
+            reader->failed = true;
+            return false;
+        }
+    }
+    if (it.reader.failed) {
+        reader->failed = true;
+        return false;
+    }
+    return true;
+}
+
+/* Inventory.setItem (EQUIPMENT_SLOT_MAPPING; PlayerEquipment mirrors the selected slot) */
+static void mc777_lp_inventory_set_item(McLocalPlayer *player, int32_t slot,
+    const Mc777ItemStack *stack)
+{
+    static const Mc777EquipmentSlot equipment[7] = {
+        MC777_SLOT_FEET, MC777_SLOT_LEGS, MC777_SLOT_CHEST, MC777_SLOT_HEAD,
+        MC777_SLOT_OFFHAND, MC777_SLOT_BODY, MC777_SLOT_SADDLE
+    };
+    if (slot >= 0 && slot < MC777_INVENTORY_SIZE) {
+        player->player.inventory[slot] = *stack;
+        if (slot == player->player.selected_slot) {
+            player->living.equipment[MC777_SLOT_MAINHAND] = *stack;
+        }
+    } else if (slot >= MC777_INVENTORY_SIZE && slot < MC777_INVENTORY_SIZE + 7) {
+        player->living.equipment[equipment[slot - MC777_INVENTORY_SIZE]] = *stack;
+    }
+}
+
+/* Inventory.setSelectedSlot */
+static void mc777_lp_inventory_set_selected_slot(McLocalPlayer *player,
+    int32_t slot)
+{
+    player->player.selected_slot = slot;
+    player->living.equipment[MC777_SLOT_MAINHAND] = player->player.inventory[slot];
+}
+
+/* InventoryMenu slot -> Inventory slot, -1 for the crafting result and grid */
+static int32_t mc777_lp_inventory_menu_slot(int32_t menu_slot)
+{
+    if (menu_slot >= 5 && menu_slot < 9) return 39 - (menu_slot - 5); /* ArmorSlot(39 - i) */
+    if (menu_slot >= 9 && menu_slot < 36) return menu_slot;          /* addInventoryExtendedSlots */
+    if (menu_slot >= 36 && menu_slot < 45) return menu_slot - 36;    /* addInventoryHotbarSlots */
+    if (menu_slot == 45) return 40;                                   /* the offhand slot */
+    return -1;
+}
+
+/* ClientPacketListener.handleContainerContent (InventoryMenu.initializeContents) */
+static bool mc777_lp_handle_container_content(McLocalPlayer *player,
+    McReader *reader)
+{
+    int32_t container_id = 0, state_id = 0, count = 0;
+    if (!mc_reader_varint(reader, &container_id)
+        || !mc_reader_varint(reader, &state_id) || !mc_reader_varint(reader, &count)
+        || count < 0) {
+        return false;
+    }
+    Mc777ItemStack items[MC777_INVENTORY_MENU_SLOTS];
+    for (int32_t i = 0; i < count; i++) {
+        Mc777ItemStack stack;
+        if (!mc777_lp_read_item_stack(player, reader, &stack)) return false;
+        if (i < MC777_INVENTORY_MENU_SLOTS) items[i] = stack;
+    }
+    Mc777ItemStack carried;   /* AbstractContainerMenu.carried: not physics */
+    if (!mc777_lp_read_item_stack(player, reader, &carried)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* other containers (player.containerMenu) are not modelled */
+    if (container_id != 0) return true;
+    const int32_t used = count < MC777_INVENTORY_MENU_SLOTS ? count
+                                                            : MC777_INVENTORY_MENU_SLOTS;
+    for (int32_t i = 0; i < used; i++) {
+        const int32_t slot = mc777_lp_inventory_menu_slot(i);
+        if (slot >= 0) mc777_lp_inventory_set_item(player, slot, &items[i]);
+    }
+    return true;
+}
+
+/* ClientPacketListener.handleContainerSetSlot (container 0: InventoryMenu.setItem) */
+static bool mc777_lp_handle_container_set_slot(McLocalPlayer *player,
+    McReader *reader)
+{
+    int32_t container_id = 0, state_id = 0;
+    int16_t menu_slot = 0;
+    Mc777ItemStack stack;
+    if (!mc_reader_varint(reader, &container_id)
+        || !mc_reader_varint(reader, &state_id) || !mc_reader_i16(reader, &menu_slot)
+        || !mc777_lp_read_item_stack(player, reader, &stack)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* other containers (player.containerMenu) are not modelled */
+    if (container_id != 0) return true;
+    const int32_t slot = mc777_lp_inventory_menu_slot(menu_slot);
+    if (slot >= 0) mc777_lp_inventory_set_item(player, slot, &stack);
+    return true;
+}
+
+/* ClientPacketListener.handleSetPlayerInventory (Inventory.setItem) */
+static bool mc777_lp_handle_set_player_inventory(McLocalPlayer *player,
+    McReader *reader)
+{
+    int32_t slot = 0;
+    Mc777ItemStack stack;
+    if (!mc_reader_varint(reader, &slot)
+        || !mc777_lp_read_item_stack(player, reader, &stack)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    mc777_lp_inventory_set_item(player, slot, &stack);
+    return true;
+}
+
+/* ClientPacketListener.handleSetHeldSlot */
+static bool mc777_lp_handle_set_held_slot(McLocalPlayer *player,
+    McReader *reader)
+{
+    int32_t slot = 0;
+    if (!mc_reader_varint(reader, &slot) || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* Inventory.isHotbarSlot */
+    if (slot >= 0 && slot < 9) mc777_lp_inventory_set_selected_slot(player, slot);
+    return true;
+}
+
+/* InteractionResult as Minecraft.startUseItem tells it apart */
+typedef enum {
+    MC777_USE_PASS = 0,              /* InteractionResult.Pass, TryEmptyHandInteraction */
+    MC777_USE_FAIL,                  /* InteractionResult.Fail */
+    MC777_USE_SUCCESS                /* InteractionResult.Success: SUCCESS, CONSUME, ... */
+} Mc777UseResult;
+
+/* LivingEntity.getItemInHand (hand: InteractionHand ordinal, 1 = OFF_HAND) */
+static const Mc777ItemStack *mc777_lp_item_in_hand(const McLocalPlayer *player,
+    int32_t hand)
+{
+    return &player->living.equipment[hand == 1 ? MC777_SLOT_OFFHAND
+                                               : MC777_SLOT_MAINHAND];
+}
+
+/* ItemStack.getUseDuration for the uses MEDIUM models (TridentItem, Item) */
+static int32_t mc777_lp_use_duration(const Mc777ItemStack *stack)
+{
+    const Mc777ItemPhys *item = mc777_item_phys(stack->item_id);
+    if (item != NULL && (item->flags & MC777_ITEM_TRIDENT) != 0U) {
+        return MC777_USE_DURATION_HELD;
+    }
+    /* Item.getUseDuration; consumables (consumeTicks) and the other Item
+     * overrides are not modelled */
+    return stack->blocks_attacks || stack->kinetic_weapon
+        ? MC777_USE_DURATION_HELD : 0;
+}
+
+/* ItemStack.nextDamageWillBreak */
+static bool mc777_lp_next_damage_will_break(const Mc777ItemStack *stack)
+{
+    /* isDamageableItem: MAX_DAMAGE present, not UNBREAKABLE (DAMAGE present) */
+    if (stack->max_damage <= 0 || stack->unbreakable) return false;
+    const int32_t damage = mc777_mth_clampi(stack->damage, 0, stack->max_damage);
+    return damage >= stack->max_damage - 1;
+}
+
+/* Entity.isInWaterOrRain (weather is not tracked: never raining) */
+static bool mc777_lp_is_in_water_or_rain(const McLocalPlayer *player)
+{
+    return mc777_entity_is_in_water(player);
+}
+
+/* LocalPlayer.startUsingItem (LivingEntity.startUsingItem on a client level) */
+static void mc777_lp_start_using_item(McLocalPlayer *player, int32_t hand)
+{
+    const Mc777ItemStack *stack = mc777_lp_item_in_hand(player, hand);
+    if (mc777_lp_stack_is_empty(stack) || player->local.started_using_item) return;
+    player->living.use_item = *stack;
+    player->living.use_item_remaining = mc777_lp_use_duration(stack);
+    player->local.started_using_item = true;
+    player->local.using_item_hand = hand;
+}
+
+/* LocalPlayer.stopUsingItem (LivingEntity.stopUsingItem on a client level) */
+static void mc777_lp_stop_using_item(McLocalPlayer *player)
+{
+    memset(&player->living.use_item, 0, sizeof(player->living.use_item));
+    player->living.use_item_remaining = 0;
+    player->local.started_using_item = false;
+}
+
+/* TridentItem.releaseUsing, client branch with riptide (push, spin attack,
+ * lift off the ground) */
+static void mc777_lp_release_using_riptide(McLocalPlayer *player,
+    const Mc777ItemStack *item, float riptide_strength)
+{
+    if (!(riptide_strength > 0.0F)) return;
+    const float y_rot = player->entity.y_rot;
+    const float x_rot = player->entity.x_rot;
+    float xd = -mc777_mth_sin((double)(y_rot * MC777_LP_DEG_TO_RAD))
+        * mc777_mth_cos((double)(x_rot * MC777_LP_DEG_TO_RAD));
+    float yd = -mc777_mth_sin((double)(x_rot * MC777_LP_DEG_TO_RAD));
+    float zd = mc777_mth_cos((double)(y_rot * MC777_LP_DEG_TO_RAD))
+        * mc777_mth_cos((double)(x_rot * MC777_LP_DEG_TO_RAD));
+    const float dist = mc777_mth_sqrt(xd * xd + yd * yd + zd * zd);
+    xd *= riptide_strength / dist;
+    yd *= riptide_strength / dist;
+    zd *= riptide_strength / dist;
+    mc777_entity_push(player, (double)xd, (double)yd, (double)zd);
+    mc777_living_start_auto_spin_attack(player, 20, 8.0F, item);
+    if (player->entity.on_ground) {
+        mc777_entity_move(player, MC777_MOVER_SELF,
+            mc777_lp_vec3(0.0, (double)1.1999999F, 0.0));
+    }
+}
+
+/* TridentItem.releaseUsing on a client level (the throw and the item damage
+ * are the server's) */
+static void mc777_lp_trident_release_using(McLocalPlayer *player,
+    const Mc777ItemStack *item, int32_t remaining_time)
+{
+    /* getUseDuration(itemStack, entity) - remainingTime, in int arithmetic */
+    const int32_t time_held = (int32_t)((uint32_t)MC777_USE_DURATION_HELD
+        - (uint32_t)remaining_time);
+    if (time_held < 10) return;
+    const float riptide_strength = item->spin_attack_strength;
+    if (!(riptide_strength > 0.0F)
+        || (mc777_lp_is_in_water_or_rain(player) && !player->entity.is_passenger)) {
+        if (mc777_lp_next_damage_will_break(item)) return;
+        if (riptide_strength > 0.0F) {
+            mc777_lp_release_using_riptide(player, item, riptide_strength);
+        }
+    }
+}
+
+/* LivingEntity.releaseUsingItem */
+static void mc777_lp_release_using_item(McLocalPlayer *player)
+{
+    /* LocalPlayer.getUsedItemHand */
+    const Mc777ItemStack *in_hand = mc777_lp_item_in_hand(player,
+        player->local.using_item_hand);
+    Mc777ItemStack *use_item = &player->living.use_item;
+    if (!mc777_lp_stack_is_empty(use_item)
+        && mc777_lp_stack_item(in_hand) == mc777_lp_stack_item(use_item)) {
+        *use_item = *in_hand;
+        /* ItemStack.releaseUsing -> Item.releaseUsing: TridentItem is the
+         * only modelled override; useOnRelease (CrossbowItem) is not */
+        const Mc777ItemPhys *item = mc777_item_phys(use_item->item_id);
+        if (item != NULL && (item->flags & MC777_ITEM_TRIDENT) != 0U) {
+            mc777_lp_trident_release_using(player, use_item,
+                player->living.use_item_remaining);
+        }
+    }
+    mc777_lp_stop_using_item(player);
+}
+
+/* MultiPlayerGameMode.ensureHasSentCarriedItem */
+static void mc777_lp_ensure_has_sent_carried_item(McLocalPlayer *player)
+{
+    const int32_t index = player->player.selected_slot;
+    if (index == player->local.carried_index) return;
+    player->local.carried_index = index;
+    unsigned char storage[4];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc_packet_i16(&packet, (int16_t)index);
+    mc777_lp_send(player, MC777_SB_SET_CARRIED_ITEM, &packet);
+}
+
+/* MultiPlayerGameMode.releaseUsingItem */
+static void mc777_lp_game_mode_release_using_item(McLocalPlayer *player)
+{
+    mc777_lp_ensure_has_sent_carried_item(player);
+    /* ServerboundPlayerActionPacket(RELEASE_USE_ITEM, BlockPos.ZERO, Direction.DOWN) */
+    unsigned char storage[16];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc_packet_varint(&packet, MC777_PLAYER_ACTION_RELEASE_USE_ITEM);
+    mc_packet_i64(&packet, 0);
+    mc_packet_u8(&packet, 0U);
+    mc_packet_varint(&packet, 0);
+    mc777_lp_send(player, MC777_SB_PLAYER_ACTION, &packet);
+    mc777_lp_release_using_item(player);
+}
+
+/* ItemStack.use -> Item.use, with the overrides MEDIUM models (TridentItem,
+ * FireworkRocketItem) */
+static Mc777UseResult mc777_lp_item_use(McLocalPlayer *player, int32_t hand)
+{
+    const Mc777ItemStack *stack = mc777_lp_item_in_hand(player, hand);
+    const Mc777ItemPhys *item = mc777_item_phys(stack->item_id);
+    const uint32_t flags = item != NULL ? item->flags : 0U;
+    if ((flags & MC777_ITEM_TRIDENT) != 0U) {
+        /* TridentItem.use */
+        if (mc777_lp_next_damage_will_break(stack)) return MC777_USE_FAIL;
+        if (stack->spin_attack_strength > 0.0F
+            && !mc777_lp_is_in_water_or_rain(player)) {
+            return MC777_USE_FAIL;
+        }
+        mc777_lp_start_using_item(player, hand);
+        return MC777_USE_SUCCESS;
+    }
+    if ((flags & MC777_ITEM_FIREWORK_ROCKET) != 0U) {
+        /* FireworkRocketItem.use: the server spawns the attached rocket */
+        return mc777_living_is_fall_flying(player) ? MC777_USE_SUCCESS
+                                                   : MC777_USE_PASS;
+    }
+    /* Item.use: CONSUMABLE (startConsuming) and a swappable EQUIPPABLE
+     * (swapWithEquipmentSlot) are not modelled */
+    if (stack->blocks_attacks || stack->kinetic_weapon) {
+        mc777_lp_start_using_item(player, hand);
+        return MC777_USE_SUCCESS;
+    }
+    return MC777_USE_PASS;
+}
+
+/* MultiPlayerGameMode.useItem (startPrediction on the level's BlockStatePredictionHandler) */
+static Mc777UseResult mc777_lp_game_mode_use_item(McLocalPlayer *player,
+    int32_t hand)
+{
+    if (mc777_player_is_spectator(player)) return MC777_USE_PASS;
+    mc777_lp_ensure_has_sent_carried_item(player);
+    /* BlockStatePredictionHandler.startPredicting */
+    McWorld *world = player->world;
+    world->prediction_sequence = (int32_t)((uint32_t)world->prediction_sequence + 1U);
+    /* new ServerboundUseItemPacket(hand, sequence, getYRot(), getXRot()) */
+    unsigned char storage[16];
+    McPacket packet;
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc_packet_varint(&packet, hand);
+    mc_packet_varint(&packet, world->prediction_sequence);
+    mc_packet_float(&packet, player->entity.y_rot);
+    mc_packet_float(&packet, player->entity.x_rot);
+    /* getCooldowns().isOnCooldown: item cooldowns are not modelled. None of
+     * the modelled uses transforms the held stack (heldItemTransformedTo). */
+    const Mc777UseResult result = mc777_lp_item_use(player, hand);
+    mc777_lp_send(player, MC777_SB_USE_ITEM, &packet);
+    return result;
+}
+
+/* Minecraft.startUseItem for a MISS hit result (no block or entity targeted) */
+static void mc777_lp_start_use_item(McLocalPlayer *player)
+{
+    /* gameMode.isDestroying(): block breaking is not modelled */
+    player->local.right_click_delay = 4;
+    if (player->local.hands_busy) return;
+    for (int32_t hand = 0; hand < 2; hand++) {
+        /* isItemEnabled: every vanilla item is enabled */
+        if (!mc777_lp_stack_is_empty(mc777_lp_item_in_hand(player, hand))
+            && mc777_lp_game_mode_use_item(player, hand) == MC777_USE_SUCCESS) {
+            /* swing and itemUsed are presentation */
+            return;
+        }
+    }
+}
+
+/* Minecraft.handleKeybinds, use key (attack and pick-block are not modelled) */
+static void mc777_lp_handle_use_keybinds(McLocalPlayer *player)
+{
+    Mc777LocalFields *local = &player->local;
+    if (mc777_lp_is_using_item(player)) {
+        if (!local->use_key_down) mc777_lp_game_mode_release_using_item(player);
+        local->use_clicks = 0;
+    } else {
+        while (local->use_clicks > 0) {
+            local->use_clicks--;
+            mc777_lp_start_use_item(player);
+        }
+    }
+    if (local->use_key_down && local->right_click_delay == 0
+        && !mc777_lp_is_using_item(player)) {
+        mc777_lp_start_use_item(player);
+    }
+}
+
 /* ---- Minecraft.tick ---- */
 
 /* KeyMapping/ToggleKeyMapping state after the key events of the frame
@@ -55885,6 +56493,11 @@ static void mc777_lp_update_keyboard(McLocalPlayer *player,
     }
     local->shift_key_was_down = input->shift;
     local->sprint_key_was_down = input->sprint;
+    /* MouseHandler.onButton: KeyMapping.set, and KeyMapping.click on a press */
+    if (input->use && !local->use_key_down && local->use_clicks < INT32_MAX) {
+        local->use_clicks++;
+    }
+    local->use_key_down = input->use;
     mc777_lp_keyboard.forward = input->forward;
     mc777_lp_keyboard.backward = input->backward;
     mc777_lp_keyboard.left = input->left;
@@ -55991,8 +56604,19 @@ static bool mc777_local_player_client_tick(McLocalPlayer *player,
     mc777_entity_set_y_rot(player, input->yaw);
     mc777_entity_set_x_rot(player, input->pitch);
     mc777_lp_update_keyboard(player, input);
-    /* gameMode.tick() -> connection tick -> ClientPacketListener.tick */
+    if (local->right_click_delay > 0) local->right_click_delay--;
+    /* gameMode.tick(): ensureHasSentCarriedItem, then the connection tick
+     * -> ClientPacketListener.tick */
+    mc777_lp_ensure_has_sent_carried_item(player);
     mc777_lp_tick_level_load(player);
+    /* gui.tick() closes the LevelLoadingScreen once the level is ready;
+     * handleKeybinds runs only without a screen (clicks made on a screen
+     * do not reach the key mappings) */
+    if (local->has_client_loaded) {
+        mc777_lp_handle_use_keybinds(player);
+    } else {
+        local->use_clicks = 0;
+    }
     /* level.tickEntities(): Player.isAlwaysTicking, so the local player
      * ticks even in an unloaded chunk (ClientLevel.tickNonPassenger) */
     if (!player->entity.removed && !player->entity.is_passenger) {
@@ -56414,35 +57038,32 @@ static bool mc777_lp_handle_remove_mob_effect(McLocalPlayer *player,
     return true;
 }
 
-/* LocalPlayer.startUsingItem / stopUsingItem driven by DATA_LIVING_ENTITY_FLAGS */
+/* LocalPlayer.onSyncedDataUpdated(DATA_LIVING_ENTITY_FLAGS), after LivingEntity's */
 static void mc777_lp_on_living_flags(McLocalPlayer *player)
 {
     Mc777LocalFields *local = &player->local;
     const uint8_t flags = player->living.living_flags;
     const bool server_using_item = (flags & MC777_LIVING_FLAG_IS_USING) != 0U;
     const int32_t server_hand = (flags & MC777_LIVING_FLAG_OFF_HAND) != 0U ? 1 : 0;
-    /* LivingEntity.onSyncedDataUpdated(DATA_LIVING_ENTITY_FLAGS) sees
-     * LocalPlayer.isUsingItem (startedUsingItem) */
-    if (!local->started_using_item && player->living.use_item.item_id != 0) {
+    /* LivingEntity.onSyncedDataUpdated on a client level sees
+     * LocalPlayer.isUsingItem (startedUsingItem) and getUsedItemHand */
+    if (local->started_using_item
+        && mc777_lp_stack_is_empty(&player->living.use_item)) {
+        player->living.use_item = *mc777_lp_item_in_hand(player,
+            local->using_item_hand);
+        if (!mc777_lp_stack_is_empty(&player->living.use_item)) {
+            player->living.use_item_remaining = mc777_lp_use_duration(
+                &player->living.use_item);
+        }
+    } else if (!local->started_using_item
+        && !mc777_lp_stack_is_empty(&player->living.use_item)) {
         memset(&player->living.use_item, 0, sizeof(player->living.use_item));
         player->living.use_item_remaining = 0;
     }
     if (server_using_item && !local->started_using_item) {
-        const Mc777ItemStack *stack = &player->living.equipment[server_hand == 1
-            ? MC777_SLOT_OFFHAND : MC777_SLOT_MAINHAND];
-        if (stack->item_id != 0 && stack->count > 0) {
-            /* LivingEntity.startUsingItem on the client; the use duration
-             * of the item is not modelled */
-            player->living.use_item = *stack;
-            player->living.use_item_remaining = 0;
-            local->started_using_item = true;
-            local->using_item_hand = server_hand;
-        }
+        mc777_lp_start_using_item(player, server_hand);
     } else if (!server_using_item && local->started_using_item) {
-        /* LocalPlayer.stopUsingItem */
-        memset(&player->living.use_item, 0, sizeof(player->living.use_item));
-        player->living.use_item_remaining = 0;
-        local->started_using_item = false;
+        mc777_lp_stop_using_item(player);
     }
 }
 
@@ -56637,6 +57258,13 @@ static bool mc777_lp_recreate(McLocalPlayer *player, McError *error)
     const bool sprint_toggled = player->local.sprint_toggled;
     const bool shift_key_was_down = player->local.shift_key_was_down;
     const bool sprint_key_was_down = player->local.sprint_key_was_down;
+    /* Minecraft (key state, rightClickDelay), MultiPlayerGameMode
+     * (carriedIndex) and the registries outlive the player */
+    const bool use_key_down = player->local.use_key_down;
+    const int32_t use_clicks = player->local.use_clicks;
+    const int32_t right_click_delay = player->local.right_click_delay;
+    const int32_t carried_index = player->local.carried_index;
+    const int32_t riptide_enchantment_id = player->local.riptide_enchantment_id;
     mc777_entity_free(player);
     memset(&player->entity, 0, sizeof(player->entity));
     memset(&player->living, 0, sizeof(player->living));
@@ -56655,6 +57283,11 @@ static bool mc777_lp_recreate(McLocalPlayer *player, McError *error)
     player->local.sprint_toggled = sprint_toggled;
     player->local.shift_key_was_down = shift_key_was_down;
     player->local.sprint_key_was_down = sprint_key_was_down;
+    player->local.use_key_down = use_key_down;
+    player->local.use_clicks = use_clicks;
+    player->local.right_click_delay = right_click_delay;
+    player->local.carried_index = carried_index;
+    player->local.riptide_enchantment_id = riptide_enchantment_id;
     return true;
 }
 
@@ -56698,6 +57331,7 @@ static bool mc777_lp_handle_login(McLocalPlayer *player, McReader *reader,
     /* setClientLoaded(false); resetPos; setId; adjustPlayer with the new
      * MultiPlayerGameMode (SURVIVAL); startWaitingForNewLevel; setLocalMode */
     player->local.has_client_loaded = false;
+    player->local.carried_index = 0;   /* new MultiPlayerGameMode */
     mc777_lp_reset_pos(player);
     player->entity.id = info.entity_id;
     mc777_player_set_game_mode(player, 0);
@@ -56868,6 +57502,18 @@ static bool mc777_lp_apply(McLocalPlayer *player, int32_t packet_id,
         case MC777_CB_RESPAWN:
             ok = mc777_lp_handle_respawn(player, &reader, hook, hook_context, error);
             break;
+        case MC777_CB_CONTAINER_SET_CONTENT:
+            ok = mc777_lp_handle_container_content(player, &reader);
+            break;
+        case MC777_CB_CONTAINER_SET_SLOT:
+            ok = mc777_lp_handle_container_set_slot(player, &reader);
+            break;
+        case MC777_CB_SET_HELD_SLOT:
+            ok = mc777_lp_handle_set_held_slot(player, &reader);
+            break;
+        case MC777_CB_SET_PLAYER_INVENTORY:
+            ok = mc777_lp_handle_set_player_inventory(player, &reader);
+            break;
         default:
             /* world packets (chunks, blocks, border, other entities) */
             return mc777_world_apply_packet(player->world, packet_id,
@@ -56896,34 +57542,6 @@ static bool mc777_local_player_apply_packet(McLocalPlayer *player,
     McError *error)
 {
     return mc777_lp_apply(player, packet_id, payload, size, NULL, NULL, error);
-}
-
-/* TridentItem.releaseUsing, client branch with riptide (push, spin attack,
- * lift off the ground). McPlayerInput has no use key, so nothing reaches it
- * yet; reported for Task 11. */
-static void mc777_lp_release_using_riptide(McLocalPlayer *player,
-    const Mc777ItemStack *item, float riptide_strength) MC777_UNUSED;
-static void mc777_lp_release_using_riptide(McLocalPlayer *player,
-    const Mc777ItemStack *item, float riptide_strength)
-{
-    if (!(riptide_strength > 0.0F)) return;
-    const float y_rot = player->entity.y_rot;
-    const float x_rot = player->entity.x_rot;
-    float xd = -mc777_mth_sin((double)(y_rot * MC777_LP_DEG_TO_RAD))
-        * mc777_mth_cos((double)(x_rot * MC777_LP_DEG_TO_RAD));
-    float yd = -mc777_mth_sin((double)(x_rot * MC777_LP_DEG_TO_RAD));
-    float zd = mc777_mth_cos((double)(y_rot * MC777_LP_DEG_TO_RAD))
-        * mc777_mth_cos((double)(x_rot * MC777_LP_DEG_TO_RAD));
-    const float dist = mc777_mth_sqrt(xd * xd + yd * yd + zd * zd);
-    xd *= riptide_strength / dist;
-    yd *= riptide_strength / dist;
-    zd *= riptide_strength / dist;
-    mc777_entity_push(player, (double)xd, (double)yd, (double)zd);
-    mc777_living_start_auto_spin_attack(player, 20, 8.0F, item);
-    if (player->entity.on_ground) {
-        mc777_entity_move(player, MC777_MOVER_SELF,
-            mc777_lp_vec3(0.0, (double)1.1999999F, 0.0));
-    }
 }
 
 /* ---- McSession ---- */
@@ -57029,7 +57647,33 @@ static bool mc777_session_read_dimension(McReader *reader,
     return true;
 }
 
-/* ClientboundRegistryDataPacket for minecraft:dimension_type (entry order = network id) */
+/* ClientboundRegistryDataPacket for minecraft:enchantment: the network id
+ * of minecraft:riptide (entry order = network id) */
+static void mc777_session_on_enchantment_registry(McSession *session,
+    McReader *reader)
+{
+    static const char riptide[] = "minecraft:riptide";
+    int32_t count = 0;
+    int32_t riptide_id = -1;
+    if (!mc_reader_varint(reader, &count) || count < 0) return;
+    for (int32_t i = 0; i < count; i++) {
+        McBytes key;
+        bool has_data = false;
+        if (!mc_reader_string_bounded(reader, 32767U, &key)
+            || !mc_reader_bool(reader, &has_data)
+            || (has_data && !mc_reader_nbt(reader, false, NULL))) {
+            return;
+        }
+        if (key.size == sizeof(riptide) - 1U
+            && memcmp(key.data, riptide, key.size) == 0) {
+            riptide_id = i;
+        }
+    }
+    session->player->local.riptide_enchantment_id = riptide_id;
+}
+
+/* ClientboundRegistryDataPacket for minecraft:dimension_type and minecraft:enchantment
+ * (entry order = network id) */
 static void mc777_session_on_registry_data(McSession *session,
     const unsigned char *payload, size_t size)
 {
@@ -57038,6 +57682,12 @@ static void mc777_session_on_registry_data(McSession *session,
     McBytes registry;
     int32_t count = 0;
     if (!mc_reader_string_bounded(&reader, 32767U, &registry)) return;
+    static const char enchantment[] = "minecraft:enchantment";
+    if (registry.size == sizeof(enchantment) - 1U
+        && memcmp(registry.data, enchantment, registry.size) == 0) {
+        mc777_session_on_enchantment_registry(session, &reader);
+        return;
+    }
     static const char dimension_type[] = "minecraft:dimension_type";
     if (registry.size != sizeof(dimension_type) - 1U
         || memcmp(registry.data, dimension_type, registry.size) != 0) {
@@ -57419,6 +58069,12 @@ void mc_world_set_border(McWorld *world, double center_x, double center_z,
 {
     if (world == NULL) return;
     mc777_border_set(world, center_x, center_z, size);
+}
+
+void mc_world_set_prediction_sequence(McWorld *world, int32_t sequence)
+{
+    if (world == NULL) return;
+    world->prediction_sequence = sequence;
 }
 
 McLocalPlayer *mc_local_player_create(McWorld *world, McError *error)

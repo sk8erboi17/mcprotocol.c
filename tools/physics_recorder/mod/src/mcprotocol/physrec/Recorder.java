@@ -21,6 +21,8 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.prediction.BlockStatePredictionHandler;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -28,9 +30,13 @@ import net.minecraft.network.Connection;
 import net.minecraft.network.PacketEncoder;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.ProtocolInfo;
+import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
+import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
+import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.EntityTypes;
@@ -43,6 +49,7 @@ import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.Block;
@@ -386,6 +393,15 @@ public final class Recorder {
             .append(" mainhand=").append(player.getMainHandItem())
             .append(" chest=").append(player.getItemBySlot(net.minecraft.world.entity.EquipmentSlot.CHEST))
             .append(" food=").append(player.getFoodData().getFoodLevel()).append('\n');
+        BlockStatePredictionHandler prediction = (BlockStatePredictionHandler) Reflect.get(level,
+            ClientLevel.class, "blockStatePredictionHandler");
+        t.append("#@ prediction-sequence ").append(prediction.currentSequence()).append('\n');
+        String inventory = inventoryContent(mc, player);
+        if (inventory == null) {
+            fail("could not encode the inventory");
+            return;
+        }
+        t.append("#@ setup-packet ").append(inventory).append("  # container_set_content\n");
         Vec3 motion = player.getDeltaMovement();
         t.append("start ").append(hex(player.getX())).append(' ').append(hex(player.getY())).append(' ')
             .append(hex(player.getZ())).append(' ').append(hex(motion.x)).append(' ').append(hex(motion.y))
@@ -699,6 +715,29 @@ public final class Recorder {
     // ---------------------------------------------------------------- wire
 
     @SuppressWarnings({"unchecked", "rawtypes"})
+    /** The player's inventory menu as the server's container_set_content: "<id> <hex>". */
+    private static String inventoryContent(Minecraft mc, LocalPlayer player) {
+        ClientPacketListener connection = mc.getConnection();
+        if (connection == null) {
+            return null;
+        }
+        InventoryMenu menu = player.inventoryMenu;
+        Packet<ClientGamePacketListener> packet = new ClientboundContainerSetContentPacket(menu.containerId,
+            menu.getStateId(), menu.getItems(), menu.getCarried());
+        ProtocolInfo<ClientGamePacketListener> info = GameProtocols.CLIENTBOUND_TEMPLATE.bind(
+            RegistryFriendlyByteBuf.decorator(connection.registryAccess()));
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            info.codec().encode(buffer, packet);
+            byte[] bytes = new byte[buffer.readableBytes()];
+            buffer.getBytes(buffer.readerIndex(), bytes);
+            Wire.Frame frame = Wire.split(bytes);
+            return frame.id() + " " + frame.payloadHex();
+        } finally {
+            buffer.release();
+        }
+    }
+
     private static byte[] encode(Channel channel, Packet<?> packet) {
         if (channel == null) {
             return null;

@@ -87,10 +87,15 @@ and the Fabric jars. There is no Loom. The mixins target the real names.
   - the region as `fill` boxes with block-state ids, with air left out;
   - gamemode and abilities;
   - attributes whose base value differs from the player defaults;
-  - effects, options, the world border and `start`.
+  - effects, options, the world border and `start`;
+  - the level's block-state prediction sequence (`#@ prediction-sequence`)
+    and the player's inventory as the server's `container_set_content`
+    (`#@ setup-packet 18`), just before `start`.
 
-Lines starting with `#@` are annotations. The v1 parser ignores them, but they
-are kept for debugging and for later tasks:
+Lines starting with `#@` are annotations. The v1 parser ignores them; the C
+replay (`tests/medium_trace_test.c`) uses `#@ use`, `#@ between`,
+`#@ setup-packet` and `#@ prediction-sequence`, and the others are kept for
+debugging:
 
 | annotation | meaning |
 |---|---|
@@ -98,8 +103,10 @@ are kept for debugging and for later tasks:
 | `#@ hidden` | the hidden LocalPlayer state at start, already checked as canonical |
 | `#@ inventory` | the selected slot, the main-hand and chest items, and food |
 | `#@ start-state` | the full state at start, in the same format as a `state` line |
-| `#@ use N 1` | the use key is held on tick N |
-| `#@ between N send ...` | a packet sent while handling server packets before tick N. For example `accept_teleportation` plus the `move_player_pos_rot` that answer a teleport. The C replay cannot compare these yet: `mc_local_player_apply_packet` has no send callback. |
+| `#@ prediction-sequence N` | `BlockStatePredictionHandler.currentSequence()` of the client level at start: the next `use_item` carries N + 1 (`mc_world_set_prediction_sequence`) |
+| `#@ setup-packet 18 hex` | the inventory menu at start, encoded as `container_set_content` with the connection's registries; the replay applies it before `start` |
+| `#@ use N 1` | the use key is held on tick N (`McPlayerInput.use`); written right after `tick N` |
+| `#@ between N send ...` | a packet sent while handling server packets before tick N. For example `accept_teleportation` plus the `move_player_pos_rot` that answer a teleport. The C replay expects them first among tick N's sends. |
 | `#@ skipped N ...` | a chunk packet for a column outside the region. These are view-distance streaming that never touches the player. |
 | `#@ modifier` | an attribute modifier present at start |
 
@@ -139,9 +146,12 @@ own arena at x = 256·(i+1)+8, z = 8 on the flat world:
 
 ## Known limits
 
-- `McPlayerInput` has no use key. elytra_firework, riptide and
-  item_use_slowdown depend on use-item behaviour, so a replay needs the use
-  state from `#@ use` or the trace's `use_item`/`player_action` sends.
+- elytra_start, elytra_firework, riptide and item_use_slowdown were recorded
+  before the recorder wrote `#@ prediction-sequence` and `#@ setup-packet`.
+  Those lines were added by hand: the inventory comes from the scenario setup
+  (`clear`, then `item replace`) encoded with the 26.3 codecs (state id 0),
+  and the sequence from the first recorded `use_item` (elytra_start uses no
+  item and has none). Each trace says so in a comment.
 - Packets sent while server packets are handled are only `#@ between`
   annotations. See the table above.
 - Recording runs on real time: the client and server tick independently. The
