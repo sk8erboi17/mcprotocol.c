@@ -51201,29 +51201,1908 @@ static void mc777_inv_sync_equipment(McInventory *inventory)
 /* AbstractContainerMenu.clicked for every ContainerInput, moveItemStackTo,
  * the Slot dispatch, menu construction and quickMoveStack of InventoryMenu,
  * generic_9x1..9x6, generic_3x3 (dispenser, dropper), crafter_3x3,
- * crafting, furnace, blast_furnace, smoker, hopper, shulker_box and the
- * mount menus. */
+ * crafting, furnace, blast_furnace, smoker, hopper, shulker_box,
+ * brewing_stand, beacon and the mount menus, as the 26.3 client runs them.
+ *
+ * Model:
+ * - A slot reads one container (Mc777MenuSlot.container): the player
+ *   Inventory or one of the menu's own containers, numbered in the order
+ *   the Mojang constructor creates them. Every container behaves as its
+ *   Java class (Mc777MaContainerClass, picked from the menu type and the
+ *   slot kind): SimpleContainer limits the size on setItem and notifies
+ *   on setChanged, TransientCraftingContainer notifies the menu on
+ *   setItem/removeItem, ResultContainer hands out the whole stack on
+ *   removeItem, MerchantContainer and the mount equipment containers
+ *   follow their own rules. Every Container.setChanged and every menu
+ *   notification of a menu-owned container goes through
+ *   mc777_menu_slots_changed, so the workstation menus (MENUS-B) see the
+ *   same AbstractContainerMenu.slotsChanged calls as in Java.
+ * - Java stacks are shared objects; here every container owns its
+ *   stacks. Each port keeps the Java aliasing where it is observable (the
+ *   SWAP of a hotbar slot onto itself, the in-place mutation of
+ *   slot.getItem() by quickMoveStack and moveItemStackTo).
+ * - Client-only effects are dropped: sounds, swing animations
+ *   (LivingEntity.drop on a client level only swings), statistics and
+ *   advancements (checkTakeAchievements, onCraftedBy), the tutorial and
+ *   Slot.onQuickCraft/onSwapCraft bookkeeping. A click runs from an
+ *   AbstractContainerScreen, so MultiPlayerGameMode.handleCreativeModeItemDrop
+ *   sends nothing, and the LocalPlayer drop throttler (only raised by that
+ *   packet and the creative screen) keeps canDropItems true.
+ * - beacon and brewing_stand are built here (with their PaymentSlot,
+ *   PotionSlot, IngredientsSlot and FuelSlot); the other workstation types
+ *   go to the MENUS-B dispatchers.
+ * - Approximations, because MEDIUM tracks no mount entity: a
+ *   mount_screen_open always builds a HorseInventoryMenu (with 0 columns its
+ *   layout is the NautilusInventoryMenu one; ClientPacketListener opens
+ *   nothing for an entity it does not know), and the mount's ArmorSlots
+ *   check Equippable.slot only (canUseSlot and allowedEntities need the
+ *   entity). EnchantmentHelper.has(..., PREVENT_ARMOR_CHANGE) uses the
+ *   effects of the vanilla pack, where only minecraft:binding_curse has it.
+ * - Bundles (BundleItem.overrideStackedOnOther/overrideOtherStackedOnMe)
+ *   follow BundleContents with apache Fraction arithmetic; the bundle
+ *   selection (scroll) is out of scope, so selectedItem is always -1. */
+
+/* BuiltInRegistries.ITEM / ENTITY_TYPE ids of 26.3 the A menus test by identity. */
+#define MC777_MA_ITEM_BUCKET 1128               /* Items.BUCKET (FurnaceFuelSlot.isBucket) */
+#define MC777_MA_ITEM_SHULKER_BOX_FIRST 656     /* Items.SHULKER_BOX ... Items.BLACK_SHULKER_BOX: */
+#define MC777_MA_ITEM_SHULKER_BOX_LAST 672      /*   BlockItem.canFitInsideContainerItems is false */
+#define MC777_MA_ITEM_BUNDLE_FIRST 1153         /* Items.BUNDLE ... Items.BLACK_BUNDLE (BundleItem) */
+#define MC777_MA_ITEM_BUNDLE_LAST 1169
+#define MC777_MA_ENTITY_PLAYER 159              /* EntityTypes.PLAYER */
+#define MC777_MA_CONTAINER_MAX_STACK 99         /* Container.getMaxStackSize() default */
+#define MC777_MA_QUICK_MOVE_LIMIT 4096          /* guard on the QUICK_MOVE/THROW loops (Java has none) */
+#define MC777_MA_BUNDLE_DEPTH 64                /* guard on nested BundleContents weights (Java has none) */
+#define MC777_MA_BUNDLE_MAX_ITEMS 4096          /* stacks of one BundleContents handled here */
+
+/* Item.getCraftingRemainder of 26.3 (count 1, no components) */
+static const int32_t mc777_ma_crafting_remainders[][2] = {
+    {1129, 1128},  /* water_bucket -> bucket */
+    {1130, 1128},  /* lava_bucket -> bucket */
+    {1134, 1128},  /* milk_bucket -> bucket */
+    {1441, 1270},  /* dragon_breath -> glass_bottle */
+    {1533, 1270},  /* honey_bottle -> glass_bottle */
+};
+
+/* the Java class of the container a menu slot reads */
+typedef enum {
+    MC777_MA_CC_INVENTORY = 0,      /* Inventory */
+    MC777_MA_CC_SIMPLE,             /* SimpleContainer (and its anonymous subclasses) */
+    MC777_MA_CC_CRAFTING,           /* TransientCraftingContainer */
+    MC777_MA_CC_RESULT,             /* ResultContainer */
+    MC777_MA_CC_MERCHANT,           /* MerchantContainer */
+    MC777_MA_CC_SINGLE_ITEM         /* Mob.createEquipmentSlotContainer (ContainerSingleItem) */
+} Mc777MaContainerClass;
+
+/* ---- small Java helpers ---- */
+
+/* Java int + (wraps instead of overflowing) */
+static int32_t mc777_ma_iadd(int32_t a, int32_t b)
+{
+    return (int32_t)((uint32_t)a + (uint32_t)b);
+}
+
+/* Java int - (wraps instead of overflowing) */
+static int32_t mc777_ma_isub(int32_t a, int32_t b)
+{
+    return (int32_t)((uint32_t)a - (uint32_t)b);
+}
+
+/* Math.min(int, int) */
+static int32_t mc777_ma_imin(int32_t a, int32_t b)
+{
+    return a < b ? a : b;
+}
+
+/* Math.max(int, int) */
+static int32_t mc777_ma_imax(int32_t a, int32_t b)
+{
+    return a > b ? a : b;
+}
+
+/* ItemStack.grow */
+static void mc777_ma_grow(McItemStack *stack, int32_t amount)
+{
+    mc777_stack_set_count(stack, mc777_ma_iadd(stack->count, amount));
+}
+
+/* ItemStack.shrink */
+static void mc777_ma_shrink(McItemStack *stack, int32_t amount)
+{
+    mc777_stack_set_count(stack, mc777_ma_isub(stack->count, amount));
+}
+
+/* ItemStack.limitSize */
+static void mc777_ma_limit_size(McItemStack *stack, int32_t max_stack_size)
+{
+    if (!mc777_stack_is_empty(stack) && stack->count > max_stack_size) {
+        mc777_stack_set_count(stack, max_stack_size);
+    }
+}
+
+/* the item an ItemStack reports (ItemStack.getItem: minecraft:air when empty) */
+static int32_t mc777_ma_item(const McItemStack *stack)
+{
+    return mc777_stack_is_empty(stack) ? 0 : stack->item_id;
+}
+
+/* DataComponentHolder.has */
+static bool mc777_ma_has(const McItemStack *stack, int32_t type)
+{
+    McBytes value;
+    if (mc777_stack_is_empty(stack)) return false;
+    return mc777_stack_component(stack, type, &value);
+}
+
+/* DataComponentHolder.getOrDefault of a VarInt component */
+static int32_t mc777_ma_component_int(const McItemStack *stack, int32_t type,
+    int32_t fallback)
+{
+    McBytes value;
+    McReader reader;
+    int32_t result = fallback;
+    if (mc777_stack_is_empty(stack)
+        || !mc777_stack_component(stack, type, &value)) return fallback;
+    mc_reader_init(&reader, value.data, value.size);
+    if (!mc_reader_varint(&reader, &result)) return fallback;
+    return result;
+}
+
+/* ItemStack.isDamageableItem */
+static bool mc777_ma_is_damageable_item(const McItemStack *stack)
+{
+    return mc777_ma_has(stack, MC777_DC_MAX_DAMAGE)
+        && !mc777_ma_has(stack, MC777_DC_UNBREAKABLE)
+        && mc777_ma_has(stack, MC777_DC_DAMAGE);
+}
+
+/* ItemStack.isDamaged */
+static bool mc777_ma_is_damaged(const McItemStack *stack)
+{
+    if (!mc777_ma_is_damageable_item(stack)) return false;
+    int32_t damage = mc777_ma_component_int(stack, MC777_DC_DAMAGE, 0);
+    const int32_t max_damage = mc777_ma_component_int(stack,
+        MC777_DC_MAX_DAMAGE, 0);
+    /* Mth.clamp(damage, 0, maxDamage) */
+    if (damage < 0) damage = 0;
+    if (damage > max_damage) damage = max_damage;
+    return damage > 0;
+}
+
+/* ItemStack.isStackable */
+static bool mc777_ma_is_stackable(const McItemStack *stack)
+{
+    return mc777_stack_max_size(stack) > 1
+        && (!mc777_ma_is_damageable_item(stack) || !mc777_ma_is_damaged(stack));
+}
+
+/* ItemStack.isItemEnabled(level.enabledFeatures()) */
+static bool mc777_ma_item_enabled(const McInventory *inventory,
+    const McItemStack *stack)
+{
+    return mc777_stack_is_empty(stack)
+        || mc777_inv_item_enabled(inventory, stack->item_id);
+}
+
+/* Player.hasInfiniteMaterials */
+static bool mc777_ma_infinite_materials(const McInventory *inventory)
+{
+    return inventory->player != NULL
+        && inventory->player->player.abilities.instabuild;
+}
+
+/* Player.isCreative */
+static bool mc777_ma_creative(const McInventory *inventory)
+{
+    return inventory->player != NULL
+        && mc777_player_is_creative(inventory->player);
+}
+
+/* Holder.is(TagKey) for an item stack (ItemStack.is(TagKey)) */
+static bool mc777_ma_item_tag(const McInventory *inventory,
+    const McItemStack *stack, const char *tag)
+{
+    return !mc777_stack_is_empty(stack)
+        && mc777_inv_tag_contains(inventory, "minecraft:item", tag,
+            stack->item_id);
+}
+
+/* RecipePropertySet.test */
+static bool mc777_ma_recipe_set(const McInventory *inventory,
+    Mc777RecipeSet set, const McItemStack *stack)
+{
+    return !mc777_stack_is_empty(stack)
+        && mc777_inv_recipe_set_contains(inventory, set, stack->item_id);
+}
+
+/* Item.canFitInsideContainerItems (false for the shulker box BlockItems) */
+static bool mc777_ma_can_fit_inside_container_items(const McItemStack *stack)
+{
+    const int32_t item = mc777_ma_item(stack);
+    return item < MC777_MA_ITEM_SHULKER_BOX_FIRST
+        || item > MC777_MA_ITEM_SHULKER_BOX_LAST;
+}
+
+/* stack.getItem() instanceof BundleItem */
+static bool mc777_ma_is_bundle(const McItemStack *stack)
+{
+    const int32_t item = mc777_ma_item(stack);
+    return item >= MC777_MA_ITEM_BUNDLE_FIRST
+        && item <= MC777_MA_ITEM_BUNDLE_LAST;
+}
+
+/* EquipmentSlot.BY_ID (stream id, OutOfBoundsStrategy.ZERO) as an ordinal */
+static int32_t mc777_ma_equipment_slot_by_id(int32_t id)
+{
+    static const int8_t ordinals[8] = {
+        MC777_SLOT_MAINHAND, MC777_SLOT_FEET, MC777_SLOT_LEGS,
+        MC777_SLOT_CHEST, MC777_SLOT_HEAD, MC777_SLOT_OFFHAND,
+        MC777_SLOT_BODY, MC777_SLOT_SADDLE
+    };
+    return id >= 0 && id < 8 ? ordinals[id] : MC777_SLOT_MAINHAND;
+}
+
+/* the fields of DataComponents.EQUIPPABLE the menus read */
+typedef struct {
+    int32_t slot;                    /* Equippable.slot (Mc777EquipmentSlot) */
+    bool has_allowed;                /* Equippable.allowedEntities present */
+    bool allowed_tag;                /* a named HolderSet (tag) */
+    McBytes tag;                     /* its tag identifier */
+    McBytes ids;                     /* else its VarInt entity type ids */
+    int32_t id_count;
+} Mc777MaEquippable;
+
+/* Equippable.STREAM_CODEC decode of the fields the menus read */
+static bool mc777_ma_equippable(const McItemStack *stack,
+    Mc777MaEquippable *out)
+{
+    McBytes value, text;
+    McReader reader;
+    int32_t number = 0;
+    bool present = false;
+    float range = 0.0F;
+    memset(out, 0, sizeof(*out));
+    if (mc777_stack_is_empty(stack)
+        || !mc777_stack_component(stack, MC777_DC_EQUIPPABLE, &value)) {
+        return false;
+    }
+    mc_reader_init(&reader, value.data, value.size);
+    if (!mc_reader_varint(&reader, &number)) return false;
+    out->slot = mc777_ma_equipment_slot_by_id(number);
+    /* equipSound: Holder<SoundEvent> (0 = direct: location, optional range) */
+    if (!mc_reader_varint(&reader, &number)) return false;
+    if (number == 0) {
+        if (!mc_reader_string(&reader, &text)
+            || !mc_reader_bool(&reader, &present)) return false;
+        if (present && !mc_reader_float(&reader, &range)) return false;
+    }
+    /* assetId, cameraOverlay: optional identifiers */
+    for (int i = 0; i < 2; i++) {
+        if (!mc_reader_bool(&reader, &present)) return false;
+        if (present && !mc_reader_string(&reader, &text)) return false;
+    }
+    /* allowedEntities: optional HolderSet<EntityType> */
+    if (!mc_reader_bool(&reader, &present)) return false;
+    out->has_allowed = present;
+    if (present) {
+        if (!mc_reader_varint(&reader, &number)) return false;
+        if (number == 0) {
+            out->allowed_tag = true;
+            if (!mc_reader_string(&reader, &out->tag)) return false;
+        } else {
+            const size_t start = reader.offset;
+            out->id_count = number - 1;
+            for (int32_t i = 0; i < out->id_count; i++) {
+                int32_t id = 0;
+                if (!mc_reader_varint(&reader, &id)) return false;
+            }
+            out->ids.data = value.data + start;
+            out->ids.size = reader.offset - start;
+        }
+    }
+    return true;
+}
+
+/* Equippable.canBeEquippedBy(type) */
+static bool mc777_ma_can_be_equipped_by(const McInventory *inventory,
+    const Mc777MaEquippable *equippable, int32_t entity_type)
+{
+    if (!equippable->has_allowed) return true;
+    if (entity_type < 0) return true; /* unknown mount type (see the slot header) */
+    if (equippable->allowed_tag) {
+        char tag[256];
+        if (equippable->tag.size >= sizeof(tag)) return false;
+        memcpy(tag, equippable->tag.data, equippable->tag.size);
+        tag[equippable->tag.size] = '\0';
+        return mc777_inv_tag_contains(inventory, "minecraft:entity_type", tag,
+            entity_type);
+    }
+    McReader reader;
+    mc_reader_init(&reader, equippable->ids.data, equippable->ids.size);
+    for (int32_t i = 0; i < equippable->id_count; i++) {
+        int32_t id = 0;
+        if (!mc_reader_varint(&reader, &id)) return false;
+        if (id == entity_type) return true;
+    }
+    return false;
+}
+
+/* LivingEntity.getEquipmentSlotForItem of the player (canUseSlot is always true) */
+static int32_t mc777_ma_equipment_slot_for_item(const McItemStack *stack)
+{
+    Mc777MaEquippable equippable;
+    return mc777_ma_equippable(stack, &equippable) ? equippable.slot
+        : MC777_SLOT_MAINHAND;
+}
+
+/* EnchantmentHelper.has(stack, PREVENT_ARMOR_CHANGE) with the vanilla enchantment effects */
+static bool mc777_ma_prevents_armor_change(const McInventory *inventory,
+    const McItemStack *stack)
+{
+    McBytes value;
+    McReader reader;
+    int32_t count = 0;
+    if (mc777_stack_is_empty(stack)
+        || !mc777_stack_component(stack, MC777_DC_ENCHANTMENTS, &value)) {
+        return false;
+    }
+    mc_reader_init(&reader, value.data, value.size);
+    if (!mc_reader_varint(&reader, &count)) return false;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0, level = 0;
+        if (!mc_reader_varint(&reader, &id)
+            || !mc_reader_varint(&reader, &level)) return false;
+        const char *key = mc777_inv_registry_key(inventory,
+            "minecraft:enchantment", id);
+        if (key != NULL && strcmp(key, "minecraft:binding_curse") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- containers ---- */
+
+/* the menu slot definition, NULL out of range */
+static const Mc777MenuSlot *mc777_ma_def(const Mc777Menu *menu, int32_t slot)
+{
+    if (menu == NULL || slot < 0 || slot >= menu->slot_count) return NULL;
+    return &menu->slots[slot];
+}
+
+/* is the menu built by MENUS-B (workstations other than beacon and brewing_stand) */
+static bool mc777_ma_is_b_menu(int32_t menu_type)
+{
+    switch (menu_type) {
+    case MC_MENU_ANVIL:
+    case MC_MENU_CARTOGRAPHY_TABLE:
+    case MC_MENU_ENCHANTMENT:
+    case MC_MENU_GRINDSTONE:
+    case MC_MENU_LECTERN:
+    case MC_MENU_LOOM:
+    case MC_MENU_MERCHANT:
+    case MC_MENU_SMITHING:
+    case MC_MENU_STONECUTTER:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Java class of the container behind a slot */
+static Mc777MaContainerClass mc777_ma_container_class(const Mc777Menu *menu,
+    const Mc777MenuSlot *def)
+{
+    if (def->container == MC777_SLOT_CONTAINER_PLAYER) {
+        return MC777_MA_CC_INVENTORY;
+    }
+    switch (menu->menu_type) {
+    case MC_MENU_INVENTORY:
+    case MC_MENU_CRAFTING:
+    case MC_MENU_CRAFTER_3X3:
+        return def->container == MC777_SLOT_CONTAINER_MENU_0
+            ? MC777_MA_CC_CRAFTING : MC777_MA_CC_RESULT;
+    case MC_MENU_HORSE:
+    case MC_MENU_NAUTILUS:
+        return def->container == MC777_SLOT_CONTAINER_MENU_2
+            ? MC777_MA_CC_SIMPLE : MC777_MA_CC_SINGLE_ITEM;
+    case MC_MENU_MERCHANT:
+        return MC777_MA_CC_MERCHANT;
+    default:
+        break;
+    }
+    switch (def->kind) {
+    case MC777_SLOT_KIND_COMBINER_RESULT:    /* ItemCombinerMenu.resultSlots */
+    case MC777_SLOT_KIND_GRINDSTONE_RESULT:  /* GrindstoneMenu.resultSlots */
+    case MC777_SLOT_KIND_STONECUTTER_RESULT: /* StonecutterMenu.resultContainer */
+    case MC777_SLOT_KIND_CARTOGRAPHY_RESULT: /* CartographyTableMenu.resultContainer */
+        return MC777_MA_CC_RESULT;
+    default:
+        return MC777_MA_CC_SIMPLE;
+    }
+}
+
+/* Container.getMaxStackSize() of the container behind a slot */
+static int32_t mc777_ma_container_max_stack_size(const Mc777Menu *menu,
+    const Mc777MenuSlot *def)
+{
+    if (menu->menu_type == MC_MENU_BEACON
+        && def->container == MC777_SLOT_CONTAINER_MENU_0) {
+        return 1; /* BeaconMenu.beacon */
+    }
+    return MC777_MA_CONTAINER_MAX_STACK;
+}
+
+/* Container.getItem storage of a slot definition */
+static McItemStack *mc777_ma_storage(McInventory *inventory, Mc777Menu *menu,
+    const Mc777MenuSlot *def)
+{
+    if (def->container == MC777_SLOT_CONTAINER_PLAYER) {
+        return mc777_inv_item(inventory, def->index);
+    }
+    const unsigned container = (unsigned)def->container - 1U;
+    if (container >= MC777_MENU_CONTAINERS) return NULL;
+    Mc777Container *items = &menu->containers[container];
+    if (def->index < 0 || def->index >= items->size
+        || def->index >= MC777_MENU_CONTAINER_MAX) return NULL;
+    return &items->items[def->index];
+}
+
+/* Container.setChanged of the container behind a slot */
+static bool mc777_ma_container_set_changed(McInventory *inventory,
+    Mc777Menu *menu, const Mc777MenuSlot *def, McError *error)
+{
+    switch (mc777_ma_container_class(menu, def)) {
+    case MC777_MA_CC_SIMPLE:    /* SimpleContainer.setChanged (menus override it) */
+    case MC777_MA_CC_RESULT:    /* ResultContainer.setChanged (menus override it) */
+    case MC777_MA_CC_MERCHANT:  /* MerchantContainer.setChanged: updateSellItem */
+        return mc777_menu_slots_changed(inventory, menu, def->container,
+            error);
+    default:
+        return true;            /* Inventory, crafting grid, mount equipment */
+    }
+}
+
+/* Container.setItem of the container behind a slot (stores a copy) */
+static bool mc777_ma_container_set_item(McInventory *inventory,
+    Mc777Menu *menu, const Mc777MenuSlot *def, const McItemStack *stack,
+    McError *error)
+{
+    const Mc777MaContainerClass container = mc777_ma_container_class(menu,
+        def);
+    McItemStack *storage = mc777_ma_storage(inventory, menu, def);
+    if (storage == NULL) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    if (container == MC777_MA_CC_INVENTORY) { /* Inventory.setItem */
+        if (stack != storage) {
+            return mc777_inv_set_item(inventory, def->index, stack, error);
+        }
+        McItemStack copy;
+        memset(&copy, 0, sizeof(copy));
+        bool ok = mc777_stack_copy(&copy, stack, error)
+            && mc777_inv_set_item(inventory, def->index, &copy, error);
+        mc777_stack_clear(&copy);
+        return ok;
+    }
+    if (!mc777_stack_copy(storage, stack, error)) return false;
+    switch (container) {
+    case MC777_MA_CC_SIMPLE:    /* SimpleContainer.setItem */
+        mc777_ma_limit_size(storage, mc777_ma_imin(
+            mc777_ma_container_max_stack_size(menu, def),
+            mc777_stack_max_size(storage)));
+        return mc777_ma_container_set_changed(inventory, menu, def, error);
+    case MC777_MA_CC_CRAFTING:  /* TransientCraftingContainer.setItem */
+        return mc777_menu_slots_changed(inventory, menu, def->container,
+            error);
+    case MC777_MA_CC_MERCHANT:  /* MerchantContainer.setItem */
+        mc777_ma_limit_size(storage, mc777_ma_imin(
+            mc777_ma_container_max_stack_size(menu, def),
+            mc777_stack_max_size(storage)));
+        if (def->index == 0 || def->index == 1) {
+            return mc777_menu_slots_changed(inventory, menu, def->container,
+                error);
+        }
+        return true;
+    default:                    /* ResultContainer, ContainerSingleItem */
+        return true;
+    }
+}
+
+/* Container.removeItem of the container behind a slot */
+static bool mc777_ma_container_remove_item(McInventory *inventory,
+    Mc777Menu *menu, const Mc777MenuSlot *def, int32_t count,
+    McItemStack *out, McError *error)
+{
+    const Mc777MaContainerClass container = mc777_ma_container_class(menu,
+        def);
+    McItemStack *storage = mc777_ma_storage(inventory, menu, def);
+    mc777_stack_clear(out);
+    if (storage == NULL) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    switch (container) {
+    case MC777_MA_CC_INVENTORY: /* Inventory.removeItem */
+        if (def->index < MC777_INV_MAIN_SIZE) {
+            if (mc777_stack_is_empty(storage) || count <= 0) return true;
+        } else if (mc777_stack_is_empty(storage)) {
+            return true;
+        }
+        return mc777_stack_split(storage, count, out, error);
+    case MC777_MA_CC_RESULT:    /* ResultContainer.removeItem: ContainerHelper.takeItem */
+        if (!mc777_stack_copy(out, storage, error)) return false;
+        mc777_stack_clear(storage);
+        return true;
+    case MC777_MA_CC_SINGLE_ITEM: /* ContainerSingleItem.removeItem: splitTheItem */
+        if (mc777_stack_is_empty(storage)) return true;
+        return mc777_stack_split(storage, count, out, error);
+    case MC777_MA_CC_MERCHANT:  /* MerchantContainer.removeItem */
+        if (def->index == 2 && !mc777_stack_is_empty(storage)) {
+            return mc777_stack_split(storage, storage->count, out, error);
+        }
+        if (mc777_stack_is_empty(storage) || count <= 0) return true;
+        if (!mc777_stack_split(storage, count, out, error)) return false;
+        if (!mc777_stack_is_empty(out) && (def->index == 0 || def->index == 1)) {
+            return mc777_menu_slots_changed(inventory, menu, def->container,
+                error);
+        }
+        return true;
+    case MC777_MA_CC_CRAFTING:  /* TransientCraftingContainer.removeItem */
+        if (mc777_stack_is_empty(storage) || count <= 0) return true;
+        if (!mc777_stack_split(storage, count, out, error)) return false;
+        if (!mc777_stack_is_empty(out)) {
+            return mc777_menu_slots_changed(inventory, menu, def->container,
+                error);
+        }
+        return true;
+    default:                    /* SimpleContainer.removeItem */
+        if (mc777_stack_is_empty(storage) || count <= 0) return true;
+        if (!mc777_stack_split(storage, count, out, error)) return false;
+        if (!mc777_stack_is_empty(out)) {
+            return mc777_ma_container_set_changed(inventory, menu, def,
+                error);
+        }
+        return true;
+    }
+}
+
+/* ---- Inventory.add (not in INV-PROTOTYPES; see missing prototypes) ---- */
+
+/* Inventory.hasRemainingSpaceForItem */
+static bool mc777_ma_inventory_has_space(const McItemStack *slot_item,
+    const McItemStack *stack)
+{
+    return !mc777_stack_is_empty(slot_item)
+        && mc777_stack_same_item_same_components(slot_item, stack)
+        && mc777_ma_is_stackable(slot_item)
+        && slot_item->count < mc777_ma_imin(MC777_MA_CONTAINER_MAX_STACK,
+            mc777_stack_max_size(slot_item));
+}
+
+/* Inventory.getFreeSlot */
+static int32_t mc777_ma_inventory_free_slot(McInventory *inventory)
+{
+    for (int32_t i = 0; i < MC777_INV_MAIN_SIZE; i++) {
+        const McItemStack *item = mc777_inv_item(inventory, i);
+        if (item != NULL && mc777_stack_is_empty(item)) return i;
+    }
+    return -1;
+}
+
+/* Inventory.getSlotWithRemainingSpace */
+static int32_t mc777_ma_inventory_slot_with_space(McInventory *inventory,
+    const McItemStack *stack)
+{
+    const McItemStack *item = mc777_inv_item(inventory, inventory->selected);
+    if (item != NULL && mc777_ma_inventory_has_space(item, stack)) {
+        return inventory->selected;
+    }
+    item = mc777_inv_item(inventory, MC777_INV_SLOT_OFFHAND);
+    if (item != NULL && mc777_ma_inventory_has_space(item, stack)) {
+        return MC777_INV_SLOT_OFFHAND;
+    }
+    for (int32_t i = 0; i < MC777_INV_MAIN_SIZE; i++) {
+        item = mc777_inv_item(inventory, i);
+        if (item != NULL && mc777_ma_inventory_has_space(item, stack)) return i;
+    }
+    return -1;
+}
+
+/* Inventory.addResource(slot, itemStack): the count left over */
+static bool mc777_ma_inventory_add_resource_at(McInventory *inventory,
+    int32_t slot, const McItemStack *stack, int32_t *left, McError *error)
+{
+    McItemStack *item = mc777_inv_item(inventory, slot);
+    int32_t count = stack->count;
+    *left = count;
+    if (item == NULL) return true;
+    if (mc777_stack_is_empty(item)) {
+        /* itemStack.copyWithCount(0) stored, then grown: a copy with the added count */
+        const int32_t to_add = mc777_ma_imin(count, mc777_ma_imin(
+            MC777_MA_CONTAINER_MAX_STACK, mc777_stack_max_size(stack)));
+        if (to_add == 0) return true;
+        McItemStack copy;
+        memset(&copy, 0, sizeof(copy));
+        bool ok = mc777_stack_copy_with_count(&copy, stack, to_add, error)
+            && mc777_inv_set_item(inventory, slot, &copy, error);
+        mc777_stack_clear(&copy);
+        if (ok) *left = count - to_add;
+        return ok;
+    }
+    const int32_t max_to_add = mc777_ma_isub(mc777_ma_imin(
+        MC777_MA_CONTAINER_MAX_STACK, mc777_stack_max_size(item)), item->count);
+    const int32_t to_add = mc777_ma_imin(count, max_to_add);
+    if (to_add == 0) return true;
+    *left = mc777_ma_isub(count, to_add);
+    mc777_ma_grow(item, to_add);
+    return true;
+}
+
+/* Inventory.add(itemStack): *added is the Java result; the stack keeps what did not fit */
+static bool mc777_ma_inventory_add(McInventory *inventory, McItemStack *stack,
+    bool *added, McError *error)
+{
+    *added = false;
+    if (mc777_stack_is_empty(stack)) return true;
+    if (mc777_ma_is_damaged(stack)) {
+        const int32_t slot = mc777_ma_inventory_free_slot(inventory);
+        if (slot >= 0) {
+            if (!mc777_inv_set_item(inventory, slot, stack, error)) return false;
+            mc777_stack_clear(stack);           /* copyAndClear */
+            *added = true;
+        } else if (mc777_ma_infinite_materials(inventory)) {
+            mc777_stack_clear(stack);
+            *added = true;
+        }
+        return true;
+    }
+    int32_t last_size;
+    do {
+        last_size = stack->count;
+        int32_t slot = mc777_ma_inventory_slot_with_space(inventory, stack);
+        if (slot == -1) slot = mc777_ma_inventory_free_slot(inventory);
+        int32_t left = stack->count;
+        if (slot != -1 && !mc777_ma_inventory_add_resource_at(inventory, slot,
+                stack, &left, error)) return false;
+        mc777_stack_set_count(stack, left);
+    } while (!mc777_stack_is_empty(stack) && stack->count < last_size);
+    if (stack->count == last_size && mc777_ma_infinite_materials(inventory)) {
+        mc777_stack_clear(stack);
+        *added = true;
+        return true;
+    }
+    *added = stack->count < last_size;
+    return true;
+}
+
+/* ---- Slot ---- */
+
+/* CrafterMenu.isSlotDisabled */
+static bool mc777_ma_crafter_slot_disabled(const Mc777Menu *menu, int32_t slot)
+{
+    return slot > -1 && slot < 9 && menu->data_count > slot
+        && menu->data[slot] == 1;
+}
+
+/* LivingEntity.isEquippableInSlot of the ArmorSlot owner (the player, or the mount) */
+static bool mc777_ma_armor_may_place(const McInventory *inventory,
+    const Mc777Menu *menu, const Mc777MenuSlot *def, const McItemStack *stack)
+{
+    Mc777MaEquippable equippable;
+    const bool mount = menu->menu_type == MC_MENU_HORSE
+        || menu->menu_type == MC_MENU_NAUTILUS;
+    const int32_t owner = mount ? -1 : MC777_MA_ENTITY_PLAYER; /* mount type unknown */
+    if (!mc777_ma_equippable(stack, &equippable)) {
+        return def->equipment_slot == MC777_SLOT_MAINHAND;
+    }
+    return def->equipment_slot == equippable.slot
+        && mc777_ma_can_be_equipped_by(inventory, &equippable, owner);
+}
+
+/* PotionIngredient.isPotionInput */
+static bool mc777_ma_is_potion_input(const McInventory *inventory,
+    const McItemStack *stack)
+{
+    return mc777_ma_recipe_set(inventory, MC777_RECIPE_SET_BREWING_INPUT, stack)
+        || mc777_ma_item_tag(inventory, stack, "minecraft:brewing_potion_inputs");
+}
+
+/* AbstractFurnaceMenu.isFuel */
+static bool mc777_ma_is_fuel(const McItemStack *stack)
+{
+    return mc777_ma_has(stack, MC777_DC_COOKING_FUEL);
+}
+
+/* FurnaceFuelSlot.isBucket */
+static bool mc777_ma_is_bucket(const McItemStack *stack)
+{
+    return mc777_ma_item(stack) == MC777_MA_ITEM_BUCKET;
+}
+
+/* Slot.mayPlace dispatch over Mc777SlotKind */
+static bool mc777_slot_may_place(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    if (inventory == NULL || def == NULL || stack == NULL) return false;
+    switch (def->kind) {
+    case MC777_SLOT_KIND_PLAIN:
+    case MC777_SLOT_KIND_OFFHAND:
+        return true;                                            /* Slot.mayPlace */
+    case MC777_SLOT_KIND_RESULT:                                /* ResultSlot.mayPlace */
+    case MC777_SLOT_KIND_FURNACE_RESULT:                        /* FurnaceResultSlot.mayPlace */
+    case MC777_SLOT_KIND_NON_INTERACTIVE_RESULT:                /* NonInteractiveResultSlot.mayPlace */
+        return false;
+    case MC777_SLOT_KIND_ARMOR:                                 /* ArmorSlot.mayPlace */
+        return mc777_ma_armor_may_place(inventory, menu, def, stack);
+    case MC777_SLOT_KIND_FURNACE_FUEL:                          /* FurnaceFuelSlot.mayPlace */
+        return mc777_ma_is_fuel(stack) || mc777_ma_is_bucket(stack);
+    case MC777_SLOT_KIND_SHULKER_BOX:                           /* ShulkerBoxSlot.mayPlace */
+        return mc777_ma_can_fit_inside_container_items(stack);
+    case MC777_SLOT_KIND_CRAFTER:                               /* CrafterSlot.mayPlace */
+        return !mc777_ma_crafter_slot_disabled(menu, slot);
+    case MC777_SLOT_KIND_BEACON_PAYMENT:                        /* BeaconMenu.PaymentSlot.mayPlace */
+        return mc777_ma_item_tag(inventory, stack,
+            "minecraft:beacon_payment_items");
+    case MC777_SLOT_KIND_BREWING_POTION:                        /* BrewingStandMenu.PotionSlot.mayPlace */
+        return mc777_ma_is_potion_input(inventory, stack);
+    case MC777_SLOT_KIND_BREWING_INGREDIENT:                    /* BrewingStandMenu.IngredientsSlot.mayPlace */
+        return mc777_ma_recipe_set(inventory,
+            MC777_RECIPE_SET_BREWING_REAGENT, stack);
+    case MC777_SLOT_KIND_BREWING_FUEL:                          /* BrewingStandMenu.FuelSlot.mayPlaceItem */
+        return mc777_ma_has(stack, MC777_DC_BREWING_FUEL);
+    default:
+        return mc777_menus_b_slot_may_place(inventory, menu, slot, stack);
+    }
+}
+
+/* Slot.mayPickup dispatch over Mc777SlotKind */
+static bool mc777_slot_may_pickup(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    if (inventory == NULL || def == NULL) return false;
+    switch (def->kind) {
+    case MC777_SLOT_KIND_ARMOR: {                               /* ArmorSlot.mayPickup */
+        const McItemStack *item = mc777_ma_storage(inventory, menu, def);
+        return item == NULL || mc777_stack_is_empty(item)
+            || mc777_ma_creative(inventory)
+            || !mc777_ma_prevents_armor_change(inventory, item);
+    }
+    case MC777_SLOT_KIND_NON_INTERACTIVE_RESULT:                /* NonInteractiveResultSlot.mayPickup */
+        return false;
+    case MC777_SLOT_KIND_PLAIN:
+    case MC777_SLOT_KIND_RESULT:
+    case MC777_SLOT_KIND_OFFHAND:
+    case MC777_SLOT_KIND_FURNACE_FUEL:
+    case MC777_SLOT_KIND_FURNACE_RESULT:
+    case MC777_SLOT_KIND_SHULKER_BOX:
+    case MC777_SLOT_KIND_CRAFTER:
+    case MC777_SLOT_KIND_BEACON_PAYMENT:
+    case MC777_SLOT_KIND_BREWING_POTION:
+    case MC777_SLOT_KIND_BREWING_INGREDIENT:
+    case MC777_SLOT_KIND_BREWING_FUEL:
+        return true;                                            /* Slot.mayPickup */
+    default:
+        return mc777_menus_b_slot_may_pickup(inventory, menu, slot);
+    }
+}
+
+/* Slot.getMaxStackSize(ItemStack) dispatch over Mc777SlotKind */
+static int32_t mc777_slot_max_stack_size(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    if (inventory == NULL || def == NULL || stack == NULL) return 0;
+    int32_t slot_max;
+    switch (def->kind) {
+    case MC777_SLOT_KIND_ARMOR:                                 /* ArmorSlot.getMaxStackSize */
+    case MC777_SLOT_KIND_BEACON_PAYMENT:                        /* BeaconMenu.PaymentSlot.getMaxStackSize */
+    case MC777_SLOT_KIND_BREWING_POTION:                        /* BrewingStandMenu.PotionSlot.getMaxStackSize */
+        slot_max = 1;
+        break;
+    case MC777_SLOT_KIND_FURNACE_FUEL:                          /* FurnaceFuelSlot.getMaxStackSize */
+        if (mc777_ma_is_bucket(stack)) return 1;
+        slot_max = mc777_ma_container_max_stack_size(menu, def);
+        break;
+    case MC777_SLOT_KIND_PLAIN:
+    case MC777_SLOT_KIND_RESULT:
+    case MC777_SLOT_KIND_OFFHAND:
+    case MC777_SLOT_KIND_FURNACE_RESULT:
+    case MC777_SLOT_KIND_SHULKER_BOX:
+    case MC777_SLOT_KIND_CRAFTER:
+    case MC777_SLOT_KIND_NON_INTERACTIVE_RESULT:
+    case MC777_SLOT_KIND_BREWING_INGREDIENT:
+    case MC777_SLOT_KIND_BREWING_FUEL:
+        slot_max = mc777_ma_container_max_stack_size(menu, def); /* Slot.getMaxStackSize */
+        break;
+    default:
+        return mc777_menus_b_slot_max_stack_size(inventory, menu, slot, stack);
+    }
+    return mc777_ma_imin(slot_max, mc777_stack_max_size(stack));
+}
+
+/* Slot.setChanged (CrafterSlot also notifies the menu) */
+static bool mc777_ma_slot_set_changed(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McError *error)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    if (def == NULL) return true;
+    if (!mc777_ma_container_set_changed(inventory, menu, def, error)) {
+        return false;
+    }
+    if (def->kind == MC777_SLOT_KIND_CRAFTER) {                 /* CrafterSlot.setChanged */
+        return mc777_menu_slots_changed(inventory, menu, def->container,
+            error);
+    }
+    return true;
+}
+
+/* Slot.getItem (storage inside the slot's container), NULL out of range */
+static McItemStack *mc777_menu_slot_stack(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    if (inventory == NULL || def == NULL) return NULL;
+    return mc777_ma_storage(inventory, menu, def);
+}
+
+/* Slot.hasItem */
+static bool mc777_ma_slot_has_item(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot)
+{
+    const McItemStack *item = mc777_menu_slot_stack(inventory, menu, slot);
+    return item != NULL && !mc777_stack_is_empty(item);
+}
+
+/* Slot.set (copies, then Slot.setChanged) */
+static bool mc777_menu_slot_set(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    if (inventory == NULL || def == NULL || stack == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_ma_container_set_item(inventory, menu, def, stack, error)
+        && mc777_ma_slot_set_changed(inventory, menu, slot, error);
+}
+
+/* Slot.setByPlayer (ArmorSlot and the offhand slot add LivingEntity.onEquipItem, a no-op on the client) */
+static bool mc777_ma_slot_set_by_player(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack, McError *error)
+{
+    return mc777_menu_slot_set(inventory, menu, slot, stack, error);
+}
+
+/* Slot.setByPlayer(ItemStack.EMPTY) */
+static bool mc777_ma_slot_clear_by_player(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McError *error)
+{
+    McItemStack empty;
+    memset(&empty, 0, sizeof(empty));
+    return mc777_ma_slot_set_by_player(inventory, menu, slot, &empty, error);
+}
+
+/* Slot.remove (NonInteractiveResultSlot.remove gives nothing) */
+static bool mc777_ma_slot_remove(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t amount, McItemStack *out, McError *error)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    mc777_stack_clear(out);
+    if (def == NULL) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    if (def->kind == MC777_SLOT_KIND_NON_INTERACTIVE_RESULT) return true;
+    return mc777_ma_container_remove_item(inventory, menu, def, amount, out,
+        error);
+}
+
+/* Slot.allowModification */
+static bool mc777_ma_slot_allow_modification(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    McItemStack empty;
+    if (def == NULL || def->kind == MC777_SLOT_KIND_NON_INTERACTIVE_RESULT) {
+        return false;
+    }
+    const McItemStack *item = mc777_ma_storage(inventory, menu, def);
+    memset(&empty, 0, sizeof(empty));
+    return mc777_slot_may_pickup(inventory, menu, slot)
+        && mc777_slot_may_place(inventory, menu, slot,
+            item != NULL ? item : &empty);
+}
+
+/* Slot.tryRemove: *present is false for Optional.empty() */
+static bool mc777_ma_slot_try_remove(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t amount, int32_t max_amount, McItemStack *out,
+    bool *present, McError *error)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    *present = false;
+    mc777_stack_clear(out);
+    if (def == NULL || def->kind == MC777_SLOT_KIND_NON_INTERACTIVE_RESULT) {
+        return true;                    /* NonInteractiveResultSlot.tryRemove */
+    }
+    if (!mc777_slot_may_pickup(inventory, menu, slot)) return true;
+    const McItemStack *item = mc777_ma_storage(inventory, menu, def);
+    if (!mc777_ma_slot_allow_modification(inventory, menu, slot)
+        && item != NULL && max_amount < item->count) {
+        return true;
+    }
+    amount = mc777_ma_imin(amount, max_amount);
+    if (!mc777_ma_slot_remove(inventory, menu, slot, amount, out, error)) {
+        return false;
+    }
+    if (mc777_stack_is_empty(out)) return true;
+    item = mc777_ma_storage(inventory, menu, def);
+    if (item == NULL || mc777_stack_is_empty(item)) {
+        if (!mc777_ma_slot_clear_by_player(inventory, menu, slot, error)) {
+            return false;
+        }
+    }
+    *present = true;
+    return true;
+}
+
+/* ResultSlot.onTake on the client: consume the crafting grid and place the remainders */
+static bool mc777_ma_result_slot_on_take(McInventory *inventory,
+    Mc777Menu *menu, McError *error)
+{
+    const int32_t width = menu->menu_type == MC_MENU_INVENTORY ? 2 : 3;
+    const int32_t height = width;
+    Mc777Container *grid = &menu->containers[0];
+    Mc777MenuSlot def;
+    int32_t left = width - 1, right = 0, top = height - 1, bottom = 0;
+    int32_t remainder[9];
+    bool ok = true;
+    def.container = MC777_SLOT_CONTAINER_MENU_0;
+    def.kind = MC777_SLOT_KIND_PLAIN;
+    def.equipment_slot = -1;
+    def.index = 0;
+    if (grid->size < width * height) return true;
+    /* CraftingInput.ofPositioned */
+    for (int32_t y = 0; y < height; y++) {
+        bool row_empty = true;
+        for (int32_t x = 0; x < width; x++) {
+            if (!mc777_stack_is_empty(&grid->items[x + y * width])) {
+                left = mc777_ma_imin(left, x);
+                right = mc777_ma_imax(right, x);
+                row_empty = false;
+            }
+        }
+        if (!row_empty) {
+            top = mc777_ma_imin(top, y);
+            bottom = mc777_ma_imax(bottom, y);
+        }
+    }
+    const int32_t input_width = right - left + 1;
+    const int32_t input_height = bottom - top + 1;
+    if (input_width <= 0 || input_height <= 0) return true; /* Positioned.EMPTY */
+    /* CraftingRecipe.defaultCraftingReminder */
+    for (int32_t y = 0; y < input_height; y++) {
+        for (int32_t x = 0; x < input_width; x++) {
+            const int32_t item = mc777_ma_item(
+                &grid->items[x + left + (y + top) * width]);
+            int32_t result = 0;
+            for (size_t i = 0; i < sizeof(mc777_ma_crafting_remainders)
+                    / sizeof(mc777_ma_crafting_remainders[0]); i++) {
+                if (mc777_ma_crafting_remainders[i][0] == item) {
+                    result = mc777_ma_crafting_remainders[i][1];
+                }
+            }
+            remainder[x + y * input_width] = result;
+        }
+    }
+    for (int32_t y = 0; ok && y < input_height; y++) {
+        for (int32_t x = 0; ok && x < input_width; x++) {
+            const int32_t index = x + left + (y + top) * width;
+            McItemStack removed, replacement;
+            memset(&removed, 0, sizeof(removed));
+            memset(&replacement, 0, sizeof(replacement));
+            def.index = (int16_t)index;
+            if (!mc777_stack_is_empty(&grid->items[index])) {
+                ok = mc777_ma_container_remove_item(inventory, menu, &def, 1,
+                    &removed, error);
+                mc777_stack_clear(&removed);
+            }
+            const int32_t item = remainder[x + y * input_width];
+            if (ok && item != 0) {
+                ok = mc777_stack_set(&replacement, item, 1, NULL, 0U, error);
+                McItemStack *current = &grid->items[index];
+                if (!ok) {
+                } else if (mc777_stack_is_empty(current)) {
+                    ok = mc777_ma_container_set_item(inventory, menu, &def,
+                        &replacement, error);
+                } else if (mc777_stack_same_item_same_components(current,
+                               &replacement)) {
+                    mc777_ma_grow(&replacement, current->count);
+                    ok = mc777_ma_container_set_item(inventory, menu, &def,
+                        &replacement, error);
+                } else {
+                    bool added = false;
+                    ok = mc777_ma_inventory_add(inventory, &replacement,
+                        &added, error);
+                    /* not added: Player.drop, a swing on the client */
+                }
+            }
+            mc777_stack_clear(&replacement);
+        }
+    }
+    return ok;
+}
+
+/* Slot.onTake dispatch over Mc777SlotKind */
+static bool mc777_slot_on_take(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, const McItemStack *stack, McError *error)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    if (inventory == NULL || def == NULL || stack == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    switch (def->kind) {
+    case MC777_SLOT_KIND_RESULT:                                /* ResultSlot.onTake */
+        return mc777_ma_result_slot_on_take(inventory, menu, error);
+    case MC777_SLOT_KIND_NON_INTERACTIVE_RESULT:                /* NonInteractiveResultSlot.onTake */
+        return true;
+    case MC777_SLOT_KIND_PLAIN:
+    case MC777_SLOT_KIND_ARMOR:
+    case MC777_SLOT_KIND_OFFHAND:
+    case MC777_SLOT_KIND_FURNACE_FUEL:
+    case MC777_SLOT_KIND_FURNACE_RESULT:                        /* FurnaceResultSlot.onTake: achievements, then Slot.onTake */
+    case MC777_SLOT_KIND_SHULKER_BOX:
+    case MC777_SLOT_KIND_CRAFTER:
+    case MC777_SLOT_KIND_BEACON_PAYMENT:
+    case MC777_SLOT_KIND_BREWING_POTION:                        /* PotionSlot.onTake: server trigger, then Slot.onTake */
+    case MC777_SLOT_KIND_BREWING_INGREDIENT:
+    case MC777_SLOT_KIND_BREWING_FUEL:
+        return mc777_ma_slot_set_changed(inventory, menu, slot, error); /* Slot.onTake */
+    default:
+        return mc777_menus_b_slot_on_take(inventory, menu, slot, stack, error);
+    }
+}
+
+/* Slot.safeTake */
+static bool mc777_ma_slot_safe_take(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t amount, int32_t max_amount, McItemStack *out,
+    McError *error)
+{
+    bool present = false;
+    if (!mc777_ma_slot_try_remove(inventory, menu, slot, amount, max_amount,
+            out, &present, error)) return false;
+    if (present && !mc777_slot_on_take(inventory, menu, slot, out, error)) {
+        return false;
+    }
+    return true;
+}
+
+/* Slot.safeInsert(stack, amount): moves up to amount of *input into the slot (input keeps the rest) */
+static bool mc777_ma_slot_safe_insert(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *input, int32_t amount, McError *error)
+{
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
+    if (def == NULL || def->kind == MC777_SLOT_KIND_NON_INTERACTIVE_RESULT) {
+        return true;                    /* NonInteractiveResultSlot.safeInsert */
+    }
+    if (mc777_stack_is_empty(input)
+        || !mc777_slot_may_place(inventory, menu, slot, input)) return true;
+    McItemStack *item = mc777_ma_storage(inventory, menu, def);
+    if (item == NULL) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    const int32_t transferable = mc777_ma_imin(
+        mc777_ma_imin(amount, input->count),
+        mc777_ma_isub(mc777_slot_max_stack_size(inventory, menu, slot, input),
+            item->count));
+    if (transferable <= 0) return true;
+    if (mc777_stack_is_empty(item)) {
+        McItemStack part;
+        memset(&part, 0, sizeof(part));
+        bool ok = mc777_stack_split(input, transferable, &part, error)
+            && mc777_ma_slot_set_by_player(inventory, menu, slot, &part,
+                error);
+        mc777_stack_clear(&part);
+        return ok;
+    }
+    if (mc777_stack_same_item_same_components(item, input)) {
+        mc777_ma_shrink(input, transferable);
+        mc777_ma_grow(item, transferable);
+        return mc777_ma_slot_set_by_player(inventory, menu, slot, item, error);
+    }
+    return true;
+}
+
+/* Slot.safeClone (ResultSlot adds Item.onCraftedBy, a no-op for network stacks) */
+static bool mc777_ma_slot_safe_clone(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *out, McError *error)
+{
+    const McItemStack *item = mc777_menu_slot_stack(inventory, menu, slot);
+    if (item == NULL) {
+        mc777_stack_clear(out);
+        return true;
+    }
+    return mc777_stack_copy_with_count(out, item, mc777_stack_max_size(item),
+        error);
+}
+
+/* ---- BundleItem click overrides ---- */
+
+/* org.apache.commons.lang3.math.Fraction: Java int numerator and denominator */
+typedef struct {
+    int32_t num;
+    int32_t den;
+} Mc777MaFraction;
+
+/* Fraction.ZERO */
+static Mc777MaFraction mc777_ma_fraction_zero(void)
+{
+    Mc777MaFraction zero = {0, 1};
+    return zero;
+}
+
+/* Fraction.getFraction(numerator, denominator) with denominator > 0 */
+static Mc777MaFraction mc777_ma_fraction(int32_t num, int32_t den)
+{
+    Mc777MaFraction fraction;
+    fraction.num = num;
+    fraction.den = den;
+    return fraction;
+}
+
+/* Fraction.greatestCommonDivisor (*ok false for its ArithmeticException) */
+static int32_t mc777_ma_gcd(int32_t u, int32_t v, bool *ok)
+{
+    int64_t a = u < 0 ? -(int64_t)u : (int64_t)u;
+    int64_t b = v < 0 ? -(int64_t)v : (int64_t)v;
+    while (b != 0) {
+        const int64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    if (a > INT32_MAX) {
+        *ok = false;
+        return 1;
+    }
+    return (int32_t)a;
+}
+
+/* Fraction.mulAndCheck / addAndCheck / subAndCheck / mulPosAndCheck */
+static int32_t mc777_ma_check_int(int64_t value, bool *ok)
+{
+    if (value < INT32_MIN || value > INT32_MAX) {
+        *ok = false;
+        return 0;
+    }
+    return (int32_t)value;
+}
+
+/* Fraction.getReducedFraction */
+static Mc777MaFraction mc777_ma_fraction_reduced(int32_t num, int32_t den,
+    bool *ok)
+{
+    if (den == 0) {
+        *ok = false;
+        return mc777_ma_fraction_zero();
+    }
+    if (num == 0) return mc777_ma_fraction_zero();
+    if (den == INT32_MIN && (num & 1) == 0) {
+        num /= 2;
+        den /= 2;
+    }
+    if (den < 0) {
+        if (num == INT32_MIN || den == INT32_MIN) {
+            *ok = false;
+            return mc777_ma_fraction_zero();
+        }
+        num = -num;
+        den = -den;
+    }
+    const int32_t gcd = mc777_ma_gcd(num, den, ok);
+    if (!*ok) return mc777_ma_fraction_zero();
+    return mc777_ma_fraction(num / gcd, den / gcd);
+}
+
+/* Fraction.multiplyBy */
+static Mc777MaFraction mc777_ma_fraction_mul(Mc777MaFraction a,
+    Mc777MaFraction b, bool *ok)
+{
+    if (a.num == 0 || b.num == 0) return mc777_ma_fraction_zero();
+    const int32_t d1 = mc777_ma_gcd(a.num, b.den, ok);
+    const int32_t d2 = mc777_ma_gcd(b.num, a.den, ok);
+    if (!*ok) return mc777_ma_fraction_zero();
+    const int32_t num = mc777_ma_check_int(
+        (int64_t)(a.num / d1) * (int64_t)(b.num / d2), ok);
+    const int32_t den = mc777_ma_check_int(
+        (int64_t)(a.den / d2) * (int64_t)(b.den / d1), ok);
+    if (!*ok) return mc777_ma_fraction_zero();
+    return mc777_ma_fraction_reduced(num, den, ok);
+}
+
+/* Fraction.divideBy (multiplyBy(invert())) */
+static Mc777MaFraction mc777_ma_fraction_div(Mc777MaFraction a,
+    Mc777MaFraction b, bool *ok)
+{
+    if (b.num == 0 || b.num == INT32_MIN) {
+        *ok = false;
+        return mc777_ma_fraction_zero();
+    }
+    const Mc777MaFraction inverse = b.num < 0
+        ? mc777_ma_fraction(-b.den, -b.num) : mc777_ma_fraction(b.den, b.num);
+    return mc777_ma_fraction_mul(a, inverse, ok);
+}
+
+/* Fraction.addSub (add, or subtract when add is false) */
+static Mc777MaFraction mc777_ma_fraction_add_sub(Mc777MaFraction a,
+    Mc777MaFraction b, bool add, bool *ok)
+{
+    if (a.num == 0) {
+        if (add) return b;
+        if (b.num == INT32_MIN) {
+            *ok = false;
+            return mc777_ma_fraction_zero();
+        }
+        return mc777_ma_fraction(-b.num, b.den);
+    }
+    if (b.num == 0) return a;
+    const int32_t d1 = mc777_ma_gcd(a.den, b.den, ok);
+    if (!*ok) return mc777_ma_fraction_zero();
+    if (d1 == 1) {
+        const int32_t uvp = mc777_ma_check_int((int64_t)a.num * b.den, ok);
+        const int32_t upv = mc777_ma_check_int((int64_t)b.num * a.den, ok);
+        const int32_t num = mc777_ma_check_int(add ? (int64_t)uvp + upv
+            : (int64_t)uvp - upv, ok);
+        const int32_t den = mc777_ma_check_int((int64_t)a.den * b.den, ok);
+        return *ok ? mc777_ma_fraction(num, den) : mc777_ma_fraction_zero();
+    }
+    /* the BigInteger branch: t = u(v'/d1) +/- v(u'/d1) fits in 64 bits */
+    const int64_t uvp = (int64_t)a.num * (b.den / d1);
+    const int64_t upv = (int64_t)b.num * (a.den / d1);
+    const int64_t t = add ? uvp + upv : uvp - upv;
+    int64_t t_mod_d1 = t % d1;
+    if (t_mod_d1 < 0) t_mod_d1 += d1;
+    const int32_t d2 = t_mod_d1 == 0 ? d1
+        : mc777_ma_gcd((int32_t)t_mod_d1, d1, ok);
+    if (!*ok) return mc777_ma_fraction_zero();
+    const int32_t num = mc777_ma_check_int(t / d2, ok);
+    const int32_t den = mc777_ma_check_int(
+        (int64_t)(a.den / d1) * (b.den / d2), ok);
+    return *ok ? mc777_ma_fraction(num, den) : mc777_ma_fraction_zero();
+}
+
+/* BundleContents.Mutable: owned stacks, front first */
+typedef struct {
+    McItemStack *items;
+    size_t count;
+    size_t capacity;
+    Mc777MaFraction weight;
+} Mc777MaBundle;
+
+/* releases a BundleContents.Mutable */
+static void mc777_ma_bundle_free(Mc777MaBundle *bundle)
+{
+    for (size_t i = 0; i < bundle->count; i++) {
+        mc777_stack_clear(&bundle->items[i]);
+    }
+    free(bundle->items);
+    memset(bundle, 0, sizeof(*bundle));
+}
+
+/* one ItemStackTemplate of a BundleContents value as a borrowed stack view */
+static bool mc777_ma_bundle_template(McReader *reader, McItemStack *view)
+{
+    int32_t item = 0, count = 0, added = 0, removed = 0;
+    memset(view, 0, sizeof(*view));
+    if (!mc_reader_varint(reader, &item) || !mc_reader_varint(reader, &count)
+        || item < 0 || item >= MC777_GEN_ITEM_COUNT) return false;
+    const size_t start = reader->offset;
+    if (!mc_reader_varint(reader, &added) || !mc_reader_varint(reader, &removed)
+        || added < 0 || removed < 0) return false;
+    for (int32_t i = 0; i < added; i++) {
+        int32_t type = 0;
+        if (!mc_reader_varint(reader, &type)
+            || !mc777_component_skip(type, reader)) return false;
+    }
+    for (int32_t i = 0; i < removed; i++) {
+        int32_t type = 0;
+        if (!mc_reader_varint(reader, &type)) return false;
+    }
+    view->item_id = item;
+    view->count = count;
+    if (added != 0 || removed != 0) {
+        view->components = (unsigned char *)(reader->data + start);
+        view->components_size = reader->offset - start;
+    }
+    return true;
+}
+
+static Mc777MaFraction mc777_ma_bundle_contents_weight(McBytes value,
+    int depth, bool *ok);
+
+/* BundleContents.getWeight (*ok false for a DataResult error or an ArithmeticException) */
+static Mc777MaFraction mc777_ma_bundle_item_weight(const McItemStack *stack,
+    int depth, bool *ok)
+{
+    McBytes value;
+    if (mc777_stack_component(stack, MC777_DC_BUNDLE_CONTENTS, &value)) {
+        const Mc777MaFraction nested = mc777_ma_bundle_contents_weight(value,
+            depth + 1, ok);
+        if (!*ok) return mc777_ma_fraction_zero();
+        return mc777_ma_fraction_add_sub(nested, mc777_ma_fraction(1, 16),
+            true, ok);                   /* BUNDLE_IN_BUNDLE_WEIGHT */
+    }
+    if (mc777_stack_component(stack, MC777_DC_BEES, &value)) {
+        McReader reader;
+        int32_t bees = 0;
+        mc_reader_init(&reader, value.data, value.size);
+        if (mc_reader_varint(&reader, &bees) && bees > 0) {
+            return mc777_ma_fraction(1, 1); /* BEEHIVE_WEIGHT */
+        }
+    }
+    const int32_t max_stack_size = mc777_stack_max_size(stack);
+    if (max_stack_size <= 0) {
+        *ok = false;
+        return mc777_ma_fraction_zero();
+    }
+    return mc777_ma_fraction(1, max_stack_size);
+}
+
+/* BundleContents.computeContentWeight of a BUNDLE_CONTENTS value */
+static Mc777MaFraction mc777_ma_bundle_contents_weight(McBytes value,
+    int depth, bool *ok)
+{
+    McReader reader;
+    int32_t count = 0;
+    Mc777MaFraction weight = mc777_ma_fraction_zero();
+    mc_reader_init(&reader, value.data, value.size);
+    if (depth > MC777_MA_BUNDLE_DEPTH || !mc_reader_varint(&reader, &count)
+        || count < 0) {
+        *ok = false;
+        return weight;
+    }
+    for (int32_t i = 0; *ok && i < count; i++) {
+        McItemStack view;
+        if (!mc777_ma_bundle_template(&reader, &view)) {
+            *ok = false;
+            break;
+        }
+        const Mc777MaFraction item = mc777_ma_bundle_item_weight(&view, depth,
+            ok);
+        if (!*ok) break;
+        weight = mc777_ma_fraction_add_sub(weight, mc777_ma_fraction_mul(item,
+            mc777_ma_fraction(view.count, 1), ok), true, ok);
+    }
+    return *ok ? weight : mc777_ma_fraction_zero();
+}
+
+/* BundleContents.asMutable of the stack's BUNDLE_CONTENTS (*present false when it has none) */
+static bool mc777_ma_bundle_load(const McItemStack *self, Mc777MaBundle *bundle,
+    bool *present, McError *error)
+{
+    McBytes value;
+    McReader reader;
+    int32_t count = 0;
+    bool ok = true;
+    memset(bundle, 0, sizeof(*bundle));
+    bundle->weight = mc777_ma_fraction_zero();
+    *present = mc777_stack_component(self, MC777_DC_BUNDLE_CONTENTS, &value);
+    if (!*present) return true;
+    const Mc777MaFraction weight = mc777_ma_bundle_contents_weight(value, 0,
+        &ok);
+    if (!ok) return true;               /* a weight error gives an empty Mutable */
+    mc_reader_init(&reader, value.data, value.size);
+    if (!mc_reader_varint(&reader, &count) || count < 0
+        || count > MC777_MA_BUNDLE_MAX_ITEMS) {
+        mc777_set_error(error, MC_ERROR_INVALID_PACKET_BODY);
+        return false;
+    }
+    if (count > 0) {
+        bundle->items = calloc((size_t)count, sizeof(*bundle->items));
+        if (bundle->items == NULL) {
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        bundle->capacity = (size_t)count;
+    }
+    for (int32_t i = 0; i < count; i++) {
+        McItemStack view;
+        if (!mc777_ma_bundle_template(&reader, &view)) {
+            mc777_ma_bundle_free(bundle);
+            mc777_set_error(error, MC_ERROR_INVALID_PACKET_BODY);
+            return false;
+        }
+        /* ItemStackTemplate.create */
+        if (!mc777_stack_set(&bundle->items[bundle->count], view.item_id,
+                view.count, view.components, view.components_size, error)) {
+            mc777_ma_bundle_free(bundle);
+            return false;
+        }
+        bundle->count++;
+    }
+    bundle->weight = weight;
+    return true;
+}
+
+/* BundleContents.Mutable.toImmutable, then ItemStack.set(DataComponents.BUNDLE_CONTENTS, ...) */
+static bool mc777_ma_bundle_store(McItemStack *self, const Mc777MaBundle *bundle,
+    McError *error)
+{
+    size_t size = 5U;
+    for (size_t i = 0; i < bundle->count; i++) {
+        size += 10U + (bundle->items[i].components_size != 0U
+            ? bundle->items[i].components_size : 2U);
+    }
+    unsigned char *data = malloc(size);
+    McPacket packet;
+    if (data == NULL) {
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return false;
+    }
+    mc_packet_init(&packet, data, size);
+    mc_packet_varint(&packet, (int32_t)bundle->count);
+    for (size_t i = 0; i < bundle->count; i++) {
+        const McItemStack *item = &bundle->items[i];
+        mc_packet_varint(&packet, item->item_id);  /* ItemStackTemplate.fromNonEmptyStack */
+        mc_packet_varint(&packet, item->count);
+        if (item->components_size != 0U) {
+            mc_packet_bytes(&packet, item->components, item->components_size);
+        } else {
+            mc_packet_varint(&packet, 0);
+            mc_packet_varint(&packet, 0);
+        }
+    }
+    bool ok = !packet.failed;
+    if (!ok) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+    } else {
+        McBytes value;
+        value.data = data;
+        value.size = packet.length;
+        ok = mc777_patch_set(self, MC777_DC_BUNDLE_CONTENTS, value, error);
+    }
+    free(data);
+    return ok;
+}
+
+/* BundleContents.Mutable.getMaxAmountToAdd */
+static int32_t mc777_ma_bundle_max_amount(const Mc777MaBundle *bundle,
+    Mc777MaFraction item_weight, bool *ok)
+{
+    const Mc777MaFraction remaining = mc777_ma_fraction_add_sub(
+        mc777_ma_fraction(1, 1), bundle->weight, false, ok);
+    const Mc777MaFraction amount = mc777_ma_fraction_div(remaining,
+        item_weight, ok);
+    if (!*ok) return 0;
+    return mc777_ma_imax(amount.num / amount.den, 0);
+}
+
+/* BundleContents.canItemBeInBundle */
+static bool mc777_ma_can_be_in_bundle(const McItemStack *stack)
+{
+    return !mc777_stack_is_empty(stack)
+        && mc777_ma_can_fit_inside_container_items(stack);
+}
+
+/* BundleContents.Mutable.tryInsert: moves what fits from *stack to the front */
+static bool mc777_ma_bundle_try_insert(Mc777MaBundle *bundle, McItemStack *stack,
+    int32_t *inserted, McError *error)
+{
+    bool ok = true;
+    McItemStack front;
+    int32_t index = -1;
+    *inserted = 0;
+    if (!mc777_ma_can_be_in_bundle(stack)) return true;
+    const Mc777MaFraction weight = mc777_ma_bundle_item_weight(stack, 0, &ok);
+    if (!ok) return true;
+    const int32_t amount = mc777_ma_imin(stack->count,
+        mc777_ma_bundle_max_amount(bundle, weight, &ok));
+    if (!ok || amount == 0) return true;
+    const Mc777MaFraction added = mc777_ma_fraction_add_sub(bundle->weight,
+        mc777_ma_fraction_mul(weight, mc777_ma_fraction(amount, 1), &ok), true,
+        &ok);
+    if (!ok) return true;
+    if (bundle->count == bundle->capacity) {
+        const size_t capacity = bundle->capacity == 0U ? 4U
+            : bundle->capacity * 2U;
+        McItemStack *items = realloc(bundle->items, capacity * sizeof(*items));
+        if (items == NULL) {
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        bundle->items = items;
+        bundle->capacity = capacity;
+    }
+    /* findStackIndex */
+    if (mc777_ma_is_stackable(stack)) {
+        for (size_t i = 0; i < bundle->count && index < 0; i++) {
+            if (mc777_stack_same_item_same_components(&bundle->items[i], stack)) {
+                index = (int32_t)i;
+            }
+        }
+    }
+    memset(&front, 0, sizeof(front));
+    if (index >= 0) {
+        McItemStack *removed = &bundle->items[index];
+        if (!mc777_stack_copy_with_count(&front, removed,
+                mc777_ma_iadd(removed->count, amount), error)) return false;
+        mc777_stack_clear(removed);
+        memmove(&bundle->items[index], &bundle->items[index + 1],
+            (bundle->count - (size_t)index - 1U) * sizeof(*bundle->items));
+        bundle->count--;
+        mc777_ma_shrink(stack, amount);
+    } else if (!mc777_stack_split(stack, amount, &front, error)) {
+        return false;
+    }
+    memmove(&bundle->items[1], &bundle->items[0],
+        bundle->count * sizeof(*bundle->items));
+    bundle->items[0] = front;           /* addFirst (ownership moves in) */
+    bundle->count++;
+    bundle->weight = added;
+    *inserted = amount;
+    return true;
+}
+
+/* BundleContents.Mutable.removeOne (selectedItem is always -1 here): *got false for null */
+static void mc777_ma_bundle_remove_one(Mc777MaBundle *bundle, McItemStack *out,
+    bool *got)
+{
+    bool ok = true;
+    *got = false;
+    memset(out, 0, sizeof(*out));
+    if (bundle->count == 0) return;
+    *out = bundle->items[0];            /* items.remove(0).copy() (ownership moves out) */
+    memmove(&bundle->items[0], &bundle->items[1],
+        (bundle->count - 1U) * sizeof(*bundle->items));
+    bundle->count--;
+    const Mc777MaFraction weight = mc777_ma_fraction_mul(
+        mc777_ma_bundle_item_weight(out, 0, &ok),
+        mc777_ma_fraction(out->count, 1), &ok);
+    const Mc777MaFraction left = mc777_ma_fraction_add_sub(bundle->weight,
+        weight, false, &ok);
+    if (ok) bundle->weight = left;
+    *got = true;
+}
+
+/* BundleContents.Mutable.tryTransfer */
+static bool mc777_ma_bundle_try_transfer(McInventory *inventory,
+    Mc777Menu *menu, Mc777MaBundle *bundle, int32_t slot, McError *error)
+{
+    const McItemStack *other = mc777_menu_slot_stack(inventory, menu, slot);
+    McItemStack taken;
+    bool ok = true;
+    int32_t inserted = 0;
+    if (other == NULL) return true;
+    const Mc777MaFraction weight = mc777_ma_bundle_item_weight(other, 0, &ok);
+    if (!ok) return true;
+    const int32_t max_amount = mc777_ma_bundle_max_amount(bundle, weight, &ok);
+    if (!ok || !mc777_ma_can_be_in_bundle(other)) return true;
+    memset(&taken, 0, sizeof(taken));
+    ok = mc777_ma_slot_safe_take(inventory, menu, slot, other->count,
+            max_amount, &taken, error)
+        && mc777_ma_bundle_try_insert(bundle, &taken, &inserted, error);
+    mc777_stack_clear(&taken);
+    return ok;
+}
+
+/* BundleItem.toggleSelectedItem(stack, -1) */
+static bool mc777_ma_bundle_toggle(McItemStack *self, McError *error)
+{
+    Mc777MaBundle bundle;
+    bool present = false;
+    if (!mc777_ma_bundle_load(self, &bundle, &present, error)) return false;
+    const bool ok = !present || mc777_ma_bundle_store(self, &bundle, error);
+    mc777_ma_bundle_free(&bundle);
+    return ok;
+}
+
+/* BundleItem.overrideStackedOnOther (the carried bundle clicked on a slot) */
+static bool mc777_ma_bundle_stacked_on_other(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, bool primary, bool *handled,
+    McError *error)
+{
+    McItemStack *self = &menu->carried;
+    const McItemStack *other = mc777_menu_slot_stack(inventory, menu, slot);
+    Mc777MaBundle bundle;
+    bool present = false;
+    bool ok = true;
+    if (other == NULL) return true;
+    const bool other_empty = mc777_stack_is_empty(other);
+    if ((primary && other_empty) || (!primary && !other_empty)) return true;
+    if (!mc777_ma_bundle_load(self, &bundle, &present, error)) return false;
+    if (!present) return true;
+    if (primary) {
+        ok = mc777_ma_bundle_try_transfer(inventory, menu, &bundle, slot, error);
+    } else {
+        McItemStack removed;
+        bool got = false;
+        mc777_ma_bundle_remove_one(&bundle, &removed, &got);
+        if (got) {
+            int32_t inserted = 0;
+            ok = mc777_ma_slot_safe_insert(inventory, menu, slot, &removed,
+                removed.count, error);
+            if (ok && !mc777_stack_is_empty(&removed) && removed.count > 0) {
+                ok = mc777_ma_bundle_try_insert(&bundle, &removed, &inserted,
+                    error);
+            }
+        }
+        mc777_stack_clear(&removed);
+    }
+    /* broadcastChangesOnContainerMenu: slotsChanged(player.getInventory()) */
+    ok = ok && mc777_ma_bundle_store(self, &bundle, error)
+        && mc777_menu_slots_changed(inventory, menu,
+            MC777_SLOT_CONTAINER_PLAYER, error);
+    mc777_ma_bundle_free(&bundle);
+    *handled = ok;
+    return ok;
+}
+
+/* BundleItem.overrideOtherStackedOnMe (a slot's bundle clicked with the carried stack) */
+static bool mc777_ma_bundle_other_stacked_on_me(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, bool primary, bool *handled,
+    McError *error)
+{
+    McItemStack *self = mc777_menu_slot_stack(inventory, menu, slot);
+    McItemStack *other = &menu->carried;
+    Mc777MaBundle bundle;
+    bool present = false;
+    bool ok = true;
+    if (self == NULL) return true;
+    const bool other_empty = mc777_stack_is_empty(other);
+    if ((primary && other_empty) || (!primary && !other_empty)) {
+        return mc777_ma_bundle_toggle(self, error);
+    }
+    if (!mc777_ma_bundle_load(self, &bundle, &present, error)) return false;
+    if (!present) return true;
+    if (mc777_ma_slot_allow_modification(inventory, menu, slot)) {
+        if (primary) {
+            int32_t inserted = 0;
+            ok = mc777_ma_bundle_try_insert(&bundle, other, &inserted, error);
+        } else {
+            McItemStack removed;
+            bool got = false;
+            mc777_ma_bundle_remove_one(&bundle, &removed, &got);
+            if (got) ok = mc777_stack_copy(&menu->carried, &removed, error);
+            mc777_stack_clear(&removed);
+        }
+    }
+    ok = ok && mc777_ma_bundle_store(self, &bundle, error)
+        && mc777_menu_slots_changed(inventory, menu,
+            MC777_SLOT_CONTAINER_PLAYER, error);
+    mc777_ma_bundle_free(&bundle);
+    *handled = ok;
+    return ok;
+}
+
+/* AbstractContainerMenu.tryItemClickBehaviourOverride (BundleItem is the only override in 26.3) */
+static bool mc777_ma_try_item_click_override(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, bool primary, bool *handled,
+    McError *error)
+{
+    const McItemStack *clicked = mc777_menu_slot_stack(inventory, menu, slot);
+    *handled = false;
+    if (clicked == NULL) return true;
+    if (mc777_ma_is_bundle(&menu->carried)
+        && mc777_ma_item_enabled(inventory, &menu->carried)) {
+        if (!mc777_ma_bundle_stacked_on_other(inventory, menu, slot, primary,
+                handled, error)) return false;
+        if (*handled) return true;
+    }
+    if (mc777_ma_is_bundle(clicked) && mc777_ma_item_enabled(inventory, clicked)) {
+        return mc777_ma_bundle_other_stacked_on_me(inventory, menu, slot,
+            primary, handled, error);
+    }
+    return true;
+}
+
+/* ---- AbstractContainerMenu ---- */
+
+/* adds one slot (AbstractContainerMenu.addSlot) */
+static void mc777_ma_add_slot(Mc777Menu *menu, Mc777SlotContainer container,
+    Mc777SlotKind kind, int32_t index, int32_t equipment_slot)
+{
+    if (menu->slot_count >= MC777_MENU_MAX_SLOTS) return;
+    Mc777MenuSlot *slot = &menu->slots[menu->slot_count++];
+    slot->container = (uint8_t)container;
+    slot->kind = (uint8_t)kind;
+    slot->equipment_slot = (int8_t)equipment_slot;
+    slot->index = (int16_t)index;
+}
+
+/* AbstractContainerMenu.addStandardInventorySlots */
+static void mc777_ma_add_standard_inventory_slots(Mc777Menu *menu)
+{
+    for (int32_t i = 9; i < MC777_INV_MAIN_SIZE; i++) {
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_PLAYER,
+            MC777_SLOT_KIND_PLAIN, i, -1);
+    }
+    for (int32_t i = 0; i < MC777_INV_HOTBAR_SIZE; i++) {
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_PLAYER,
+            MC777_SLOT_KIND_PLAIN, i, -1);
+    }
+}
+
+/* adds count slots of one kind over a menu container, indices 0..count-1 */
+static void mc777_ma_add_container_slots(Mc777Menu *menu,
+    Mc777SlotContainer container, Mc777SlotKind kind, int32_t count)
+{
+    for (int32_t i = 0; i < count; i++) {
+        mc777_ma_add_slot(menu, container, kind, i, -1);
+    }
+}
+
+/* releases a menu's stacks and owned arrays (leaves it zeroed) */
+static void mc777_menu_free(Mc777Menu *menu)
+{
+    if (menu == NULL) return;
+    for (int c = 0; c < MC777_MENU_CONTAINERS; c++) {
+        for (int i = 0; i < MC777_MENU_CONTAINER_MAX; i++) {
+            mc777_stack_clear(&menu->containers[c].items[i]);
+        }
+    }
+    mc777_stack_clear(&menu->carried);
+    mc777_stack_clear(&menu->stonecutter_input);
+    for (size_t i = 0; menu->offers != NULL && i < menu->offer_count; i++) {
+        mc777_stack_clear(&menu->offers[i].cost_a);
+        mc777_stack_clear(&menu->offers[i].cost_b);
+        mc777_stack_clear(&menu->offers[i].result);
+    }
+    free(menu->offers);
+    free(menu->stonecutter_recipes);
+    memset(menu, 0, sizeof(*menu));
+}
+
+/* AbstractContainerMenu constructor state */
+static void mc777_ma_menu_reset(Mc777Menu *menu, int32_t container_id,
+    int32_t menu_type)
+{
+    mc777_menu_free(menu);
+    menu->container_id = container_id;
+    menu->menu_type = menu_type;
+    menu->quickcraft_type = -1;
+    menu->mount_entity_id = -1;
+}
 
 /* InventoryMenu constructor (container id 0) */
 static bool mc777_menu_init_inventory(McInventory *inventory, Mc777Menu *menu,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)error;
-    return false;
+    static const int8_t armor[4] = {
+        MC777_SLOT_HEAD, MC777_SLOT_CHEST, MC777_SLOT_LEGS, MC777_SLOT_FEET
+    };
+    if (inventory == NULL || menu == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_ma_menu_reset(menu, MC777_CONTAINER_ID_INVENTORY, MC_MENU_INVENTORY);
+    menu->containers[0].size = 4;   /* craftSlots: TransientCraftingContainer 2x2 */
+    menu->containers[1].size = 1;   /* resultSlots: ResultContainer */
+    mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1,
+        MC777_SLOT_KIND_RESULT, 0, -1);
+    mc777_ma_add_container_slots(menu, MC777_SLOT_CONTAINER_MENU_0,
+        MC777_SLOT_KIND_PLAIN, 4);
+    for (int32_t i = 0; i < 4; i++) {
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_PLAYER,
+            MC777_SLOT_KIND_ARMOR, 39 - i, armor[i]);
+    }
+    mc777_ma_add_standard_inventory_slots(menu);
+    mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_PLAYER,
+        MC777_SLOT_KIND_OFFHAND, MC777_INV_SLOT_OFFHAND, -1);
+    return true;
+}
+
+/* the client constructor of an A menu type (MenuType.create) */
+static bool mc777_ma_build(Mc777Menu *menu, int32_t menu_type)
+{
+    switch (menu_type) {
+    case MC_MENU_GENERIC_9X1:       /* ChestMenu.oneRow .. sixRows: new SimpleContainer(9 * rows) */
+    case MC_MENU_GENERIC_9X2:
+    case MC_MENU_GENERIC_9X3:
+    case MC_MENU_GENERIC_9X4:
+    case MC_MENU_GENERIC_9X5:
+    case MC_MENU_GENERIC_9X6: {
+        const int32_t size = 9 * (menu_type - MC_MENU_GENERIC_9X1 + 1);
+        menu->containers[0].size = size;
+        mc777_ma_add_container_slots(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_PLAIN, size);
+        mc777_ma_add_standard_inventory_slots(menu);
+        return true;
+    }
+    case MC_MENU_GENERIC_3X3:       /* DispenserMenu: new SimpleContainer(9) */
+        menu->containers[0].size = 9;
+        mc777_ma_add_container_slots(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_PLAIN, 9);
+        mc777_ma_add_standard_inventory_slots(menu);
+        return true;
+    case MC_MENU_CRAFTER_3X3:       /* CrafterMenu: TransientCraftingContainer 3x3, ResultContainer, SimpleContainerData(10) */
+        menu->containers[0].size = 9;
+        menu->containers[1].size = 1;
+        mc777_ma_add_container_slots(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_CRAFTER, 9);
+        mc777_ma_add_standard_inventory_slots(menu);
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1,
+            MC777_SLOT_KIND_NON_INTERACTIVE_RESULT, 0, -1);
+        menu->data_count = 10;
+        return true;
+    case MC_MENU_HOPPER:            /* HopperMenu: new SimpleContainer(5) */
+        menu->containers[0].size = 5;
+        mc777_ma_add_container_slots(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_PLAIN, 5);
+        mc777_ma_add_standard_inventory_slots(menu);
+        return true;
+    case MC_MENU_SHULKER_BOX:       /* ShulkerBoxMenu: new SimpleContainer(27) of ShulkerBoxSlot */
+        menu->containers[0].size = 27;
+        mc777_ma_add_container_slots(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_SHULKER_BOX, 27);
+        mc777_ma_add_standard_inventory_slots(menu);
+        return true;
+    case MC_MENU_CRAFTING:          /* CraftingMenu: TransientCraftingContainer 3x3, ResultContainer */
+        menu->containers[0].size = 9;
+        menu->containers[1].size = 1;
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1,
+            MC777_SLOT_KIND_RESULT, 0, -1);
+        mc777_ma_add_container_slots(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_PLAIN, 9);
+        mc777_ma_add_standard_inventory_slots(menu);
+        return true;
+    case MC_MENU_FURNACE:           /* AbstractFurnaceMenu: SimpleContainer(3), SimpleContainerData(4) */
+    case MC_MENU_SMOKER:
+    case MC_MENU_BLAST_FURNACE:
+        menu->containers[0].size = 3;
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_PLAIN, 0, -1);
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_FURNACE_FUEL, 1, -1);
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_FURNACE_RESULT, 2, -1);
+        mc777_ma_add_standard_inventory_slots(menu);
+        menu->data_count = 4;
+        return true;
+    case MC_MENU_BREWING_STAND:     /* BrewingStandMenu: SimpleContainer(5), SimpleContainerData(4) */
+        menu->containers[0].size = 5;
+        for (int32_t i = 0; i < 3; i++) {
+            mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0,
+                MC777_SLOT_KIND_BREWING_POTION, i, -1);
+        }
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_BREWING_INGREDIENT, 3, -1);
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_BREWING_FUEL, 4, -1);
+        menu->data_count = 4;
+        mc777_ma_add_standard_inventory_slots(menu);
+        return true;
+    case MC_MENU_BEACON:            /* BeaconMenu: beacon SimpleContainer(1) (max stack 1), SimpleContainerData(3) */
+        menu->containers[0].size = 1;
+        mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0,
+            MC777_SLOT_KIND_BEACON_PAYMENT, 0, -1);
+        menu->data_count = 3;
+        mc777_ma_add_standard_inventory_slots(menu);
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* MenuType.create(containerId, inventory) for every menu type (B types via mc777_menus_b_build) */
 static bool mc777_menu_open(McInventory *inventory, Mc777Menu *menu,
     int32_t container_id, int32_t menu_type, McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)container_id;
-    (void)menu_type;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL || menu_type < 0
+        || menu_type >= MC777_MENU_TYPE_COUNT) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_ma_menu_reset(menu, container_id, menu_type);
+    if (mc777_ma_build(menu, menu_type)) return true;
+    if (!mc777_menus_b_build(inventory, menu, error)) {
+        mc777_ma_menu_reset(menu, container_id, menu_type);
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    return true;
 }
 
 /* HorseInventoryMenu / NautilusInventoryMenu (mount_screen_open) */
@@ -51231,51 +53110,43 @@ static bool mc777_menu_open_mount(McInventory *inventory, Mc777Menu *menu,
     int32_t container_id, int32_t columns, int32_t entity_id,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)container_id;
-    (void)columns;
-    (void)entity_id;
-    (void)error;
-    return false;
-}
-
-/* releases a menu's stacks and owned arrays (leaves it zeroed) */
-static void mc777_menu_free(Mc777Menu *menu)
-{
-    (void)menu;
+    if (inventory == NULL || menu == NULL || columns < 0
+        || columns > MC777_MENU_CONTAINER_MAX / 3) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_ma_menu_reset(menu, container_id, MC_MENU_HORSE);
+    menu->mount_entity_id = entity_id;
+    menu->mount_columns = columns;
+    menu->containers[0].size = 1;   /* createEquipmentSlotContainer(SADDLE) */
+    menu->containers[1].size = 1;   /* createEquipmentSlotContainer(BODY) */
+    menu->containers[2].size = 3 * columns; /* SimpleContainer(getInventorySize(columns)) */
+    mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_0,
+        MC777_SLOT_KIND_ARMOR, 0, MC777_SLOT_SADDLE);
+    mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1,
+        MC777_SLOT_KIND_ARMOR, 0, MC777_SLOT_BODY);
+    if (columns > 0) {
+        for (int32_t y = 0; y < 3; y++) {
+            for (int32_t x = 0; x < columns; x++) {
+                mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_2,
+                    MC777_SLOT_KIND_PLAIN, x + y * columns, -1);
+            }
+        }
+    }
+    mc777_ma_add_standard_inventory_slots(menu);
+    return true;
 }
 
 /* AbstractContainerMenu.removed (client side) */
 static bool mc777_menu_removed(McInventory *inventory, Mc777Menu *menu,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
     (void)error;
-    return false;
-}
-
-/* Slot.getItem (storage inside the slot's container), NULL out of range */
-static McItemStack *mc777_menu_slot_stack(McInventory *inventory,
-    Mc777Menu *menu, int32_t slot)
-{
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    return NULL;
-}
-
-/* Slot.set (copies, then Slot.setChanged) */
-static bool mc777_menu_slot_set(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot, const McItemStack *stack, McError *error)
-{
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)stack;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL) return true;
+    if (menu->menu_type == MC_MENU_INVENTORY) {
+        mc777_stack_clear(&menu->containers[1].items[0]); /* InventoryMenu.removed: resultSlots.clearContent */
+    }
+    return true;
 }
 
 /* AbstractContainerMenu.setItem (container_set_slot) */
@@ -51283,13 +53154,13 @@ static bool mc777_menu_set_item(McInventory *inventory, Mc777Menu *menu,
     int32_t slot, int32_t state_id, const McItemStack *stack,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)state_id;
-    (void)stack;
-    (void)error;
-    return false;
+    if (mc777_ma_def(menu, slot) == NULL || stack == NULL || inventory == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (!mc777_menu_slot_set(inventory, menu, slot, stack, error)) return false;
+    menu->state_id = state_id;
+    return true;
 }
 
 /* AbstractContainerMenu.initializeContents (container_set_content) */
@@ -51297,131 +53168,66 @@ static bool mc777_menu_initialize_contents(McInventory *inventory,
     Mc777Menu *menu, int32_t state_id, const McItemStack *items, size_t count,
     const McItemStack *carried, McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)state_id;
-    (void)items;
-    (void)count;
-    (void)carried;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL || carried == NULL
+        || (items == NULL && count != 0U)
+        || count > (size_t)menu->slot_count) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!mc777_menu_slot_set(inventory, menu, (int32_t)i, &items[i],
+                error)) return false;
+    }
+    if (!mc777_stack_copy(&menu->carried, carried, error)) return false;
+    menu->state_id = state_id;
+    return true;
 }
 
-/* AbstractContainerMenu.setData (container_set_data) */
+/* AbstractContainerMenu.setData (container_set_data; BeaconMenu.setData adds broadcastChanges) */
 static void mc777_menu_set_data(McInventory *inventory, Mc777Menu *menu,
     int32_t index, int32_t value)
 {
     (void)inventory;
-    (void)menu;
-    (void)index;
-    (void)value;
+    if (menu == NULL || index < 0 || index >= menu->data_count
+        || index >= MC777_MENU_MAX_DATA) return;
+    menu->data[index] = value;
 }
 
 /* AbstractContainerMenu.setCarried */
 static bool mc777_menu_set_carried(Mc777Menu *menu, const McItemStack *stack,
     McError *error)
 {
-    (void)menu;
-    (void)stack;
-    (void)error;
-    return false;
+    if (menu == NULL || stack == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_stack_copy(&menu->carried, stack, error);
 }
 
-/* AbstractContainerMenu.clicked (doClick for every ContainerInput) */
-static bool mc777_menu_clicked(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot, int32_t button, int32_t input, McError *error)
+/* CrafterMenu.setSlotState */
+static bool mc777_menu_set_slot_state(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, bool enabled, McError *error)
 {
+    const Mc777MenuSlot *def = mc777_ma_def(menu, slot);
     (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)button;
-    (void)input;
-    (void)error;
-    return false;
-}
-
-/* AbstractContainerMenu.quickMoveStack dispatch over menu types (B types via mc777_menus_b_quick_move_stack) */
-static bool mc777_menu_quick_move_stack(McInventory *inventory,
-    Mc777Menu *menu, int32_t slot, McItemStack *out,
-    McError *error)
-{
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)out;
-    (void)error;
-    return false;
-}
-
-/* AbstractContainerMenu.moveItemStackTo */
-static bool mc777_menu_move_item_stack_to(McInventory *inventory,
-    Mc777Menu *menu, McItemStack *stack, int32_t start, int32_t end,
-    bool backwards, bool *moved, McError *error)
-{
-    (void)inventory;
-    (void)menu;
-    (void)stack;
-    (void)start;
-    (void)end;
-    (void)backwards;
-    (void)moved;
-    (void)error;
-    return false;
-}
-
-/* Slot.mayPlace dispatch over Mc777SlotKind */
-static bool mc777_slot_may_place(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot, const McItemStack *stack)
-{
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)stack;
-    return false;
-}
-
-/* Slot.mayPickup dispatch over Mc777SlotKind */
-static bool mc777_slot_may_pickup(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot)
-{
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    return false;
-}
-
-/* Slot.getMaxStackSize(ItemStack) dispatch over Mc777SlotKind */
-static int32_t mc777_slot_max_stack_size(McInventory *inventory,
-    Mc777Menu *menu, int32_t slot, const McItemStack *stack)
-{
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)stack;
-    return 0;
-}
-
-/* Slot.onTake dispatch over Mc777SlotKind */
-static bool mc777_slot_on_take(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot, const McItemStack *stack, McError *error)
-{
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)stack;
-    (void)error;
-    return false;
+    if (def == NULL || menu->menu_type != MC_MENU_CRAFTER_3X3
+        || def->kind != MC777_SLOT_KIND_CRAFTER || menu->data_count <= slot) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT); /* ClassCastException in Java */
+        return false;
+    }
+    menu->data[slot] = enabled ? 0 : 1;
+    return true;                        /* broadcastChanges: nothing to send on the client */
 }
 
 /* Container.setChanged -> AbstractContainerMenu.slotsChanged dispatch (B types via mc777_menus_b_slots_changed) */
 static bool mc777_menu_slots_changed(McInventory *inventory, Mc777Menu *menu,
     int32_t container, McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)container;
-    (void)error;
-    return false;
+    if (inventory == NULL || menu == NULL) return true;
+    if (mc777_ma_is_b_menu(menu->menu_type)) {
+        return mc777_menus_b_slots_changed(inventory, menu, container, error);
+    }
+    return true;    /* the A menus' slotsChanged only broadcasts (nothing on the client) */
 }
 
 /* AbstractContainerMenu.clickMenuButton dispatch (B types via mc777_menus_b_click_menu_button) */
@@ -51429,24 +53235,905 @@ static bool mc777_menu_click_menu_button(McInventory *inventory,
     Mc777Menu *menu, int32_t button, bool *accepted,
     McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)button;
-    (void)accepted;
-    (void)error;
-    return false;
+    if (accepted == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    *accepted = false;
+    if (inventory == NULL || menu == NULL) return true;
+    if (mc777_ma_is_b_menu(menu->menu_type)) {
+        return mc777_menus_b_click_menu_button(inventory, menu, button,
+            accepted, error);
+    }
+    return true;    /* AbstractContainerMenu.clickMenuButton */
 }
 
-/* CrafterMenu.setSlotState */
-static bool mc777_menu_set_slot_state(McInventory *inventory, Mc777Menu *menu,
-    int32_t slot, bool enabled, McError *error)
+/* AbstractContainerMenu.moveItemStackTo */
+static bool mc777_menu_move_item_stack_to(McInventory *inventory,
+    Mc777Menu *menu, McItemStack *stack, int32_t start, int32_t end,
+    bool backwards, bool *moved, McError *error)
 {
-    (void)inventory;
-    (void)menu;
-    (void)slot;
-    (void)enabled;
-    (void)error;
-    return false;
+    bool changed = false;
+    int32_t dest = backwards ? end - 1 : start;
+    if (moved != NULL) *moved = false;
+    if (inventory == NULL || menu == NULL || stack == NULL || moved == NULL
+        || start < 0 || end > menu->slot_count) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (mc777_ma_is_stackable(stack)) {
+        while (!mc777_stack_is_empty(stack)
+            && (backwards ? dest >= start : dest < end)) {
+            McItemStack *target = mc777_menu_slot_stack(inventory, menu, dest);
+            if (target != NULL && !mc777_stack_is_empty(target)
+                && mc777_stack_same_item_same_components(stack, target)) {
+                const int32_t total = mc777_ma_iadd(target->count,
+                    stack->count);
+                const int32_t max = mc777_slot_max_stack_size(inventory, menu,
+                    dest, target);
+                if (total <= max) {
+                    mc777_stack_set_count(stack, 0);
+                    mc777_stack_set_count(target, total);
+                    if (!mc777_ma_slot_set_changed(inventory, menu, dest,
+                            error)) return false;
+                    changed = true;
+                } else if (target->count < max) {
+                    mc777_ma_shrink(stack, mc777_ma_isub(max, target->count));
+                    mc777_stack_set_count(target, max);
+                    if (!mc777_ma_slot_set_changed(inventory, menu, dest,
+                            error)) return false;
+                    changed = true;
+                }
+            }
+            dest = backwards ? dest - 1 : dest + 1;
+        }
+    }
+    if (!mc777_stack_is_empty(stack)) {
+        dest = backwards ? end - 1 : start;
+        while (backwards ? dest >= start : dest < end) {
+            const McItemStack *target = mc777_menu_slot_stack(inventory, menu,
+                dest);
+            if (target != NULL && mc777_stack_is_empty(target)
+                && mc777_slot_may_place(inventory, menu, dest, stack)) {
+                const int32_t max = mc777_slot_max_stack_size(inventory, menu,
+                    dest, stack);
+                McItemStack part;
+                memset(&part, 0, sizeof(part));
+                bool ok = mc777_stack_split(stack,
+                        mc777_ma_imin(stack->count, max), &part, error)
+                    && mc777_ma_slot_set_by_player(inventory, menu, dest,
+                        &part, error)
+                    && mc777_ma_slot_set_changed(inventory, menu, dest, error);
+                mc777_stack_clear(&part);
+                if (!ok) return false;
+                changed = true;
+                break;
+            }
+            dest = backwards ? dest - 1 : dest + 1;
+        }
+    }
+    *moved = changed;
+    return true;
+}
+
+/* moveItemStackTo wrapper: *moved = the Java result */
+static bool mc777_ma_move(McInventory *inventory, Mc777Menu *menu,
+    McItemStack *stack, int32_t start, int32_t end, bool backwards,
+    bool *moved, McError *error)
+{
+    return mc777_menu_move_item_stack_to(inventory, menu, stack, start, end,
+        backwards, moved, error);
+}
+
+/* the shared tail of the quickMoveStack ports: setByPlayer/setChanged, then the count check and onTake */
+static bool mc777_ma_quick_move_finish(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, McItemStack *stack, McItemStack *clicked, bool count_check,
+    const McItemStack *taken, McError *error)
+{
+    if (mc777_stack_is_empty(stack)) {
+        if (!mc777_ma_slot_clear_by_player(inventory, menu, slot, error)) {
+            return false;
+        }
+    } else if (!mc777_ma_slot_set_changed(inventory, menu, slot, error)) {
+        return false;
+    }
+    if (!count_check) return true;
+    if (stack->count == clicked->count) {
+        mc777_stack_clear(clicked);
+        return true;
+    }
+    return mc777_slot_on_take(inventory, menu, slot,
+        taken != NULL ? taken : stack, error);
+}
+
+/* ChestMenu, HopperMenu and ShulkerBoxMenu.quickMoveStack (container slots first, then the player's) */
+static bool mc777_ma_quick_move_storage(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, int32_t container_size, int32_t end,
+    bool count_check, McItemStack *out, McError *error)
+{
+    McItemStack *stack = mc777_menu_slot_stack(inventory, menu, slot);
+    bool moved = false;
+    if (stack == NULL || mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_copy(out, stack, error)) return false;
+    if (slot < container_size) {
+        if (!mc777_ma_move(inventory, menu, stack, container_size, end, true,
+                &moved, error)) return false;
+    } else if (!mc777_ma_move(inventory, menu, stack, 0, container_size, false,
+                   &moved, error)) return false;
+    if (!moved) {
+        mc777_stack_clear(out);
+        return true;
+    }
+    return mc777_ma_quick_move_finish(inventory, menu, slot, stack, out,
+        count_check, NULL, error);
+}
+
+/* InventoryMenu.quickMoveStack */
+static bool mc777_ma_quick_move_inventory(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out, McError *error)
+{
+    McItemStack *stack = mc777_menu_slot_stack(inventory, menu, slot);
+    bool moved = false;
+    if (stack == NULL || mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_copy(out, stack, error)) return false;
+    const int32_t equipment = mc777_ma_equipment_slot_for_item(out);
+    const bool armor = equipment >= MC777_SLOT_FEET
+        && equipment <= MC777_SLOT_HEAD;    /* EquipmentSlot.Type.HUMANOID_ARMOR */
+    const int32_t armor_slot = 8 - (equipment - MC777_SLOT_FEET);
+    bool ok;
+    if (slot == 0) {
+        ok = mc777_ma_move(inventory, menu, stack, 9, 45, true, &moved, error);
+    } else if (slot >= 1 && slot < 5) {
+        ok = mc777_ma_move(inventory, menu, stack, 9, 45, false, &moved, error);
+    } else if (slot >= 5 && slot < 9) {
+        ok = mc777_ma_move(inventory, menu, stack, 9, 45, false, &moved, error);
+    } else if (armor && !mc777_ma_slot_has_item(inventory, menu, armor_slot)) {
+        ok = mc777_ma_move(inventory, menu, stack, armor_slot, armor_slot + 1,
+            false, &moved, error);
+    } else if (equipment == MC777_SLOT_OFFHAND
+               && !mc777_ma_slot_has_item(inventory, menu, 45)) {
+        ok = mc777_ma_move(inventory, menu, stack, 45, 46, false, &moved, error);
+    } else if (slot >= 9 && slot < 36) {
+        ok = mc777_ma_move(inventory, menu, stack, 36, 45, false, &moved, error);
+    } else if (slot >= 36 && slot < 45) {
+        ok = mc777_ma_move(inventory, menu, stack, 9, 36, false, &moved, error);
+    } else {
+        ok = mc777_ma_move(inventory, menu, stack, 9, 45, false, &moved, error);
+    }
+    if (!ok) return false;
+    if (!moved) {
+        mc777_stack_clear(out);
+        return true;
+    }
+    /* slot 0: Slot.onQuickCraft (bookkeeping); after onTake, Player.drop of what is left (a swing) */
+    return mc777_ma_quick_move_finish(inventory, menu, slot, stack, out, true,
+        NULL, error);
+}
+
+/* CraftingMenu.quickMoveStack */
+static bool mc777_ma_quick_move_crafting(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out, McError *error)
+{
+    McItemStack *stack = mc777_menu_slot_stack(inventory, menu, slot);
+    bool moved = false;
+    if (stack == NULL || mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_copy(out, stack, error)) return false;
+    if (slot == 0) {
+        /* Item.onCraftedBy: no change to a network stack on the client */
+        if (!mc777_ma_move(inventory, menu, stack, 10, 46, true, &moved, error)) {
+            return false;
+        }
+    } else if (slot >= 10 && slot < 46) {
+        if (!mc777_ma_move(inventory, menu, stack, 1, 10, false, &moved, error)) {
+            return false;
+        }
+        if (!moved) {
+            if (slot < 37) {
+                if (!mc777_ma_move(inventory, menu, stack, 37, 46, false,
+                        &moved, error)) return false;
+            } else if (!mc777_ma_move(inventory, menu, stack, 10, 37, false,
+                           &moved, error)) return false;
+        }
+    } else if (!mc777_ma_move(inventory, menu, stack, 10, 46, false, &moved,
+                   error)) return false;
+    if (!moved) {
+        mc777_stack_clear(out);
+        return true;
+    }
+    return mc777_ma_quick_move_finish(inventory, menu, slot, stack, out, true,
+        NULL, error);
+}
+
+/* AbstractFurnaceMenu.quickMoveStack */
+static bool mc777_ma_quick_move_furnace(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out, McError *error)
+{
+    McItemStack *stack = mc777_menu_slot_stack(inventory, menu, slot);
+    bool moved = true;
+    bool ok = true;
+    if (stack == NULL || mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_copy(out, stack, error)) return false;
+    const Mc777RecipeSet set = menu->menu_type == MC_MENU_SMOKER
+        ? MC777_RECIPE_SET_SMOKER_INPUT
+        : menu->menu_type == MC_MENU_BLAST_FURNACE
+            ? MC777_RECIPE_SET_BLAST_FURNACE_INPUT
+            : MC777_RECIPE_SET_FURNACE_INPUT;
+    if (slot == 2) {
+        ok = mc777_ma_move(inventory, menu, stack, 3, 39, true, &moved, error);
+    } else if (slot != 1 && slot != 0) {
+        if (mc777_ma_recipe_set(inventory, set, stack)) {         /* canSmelt */
+            ok = mc777_ma_move(inventory, menu, stack, 0, 1, false, &moved,
+                error);
+        } else if (mc777_ma_is_fuel(stack)) {                     /* isFuel */
+            ok = mc777_ma_move(inventory, menu, stack, 1, 2, false, &moved,
+                error);
+        } else if (slot >= 3 && slot < 30) {
+            ok = mc777_ma_move(inventory, menu, stack, 30, 39, false, &moved,
+                error);
+        } else if (slot >= 30 && slot < 39) {
+            ok = mc777_ma_move(inventory, menu, stack, 3, 30, false, &moved,
+                error);
+        }
+    } else {
+        ok = mc777_ma_move(inventory, menu, stack, 3, 39, false, &moved, error);
+    }
+    if (!ok) return false;
+    if (!moved) {
+        mc777_stack_clear(out);
+        return true;
+    }
+    return mc777_ma_quick_move_finish(inventory, menu, slot, stack, out, true,
+        NULL, error);
+}
+
+/* BrewingStandMenu.quickMoveStack */
+static bool mc777_ma_quick_move_brewing(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out, McError *error)
+{
+    McItemStack *stack = mc777_menu_slot_stack(inventory, menu, slot);
+    bool moved = true;
+    bool ok = true;
+    if (stack == NULL || mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_copy(out, stack, error)) return false;
+    if ((slot < 0 || slot > 2) && slot != 3 && slot != 4) {
+        if (mc777_ma_has(out, MC777_DC_BREWING_FUEL)) {           /* FuelSlot.mayPlaceItem(clicked) */
+            bool fuel = false, ingredient = true;
+            if (!mc777_ma_move(inventory, menu, stack, 4, 5, false, &fuel,
+                    error)) return false;
+            if (!fuel && mc777_slot_may_place(inventory, menu, 3, stack)
+                && !mc777_ma_move(inventory, menu, stack, 3, 4, false,
+                    &ingredient, error)) return false;
+            if (fuel || !ingredient) {
+                mc777_stack_clear(out);
+                return true;
+            }
+        } else if (mc777_slot_may_place(inventory, menu, 3, stack)) {
+            ok = mc777_ma_move(inventory, menu, stack, 3, 4, false, &moved,
+                error);
+        } else if (mc777_ma_is_potion_input(inventory, out)) {
+            ok = mc777_ma_move(inventory, menu, stack, 0, 3, false, &moved,
+                error);
+        } else if (slot >= 5 && slot < 32) {
+            ok = mc777_ma_move(inventory, menu, stack, 32, 41, false, &moved,
+                error);
+        } else if (slot >= 32 && slot < 41) {
+            ok = mc777_ma_move(inventory, menu, stack, 5, 32, false, &moved,
+                error);
+        } else {
+            ok = mc777_ma_move(inventory, menu, stack, 5, 41, false, &moved,
+                error);
+        }
+    } else {
+        ok = mc777_ma_move(inventory, menu, stack, 5, 41, true, &moved, error);
+    }
+    if (!ok) return false;
+    if (!moved) {
+        mc777_stack_clear(out);
+        return true;
+    }
+    return mc777_ma_quick_move_finish(inventory, menu, slot, stack, out, true,
+        out, error);
+}
+
+/* BeaconMenu.quickMoveStack */
+static bool mc777_ma_quick_move_beacon(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out, McError *error)
+{
+    McItemStack *stack = mc777_menu_slot_stack(inventory, menu, slot);
+    bool moved = false;
+    bool ok;
+    if (stack == NULL || mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_copy(out, stack, error)) return false;
+    if (slot == 0) {
+        ok = mc777_ma_move(inventory, menu, stack, 1, 37, true, &moved, error);
+    } else if (!mc777_ma_slot_has_item(inventory, menu, 0)
+               && mc777_slot_may_place(inventory, menu, 0, stack)
+               && stack->count == 1) {
+        ok = mc777_ma_move(inventory, menu, stack, 0, 1, false, &moved, error);
+    } else if (slot >= 1 && slot < 28) {
+        ok = mc777_ma_move(inventory, menu, stack, 28, 37, false, &moved, error);
+    } else if (slot >= 28 && slot < 37) {
+        ok = mc777_ma_move(inventory, menu, stack, 1, 28, false, &moved, error);
+    } else {
+        ok = mc777_ma_move(inventory, menu, stack, 1, 37, false, &moved, error);
+    }
+    if (!ok) return false;
+    if (!moved) {
+        mc777_stack_clear(out);
+        return true;
+    }
+    return mc777_ma_quick_move_finish(inventory, menu, slot, stack, out, true,
+        NULL, error);
+}
+
+/* AbstractMountInventoryMenu.quickMoveStack */
+static bool mc777_ma_quick_move_mount(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out, McError *error)
+{
+    McItemStack *stack = mc777_menu_slot_stack(inventory, menu, slot);
+    bool moved = false;
+    bool ok;
+    if (stack == NULL || mc777_stack_is_empty(stack)) return true;
+    if (!mc777_stack_copy(out, stack, error)) return false;
+    const int32_t container_size = menu->containers[2].size;
+    const int32_t player_start = 2 + container_size;
+    if (slot < player_start) {
+        ok = mc777_ma_move(inventory, menu, stack, player_start,
+            menu->slot_count, true, &moved, error);
+    } else if (mc777_slot_may_place(inventory, menu, 1, stack)
+               && !mc777_ma_slot_has_item(inventory, menu, 1)) {
+        ok = mc777_ma_move(inventory, menu, stack, 1, 2, false, &moved, error);
+    } else if (mc777_slot_may_place(inventory, menu, 0, stack)
+               && !mc777_ma_slot_has_item(inventory, menu, 0)) {
+        ok = mc777_ma_move(inventory, menu, stack, 0, 1, false, &moved, error);
+    } else {
+        bool into_container = false;
+        if (container_size != 0 && !mc777_ma_move(inventory, menu, stack, 2,
+                player_start, false, &into_container, error)) return false;
+        if (container_size == 0 || !into_container) {
+            const int32_t player_end = player_start + 27;
+            const int32_t hotbar_end = player_end + 9;
+            if (slot >= player_end && slot < hotbar_end) {
+                if (!mc777_ma_move(inventory, menu, stack, player_start,
+                        player_end, false, &moved, error)) return false;
+            } else if (slot >= player_start && slot < player_end) {
+                if (!mc777_ma_move(inventory, menu, stack, player_end,
+                        hotbar_end, false, &moved, error)) return false;
+            } else if (!mc777_ma_move(inventory, menu, stack, player_end,
+                           player_end, false, &moved, error)) return false;
+            mc777_stack_clear(out);
+            return true;
+        }
+        moved = true;
+        ok = true;
+    }
+    if (!ok) return false;
+    if (!moved) {
+        mc777_stack_clear(out);
+        return true;
+    }
+    return mc777_ma_quick_move_finish(inventory, menu, slot, stack, out, false,
+        NULL, error);
+}
+
+/* AbstractContainerMenu.quickMoveStack dispatch over menu types (B types via mc777_menus_b_quick_move_stack) */
+static bool mc777_menu_quick_move_stack(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, McItemStack *out,
+    McError *error)
+{
+    if (inventory == NULL || menu == NULL || out == NULL
+        || mc777_ma_def(menu, slot) == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_stack_clear(out);
+    switch (menu->menu_type) {
+    case MC_MENU_INVENTORY:
+        return mc777_ma_quick_move_inventory(inventory, menu, slot, out, error);
+    case MC_MENU_GENERIC_9X1:
+    case MC_MENU_GENERIC_9X2:
+    case MC_MENU_GENERIC_9X3:
+    case MC_MENU_GENERIC_9X4:
+    case MC_MENU_GENERIC_9X5:
+    case MC_MENU_GENERIC_9X6:
+    case MC_MENU_HOPPER:
+    case MC_MENU_SHULKER_BOX:
+        return mc777_ma_quick_move_storage(inventory, menu, slot,
+            menu->containers[0].size, menu->slot_count, false, out, error);
+    case MC_MENU_GENERIC_3X3:       /* DispenserMenu.quickMoveStack */
+    case MC_MENU_CRAFTER_3X3:       /* CrafterMenu.quickMoveStack (slot.set(EMPTY) equals setByPlayer here) */
+        return mc777_ma_quick_move_storage(inventory, menu, slot, 9, 45, true,
+            out, error);
+    case MC_MENU_CRAFTING:
+        return mc777_ma_quick_move_crafting(inventory, menu, slot, out, error);
+    case MC_MENU_FURNACE:
+    case MC_MENU_SMOKER:
+    case MC_MENU_BLAST_FURNACE:
+        return mc777_ma_quick_move_furnace(inventory, menu, slot, out, error);
+    case MC_MENU_BREWING_STAND:
+        return mc777_ma_quick_move_brewing(inventory, menu, slot, out, error);
+    case MC_MENU_BEACON:
+        return mc777_ma_quick_move_beacon(inventory, menu, slot, out, error);
+    case MC_MENU_HORSE:
+    case MC_MENU_NAUTILUS:
+        return mc777_ma_quick_move_mount(inventory, menu, slot, out, error);
+    default:
+        return mc777_menus_b_quick_move_stack(inventory, menu, slot, out,
+            error);
+    }
+}
+
+/* AbstractContainerMenu.canTakeItemForPickAll and its overrides */
+static bool mc777_ma_can_take_for_pick_all(const Mc777Menu *menu,
+    const Mc777MenuSlot *target)
+{
+    switch (menu->menu_type) {
+    case MC_MENU_MERCHANT:          /* MerchantMenu */
+        return false;
+    case MC_MENU_INVENTORY:         /* InventoryMenu, CraftingMenu, CartographyTableMenu, */
+    case MC_MENU_CRAFTING:          /* SmithingMenu, StonecutterMenu: not from the result container */
+    case MC_MENU_CARTOGRAPHY_TABLE:
+    case MC_MENU_SMITHING:
+    case MC_MENU_STONECUTTER:
+        return mc777_ma_container_class(menu, target) != MC777_MA_CC_RESULT;
+    default:
+        return true;
+    }
+}
+
+/* AbstractContainerMenu.canItemQuickReplace (slot -1 stands for null) */
+static bool mc777_ma_can_item_quick_replace(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, const McItemStack *stack, bool ignore_size)
+{
+    const McItemStack *item = slot >= 0
+        ? mc777_menu_slot_stack(inventory, menu, slot) : NULL;
+    const bool slot_empty = item == NULL || mc777_stack_is_empty(item);
+    if (!slot_empty && mc777_stack_same_item_same_components(stack, item)) {
+        return mc777_ma_iadd(item->count, ignore_size ? 0 : stack->count)
+            <= mc777_stack_max_size(stack);
+    }
+    return slot_empty;
+}
+
+/* AbstractContainerMenu.getQuickCraftPlaceCount */
+static int32_t mc777_ma_quick_craft_place_count(int32_t slots, int32_t type,
+    const McItemStack *stack)
+{
+    switch (type) {
+    case MC777_QUICKCRAFT_TYPE_CHARITABLE: {
+        const float share = (float)stack->count / (float)slots;  /* Mth.floor((float)count / size) */
+        const int32_t truncated = mc777_java_f2i(share);
+        return share < (float)truncated ? truncated - 1 : truncated;
+    }
+    case MC777_QUICKCRAFT_TYPE_GREEDY:
+        return 1;
+    case MC777_QUICKCRAFT_TYPE_CLONE:
+        return mc777_stack_max_size(stack);
+    default:
+        return stack->count;
+    }
+}
+
+/* quickcraftSlots membership */
+static bool mc777_ma_quickcraft_has(const Mc777Menu *menu, int32_t slot)
+{
+    return slot >= 0 && slot < MC777_MENU_MAX_SLOTS
+        && (menu->quickcraft_slots[slot / 8] & (1U << (slot % 8))) != 0U;
+}
+
+/* quickcraftSlots.size() */
+static int32_t mc777_ma_quickcraft_size(const Mc777Menu *menu)
+{
+    int32_t size = 0;
+    for (int32_t slot = 0; slot < MC777_MENU_MAX_SLOTS; slot++) {
+        if (mc777_ma_quickcraft_has(menu, slot)) size++;
+    }
+    return size;
+}
+
+/* AbstractContainerMenu.resetQuickCraft */
+static void mc777_ma_reset_quick_craft(Mc777Menu *menu)
+{
+    menu->quickcraft_status = 0;
+    memset(menu->quickcraft_slots, 0, sizeof(menu->quickcraft_slots));
+}
+
+/* AbstractContainerMenu.isValidQuickcraftType */
+static bool mc777_ma_valid_quickcraft_type(const McInventory *inventory,
+    int32_t type)
+{
+    if (type == MC777_QUICKCRAFT_TYPE_CHARITABLE) return true;
+    return type == MC777_QUICKCRAFT_TYPE_GREEDY
+        || (type == MC777_QUICKCRAFT_TYPE_CLONE
+            && mc777_ma_infinite_materials(inventory));
+}
+
+static bool mc777_ma_do_click(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, int32_t input, int depth, McError *error);
+static bool mc777_ma_try_item_click_override(McInventory *inventory,
+    Mc777Menu *menu, int32_t slot, bool primary, bool *handled,
+    McError *error);
+
+/* AbstractContainerMenu.doClick, QUICK_CRAFT branch */
+static bool mc777_ma_click_quick_craft(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, int depth, McError *error)
+{
+    const int32_t expected = menu->quickcraft_status;
+    menu->quickcraft_status = button & 3;       /* getQuickcraftHeader */
+    if ((expected != 1 || menu->quickcraft_status != 2)
+        && expected != menu->quickcraft_status) {
+        mc777_ma_reset_quick_craft(menu);
+    } else if (mc777_stack_is_empty(&menu->carried)) {
+        mc777_ma_reset_quick_craft(menu);
+    } else if (menu->quickcraft_status == MC777_QUICKCRAFT_HEADER_START) {
+        menu->quickcraft_type = (button >> 2) & 3;  /* getQuickcraftType */
+        if (mc777_ma_valid_quickcraft_type(inventory, menu->quickcraft_type)) {
+            menu->quickcraft_status = 1;
+            memset(menu->quickcraft_slots, 0, sizeof(menu->quickcraft_slots));
+        } else {
+            mc777_ma_reset_quick_craft(menu);
+        }
+    } else if (menu->quickcraft_status == MC777_QUICKCRAFT_HEADER_CONTINUE) {
+        if (mc777_ma_def(menu, slot) == NULL) {
+            mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+            return false;
+        }
+        const McItemStack *carried = &menu->carried;
+        if (mc777_ma_can_item_quick_replace(inventory, menu, slot, carried, true)
+            && mc777_slot_may_place(inventory, menu, slot, carried)
+            && (menu->quickcraft_type == MC777_QUICKCRAFT_TYPE_CLONE
+                || carried->count > mc777_ma_quickcraft_size(menu))) {
+            menu->quickcraft_slots[slot / 8] |= (uint8_t)(1U << (slot % 8));
+        }
+    } else if (menu->quickcraft_status == MC777_QUICKCRAFT_HEADER_END) {
+        const int32_t size = mc777_ma_quickcraft_size(menu);
+        if (size != 0) {
+            if (size == 1) {
+                int32_t only = 0;
+                while (!mc777_ma_quickcraft_has(menu, only)) only++;
+                mc777_ma_reset_quick_craft(menu);
+                return mc777_ma_do_click(inventory, menu, only,
+                    menu->quickcraft_type, MC777_INPUT_PICKUP, depth + 1,
+                    error);
+            }
+            McItemStack source, placed;
+            memset(&source, 0, sizeof(source));
+            memset(&placed, 0, sizeof(placed));
+            if (!mc777_stack_copy(&source, &menu->carried, error)) return false;
+            if (mc777_stack_is_empty(&source)) {
+                mc777_ma_reset_quick_craft(menu);
+                return true;
+            }
+            int32_t remaining = menu->carried.count;
+            bool ok = true;
+            for (int32_t i = 0; ok && i < menu->slot_count; i++) {
+                if (!mc777_ma_quickcraft_has(menu, i)) continue;
+                const McItemStack *carried = &menu->carried;
+                if (!mc777_ma_can_item_quick_replace(inventory, menu, i,
+                        carried, true)
+                    || !mc777_slot_may_place(inventory, menu, i, carried)
+                    || (menu->quickcraft_type != MC777_QUICKCRAFT_TYPE_CLONE
+                        && carried->count < size)) continue;
+                const McItemStack *item = mc777_menu_slot_stack(inventory, menu,
+                    i);
+                const int32_t carry = item != NULL
+                    && !mc777_stack_is_empty(item) ? item->count : 0;
+                const int32_t max_size = mc777_ma_imin(
+                    mc777_stack_max_size(&source),
+                    mc777_slot_max_stack_size(inventory, menu, i, &source));
+                const int32_t new_count = mc777_ma_imin(mc777_ma_iadd(
+                    mc777_ma_quick_craft_place_count(size,
+                        menu->quickcraft_type, &source), carry), max_size);
+                remaining = mc777_ma_isub(remaining,
+                    mc777_ma_isub(new_count, carry));
+                ok = mc777_stack_copy_with_count(&placed, &source, new_count,
+                        error)
+                    && mc777_ma_slot_set_by_player(inventory, menu, i, &placed,
+                        error);
+            }
+            mc777_stack_clear(&placed);
+            if (ok) {
+                mc777_stack_set_count(&source, remaining);
+                ok = mc777_stack_copy(&menu->carried, &source, error);
+            }
+            mc777_stack_clear(&source);
+            if (!ok) return false;
+        }
+        mc777_ma_reset_quick_craft(menu);
+    } else {
+        mc777_ma_reset_quick_craft(menu);
+    }
+    return true;
+}
+
+/* AbstractContainerMenu.doClick, PICKUP and QUICK_MOVE with button 0 or 1 */
+static bool mc777_ma_click_pickup(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, int32_t input, McError *error)
+{
+    const bool primary = button == 0;       /* ClickAction.PRIMARY */
+    if (slot == MC777_SLOT_CLICKED_OUTSIDE) {
+        if (!mc777_stack_is_empty(&menu->carried)) {
+            if (primary) {
+                mc777_stack_clear(&menu->carried);  /* Player.drop(carried), setCarried(EMPTY) */
+            } else {
+                mc777_ma_shrink(&menu->carried, 1); /* Player.drop(carried.split(1)) */
+            }
+        }
+        return true;
+    }
+    if (slot < 0) return true;
+    if (mc777_ma_def(menu, slot) == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (input == MC777_INPUT_QUICK_MOVE) {
+        McItemStack clicked;
+        memset(&clicked, 0, sizeof(clicked));
+        if (!mc777_slot_may_pickup(inventory, menu, slot)) return true;
+        bool ok = mc777_menu_quick_move_stack(inventory, menu, slot, &clicked,
+            error);
+        for (int guard = 0; ok && guard < MC777_MA_QUICK_MOVE_LIMIT; guard++) {
+            const McItemStack *item = mc777_menu_slot_stack(inventory, menu,
+                slot);
+            if (mc777_stack_is_empty(&clicked) || item == NULL
+                || mc777_ma_item(item) != mc777_ma_item(&clicked)) break;
+            ok = mc777_menu_quick_move_stack(inventory, menu, slot, &clicked,
+                error);
+        }
+        mc777_stack_clear(&clicked);
+        return ok;
+    }
+    bool handled = false;
+    if (!mc777_ma_try_item_click_override(inventory, menu, slot, primary,
+            &handled, error)) return false;
+    if (!handled) {
+        McItemStack *clicked = mc777_menu_slot_stack(inventory, menu, slot);
+        McItemStack *carried = &menu->carried;
+        McItemStack taken;
+        bool present = false;
+        bool ok = true;
+        memset(&taken, 0, sizeof(taken));
+        if (clicked == NULL) {
+            mc777_set_error(error, MC_ERROR_INTERNAL);
+            return false;
+        }
+        if (mc777_stack_is_empty(clicked)) {
+            if (!mc777_stack_is_empty(carried)) {
+                ok = mc777_ma_slot_safe_insert(inventory, menu, slot, carried,
+                    primary ? carried->count : 1, error);
+            }
+        } else if (mc777_slot_may_pickup(inventory, menu, slot)) {
+            if (mc777_stack_is_empty(carried)) {
+                const int32_t amount = primary ? clicked->count
+                    : mc777_ma_iadd(clicked->count, 1) / 2;
+                ok = mc777_ma_slot_try_remove(inventory, menu, slot, amount,
+                    INT32_MAX, &taken, &present, error);
+                if (ok && present) {
+                    ok = mc777_stack_copy(&menu->carried, &taken, error)
+                        && mc777_slot_on_take(inventory, menu, slot, &taken,
+                            error);
+                }
+            } else if (mc777_slot_may_place(inventory, menu, slot, carried)) {
+                if (mc777_stack_same_item_same_components(clicked, carried)) {
+                    ok = mc777_ma_slot_safe_insert(inventory, menu, slot,
+                        carried, primary ? carried->count : 1, error);
+                } else if (carried->count <= mc777_slot_max_stack_size(
+                               inventory, menu, slot, carried)) {
+                    /* setCarried(clicked); slot.setByPlayer(carried) */
+                    ok = mc777_stack_copy(&taken, clicked, error)
+                        && mc777_ma_slot_set_by_player(inventory, menu, slot,
+                            carried, error)
+                        && mc777_stack_copy(&menu->carried, &taken, error);
+                }
+            } else if (mc777_stack_same_item_same_components(clicked, carried)) {
+                ok = mc777_ma_slot_try_remove(inventory, menu, slot,
+                    clicked->count, mc777_ma_isub(mc777_stack_max_size(carried),
+                        carried->count), &taken, &present, error);
+                if (ok && present) {
+                    mc777_ma_grow(&menu->carried, taken.count);
+                    ok = mc777_slot_on_take(inventory, menu, slot, &taken,
+                        error);
+                }
+            }
+        }
+        mc777_stack_clear(&taken);
+        if (!ok) return false;
+    }
+    return mc777_ma_slot_set_changed(inventory, menu, slot, error);
+}
+
+/* AbstractContainerMenu.doClick, SWAP with a hotbar button or the offhand (40) */
+static bool mc777_ma_click_swap(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, McError *error)
+{
+    McItemStack *source = mc777_inv_item(inventory, button);
+    McItemStack *target = mc777_menu_slot_stack(inventory, menu, slot);
+    McItemStack taken, moved, empty;
+    bool ok = true;
+    if (mc777_ma_def(menu, slot) == NULL || source == NULL || target == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (mc777_stack_is_empty(source) && mc777_stack_is_empty(target)) {
+        return true;
+    }
+    memset(&taken, 0, sizeof(taken));
+    memset(&moved, 0, sizeof(moved));
+    memset(&empty, 0, sizeof(empty));
+    if (mc777_stack_is_empty(source)) {
+        if (mc777_slot_may_pickup(inventory, menu, slot)) {
+            /* inventory.setItem(button, target); target.setByPlayer(EMPTY); onTake */
+            ok = mc777_stack_copy(&taken, target, error)
+                && mc777_inv_set_item(inventory, button, &taken, error)
+                && mc777_ma_slot_clear_by_player(inventory, menu, slot, error)
+                && mc777_slot_on_take(inventory, menu, slot, &taken, error);
+        }
+    } else if (mc777_stack_is_empty(target)) {
+        if (mc777_slot_may_place(inventory, menu, slot, source)) {
+            const int32_t max = mc777_slot_max_stack_size(inventory, menu, slot,
+                source);
+            if (source->count > max) {
+                ok = mc777_stack_split(source, max, &moved, error)
+                    && mc777_ma_slot_set_by_player(inventory, menu, slot,
+                        &moved, error);
+            } else {
+                ok = mc777_stack_copy(&moved, source, error)
+                    && mc777_inv_set_item(inventory, button, &empty, error)
+                    && mc777_ma_slot_set_by_player(inventory, menu, slot,
+                        &moved, error);
+            }
+        }
+    } else if (mc777_slot_may_pickup(inventory, menu, slot)
+               && mc777_slot_may_place(inventory, menu, slot, source)) {
+        const int32_t max = mc777_slot_max_stack_size(inventory, menu, slot,
+            source);
+        if (source->count > max) {
+            bool added = false;
+            /* the split can shrink the target too when it is the same stack */
+            ok = mc777_stack_split(source, max, &moved, error)
+                && mc777_stack_copy(&taken, target, error)
+                && mc777_ma_slot_set_by_player(inventory, menu, slot, &moved,
+                    error)
+                && mc777_slot_on_take(inventory, menu, slot, &taken, error)
+                && mc777_ma_inventory_add(inventory, &taken, &added, error);
+            /* not added: Player.drop, a swing on the client */
+        } else {
+            ok = mc777_stack_copy(&taken, target, error)
+                && mc777_stack_copy(&moved, source, error)
+                && mc777_inv_set_item(inventory, button, &taken, error)
+                && mc777_ma_slot_set_by_player(inventory, menu, slot, &moved,
+                    error)
+                && mc777_slot_on_take(inventory, menu, slot, &taken, error);
+        }
+    }
+    mc777_stack_clear(&taken);
+    mc777_stack_clear(&moved);
+    return ok;
+}
+
+/* AbstractContainerMenu.doClick, THROW */
+static bool mc777_ma_click_throw(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, McError *error)
+{
+    const McItemStack *item = mc777_menu_slot_stack(inventory, menu, slot);
+    McItemStack thrown;
+    if (item == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    const int32_t amount = button == 0 ? 1 : item->count;
+    /* LocalPlayer.canDropItems: the throttler only rises with creative drops */
+    memset(&thrown, 0, sizeof(thrown));
+    if (!mc777_ma_slot_safe_take(inventory, menu, slot, amount, INT32_MAX,
+            &thrown, error)) return false;
+    /* Player.drop: a swing; handleCreativeModeItemDrop: nothing from a container screen */
+    for (int guard = 0; button == 1 && guard < MC777_MA_QUICK_MOVE_LIMIT;
+         guard++) {
+        item = mc777_menu_slot_stack(inventory, menu, slot);
+        if (mc777_stack_is_empty(&thrown) || item == NULL
+            || mc777_ma_item(item) != mc777_ma_item(&thrown)) break;
+        if (!mc777_ma_slot_safe_take(inventory, menu, slot, amount, INT32_MAX,
+                &thrown, error)) {
+            mc777_stack_clear(&thrown);
+            return false;
+        }
+    }
+    mc777_stack_clear(&thrown);
+    return true;
+}
+
+/* AbstractContainerMenu.doClick, PICKUP_ALL */
+static bool mc777_ma_click_pickup_all(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, McError *error)
+{
+    McItemStack *carried = &menu->carried;
+    if (mc777_ma_def(menu, slot) == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (mc777_stack_is_empty(carried)
+        || (mc777_ma_slot_has_item(inventory, menu, slot)
+            && mc777_slot_may_pickup(inventory, menu, slot))) return true;
+    const int32_t start = button == 0 ? 0 : menu->slot_count - 1;
+    const int32_t step = button == 0 ? 1 : -1;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int32_t i = start; i >= 0 && i < menu->slot_count
+             && carried->count < mc777_stack_max_size(carried); i += step) {
+            const McItemStack *item = mc777_menu_slot_stack(inventory, menu, i);
+            if (item == NULL || mc777_stack_is_empty(item)
+                || !mc777_ma_can_item_quick_replace(inventory, menu, i,
+                    carried, true)
+                || !mc777_slot_may_pickup(inventory, menu, i)
+                || !mc777_ma_can_take_for_pick_all(menu, &menu->slots[i])) {
+                continue;
+            }
+            if (pass != 0 || item->count != mc777_stack_max_size(item)) {
+                McItemStack removed;
+                memset(&removed, 0, sizeof(removed));
+                if (!mc777_ma_slot_safe_take(inventory, menu, i, item->count,
+                        mc777_ma_isub(mc777_stack_max_size(carried),
+                            carried->count), &removed, error)) return false;
+                mc777_ma_grow(carried, removed.count);
+                mc777_stack_clear(&removed);
+            }
+        }
+    }
+    return true;
+}
+
+/* AbstractContainerMenu.doClick */
+static bool mc777_ma_do_click(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, int32_t input, int depth, McError *error)
+{
+    if (depth > 1) return true;
+    if (input == MC777_INPUT_QUICK_CRAFT) {
+        return mc777_ma_click_quick_craft(inventory, menu, slot, button, depth,
+            error);
+    }
+    if (menu->quickcraft_status != 0) {
+        mc777_ma_reset_quick_craft(menu);
+        return true;
+    }
+    if ((input == MC777_INPUT_PICKUP || input == MC777_INPUT_QUICK_MOVE)
+        && (button == 0 || button == 1)) {
+        return mc777_ma_click_pickup(inventory, menu, slot, button, input,
+            error);
+    }
+    if (input == MC777_INPUT_SWAP
+        && ((button >= 0 && button < MC777_INV_HOTBAR_SIZE)
+            || button == MC777_SWAP_BUTTON_OFFHAND)) {
+        return mc777_ma_click_swap(inventory, menu, slot, button, error);
+    }
+    if (input == MC777_INPUT_CLONE && mc777_ma_infinite_materials(inventory)
+        && mc777_stack_is_empty(&menu->carried) && slot >= 0) {
+        if (mc777_ma_def(menu, slot) == NULL) {
+            mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+            return false;
+        }
+        if (!mc777_ma_slot_has_item(inventory, menu, slot)) return true;
+        return mc777_ma_slot_safe_clone(inventory, menu, slot, &menu->carried,
+            error);
+    }
+    if (input == MC777_INPUT_THROW && mc777_stack_is_empty(&menu->carried)
+        && slot >= 0) {
+        return mc777_ma_click_throw(inventory, menu, slot, button, error);
+    }
+    if (input == MC777_INPUT_PICKUP_ALL && slot >= 0) {
+        return mc777_ma_click_pickup_all(inventory, menu, slot, button, error);
+    }
+    return true;
+}
+
+/* AbstractContainerMenu.clicked (doClick for every ContainerInput) */
+static bool mc777_menu_clicked(McInventory *inventory, Mc777Menu *menu,
+    int32_t slot, int32_t button, int32_t input, McError *error)
+{
+    if (inventory == NULL || menu == NULL || input < MC777_INPUT_PICKUP
+        || input > MC777_INPUT_PICKUP_ALL || slot >= menu->slot_count) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    return mc777_ma_do_click(inventory, menu, slot, button, input, 0, error);
 }
 
 /* ===== MEDIUM MENUS-A END ===== */
