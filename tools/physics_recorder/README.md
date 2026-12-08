@@ -146,12 +146,6 @@ own arena at x = 256·(i+1)+8, z = 8 on the flat world:
 
 ## Known limits
 
-- elytra_start, elytra_firework, riptide and item_use_slowdown were recorded
-  before the recorder wrote `#@ prediction-sequence` and `#@ setup-packet`.
-  Those lines were added by hand: the inventory comes from the scenario setup
-  (`clear`, then `item replace`) encoded with the 26.3 codecs (state id 0),
-  and the sequence from the first recorded `use_item` (elytra_start uses no
-  item and has none). Each trace says so in a comment.
 - Packets sent while server packets are handled are only `#@ between`
   annotations. See the table above.
 - Recording runs on real time: the client and server tick independently. The

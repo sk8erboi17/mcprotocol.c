@@ -20,13 +20,8 @@ option sprintWindow 7
 border 0000000000000000 0000000000000000 418c9c3700000000
 #@ hidden positionReminder=0 xLast=40ac110000000000 yLast=c04e000000000000 zLast=4021000000000000 yRotLast=00000000 xRotLast=00000000 lastOnGround=true lastHorizontalCollision=false wasSprinting=false lastSentInput=Input[forward=false, backward=false, left=false, right=false, jump=false, shift=false, sprint=false] sprintTriggerTime=0 autoJumpTime=0 jumpTriggerTime=0 noJumpDelay=0 wasTouchingWater=false wasEyeInWater=false food=20
 #@ inventory selected=0 mainhand=1 minecraft:shield chest=0 minecraft:air food=20
-# Added after recording (the recorder now writes these lines itself): the
-# start inventory as container_set_content of container 0 (stateId 0, not
-# recorded), rebuilt from the scenario setup (clear, then item replace) and
-# encoded with the 26.3 codecs. The prediction sequence comes from the use_item of tick 14
-# (sequence 3).
-#@ prediction-sequence 2
-#@ setup-packet 18 00002e00000000000000000000000000000000000000000000000000000000000000000000000001a60b000000000000000000000000  # container_set_content
+#@ prediction-sequence 1
+#@ setup-packet 18 00132e00000000000000000000000000000000000000000000000000000000000000000000000001a60b000000000000000000000000  # container_set_content
 start 40ac110000000000 c04e000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 1
 #@ start-state 40ac110000000000 c04e000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 0000000000000000 0 5
 tick 1 keys 0000000 00000000 00000000
@@ -82,11 +77,11 @@ send 13 13 -  # client_tick_end
 tick 14 keys 1000000 00000000 00000000
 #@ use 14 1
 state 14 40ac110000000000 c04e000000000000 402512d5173c9f0a 0000000000000000 bfb41205c28f5c29 3fb32cb88324eade 00000000 00000000 0000000000000000 0 5
-send 14 67 00030000000000000000  # use_item
+send 14 67 00020000000000000000  # use_item
 send 14 30 40ac110000000000c04e000000000000402512d5173c9f0a01  # move_player_pos
 send 14 13 -  # client_tick_end
 server 15 101 01080001ff  # set_entity_data
-server 15 4 03  # block_changed_ack
+server 15 4 02  # block_changed_ack
 tick 15 keys 1000000 00000000 00000000
 #@ use 15 1
 state 15 40ac110000000000 c04e000000000000 402543378b2bd187 0000000000000000 bfb41205c28f5c29 3faa6b010989f3c0 00000000 00000000 0000000000000000 0 5

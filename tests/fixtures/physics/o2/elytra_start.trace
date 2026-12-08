@@ -21,11 +21,8 @@ option sprintWindow 7
 border 0000000000000000 0000000000000000 418c9c3700000000
 #@ hidden positionReminder=0 xLast=40a4110000000000 yLast=c044000000000000 zLast=4021000000000000 yRotLast=00000000 xRotLast=00000000 lastOnGround=true lastHorizontalCollision=false wasSprinting=false lastSentInput=Input[forward=false, backward=false, left=false, right=false, jump=false, shift=false, sprint=false] sprintTriggerTime=0 autoJumpTime=0 jumpTriggerTime=0 noJumpDelay=0 wasTouchingWater=false wasEyeInWater=false food=20
 #@ inventory selected=0 mainhand=0 minecraft:air chest=1 minecraft:elytra food=20
-# Added after recording (the recorder now writes these lines itself): the
-# start inventory as container_set_content of container 0 (stateId 0, not
-# recorded), rebuilt from the scenario setup (clear, then item replace) and
-# encoded with the 26.3 codecs.
-#@ setup-packet 18 00002e00000000000001ce07000000000000000000000000000000000000000000000000000000000000000000000000000000000000  # container_set_content
+#@ prediction-sequence 0
+#@ setup-packet 18 00032e00000000000001ce07000000000000000000000000000000000000000000000000000000000000000000000000000000000000  # container_set_content
 start 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 1
 #@ start-state 40a4110000000000 c044000000000000 4021000000000000 0000000000000000 bfb41205c28f5c29 0000000000000000 00000000 00000000 0000000000000000 0 5
 tick 1 keys 0000000 00000000 00000000
@@ -191,41 +188,41 @@ send 34 13 -  # client_tick_end
 #@ skipped 35 forget_level_chunk chunk 169 -9 (outside the region)
 #@ skipped 35 forget_level_chunk chunk 170 -7 (outside the region)
 #@ skipped 35 forget_level_chunk chunk 171 -6 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 152 10 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 168 10 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 150 8 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 167 11 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 153 11 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 170 8 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 171 7 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 149 7 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 151 10 (outside the region)
+#@ skipped 35 level_chunk_with_light chunk 169 10 (outside the region)
 tick 35 keys 0000000 00000000 00000000
 state 35 40a4110000000000 c047f272093c6ae1 4031180538c2fd2d 0000000000000000 bfce37d132758f09 3fe23282cd5d82b1 00000000 00000000 3ff3c6fa28000000 1 80
 send 35 30 40a4110000000000c047f272093c6ae14031180538c2fd2d00  # move_player_pos
 send 35 13 -  # client_tick_end
-#@ skipped 36 level_chunk_with_light chunk 152 10 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 168 10 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 150 8 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 167 11 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 153 11 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 170 8 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 171 7 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 149 7 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 151 10 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 169 10 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 160 12 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 161 12 (outside the region)
-#@ skipped 36 level_chunk_with_light chunk 162 12 (outside the region)
 tick 36 keys 0000000 00000000 00000000
 state 36 40a4110000000000 c0480f5b0df3294c 4031adfbefc27a03 0000000000000000 bfcce904b6be6b0c 3fe2bed6dfef9acf 00000000 00000000 3ff39d2098000000 1 80
 send 36 30 40a4110000000000c0480f5b0df3294c4031adfbefc27a0300  # move_player_pos
 send 36 13 -  # client_tick_end
+#@ skipped 37 level_chunk_with_light chunk 160 12 (outside the region)
+#@ skipped 37 level_chunk_with_light chunk 159 12 (outside the region)
+#@ skipped 37 level_chunk_with_light chunk 161 12 (outside the region)
+#@ skipped 37 level_chunk_with_light chunk 158 12 (outside the region)
+#@ skipped 37 level_chunk_with_light chunk 157 12 (outside the region)
+#@ skipped 37 level_chunk_with_light chunk 156 12 (outside the region)
+#@ skipped 37 level_chunk_with_light chunk 155 12 (outside the region)
+#@ skipped 37 level_chunk_with_light chunk 154 12 (outside the region)
 tick 37 keys 0000000 00000000 00000000
 state 37 40a4110000000000 c0482b1cc7c7acee 4032480e6429bf93 0000000000000000 bfcbc1b9d483a255 3fe3424e8ce8b206 00000000 00000000 3ff378373c000000 1 80
 send 37 30 40a4110000000000c0482b1cc7c7acee4032480e6429bf9300  # move_player_pos
 send 37 13 -  # client_tick_end
-#@ skipped 38 level_chunk_with_light chunk 159 12 (outside the region)
-#@ skipped 38 level_chunk_with_light chunk 158 12 (outside the region)
-#@ skipped 38 level_chunk_with_light chunk 157 12 (outside the region)
+#@ skipped 38 level_chunk_with_light chunk 162 12 (outside the region)
 #@ skipped 38 level_chunk_with_light chunk 163 12 (outside the region)
-#@ skipped 38 level_chunk_with_light chunk 156 12 (outside the region)
 #@ skipped 38 level_chunk_with_light chunk 164 12 (outside the region)
-#@ skipped 38 level_chunk_with_light chunk 155 12 (outside the region)
 #@ skipped 38 level_chunk_with_light chunk 165 12 (outside the region)
 #@ skipped 38 level_chunk_with_light chunk 166 12 (outside the region)
-#@ skipped 38 level_chunk_with_light chunk 154 12 (outside the region)
 tick 38 keys 0000000 00000000 00000000
 state 38 40a4110000000000 c04845da0eebdffe 4032e5fd7283124e 0000000000000000 bfcabd4724330ff6 3fe3bde1cb2a576d 00000000 00000000 3ff357a8e4000000 1 80
 send 38 30 40a4110000000000c04845da0eebdffe4032e5fd7283124e00  # move_player_pos
@@ -246,11 +243,11 @@ tick 42 keys 0000000 00000000 00000000
 state 42 40a4110000000000 c048a8d577892020 403580482a55130b 0000000000000000 bfc7bca38b053367 3fe56cedb9f7f117 00000000 00000000 3ff2f79470000000 1 80
 send 42 30 40a4110000000000c048a8d577892020403580482a55130b00  # move_player_pos
 send 42 13 -  # client_tick_end
+server 43 20 0004000601ce0701000301  # container_set_slot
 tick 43 keys 0000000 00000000 41c80000
 state 43 40a4110000000000 c048c1b8c98874d1 40362e0594100f99 0000000000000000 bfc8e351ff54b165 3fe5b7ad375f91b3 00000000 41c80000 3ff31c6a40000000 1 80
 send 43 31 40a4110000000000c048c1b8c98874d140362e0594100f990000000041c8000000  # move_player_pos_rot
 send 43 13 -  # client_tick_end
-server 44 20 000d000601ce0701000301  # container_set_slot
 tick 44 keys 0000000 00000000 41c80000
 state 44 40a4110000000000 c048dba52cadaf5b 4036de3e20faef45 0000000000000000 bfc9ec63253a8a77 3fe607119d5bf58f 00000000 41c80000 3ff33d8c64000000 1 80
 send 44 30 40a4110000000000c048dba52cadaf5b4036de3e20faef4500  # move_player_pos
@@ -326,20 +323,20 @@ send 56 13 -  # client_tick_end
 #@ skipped 57 forget_level_chunk chunk 169 -8 (outside the region)
 #@ skipped 57 forget_level_chunk chunk 170 -6 (outside the region)
 #@ skipped 57 forget_level_chunk chunk 171 -5 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 152 11 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 168 11 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 153 12 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 167 12 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 150 9 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 170 9 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 149 8 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 171 8 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 151 11 (outside the region)
+#@ skipped 57 level_chunk_with_light chunk 169 11 (outside the region)
 tick 57 keys 0000000 00000000 41c80000
 state 57 40a4110000000000 c04a671c9af0fdcb 40406d2fb54e5856 0000000000000000 bfd06d128bfd5789 3feaecedf195093b 00000000 41c80000 3ff41b44a0000000 1 80
 send 57 30 40a4110000000000c04a671c9af0fdcb40406d2fb54e585600  # move_player_pos
 send 57 13 -  # client_tick_end
-#@ skipped 58 level_chunk_with_light chunk 152 11 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 168 11 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 153 12 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 167 12 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 150 9 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 170 9 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 149 8 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 171 8 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 151 11 (outside the region)
-#@ skipped 58 level_chunk_with_light chunk 169 11 (outside the region)
 tick 58 keys 0000000 00000000 41c80000
 state 58 40a4110000000000 c04a8832ec176893 4040da80e0e94d0b 0000000000000000 bfd08b28933563e5 3feb544ae6bd2d5d 00000000 41c80000 3ff422ca28000000 1 80
 send 58 30 40a4110000000000c04a8832ec1768934040da80e0e94d0b00  # move_player_pos
@@ -348,19 +345,19 @@ send 58 13 -  # client_tick_end
 #@ skipped 59 level_chunk_with_light chunk 159 13 (outside the region)
 #@ skipped 59 level_chunk_with_light chunk 161 13 (outside the region)
 #@ skipped 59 level_chunk_with_light chunk 158 13 (outside the region)
-#@ skipped 59 level_chunk_with_light chunk 162 13 (outside the region)
-#@ skipped 59 level_chunk_with_light chunk 163 13 (outside the region)
 #@ skipped 59 level_chunk_with_light chunk 157 13 (outside the region)
 #@ skipped 59 level_chunk_with_light chunk 156 13 (outside the region)
-#@ skipped 59 level_chunk_with_light chunk 164 13 (outside the region)
-#@ skipped 59 level_chunk_with_light chunk 165 13 (outside the region)
 #@ skipped 59 level_chunk_with_light chunk 155 13 (outside the region)
-#@ skipped 59 level_chunk_with_light chunk 166 13 (outside the region)
 #@ skipped 59 level_chunk_with_light chunk 154 13 (outside the region)
 tick 59 keys 0000000 00000000 41c80000
 state 59 40a4110000000000 c04aa97f5d3e34b9 4041496fc5462a51 0000000000000000 bfd0a63893661336 3febbbb917375176 00000000 41c80000 3ff4298e28000000 1 80
 send 59 30 40a4110000000000c04aa97f5d3e34b94041496fc5462a5100  # move_player_pos
 send 59 13 -  # client_tick_end
+#@ skipped 60 level_chunk_with_light chunk 162 13 (outside the region)
+#@ skipped 60 level_chunk_with_light chunk 163 13 (outside the region)
+#@ skipped 60 level_chunk_with_light chunk 164 13 (outside the region)
+#@ skipped 60 level_chunk_with_light chunk 165 13 (outside the region)
+#@ skipped 60 level_chunk_with_light chunk 166 13 (outside the region)
 tick 60 keys 0000000 00000000 41c80000
 state 60 40a4110000000000 c04acafc7dea5365 4041b9fc3555edfa 0000000000000000 bfd0be90560f55fc 3fec231c03f0ea2d 00000000 41c80000 3ff42fa418000000 1 80
 send 60 30 40a4110000000000c04acafc7dea53654041b9fc3555edfa00  # move_player_pos
@@ -373,7 +370,7 @@ tick 62 keys 0000000 00000000 41c80000
 state 62 40a4110000000000 c04b0e75b988abc6 40429feb14473781 0000000000000000 bfd0e827fbb823c3 3fecf15d6cd544d2 00000000 41c80000 3ff43a0a00000000 1 80
 send 62 30 40a4110000000000c04b0e75b988abc640429feb1447378100  # move_player_pos
 send 62 13 -  # client_tick_end
-server 63 20 000e000601ce0701000302  # container_set_slot
+server 63 20 0005000601ce0701000302  # container_set_slot
 tick 63 keys 0000000 00000000 41c80000
 state 63 40a4110000000000 c04b306978603ccc 4043154b59a04d7c 0000000000000000 bfd0f9df6bc882c3 3fed581156457edf 00000000 41c80000 3ff43e77d8000000 1 80
 send 63 30 40a4110000000000c04b306978603ccc4043154b59a04d7c00  # move_player_pos
@@ -468,8 +465,10 @@ send 75 13 -  # client_tick_end
 #@ skipped 76 level_chunk_with_light chunk 157 14 (outside the region)
 #@ skipped 76 level_chunk_with_light chunk 156 14 (outside the region)
 #@ skipped 76 level_chunk_with_light chunk 164 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 165 14 (outside the region)
 #@ skipped 76 level_chunk_with_light chunk 155 14 (outside the region)
 #@ skipped 76 level_chunk_with_light chunk 154 14 (outside the region)
+#@ skipped 76 level_chunk_with_light chunk 166 14 (outside the region)
 tick 76 keys 0000000 00000000 41c80000
 state 76 40a4110000000000 c04cf19acf63795f 4049997f7b5e00bb 0000000000000000 bfd1706d5c91155a 3ff12e27702e2748 00000000 41c80000 3ff45c1b58000000 1 80
 send 76 30 40a4110000000000c04cf19acf63795f4049997f7b5e00bb00  # move_player_pos
@@ -478,8 +477,6 @@ tick 77 keys 0000000 00000000 41c80000
 state 77 40a4110000000000 c04d1483b543e16a 404a2467fe7dd649 0000000000000000 bfd17472f0340587 3ff15d1063fab1ca 00000000 41c80000 3ff45d1cc0000000 1 80
 send 77 30 40a4110000000000c04d1483b543e16a404a2467fe7dd64900  # move_player_pos
 send 77 13 -  # client_tick_end
-#@ skipped 78 level_chunk_with_light chunk 165 14 (outside the region)
-#@ skipped 78 level_chunk_with_light chunk 166 14 (outside the region)
 tick 78 keys 0000000 00000000 41c80000
 state 78 40a4110000000000 c04d3773d75b7761 404ab0c49f388f8f 0000000000000000 bfd178110bcafb82 3ff18b94175728b1 00000000 41c80000 3ff45e0440000000 1 80
 send 78 30 40a4110000000000c04d3773d75b7761404ab0c49f388f8f00  # move_player_pos
@@ -500,11 +497,11 @@ tick 82 keys 0000000 00000000 41c80000
 state 82 40a4110000000000 c04dc36f3c9007b0 404cf0802b9f2859 0000000000000000 bfd1833fb2af37b9 3ff2419fa033074a 00000000 41c80000 3ff460cff0000000 1 80
 send 82 30 40a4110000000000c04dc36f3c9007b0404cf0802b9f285900  # move_player_pos
 send 82 13 -  # client_tick_end
+server 83 20 0006000601ce0701000303  # container_set_slot
 tick 83 keys 0000000 00000000 41c80000
 state 83 40a4110000000000 c04de679fea8cd9b 404d83f127e88bd2 0000000000000000 bfd185610c62f58d 3ff26e1f892c6f14 00000000 41c80000 3ff4615840000000 1 80
 send 83 30 40a4110000000000c04de679fea8cd9b404d83f127e88bd200  # move_player_pos
 send 83 13 -  # client_tick_end
-server 84 20 000f000601ce0701000303  # container_set_slot
 tick 84 keys 0000000 00000000 41c80000
 state 84 40a4110000000000 c04e000000000000 404e18c2e3f2a31e 0000000000000000 0000000000000000 3ff29a378142e987 00000000 41c80000 0000000000000000 1 85
 send 84 30 40a4110000000000c04e000000000000404e18c2e3f2a31e01  # move_player_pos
@@ -513,8 +510,6 @@ tick 85 keys 0000000 00000000 41c80000
 state 85 40a4110000000000 c04e000000000000 404eac614f96edda 0000000000000000 0000000000000000 3ff273cd7489578a 00000000 41c80000 0000000000000000 1 85
 send 85 30 40a4110000000000c04e000000000000404eac614f96edda01  # move_player_pos
 send 85 13 -  # client_tick_end
-server 86 8 000282000003bfc309  # block_update
-server 86 8 000282000003cfc309  # block_update
 server 86 101 01000000061400ff  # set_entity_data
 tick 86 keys 0000000 00000000 41c80000
 state 86 40a4110000000000 c04e000000000000 404f3fffbb3b3896 0000000000000000 bfb41205c28f5c29 3fe426649b42ad61 00000000 41c80000 0000000000000000 0 0
@@ -573,27 +568,27 @@ tick 91 keys 0000000 00000000 41c80000
 state 91 40a4110000000000 c04e000000000000 405011e5dd5cfae4 0000000000000000 bfb41205c28f5c29 3faa12ed91f6d989 00000000 41c80000 0000000000000000 0 5
 send 91 30 40a4110000000000c04e000000000000405011e5dd5cfae401  # move_player_pos
 send 91 13 -  # client_tick_end
+#@ skipped 92 level_chunk_with_light chunk 162 15 (outside the region)
+#@ skipped 92 level_chunk_with_light chunk 163 15 (outside the region)
+#@ skipped 92 level_chunk_with_light chunk 164 15 (outside the region)
+#@ skipped 92 level_chunk_with_light chunk 154 15 (outside the region)
 tick 92 keys 0000000 00000000 41c80000
 state 92 40a4110000000000 c04e000000000000 405015283b0f39bf 0000000000000000 bfb41205c28f5c29 3f9c7905b0fd84cb 00000000 41c80000 0000000000000000 0 5
 send 92 30 40a4110000000000c04e000000000000405015283b0f39bf01  # move_player_pos
 send 92 13 -  # client_tick_end
+#@ skipped 93 level_chunk_with_light chunk 160 15 (outside the region)
+#@ skipped 93 level_chunk_with_light chunk 159 15 (outside the region)
+#@ skipped 93 level_chunk_with_light chunk 161 15 (outside the region)
 #@ skipped 93 level_chunk_with_light chunk 158 15 (outside the region)
 #@ skipped 93 level_chunk_with_light chunk 157 15 (outside the region)
 #@ skipped 93 level_chunk_with_light chunk 156 15 (outside the region)
 #@ skipped 93 level_chunk_with_light chunk 155 15 (outside the region)
-#@ skipped 93 level_chunk_with_light chunk 154 15 (outside the region)
+#@ skipped 93 level_chunk_with_light chunk 165 15 (outside the region)
+#@ skipped 93 level_chunk_with_light chunk 166 15 (outside the region)
 tick 93 keys 0000000 00000000 41c80000
 state 93 40a4110000000000 c04e000000000000 405016efcb6a4997 0000000000000000 bfb41205c28f5c29 3f8f179cfaca9a0d 00000000 41c80000 0000000000000000 0 5
 send 93 30 40a4110000000000c04e000000000000405016efcb6a499701  # move_player_pos
 send 93 13 -  # client_tick_end
-#@ skipped 94 level_chunk_with_light chunk 160 15 (outside the region)
-#@ skipped 94 level_chunk_with_light chunk 159 15 (outside the region)
-#@ skipped 94 level_chunk_with_light chunk 161 15 (outside the region)
-#@ skipped 94 level_chunk_with_light chunk 162 15 (outside the region)
-#@ skipped 94 level_chunk_with_light chunk 163 15 (outside the region)
-#@ skipped 94 level_chunk_with_light chunk 164 15 (outside the region)
-#@ skipped 94 level_chunk_with_light chunk 165 15 (outside the region)
-#@ skipped 94 level_chunk_with_light chunk 166 15 (outside the region)
 tick 94 keys 0000000 00000000 41c80000
 state 94 40a4110000000000 c04e000000000000 405017e888521fec 0000000000000000 bfb41205c28f5c29 3f80f9f3062c9be8 00000000 41c80000 0000000000000000 0 5
 send 94 30 40a4110000000000c04e000000000000405017e888521fec01  # move_player_pos
