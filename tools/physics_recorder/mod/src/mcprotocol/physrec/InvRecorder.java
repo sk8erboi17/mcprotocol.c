@@ -821,8 +821,9 @@ public final class InvRecorder {
         fullSnapshot(mc);
     }
 
+    /** A packet built from client state; decoded enchantments in wire order, as in stack(). */
     private void writeSynthetic(StringBuilder t, Channel channel, Packet<?> packet) {
-        byte[] bytes = encode(channel, "decoder", packet);
+        byte[] bytes = WireOrderMap.wireOrder(() -> encode(channel, "decoder", packet));
         if (bytes == null) {
             throw new IllegalStateException("could not encode " + packet.type().id());
         }
@@ -982,6 +983,7 @@ public final class InvRecorder {
         }
     }
 
+    /** item count patch; decoded enchantments in wire order (WireOrderMap). */
     static String stack(ItemStack s) {
         if (s.isEmpty()) {
             return "0 0 -";
@@ -990,7 +992,10 @@ public final class InvRecorder {
         ByteBuf raw = Unpooled.buffer();
         try {
             RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(raw, access);
-            DataComponentPatch.STREAM_CODEC.encode(buf, s.getComponentsPatch());
+            WireOrderMap.wireOrder(() -> {
+                DataComponentPatch.STREAM_CODEC.encode(buf, s.getComponentsPatch());
+                return null;
+            });
             byte[] bytes = new byte[raw.readableBytes()];
             raw.getBytes(raw.readerIndex(), bytes);
             String patch = bytes.length == 2 && bytes[0] == 0 && bytes[1] == 0 ? "-" : hex(bytes);

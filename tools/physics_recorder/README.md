@@ -209,6 +209,21 @@ inventory as `container_set_content` built from the client state (marked as
 such), `held` and `block` lines for the scenario blocks. Stacks are
 `item count patch`, the patch encoded with `DataComponentPatch.STREAM_CODEC`.
 
+Enchantments (`enchantments`, `stored_enchantments`) are the exception to
+"the client's own bytes": `ItemEnchantments` keeps an `Object2IntOpenHashMap`
+keyed by `Holder.Reference`, which has no `hashCode` of its own, so the
+client re-encodes it in identity-hash order. That order follows the JVM's
+identity-hash sequence, not the packet: decoding the same bytes
+`02 08 01 28 01` with Mojang's codec re-encodes them as `0208012801` or
+`0228010801` depending only on how many identity hashes the thread took
+before the game loaded. Nothing in a trace determines it, and the C client
+keeps the order it received. So `ItemEnchantmentsMixin` decodes into a
+`WireOrderMap` (an `Object2IntOpenHashMap` with the same size and behaviour
+that also remembers the wire order), and the recorder's own encodings of
+client state (expectation stacks and the synthesized start packets) write
+decoded enchantments in the order the server sent them. Packets the client
+sends keep the client's own order.
+
 **Light.** The setup is the region (29x29 columns, y -64 up to 20 blocks
 above the ground) as `fill`/`set` lines read from the client, then `begin`
 and the light at the probes (`expect x y z sky block`, from
@@ -229,5 +244,8 @@ are `packet` lines; every `ClientLevel.update` with pending light work is an
 - Recording runs on real time: the client and server tick independently. The
   traces show what really happened, but re-recording can shift when server
   packets arrive (set_entity_data, block updates) by a tick.
+- A `send` carrying a whole stack with two or more enchantments (for
+  example `set_creative_mode_slot`) would hold the client's identity-hash
+  order (see above); no scenario sends one.
 - `tools/live/local_server.py` writes `eula=true` into its own work directory
   to run the vanilla server for tests.
