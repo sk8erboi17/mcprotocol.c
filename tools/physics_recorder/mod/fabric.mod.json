@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "physrec",
+  "version": "1.0.0",
+  "name": "mcprotocol.c physics recorder",
+  "description": "Records LocalPlayer physics traces (format v1, source o2) for the mcprotocol.c MEDIUM level.",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["mcprotocol.physrec.PhysRec"]
+  },
+  "mixins": ["physrec.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "26.3",
+    "java": ">=25"
+  }
+}
