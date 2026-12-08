@@ -70642,309 +70642,823 @@ static bool mc777_hashed_stack_write(const McInventory *inventory,
 /* ItemStack operations, the player Inventory, McInventory lifetime, the
  * clientbound PLAY and CONFIGURATION packets, synced registries, tags,
  * recipe sets and features, ItemCooldowns, the packet sink and the
- * equipment view the physics reads. */
+ * equipment view the physics reads.
+ *
+ * - Received patches (mc777_stack_read, mc777_stack_set) are decoded as
+ *   DataComponentPatch.STREAM_CODEC does (a repeated type keeps its first
+ *   position and takes the last value, as Reference2ObjectArrayMap.put),
+ *   then normalized as PatchedDataComponentMap.fromPatch (an added value
+ *   equal to the Item prototype and the removal of a type the prototype
+ *   lacks are dropped) and stored re-encoded: added entries, then removed
+ *   types, in map order.
+ * - Java's ItemStack.setCount(0) keeps the item; here a count <= 0 clears
+ *   the stack (slot contract), which ItemStack.isEmpty cannot tell apart.
+ * - Identifiers are stored as "namespace:path" (Identifier.toString).
+ * - mc777_inv_send drops a packet when neither the running action nor the
+ *   session gave a sink (a standalone inventory applying respawn).
+ * - The riptide spin attack strength reads the vanilla definition of
+ *   minecraft:riptide (AddValue(LevelBasedValue.perLevel(1.5F, 0.75F))).
+ */
+
+#define MC777_INV_ID_MAX 32767U          /* Identifier.STREAM_CODEC string length */
+#define MC777_INV_SLOT_DISPLAY_DEPTH 512 /* recursion bound of nested SlotDisplay values */
+#define MC777_INV_SLOT_DISPLAY_TYPES 11  /* BuiltInRegistries.SLOT_DISPLAY size */
+
+/* SlotDisplay registry ids (SlotDisplays.bootstrap order) */
+#define MC777_INV_DISPLAY_EMPTY 0
+#define MC777_INV_DISPLAY_ANY_FUEL 1
+#define MC777_INV_DISPLAY_WITH_ANY_POTION 2
+#define MC777_INV_DISPLAY_ONLY_WITH_COMPONENT 3
+#define MC777_INV_DISPLAY_ITEM 4
+#define MC777_INV_DISPLAY_ITEM_STACK 5
+#define MC777_INV_DISPLAY_TAG 6
+#define MC777_INV_DISPLAY_DYED 7
+#define MC777_INV_DISPLAY_SMITHING_TRIM 8
+#define MC777_INV_DISPLAY_WITH_REMAINDER 9
+#define MC777_INV_DISPLAY_COMPOSITE 10
+
+typedef struct {                   /* Identifier as a view into its text */
+    McBytes ns;                      /* empty: Identifier.DEFAULT_NAMESPACE */
+    McBytes path;
+} Mc777InvId;
+
+typedef struct {                   /* one entry of a decoded DataComponentPatch */
+    int32_t type;
+    McBytes value;                   /* the 777 value bytes; empty for a removal */
+    bool removed;
+    bool keep;                       /* survives PatchedDataComponentMap.fromPatch */
+} Mc777InvPatchEntry;
+
+typedef struct {                   /* one registry of ClientboundUpdateTagsPacket */
+    Mc777InvId registry;
+    Mc777Tag *tags;
+    size_t tag_count;
+} Mc777InvTagPayload;
+
+/* configuration start: a new RegistryDataCollector (INV-INT calls it when
+ * the session enters CONFIGURATION; reported as a missing prototype) */
+static void mc777_inv_configuration_start(McInventory *inventory) MC777_UNUSED;
+
+static const char mc777_inv_default_ns[] = "minecraft";
+
+/* RecipePropertySet keys of the Mc777RecipeSet order (minecraft namespace) */
+static const char *const mc777_inv_recipe_set_names[MC777_RECIPE_SET_COUNT] = {
+    "smithing_base", "smithing_template", "smithing_addition",
+    "furnace_input", "blast_furnace_input", "smoker_input",
+    "campfire_input", "brewing_input", "brewing_reagent"
+};
+
+/* ---- small helpers ---- */
+
+/* calloc of count elements, NULL (with OUT_OF_MEMORY) on failure or overflow */
+static void *mc777_inv_calloc(size_t count, size_t size, McError *error)
+{
+    void *memory = NULL;
+    if (count == 0U) count = 1U;
+    if (size == 0U || count <= SIZE_MAX / size) memory = calloc(count, size);
+    if (memory == NULL) mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+    return memory;
+}
+
+/* encoded size of a VarInt */
+static size_t mc777_inv_varint_size(int32_t value)
+{
+    uint32_t bits = (uint32_t)value;
+    size_t size = 1U;
+    while (bits >= 0x80U) {
+        bits >>= 7U;
+        size++;
+    }
+    return size;
+}
+
+/* ByteBufCodecs.readCount for a collection whose elements take at least
+ * one byte: a negative count throws in the collection constructor */
+static bool mc777_inv_read_count(McReader *reader, int32_t *count)
+{
+    if (!mc_reader_varint(reader, count)) return false;
+    if (*count < 0 || (size_t)*count > mc_reader_remaining(reader)) {
+        reader->failed = true;
+        return false;
+    }
+    return true;
+}
+
+/* Identifier.validNamespaceChar */
+static bool mc777_inv_namespace_char(unsigned char c)
+{
+    return c == '_' || c == '-' || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9') || c == '.';
+}
+
+/* Identifier.validPathChar */
+static bool mc777_inv_path_char(unsigned char c)
+{
+    return mc777_inv_namespace_char(c) || c == '/';
+}
+
+/* Identifier.bySeparator(text, ':') with its namespace and path checks */
+static bool mc777_inv_parse_id(McBytes text, Mc777InvId *id)
+{
+    size_t separator = 0U;
+    while (separator < text.size && text.data[separator] != ':') separator++;
+    if (separator == text.size) {
+        id->ns.data = NULL;
+        id->ns.size = 0U;
+        id->path = text;
+    } else {
+        id->ns.data = text.data;
+        id->ns.size = separator;
+        id->path.data = text.data + separator + 1U;
+        id->path.size = text.size - separator - 1U;
+    }
+    if (id->ns.size == 2U && id->ns.data[0] == '.' && id->ns.data[1] == '.') {
+        return false;
+    }
+    for (size_t i = 0U; i < id->ns.size; i++) {
+        if (!mc777_inv_namespace_char(id->ns.data[i])) return false;
+    }
+    for (size_t i = 0U; i < id->path.size; i++) {
+        if (!mc777_inv_path_char(id->path.data[i])) return false;
+    }
+    return true;
+}
+
+/* Identifier.parse of a C string (names passed by the other slots) */
+static bool mc777_inv_id_from_cstr(const char *text, Mc777InvId *id)
+{
+    if (text == NULL) return false;
+    McBytes bytes;
+    bytes.data = (const unsigned char *)text;
+    bytes.size = strlen(text);
+    return mc777_inv_parse_id(bytes, id);
+}
+
+/* Identifier.getNamespace */
+static McBytes mc777_inv_id_ns(const Mc777InvId *id)
+{
+    if (id->ns.size != 0U) return id->ns;
+    McBytes ns;
+    ns.data = (const unsigned char *)mc777_inv_default_ns;
+    ns.size = sizeof(mc777_inv_default_ns) - 1U;
+    return ns;
+}
+
+/* Identifier.equals of a stored "namespace:path" and an id */
+static bool mc777_inv_id_matches(const char *stored, const Mc777InvId *id)
+{
+    if (stored == NULL) return false;
+    const McBytes ns = mc777_inv_id_ns(id);
+    const size_t length = strlen(stored);
+    return length == ns.size + 1U + id->path.size
+        && memcmp(stored, ns.data, ns.size) == 0 && stored[ns.size] == ':'
+        && (id->path.size == 0U
+            || memcmp(stored + ns.size + 1U, id->path.data, id->path.size) == 0);
+}
+
+/* Identifier.toString as an owned string */
+static char *mc777_inv_id_dup(const Mc777InvId *id, McError *error)
+{
+    const McBytes ns = mc777_inv_id_ns(id);
+    char *text = mc777_inv_calloc(ns.size + id->path.size + 2U, 1U, error);
+    if (text == NULL) return NULL;
+    memcpy(text, ns.data, ns.size);
+    text[ns.size] = ':';
+    if (id->path.size != 0U) {
+        memcpy(text + ns.size + 1U, id->path.data, id->path.size);
+    }
+    return text;
+}
+
+/* Identifier.STREAM_CODEC.decode */
+static bool mc777_inv_read_id(McReader *reader, Mc777InvId *id)
+{
+    McBytes text;
+    if (!mc_reader_string_bounded(reader, MC777_INV_ID_MAX, &text)) return false;
+    if (!mc777_inv_parse_id(text, id)) {
+        reader->failed = true;
+        return false;
+    }
+    return true;
+}
+
+/* ByteBufCodecs.TAG / TRUSTED_TAG decode: any tag but END */
+static bool mc777_inv_read_tag(McReader *reader)
+{
+    McBytes encoded;
+    if (!mc_reader_nbt(reader, false, &encoded)) return false;
+    if (encoded.size == 0U || encoded.data[0] == (unsigned char)MC_NBT_END) {
+        reader->failed = true;
+        return false;
+    }
+    return true;
+}
+
+/* ---- ItemStack ---- */
 
 /* ItemStack.isEmpty */
 static bool mc777_stack_is_empty(const McItemStack *stack)
 {
-    (void)stack;
-    return false;
+    return stack->item_id == 0 || stack->count <= 0;
 }
 
 /* releases the patch bytes and leaves ItemStack.EMPTY */
 static void mc777_stack_clear(McItemStack *stack)
 {
-    (void)stack;
+    free(stack->components);
+    memset(stack, 0, sizeof(*stack));
+}
+
+/* ItemStack.getItem as a registry id (AIR for an empty stack) */
+static int32_t mc777_inv_stack_item(const McItemStack *stack)
+{
+    return mc777_stack_is_empty(stack) ? 0 : stack->item_id;
+}
+
+/* ItemStack.getCount */
+static int32_t mc777_inv_stack_count(const McItemStack *stack)
+{
+    return mc777_stack_is_empty(stack) ? 0 : stack->count;
+}
+
+/* DataComponentPatch.STREAM_CODEC.decode: the entries in Reference2ObjectArrayMap order */
+static bool mc777_inv_patch_decode(McReader *reader,
+    Mc777InvPatchEntry **entries, size_t *count, McError *error)
+{
+    int32_t positive = 0, negative = 0;
+    *entries = NULL;
+    *count = 0U;
+    if (!mc_reader_varint(reader, &positive)
+        || !mc_reader_varint(reader, &negative)) {
+        return false;
+    }
+    if (positive == 0 && negative == 0) return true;
+    /* new Reference2ObjectArrayMap(Math.min(positiveCount + negativeCount,
+     * 65536)) throws for a negative int sum; a negative count alone reads
+     * nothing */
+    const int32_t expected = (int32_t)((uint32_t)positive + (uint32_t)negative);
+    const size_t added = positive > 0 ? (size_t)positive : 0U;
+    const size_t removed = negative > 0 ? (size_t)negative : 0U;
+    /* every entry takes at least one byte */
+    if (expected < 0 || added > mc_reader_remaining(reader)
+        || removed > mc_reader_remaining(reader) - added) {
+        reader->failed = true;
+        return false;
+    }
+    Mc777InvPatchEntry *map = mc777_inv_calloc(added + removed, sizeof(*map),
+        error);
+    if (map == NULL) return false;
+    size_t size = 0U;
+    for (size_t i = 0U; i < added + removed; i++) {
+        int32_t type = 0;
+        McBytes value;
+        value.data = NULL;
+        value.size = 0U;
+        if (!mc_reader_varint(reader, &type)) {
+            free(map);
+            return false;
+        }
+        /* DataComponentType.STREAM_CODEC: Registry.byIdOrThrow */
+        if (type < 0 || type >= MC777_DC_TYPE_COUNT) {
+            reader->failed = true;
+            free(map);
+            return false;
+        }
+        const bool is_removed = i >= added;
+        if (!is_removed) {
+            const size_t start = reader->offset;
+            if (!mc777_component_skip(type, reader) || reader->failed) {
+                reader->failed = true;
+                free(map);
+                return false;
+            }
+            value.data = reader->data + start;
+            value.size = reader->offset - start;
+        }
+        size_t slot = 0U;
+        while (slot < size && map[slot].type != type) slot++;
+        map[slot].type = type;
+        map[slot].value = value;
+        map[slot].removed = is_removed;
+        if (slot == size) size++;
+    }
+    *entries = map;
+    *count = size;
+    return true;
+}
+
+/* PatchedDataComponentMap.fromPatch, then DataComponentPatch.STREAM_CODEC.encode of its patch */
+static bool mc777_inv_patch_normalize(int32_t item_id,
+    Mc777InvPatchEntry *entries, size_t count, unsigned char **out,
+    size_t *out_size, McError *error)
+{
+    size_t kept_added = 0U, kept_removed = 0U, body = 0U;
+    *out = NULL;
+    *out_size = 0U;
+    for (size_t i = 0U; i < count; i++) {
+        Mc777InvPatchEntry *entry = &entries[i];
+        McBytes prototype;
+        const bool has_default = mc777_item_prototype(item_id, entry->type,
+            &prototype);
+        /* PatchedDataComponentMap.applyPatch(type, value) */
+        if (!entry->removed) {
+            entry->keep = !has_default
+                || !mc777_component_equals(entry->type, entry->value, prototype);
+        } else {
+            entry->keep = has_default;
+        }
+        if (!entry->keep) continue;
+        body += mc777_inv_varint_size(entry->type);
+        if (entry->removed) {
+            kept_removed++;
+        } else {
+            kept_added++;
+            body += entry->value.size;
+        }
+    }
+    if (kept_added == 0U && kept_removed == 0U) return true;
+    const size_t size = mc777_inv_varint_size((int32_t)kept_added)
+        + mc777_inv_varint_size((int32_t)kept_removed) + body;
+    unsigned char *bytes = mc777_inv_calloc(size, 1U, error);
+    if (bytes == NULL) return false;
+    McPacket packet;
+    mc_packet_init(&packet, bytes, size);
+    mc_packet_varint(&packet, (int32_t)kept_added);
+    mc_packet_varint(&packet, (int32_t)kept_removed);
+    for (size_t i = 0U; i < count; i++) {
+        if (!entries[i].keep || entries[i].removed) continue;
+        mc_packet_varint(&packet, entries[i].type);
+        mc_packet_bytes(&packet, entries[i].value.data, entries[i].value.size);
+    }
+    for (size_t i = 0U; i < count; i++) {
+        if (!entries[i].keep || !entries[i].removed) continue;
+        mc_packet_varint(&packet, entries[i].type);
+    }
+    if (packet.failed || packet.length != size) {
+        free(bytes);
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    *out = bytes;
+    *out_size = size;
+    return true;
+}
+
+/* new ItemStack(Holder<Item>, count, DataComponentPatch) from decoded entries */
+static bool mc777_inv_stack_build(McItemStack *out, int32_t item_id,
+    int32_t count, Mc777InvPatchEntry *entries, size_t entry_count,
+    McError *error)
+{
+    memset(out, 0, sizeof(*out));
+    if (item_id == 0 || count <= 0) return true;
+    if (!mc777_inv_patch_normalize(item_id, entries, entry_count,
+            &out->components, &out->components_size, error)) {
+        return false;
+    }
+    out->item_id = item_id;
+    out->count = count;
+    return true;
 }
 
 /* new ItemStack(item, count, patch) (copies and validates the patch) */
 static bool mc777_stack_set(McItemStack *stack, int32_t item_id, int32_t count,
     const unsigned char *patch, size_t size, McError *error)
 {
-    (void)stack;
-    (void)item_id;
-    (void)count;
-    (void)patch;
-    (void)size;
-    (void)error;
-    return false;
+    if (stack == NULL || item_id < 0 || item_id >= MC777_GEN_ITEM_COUNT
+        || (patch == NULL && size != 0U)) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    Mc777InvPatchEntry *entries = NULL;
+    size_t entry_count = 0U;
+    if (size != 0U) {
+        McReader reader;
+        mc_reader_init(&reader, patch, size);
+        if (!mc777_inv_patch_decode(&reader, &entries, &entry_count, error)
+            || mc_reader_remaining(&reader) != 0U) {
+            free(entries);
+            mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+            return false;
+        }
+    }
+    McItemStack built;
+    const bool ok = mc777_inv_stack_build(&built, item_id, count, entries,
+        entry_count, error);
+    free(entries);
+    if (!ok) return false;
+    mc777_stack_clear(stack);
+    *stack = built;
+    return true;
 }
 
 /* ItemStack.copy into dst (dst's old bytes released; src == dst allowed) */
 static bool mc777_stack_copy(McItemStack *dst, const McItemStack *src,
     McError *error)
 {
-    (void)dst;
-    (void)src;
-    (void)error;
-    return false;
-}
-
-/* ItemStack.copyWithCount */
-static bool mc777_stack_copy_with_count(McItemStack *dst,
-    const McItemStack *src, int32_t count, McError *error)
-{
-    (void)dst;
-    (void)src;
-    (void)count;
-    (void)error;
-    return false;
-}
-
-/* ItemStack.split: removes up to amount into out */
-static bool mc777_stack_split(McItemStack *stack, int32_t amount,
-    McItemStack *out, McError *error)
-{
-    (void)stack;
-    (void)amount;
-    (void)out;
-    (void)error;
-    return false;
+    if (mc777_stack_is_empty(src)) {
+        mc777_stack_clear(dst);
+        return true;
+    }
+    if (dst == src) return true;
+    unsigned char *components = NULL;
+    if (src->components_size != 0U) {
+        components = mc777_inv_calloc(src->components_size, 1U, error);
+        if (components == NULL) return false;
+        memcpy(components, src->components, src->components_size);
+    }
+    mc777_stack_clear(dst);
+    dst->item_id = src->item_id;
+    dst->count = src->count;
+    dst->components = components;
+    dst->components_size = components != NULL ? src->components_size : 0U;
+    return true;
 }
 
 /* ItemStack.setCount (count <= 0 empties the stack) */
 static void mc777_stack_set_count(McItemStack *stack,
     int32_t count)
 {
-    (void)stack;
-    (void)count;
+    if (count <= 0) {
+        mc777_stack_clear(stack);
+        return;
+    }
+    stack->count = count;
+}
+
+/* ItemStack.copyWithCount */
+static bool mc777_stack_copy_with_count(McItemStack *dst,
+    const McItemStack *src, int32_t count, McError *error)
+{
+    if (mc777_stack_is_empty(src)) {
+        mc777_stack_clear(dst);
+        return true;
+    }
+    if (!mc777_stack_copy(dst, src, error)) return false;
+    mc777_stack_set_count(dst, count);
+    return true;
+}
+
+/* ItemStack.split: removes up to amount into out */
+static bool mc777_stack_split(McItemStack *stack, int32_t amount,
+    McItemStack *out, McError *error)
+{
+    const int32_t count = mc777_inv_stack_count(stack);
+    const int32_t taken = amount < count ? amount : count;
+    McItemStack part;
+    memset(&part, 0, sizeof(part));
+    if (!mc777_stack_copy_with_count(&part, stack, taken, error)) return false;
+    /* shrink(taken): setCount(getCount() - taken) */
+    mc777_stack_set_count(stack, (int32_t)((uint32_t)count - (uint32_t)taken));
+    mc777_stack_clear(out);
+    *out = part;
+    return true;
 }
 
 /* ItemStack.getMaxStackSize */
 static int32_t mc777_stack_max_size(const McItemStack *stack)
 {
-    (void)stack;
-    return 0;
+    McBytes value;
+    int32_t size = 1;
+    if (mc777_stack_is_empty(stack)
+        || !mc777_stack_component(stack, MC777_DC_MAX_STACK_SIZE, &value)) {
+        return 1;
+    }
+    McReader reader;
+    mc_reader_init(&reader, value.data, value.size);
+    return mc_reader_varint(&reader, &size) ? size : 1;
 }
 
 /* ItemStack.isSameItem */
 static bool mc777_stack_same_item(const McItemStack *a,
     const McItemStack *b)
 {
-    (void)a;
-    (void)b;
-    return false;
+    return mc777_inv_stack_item(a) == mc777_inv_stack_item(b);
 }
 
 /* ItemStack.isSameItemSameComponents */
 static bool mc777_stack_same_item_same_components(const McItemStack *a,
     const McItemStack *b)
 {
-    (void)a;
-    (void)b;
-    return false;
+    if (!mc777_stack_same_item(a, b)) return false;
+    if (mc777_stack_is_empty(a) && mc777_stack_is_empty(b)) return true;
+    /* PatchedDataComponentMap.equals: same prototype, equal patches; a
+     * normalized patch is never equal to the empty one */
+    if (a->components_size == 0U || b->components_size == 0U) {
+        return a->components_size == 0U && b->components_size == 0U;
+    }
+    return mc777_patch_equals(a, b);
 }
 
 /* ItemStack.matches */
 static bool mc777_stack_matches(const McItemStack *a,
     const McItemStack *b)
 {
-    (void)a;
-    (void)b;
-    return false;
+    if (a == b) return true;
+    if (mc777_inv_stack_count(a) != mc777_inv_stack_count(b)) return false;
+    return mc777_stack_same_item_same_components(a, b);
 }
 
 /* ItemStack.OPTIONAL_STREAM_CODEC.decode into an initialized stack */
 static bool mc777_stack_read(McItemStack *stack, McReader *reader,
     McError *error)
 {
-    (void)stack;
-    (void)reader;
-    (void)error;
-    return false;
+    int32_t count = 0, item_id = 0;
+    if (!mc_reader_varint(reader, &count)) {
+        mc777_set_error(error, MC_ERROR_INVALID_PACKET_BODY);
+        return false;
+    }
+    if (count <= 0) {
+        mc777_stack_clear(stack);
+        return true;
+    }
+    if (!mc_reader_varint(reader, &item_id)) {
+        mc777_set_error(error, MC_ERROR_INVALID_PACKET_BODY);
+        return false;
+    }
+    /* Item.STREAM_CODEC: Registry.byIdOrThrow */
+    if (item_id < 0 || item_id >= MC777_GEN_ITEM_COUNT) {
+        reader->failed = true;
+        mc777_set_error(error, MC_ERROR_INVALID_PACKET_BODY);
+        return false;
+    }
+    Mc777InvPatchEntry *entries = NULL;
+    size_t entry_count = 0U;
+    if (!mc777_inv_patch_decode(reader, &entries, &entry_count, error)) {
+        mc777_set_error(error, MC_ERROR_INVALID_PACKET_BODY);
+        return false;
+    }
+    McItemStack built;
+    const bool ok = mc777_inv_stack_build(&built, item_id, count, entries,
+        entry_count, error);
+    free(entries);
+    if (!ok) return false;
+    mc777_stack_clear(stack);
+    *stack = built;
+    return true;
 }
 
 /* ItemStack.OPTIONAL_STREAM_CODEC.encode */
 static bool mc777_stack_write(const McItemStack *stack,
     McPacket *packet)
 {
-    (void)stack;
-    (void)packet;
-    return false;
+    if (stack == NULL || packet == NULL) return false;
+    if (mc777_stack_is_empty(stack)) return mc_packet_varint(packet, 0);
+    mc_packet_varint(packet, stack->count);
+    mc_packet_varint(packet, stack->item_id);
+    if (stack->components_size == 0U) {
+        /* DataComponentPatch.EMPTY */
+        mc_packet_varint(packet, 0);
+        mc_packet_varint(packet, 0);
+    } else {
+        mc_packet_bytes(packet, stack->components, stack->components_size);
+    }
+    return !packet->failed;
 }
 
 /* ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC.encode (length-prefixed values) */
 static bool mc777_stack_write_untrusted(const McItemStack *stack,
     McPacket *packet)
 {
-    (void)stack;
-    (void)packet;
-    return false;
+    if (stack == NULL || packet == NULL) return false;
+    if (mc777_stack_is_empty(stack) || stack->components_size == 0U) {
+        return mc777_stack_write(stack, packet);
+    }
+    McReader reader;
+    Mc777InvPatchEntry *entries = NULL;
+    size_t count = 0U, added = 0U;
+    mc_reader_init(&reader, stack->components, stack->components_size);
+    if (!mc777_inv_patch_decode(&reader, &entries, &count, NULL)
+        || mc_reader_remaining(&reader) != 0U) {
+        free(entries);
+        packet->failed = true;
+        return false;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        if (!entries[i].removed) added++;
+    }
+    mc_packet_varint(packet, stack->count);
+    mc_packet_varint(packet, stack->item_id);
+    mc_packet_varint(packet, (int32_t)added);
+    mc_packet_varint(packet, (int32_t)(count - added));
+    for (size_t i = 0U; i < count; i++) {
+        if (entries[i].removed) continue;
+        /* ByteBufCodecs.registryFriendlyLengthPrefixed(Integer.MAX_VALUE) */
+        mc_packet_varint(packet, entries[i].type);
+        if (entries[i].value.size > (size_t)INT32_MAX) packet->failed = true;
+        mc_packet_varint(packet, (int32_t)entries[i].value.size);
+        mc_packet_bytes(packet, entries[i].value.data, entries[i].value.size);
+    }
+    for (size_t i = 0U; i < count; i++) {
+        if (entries[i].removed) mc_packet_varint(packet, entries[i].type);
+    }
+    free(entries);
+    return !packet->failed;
+}
+
+/* EquipmentSlot.BY_ID (ByIdMap.OutOfBoundsStrategy.ZERO) as a Mc777EquipmentSlot ordinal */
+static int8_t mc777_inv_equipment_slot_by_id(int32_t id)
+{
+    static const int8_t ordinals[8] = {
+        MC777_SLOT_MAINHAND, MC777_SLOT_FEET, MC777_SLOT_LEGS,
+        MC777_SLOT_CHEST, MC777_SLOT_HEAD, MC777_SLOT_OFFHAND,
+        MC777_SLOT_BODY, MC777_SLOT_SADDLE
+    };
+    return id >= 0 && id < 8 ? ordinals[id] : (int8_t)MC777_SLOT_MAINHAND;
 }
 
 /* physics view (Mc777ItemStack) of a stack */
 static void mc777_inv_project_stack(const McItemStack *stack,
     Mc777ItemStack *out)
 {
-    (void)stack;
-    (void)out;
+    memset(out, 0, sizeof(*out));
+    out->equippable_slot = -1;
+    out->use_speed_multiplier = 0.2F; /* UseEffects.DEFAULT */
+    if (mc777_stack_is_empty(stack)) return;
+    out->item_id = stack->item_id;
+    out->count = stack->count;
+    const Mc777ItemPhys *phys = mc777_item_phys(stack->item_id);
+    if (phys != NULL) {
+        out->max_damage = phys->max_damage;
+        out->equippable_slot = phys->equippable_slot;
+        out->glider = (phys->flags & MC777_ITEM_GLIDER) != 0U;
+        out->unbreakable = (phys->flags & MC777_ITEM_UNBREAKABLE) != 0U;
+        out->use_speed_multiplier = phys->use_speed_multiplier;
+    }
+    /* the patch overrides the prototype (every damageable prototype has
+     * DAMAGE 0) */
+    McBytes value;
+    bool removed = false;
+    McReader reader;
+    if (mc777_patch_find(stack, MC777_DC_DAMAGE, &value, &removed)) {
+        int32_t damage = 0;
+        mc_reader_init(&reader, value.data, value.size);
+        out->damage = !removed && mc_reader_varint(&reader, &damage) ? damage : 0;
+    }
+    if (mc777_patch_find(stack, MC777_DC_MAX_DAMAGE, &value, &removed)) {
+        int32_t max_damage = 0;
+        mc_reader_init(&reader, value.data, value.size);
+        out->max_damage = !removed && mc_reader_varint(&reader, &max_damage)
+            ? max_damage : 0;
+    }
+    if (mc777_patch_find(stack, MC777_DC_UNBREAKABLE, &value, &removed)) {
+        out->unbreakable = !removed;
+    }
+    if (mc777_patch_find(stack, MC777_DC_GLIDER, &value, &removed)) {
+        out->glider = !removed;
+    }
+    if (mc777_patch_find(stack, MC777_DC_EQUIPPABLE, &value, &removed)) {
+        int32_t slot = 0;
+        mc_reader_init(&reader, value.data, value.size);
+        out->equippable_slot = !removed && mc_reader_varint(&reader, &slot)
+            ? mc777_inv_equipment_slot_by_id(slot) : (int8_t)-1;
+    }
+    if (mc777_patch_find(stack, MC777_DC_USE_EFFECTS, &value, &removed)) {
+        bool can_sprint = false, interact_vibrations = false;
+        float speed = 0.2F;
+        mc_reader_init(&reader, value.data, value.size);
+        if (removed || !mc_reader_bool(&reader, &can_sprint)
+            || !mc_reader_bool(&reader, &interact_vibrations)
+            || !mc_reader_float(&reader, &speed)) {
+            speed = 0.2F;
+        }
+        out->use_speed_multiplier = speed;
+    }
 }
 
-/* new Inventory, InventoryMenu and MultiPlayerGameMode for the player */
-static bool mc777_inv_init(McInventory *inventory, McLocalPlayer *player,
-    McError *error)
-{
-    (void)inventory;
-    (void)player;
-    (void)error;
-    return true;
-}
+/* ---- synced registries and tags ---- */
 
-/* releases every owned stack, menu, tag and cooldown */
-static void mc777_inv_free(McInventory *inventory)
+/* the synced registry named id, NULL when none */
+static Mc777Registry *mc777_inv_registry_find(const McInventory *inventory,
+    const Mc777InvId *id)
 {
-    (void)inventory;
-}
-
-/* ClientPacketListener.handleRespawn/handleLogin: a new LocalPlayer (Inventory, InventoryMenu) */
-static void mc777_inv_reset_player(McInventory *inventory)
-{
-    (void)inventory;
-}
-
-/* ClientPacketListener.handle* for the PLAY packets listed in api.h */
-static bool mc777_inv_apply_packet(McInventory *inventory, int32_t packet_id,
-    const unsigned char *payload, size_t size, McError *error)
-{
-    (void)inventory;
-    (void)packet_id;
-    (void)payload;
-    (void)size;
-    (void)error;
-    return false;
-}
-
-/* ClientConfigurationPacketListenerImpl: registry_data keys, update_tags, update_enabled_features */
-static bool mc777_inv_apply_configuration_packet(McInventory *inventory,
-    int32_t packet_id, const unsigned char *payload, size_t size,
-    McError *error)
-{
-    (void)inventory;
-    (void)packet_id;
-    (void)payload;
-    (void)size;
-    (void)error;
-    return false;
-}
-
-/* Inventory.getItem (NULL out of range) */
-static McItemStack *mc777_inv_item(McInventory *inventory,
-    int32_t slot)
-{
-    (void)inventory;
-    (void)slot;
+    for (size_t i = 0U; i < inventory->registry_count; i++) {
+        if (mc777_inv_id_matches(inventory->registries[i].registry, id)) {
+            return &inventory->registries[i];
+        }
+    }
     return NULL;
 }
 
-/* Inventory.setItem */
-static bool mc777_inv_set_item(McInventory *inventory, int32_t slot,
-    const McItemStack *stack, McError *error)
+/* the synced registry named id, appended empty when missing */
+static Mc777Registry *mc777_inv_registry_obtain(McInventory *inventory,
+    const Mc777InvId *id, McError *error)
 {
-    (void)inventory;
-    (void)slot;
-    (void)stack;
-    (void)error;
-    return false;
+    Mc777Registry *registry = mc777_inv_registry_find(inventory, id);
+    if (registry != NULL) return registry;
+    char *name = mc777_inv_id_dup(id, error);
+    if (name == NULL) return NULL;
+    if (inventory->registry_count >= SIZE_MAX / sizeof(Mc777Registry) - 1U) {
+        free(name);
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    Mc777Registry *grown = realloc(inventory->registries,
+        (inventory->registry_count + 1U) * sizeof(Mc777Registry));
+    if (grown == NULL) {
+        free(name);
+        mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    inventory->registries = grown;
+    registry = &grown[inventory->registry_count++];
+    memset(registry, 0, sizeof(*registry));
+    registry->registry = name;
+    return registry;
 }
 
-/* Inventory.setSelectedSlot */
-static void mc777_inv_set_selected(McInventory *inventory,
-    int32_t slot)
+/* releases the tags of one registry */
+static void mc777_inv_tags_free(Mc777Tag *tags, size_t count)
 {
-    (void)inventory;
-    (void)slot;
+    if (tags == NULL) return;
+    for (size_t i = 0U; i < count; i++) {
+        free(tags[i].name);
+        free(tags[i].ids);
+    }
+    free(tags);
 }
 
-/* Inventory.removeFromSelected */
-static bool mc777_inv_remove_from_selected(McInventory *inventory, bool all,
-    McItemStack *removed, McError *error)
+/* releases the keys of one registry */
+static void mc777_inv_keys_free(char **keys, size_t count)
 {
-    (void)inventory;
-    (void)all;
-    (void)removed;
-    (void)error;
-    return false;
-}
-
-/* Player.containerMenu (the open menu or the InventoryMenu) */
-static Mc777Menu *mc777_inv_container_menu(McInventory *inventory)
-{
-    (void)inventory;
-    return NULL;
-}
-
-/* menu by container id: 0 the InventoryMenu, else the open menu with that id, NULL otherwise */
-static Mc777Menu *mc777_inv_menu_by_id(McInventory *inventory,
-    int32_t container_id)
-{
-    (void)inventory;
-    (void)container_id;
-    return NULL;
-}
-
-/* McMenuInfo of Player.containerMenu */
-static void mc777_inv_menu_info(const McInventory *inventory,
-    McMenuInfo *info)
-{
-    (void)inventory;
-    (void)info;
-}
-
-/* getSlot(slot).getItem() of a menu by container id, NULL when absent */
-static const McItemStack *mc777_inv_slot(const McInventory *inventory,
-    int32_t container_id, int32_t slot)
-{
-    (void)inventory;
-    (void)container_id;
-    (void)slot;
-    return NULL;
-}
-
-/* AbstractContainerMenu.getCarried of Player.containerMenu */
-static const McItemStack *mc777_inv_carried(const McInventory *inventory)
-{
-    (void)inventory;
-    return NULL;
-}
-
-/* ContainerData value of Player.containerMenu */
-static bool mc777_inv_data(const McInventory *inventory, int32_t index,
-    int32_t *value)
-{
-    (void)inventory;
-    (void)index;
-    (void)value;
-    return false;
+    if (keys == NULL) return;
+    for (size_t i = 0U; i < count; i++) free(keys[i]);
+    free(keys);
 }
 
 /* key of id in a registry: registry_data keys first, then mc777_static_registry_key */
 static const char *mc777_inv_registry_key(const McInventory *inventory,
     const char *registry, int32_t id)
 {
-    (void)inventory;
-    (void)registry;
-    (void)id;
-    return NULL;
+    Mc777InvId name;
+    if (registry == NULL || !mc777_inv_id_from_cstr(registry, &name)) {
+        return NULL;
+    }
+    const Mc777Registry *synced = mc777_inv_registry_find(inventory, &name);
+    if (synced != NULL && synced->key_count != 0U) {
+        return id >= 0 && (size_t)id < synced->key_count ? synced->keys[id]
+                                                           : NULL;
+    }
+    return mc777_static_registry_key(registry, id);
 }
 
 /* Holder.is(TagKey) with the tags of update_tags */
 static bool mc777_inv_tag_contains(const McInventory *inventory,
     const char *registry, const char *tag, int32_t id)
 {
-    (void)inventory;
-    (void)registry;
-    (void)tag;
-    (void)id;
+    Mc777InvId registry_name, tag_name;
+    if (!mc777_inv_id_from_cstr(registry, &registry_name)
+        || !mc777_inv_id_from_cstr(tag, &tag_name)) {
+        return false;
+    }
+    const Mc777Registry *synced = mc777_inv_registry_find(inventory,
+        &registry_name);
+    if (synced == NULL) return false;
+    for (size_t i = 0U; i < synced->tag_count; i++) {
+        if (!mc777_inv_id_matches(synced->tags[i].name, &tag_name)) continue;
+        for (size_t j = 0U; j < synced->tags[i].count; j++) {
+            if (synced->tags[i].ids[j] == id) return true;
+        }
+        return false;
+    }
     return false;
+}
+
+/* the tag of a registry by id, NULL when the registry has no such tag */
+static const Mc777Tag *mc777_inv_tag_find(const McInventory *inventory,
+    const char *registry, const Mc777InvId *tag)
+{
+    Mc777InvId registry_name;
+    if (!mc777_inv_id_from_cstr(registry, &registry_name)) return NULL;
+    const Mc777Registry *synced = mc777_inv_registry_find(inventory,
+        &registry_name);
+    if (synced == NULL) return NULL;
+    for (size_t i = 0U; i < synced->tag_count; i++) {
+        if (mc777_inv_id_matches(synced->tags[i].name, tag)) {
+            return &synced->tags[i];
+        }
+    }
+    return NULL;
+}
+
+/* number of keys registry_data gave a registry (0 when none) */
+static size_t mc777_inv_registry_size(const McInventory *inventory,
+    const char *registry)
+{
+    Mc777InvId name;
+    if (!mc777_inv_id_from_cstr(registry, &name)) return 0U;
+    const Mc777Registry *synced = mc777_inv_registry_find(inventory, &name);
+    return synced != NULL ? synced->key_count : 0U;
 }
 
 /* RecipePropertySet.test of an update_recipes item set */
 static bool mc777_inv_recipe_set_contains(const McInventory *inventory,
     Mc777RecipeSet set, int32_t item_id)
 {
-    (void)inventory;
-    (void)set;
-    (void)item_id;
+    if ((int)set < 0 || set >= MC777_RECIPE_SET_COUNT) return false;
+    const Mc777ItemSet *items = &inventory->recipe_sets[set];
+    for (size_t i = 0U; i < items->count; i++) {
+        if (items->items[i] == item_id) return true;
+    }
     return false;
 }
 
@@ -70952,9 +71466,15 @@ static bool mc777_inv_recipe_set_contains(const McInventory *inventory,
 static bool mc777_inv_ingredient_test(const McInventory *inventory,
     const Mc777Ingredient *ingredient, const McItemStack *stack)
 {
-    (void)inventory;
-    (void)ingredient;
-    (void)stack;
+    /* ItemStack.is(HolderSet): typeHolder is AIR for an empty stack */
+    const int32_t item = mc777_inv_stack_item(stack);
+    if (ingredient->tag != NULL) {
+        return mc777_inv_tag_contains(inventory, "minecraft:item",
+            ingredient->tag, item);
+    }
+    for (size_t i = 0U; i < ingredient->count; i++) {
+        if (ingredient->items[i] == item) return true;
+    }
     return false;
 }
 
@@ -70962,48 +71482,1468 @@ static bool mc777_inv_ingredient_test(const McInventory *inventory,
 static bool mc777_inv_item_enabled(const McInventory *inventory,
     int32_t item_id)
 {
-    (void)inventory;
-    (void)item_id;
-    return false;
+    if (item_id == 0) return true;
+    /* FeatureElement.isEnabled: requiredFeatures().isSubsetOf(enabled) */
+    return (mc777_item_required_features(item_id)
+        & ~inventory->enabled_features) == 0U;
+}
+
+/* ---- ItemCooldowns ---- */
+
+/* ItemCooldowns.getCooldownGroup: USE_COOLDOWN.cooldownGroup, else the item key */
+static bool mc777_inv_cooldown_group(const McItemStack *stack,
+    Mc777InvId *group)
+{
+    McBytes value;
+    if (!mc777_stack_is_empty(stack)
+        && mc777_stack_component(stack, MC777_DC_USE_COOLDOWN, &value)) {
+        /* UseCooldown.STREAM_CODEC: float seconds, Optional<Identifier> */
+        McReader reader;
+        float seconds = 0.0F;
+        bool present = false;
+        mc_reader_init(&reader, value.data, value.size);
+        if (mc_reader_float(&reader, &seconds)
+            && mc_reader_bool(&reader, &present) && present
+            && mc777_inv_read_id(&reader, group)) {
+            return true;
+        }
+    }
+    return mc777_inv_id_from_cstr(mc777_item_key(mc777_inv_stack_item(stack)),
+        group);
+}
+
+/* the cooldown of a group, NULL when none */
+static Mc777Cooldown *mc777_inv_cooldown_find(const McInventory *inventory,
+    const Mc777InvId *group)
+{
+    for (size_t i = 0U; i < inventory->cooldown_count; i++) {
+        if (mc777_inv_id_matches(inventory->cooldowns[i].group, group)) {
+            return &inventory->cooldowns[i];
+        }
+    }
+    return NULL;
+}
+
+/* ItemCooldowns.getCooldownPercent of a group with a partial tick of 0 */
+static float mc777_inv_cooldown_percent(const McInventory *inventory,
+    const Mc777InvId *group)
+{
+    const Mc777Cooldown *cooldown = mc777_inv_cooldown_find(inventory, group);
+    if (cooldown == NULL) return 0.0F;
+    const float duration = (float)(int32_t)((uint32_t)cooldown->end_time
+        - (uint32_t)cooldown->start_time);
+    const float remaining = (float)cooldown->end_time
+        - ((float)inventory->cooldown_tick_count + 0.0F);
+    const float percent = remaining / duration;
+    /* Mth.clamp(value, 0.0F, 1.0F) */
+    if (percent < 0.0F) return 0.0F;
+    return percent > 1.0F ? 1.0F : percent;
 }
 
 /* ItemCooldowns.isOnCooldown */
 static bool mc777_inv_on_cooldown(const McInventory *inventory,
     const McItemStack *stack)
 {
-    (void)inventory;
-    (void)stack;
-    return false;
+    Mc777InvId group;
+    if (!mc777_inv_cooldown_group(stack, &group)) return false;
+    return mc777_inv_cooldown_percent(inventory, &group) > 0.0F;
+}
+
+/* ItemCooldowns.addCooldown(Identifier, int) */
+static bool mc777_inv_add_cooldown(McInventory *inventory,
+    const Mc777InvId *group, int32_t time, McError *error)
+{
+    const int32_t start = inventory->cooldown_tick_count;
+    const int32_t end = (int32_t)((uint32_t)start + (uint32_t)time);
+    Mc777Cooldown *cooldown = mc777_inv_cooldown_find(inventory, group);
+    if (cooldown != NULL) {
+        cooldown->start_time = start;
+        cooldown->end_time = end;
+        return true;
+    }
+    char *name = mc777_inv_id_dup(group, error);
+    if (name == NULL) return false;
+    if (inventory->cooldown_count == inventory->cooldown_capacity) {
+        const size_t capacity = inventory->cooldown_capacity == 0U
+            ? 4U : inventory->cooldown_capacity * 2U;
+        Mc777Cooldown *grown = capacity <= SIZE_MAX / sizeof(Mc777Cooldown)
+            ? realloc(inventory->cooldowns, capacity * sizeof(Mc777Cooldown))
+            : NULL;
+        if (grown == NULL) {
+            free(name);
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        inventory->cooldowns = grown;
+        inventory->cooldown_capacity = capacity;
+    }
+    cooldown = &inventory->cooldowns[inventory->cooldown_count++];
+    cooldown->group = name;
+    cooldown->start_time = start;
+    cooldown->end_time = end;
+    return true;
+}
+
+/* removes cooldowns[index] (HashMap order never matters) */
+static void mc777_inv_cooldown_remove_at(McInventory *inventory, size_t index)
+{
+    free(inventory->cooldowns[index].group);
+    inventory->cooldowns[index] = inventory->cooldowns[inventory->cooldown_count - 1U];
+    inventory->cooldown_count--;
+}
+
+/* ItemCooldowns.removeCooldown */
+static void mc777_inv_remove_cooldown(McInventory *inventory,
+    const Mc777InvId *group)
+{
+    for (size_t i = 0U; i < inventory->cooldown_count; i++) {
+        if (mc777_inv_id_matches(inventory->cooldowns[i].group, group)) {
+            mc777_inv_cooldown_remove_at(inventory, i);
+            return;
+        }
+    }
 }
 
 /* ItemCooldowns.tick (the Player.tick step; called by INV-INT) */
 static void mc777_inv_player_tick(McInventory *inventory)
 {
-    (void)inventory;
+    inventory->cooldown_tick_count = (int32_t)((uint32_t)inventory->cooldown_tick_count + 1U);
+    size_t i = 0U;
+    while (i < inventory->cooldown_count) {
+        if (inventory->cooldowns[i].end_time <= inventory->cooldown_tick_count) {
+            mc777_inv_cooldown_remove_at(inventory, i);
+        } else {
+            i++;
+        }
+    }
+}
+
+/* releases every cooldown (new ItemCooldowns) */
+static void mc777_inv_cooldowns_free(McInventory *inventory)
+{
+    for (size_t i = 0U; i < inventory->cooldown_count; i++) {
+        free(inventory->cooldowns[i].group);
+    }
+    free(inventory->cooldowns);
+    inventory->cooldowns = NULL;
+    inventory->cooldown_count = 0U;
+    inventory->cooldown_capacity = 0U;
+    inventory->cooldown_tick_count = 0;
+}
+
+/* ---- Inventory, menus, sinks, equipment ---- */
+
+/* Inventory.getItem (NULL out of range) */
+static McItemStack *mc777_inv_item(McInventory *inventory,
+    int32_t slot)
+{
+    if (slot < 0 || slot >= MC777_INV_SIZE) return NULL;
+    return &inventory->items[slot];
+}
+
+/* Inventory.setItem */
+static bool mc777_inv_set_item(McInventory *inventory, int32_t slot,
+    const McItemStack *stack, McError *error)
+{
+    /* items.set(-1) throws; slots past EQUIPMENT_SLOT_MAPPING are ignored */
+    if (slot < 0) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    if (slot >= MC777_INV_SIZE) return true;
+    return mc777_stack_copy(&inventory->items[slot], stack, error);
+}
+
+/* Inventory.setSelectedSlot */
+static void mc777_inv_set_selected(McInventory *inventory,
+    int32_t slot)
+{
+    /* Inventory.isHotbarSlot, else IllegalArgumentException (ignored) */
+    if (slot >= 0 && slot < MC777_INV_HOTBAR_SIZE) inventory->selected = slot;
+}
+
+/* Inventory.removeFromSelected */
+static bool mc777_inv_remove_from_selected(McInventory *inventory, bool all,
+    McItemStack *removed, McError *error)
+{
+    McItemStack *selected = &inventory->items[inventory->selected];
+    if (mc777_stack_is_empty(selected)) {
+        mc777_stack_clear(removed);
+        return true;
+    }
+    /* Inventory.removeItem -> ContainerHelper.removeItem -> split */
+    return mc777_stack_split(selected, all ? selected->count : 1, removed,
+        error);
+}
+
+/* Player.containerMenu (the open menu or the InventoryMenu) */
+static Mc777Menu *mc777_inv_container_menu(McInventory *inventory)
+{
+    return inventory->menu_open ? &inventory->open_menu
+                                : &inventory->inventory_menu;
+}
+
+/* menu by container id: 0 the InventoryMenu, else the open menu with that id, NULL otherwise */
+static Mc777Menu *mc777_inv_menu_by_id(McInventory *inventory,
+    int32_t container_id)
+{
+    if (container_id == MC777_CONTAINER_ID_INVENTORY) {
+        return &inventory->inventory_menu;
+    }
+    if (inventory->menu_open && inventory->open_menu.container_id == container_id) {
+        return &inventory->open_menu;
+    }
+    return NULL;
+}
+
+/* McMenuInfo of Player.containerMenu */
+static void mc777_inv_menu_info(const McInventory *inventory,
+    McMenuInfo *info)
+{
+    const Mc777Menu *menu = inventory->menu_open ? &inventory->open_menu
+                                                 : &inventory->inventory_menu;
+    info->container_id = menu->container_id;
+    info->menu_type = inventory->menu_open ? menu->menu_type : MC_MENU_INVENTORY;
+    info->state_id = menu->state_id;
+    info->slot_count = menu->slot_count;
+    info->data_count = menu->data_count;
+}
+
+/* getSlot(slot).getItem() of a menu by container id, NULL when absent */
+static const McItemStack *mc777_inv_slot(const McInventory *inventory,
+    int32_t container_id, int32_t slot)
+{
+    McInventory *mutable_inventory = (McInventory *)inventory;
+    Mc777Menu *menu = mc777_inv_menu_by_id(mutable_inventory, container_id);
+    if (menu == NULL || slot < 0 || slot >= menu->slot_count) return NULL;
+    return mc777_menu_slot_stack(mutable_inventory, menu, slot);
+}
+
+/* AbstractContainerMenu.getCarried of Player.containerMenu */
+static const McItemStack *mc777_inv_carried(const McInventory *inventory)
+{
+    return inventory->menu_open ? &inventory->open_menu.carried
+                                : &inventory->inventory_menu.carried;
+}
+
+/* ContainerData value of Player.containerMenu */
+static bool mc777_inv_data(const McInventory *inventory, int32_t index,
+    int32_t *value)
+{
+    const Mc777Menu *menu = inventory->menu_open ? &inventory->open_menu
+                                                 : &inventory->inventory_menu;
+    if (index < 0 || index >= menu->data_count || index >= MC777_MENU_MAX_DATA) {
+        return false;
+    }
+    *value = menu->data[index];
+    return true;
 }
 
 /* Connection.send of one serverbound packet to the current sink */
 static void mc777_inv_send(McInventory *inventory, int32_t packet_id,
     const McPacket *packet)
 {
-    (void)inventory;
-    (void)packet_id;
-    (void)packet;
+    if (packet == NULL || packet->failed) {
+        inventory->out_failed = true;
+        return;
+    }
+    McPacketOutFn out = inventory->out;
+    void *userdata = inventory->out_userdata;
+    if (out == NULL) {
+        out = inventory->default_out;
+        userdata = inventory->default_userdata;
+    }
+    if (out == NULL) return;
+    out(userdata, packet_id, packet->data, packet->length);
 }
 
 /* installs the sink used when an action passes out == NULL (session sender) */
 static void mc777_inv_set_default_out(McInventory *inventory,
     McPacketOutFn out, void *userdata)
 {
-    (void)inventory;
-    (void)out;
-    (void)userdata;
+    inventory->default_out = out;
+    inventory->default_userdata = userdata;
+}
+
+/* EnchantmentHelper.getTridentSpinAttackStrength (vanilla riptide definition) */
+static float mc777_inv_spin_attack_strength(const McInventory *inventory,
+    const McItemStack *stack)
+{
+    McBytes value;
+    float strength = 0.0F; /* MutableFloat(0.0F) */
+    if (mc777_stack_is_empty(stack)
+        || !mc777_stack_component(stack, MC777_DC_ENCHANTMENTS, &value)) {
+        return strength;
+    }
+    /* ItemEnchantments.STREAM_CODEC: map of Holder<Enchantment> to level;
+     * a repeated holder keeps the last level */
+    McReader reader;
+    int32_t count = 0, level = 0;
+    bool riptide = false;
+    mc_reader_init(&reader, value.data, value.size);
+    if (!mc_reader_varint(&reader, &count) || count < 0) return strength;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0, entry_level = 0;
+        if (!mc_reader_varint(&reader, &id)
+            || !mc_reader_varint(&reader, &entry_level)) {
+            return strength;
+        }
+        const char *key = mc777_inv_registry_key(inventory,
+            "minecraft:enchantment", id);
+        if (key != NULL && strcmp(key, "minecraft:riptide") == 0) {
+            riptide = true;
+            level = entry_level;
+        }
+    }
+    if (riptide) {
+        /* AddValue.process: inputValue + LevelBasedValue.Linear.calculate */
+        strength = strength + (1.5F + 0.75F * (float)(level - 1));
+    }
+    return strength;
 }
 
 /* LivingEntity equipment view the physics reads (hands from selected/offhand, armor) */
 static void mc777_inv_sync_equipment(McInventory *inventory)
 {
-    (void)inventory;
+    if (inventory == NULL || inventory->player == NULL) return;
+    static const struct {
+        int32_t slot;
+        Mc777EquipmentSlot equipment;
+    } mapping[7] = {
+        { MC777_INV_SLOT_OFFHAND, MC777_SLOT_OFFHAND },
+        { MC777_INV_SLOT_FEET, MC777_SLOT_FEET },
+        { MC777_INV_SLOT_LEGS, MC777_SLOT_LEGS },
+        { MC777_INV_SLOT_CHEST, MC777_SLOT_CHEST },
+        { MC777_INV_SLOT_HEAD, MC777_SLOT_HEAD },
+        { MC777_INV_SLOT_BODY, MC777_SLOT_BODY },
+        { MC777_INV_SLOT_SADDLE, MC777_SLOT_SADDLE }
+    };
+    Mc777ItemStack *equipment = inventory->player->living.equipment;
+    /* PlayerEquipment.get(MAINHAND) is Inventory.getSelectedItem */
+    int32_t selected = inventory->selected;
+    if (selected < 0 || selected >= MC777_INV_HOTBAR_SIZE) selected = 0;
+    const McItemStack *hand = &inventory->items[selected];
+    mc777_inv_project_stack(hand, &equipment[MC777_SLOT_MAINHAND]);
+    equipment[MC777_SLOT_MAINHAND].spin_attack_strength =
+        mc777_inv_spin_attack_strength(inventory, hand);
+    for (size_t i = 0U; i < 7U; i++) {
+        const McItemStack *stack = &inventory->items[mapping[i].slot];
+        mc777_inv_project_stack(stack, &equipment[mapping[i].equipment]);
+        equipment[mapping[i].equipment].spin_attack_strength =
+            mc777_inv_spin_attack_strength(inventory, stack);
+    }
+}
+
+/* ---- McInventory lifetime ---- */
+
+/* releases ClientSideMerchant offers */
+static void mc777_inv_offers_free(Mc777MerchantOffer *offers, size_t count)
+{
+    if (offers == NULL) return;
+    for (size_t i = 0U; i < count; i++) {
+        mc777_stack_clear(&offers[i].cost_a);
+        mc777_stack_clear(&offers[i].cost_b);
+        mc777_stack_clear(&offers[i].result);
+    }
+    free(offers);
+}
+
+/* releases update_recipes data (ClientRecipeContainer of a new ClientPacketListener) */
+static void mc777_inv_recipes_free(McInventory *inventory)
+{
+    for (size_t i = 0U; i < MC777_RECIPE_SET_COUNT; i++) {
+        free(inventory->recipe_sets[i].items);
+        memset(&inventory->recipe_sets[i], 0, sizeof(inventory->recipe_sets[i]));
+    }
+    for (size_t i = 0U; i < inventory->stonecutter_count; i++) {
+        free(inventory->stonecutter[i].tag);
+        free(inventory->stonecutter[i].items);
+    }
+    free(inventory->stonecutter);
+    inventory->stonecutter = NULL;
+    inventory->stonecutter_count = 0U;
+}
+
+/* releases every synced registry key and tag */
+static void mc777_inv_registries_free(McInventory *inventory)
+{
+    for (size_t i = 0U; i < inventory->registry_count; i++) {
+        free(inventory->registries[i].registry);
+        mc777_inv_keys_free(inventory->registries[i].keys,
+            inventory->registries[i].key_count);
+        mc777_inv_tags_free(inventory->registries[i].tags,
+            inventory->registries[i].tag_count);
+    }
+    free(inventory->registries);
+    inventory->registries = NULL;
+    inventory->registry_count = 0U;
+}
+
+/* new Inventory, InventoryMenu and MultiPlayerGameMode for the player */
+static bool mc777_inv_init(McInventory *inventory, McLocalPlayer *player,
+    McError *error)
+{
+    memset(inventory, 0, sizeof(*inventory));
+    inventory->player = player;
+    inventory->selected = 0;
+    /* CommonListenerCookie of a new connection: FeatureFlags.DEFAULT_FLAGS */
+    inventory->enabled_features = MC777_FEATURE_VANILLA;
+    if (!mc777_menu_init_inventory(inventory, &inventory->inventory_menu,
+            error)) {
+        return false;
+    }
+    mc777_gm_on_login(inventory);
+    return true;
+}
+
+/* releases every owned stack, menu, tag and cooldown */
+static void mc777_inv_free(McInventory *inventory)
+{
+    for (size_t i = 0U; i < MC777_INV_SIZE; i++) {
+        mc777_stack_clear(&inventory->items[i]);
+    }
+    mc777_menu_free(&inventory->inventory_menu);
+    mc777_menu_free(&inventory->open_menu);
+    inventory->menu_open = false;
+    mc777_inv_cooldowns_free(inventory);
+    mc777_inv_registries_free(inventory);
+    mc777_inv_recipes_free(inventory);
+}
+
+/* MultiPlayerGameMode.createPlayer: a new LocalPlayer, its Inventory, InventoryMenu and ItemCooldowns */
+static bool mc777_inv_new_player(McInventory *inventory, McError *error)
+{
+    Mc777Menu *menu = mc777_inv_calloc(1U, sizeof(*menu), error);
+    if (menu == NULL) return false;
+    if (!mc777_menu_init_inventory(inventory, menu, error)) {
+        mc777_menu_free(menu);
+        free(menu);
+        return false;
+    }
+    for (size_t i = 0U; i < MC777_INV_SIZE; i++) {
+        mc777_stack_clear(&inventory->items[i]);
+    }
+    inventory->selected = 0;
+    mc777_menu_free(&inventory->inventory_menu);
+    inventory->inventory_menu = *menu;
+    free(menu);
+    mc777_menu_free(&inventory->open_menu);
+    inventory->menu_open = false;
+    mc777_inv_cooldowns_free(inventory);
+    return true;
+}
+
+/* ClientPacketListener.handleRespawn/handleLogin: a new LocalPlayer (Inventory, InventoryMenu) */
+static void mc777_inv_reset_player(McInventory *inventory)
+{
+    (void)mc777_inv_new_player(inventory, NULL);
+}
+
+/* ClientPacketListener.handleConfigurationStart: a new RegistryDataCollector (registry_data keys and their tags reset) */
+static void mc777_inv_configuration_start(McInventory *inventory)
+{
+    /* the dynamic registries (those registry_data named) are rebuilt with
+     * only the tags of this configuration; static registry tags stay until
+     * replaced */
+    for (size_t i = 0U; i < inventory->registry_count; i++) {
+        Mc777Registry *registry = &inventory->registries[i];
+        if (registry->key_count == 0U) continue;
+        mc777_inv_keys_free(registry->keys, registry->key_count);
+        mc777_inv_tags_free(registry->tags, registry->tag_count);
+        registry->keys = NULL;
+        registry->key_count = 0U;
+        registry->tags = NULL;
+        registry->tag_count = 0U;
+    }
+}
+
+/* ---- clientbound PLAY packets ---- */
+
+/* ClientboundContainerClosePacket: LocalPlayer.clientSideCloseContainer */
+static bool mc777_inv_handle_container_close(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    int32_t container_id = 0;
+    if (!mc_reader_varint(reader, &container_id)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    return mc777_gm_client_side_close(inventory, error);
+}
+
+/* ClientPacketListener.handleContainerContent */
+static bool mc777_inv_handle_container_content(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    int32_t container_id = 0, state_id = 0, count = 0;
+    if (!mc_reader_varint(reader, &container_id)
+        || !mc_reader_varint(reader, &state_id)
+        || !mc777_inv_read_count(reader, &count)) {
+        return false;
+    }
+    McItemStack *items = mc777_inv_calloc((size_t)count, sizeof(*items), error);
+    McItemStack carried;
+    memset(&carried, 0, sizeof(carried));
+    if (items == NULL) return false;
+    bool ok = true;
+    for (int32_t i = 0; ok && i < count; i++) {
+        ok = mc777_stack_read(&items[i], reader, error);
+    }
+    ok = ok && mc777_stack_read(&carried, reader, error)
+        && mc_reader_remaining(reader) == 0U;
+    if (ok) {
+        Mc777Menu *menu = container_id == MC777_CONTAINER_ID_INVENTORY
+            ? &inventory->inventory_menu
+            : (container_id == mc777_inv_container_menu(inventory)->container_id
+                ? mc777_inv_container_menu(inventory) : NULL);
+        if (menu != NULL) {
+            /* initializeContents: getSlot(i) throws past the last slot */
+            if (count > menu->slot_count) {
+                reader->failed = true;
+                ok = false;
+            } else {
+                ok = mc777_menu_initialize_contents(inventory, menu, state_id,
+                    items, (size_t)count, &carried, error);
+            }
+        }
+    }
+    for (int32_t i = 0; i < count; i++) mc777_stack_clear(&items[i]);
+    free(items);
+    mc777_stack_clear(&carried);
+    return ok;
+}
+
+/* ClientPacketListener.handleContainerSetData */
+static bool mc777_inv_handle_container_set_data(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    int32_t container_id = 0;
+    int16_t index = 0, value = 0;
+    (void)error;
+    if (!mc_reader_varint(reader, &container_id)
+        || !mc_reader_i16(reader, &index) || !mc_reader_i16(reader, &value)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    Mc777Menu *menu = mc777_inv_container_menu(inventory);
+    if (menu->container_id != container_id) return true;
+    /* dataSlots.get(id) throws out of range */
+    if (index < 0 || index >= menu->data_count || index >= MC777_MENU_MAX_DATA) {
+        reader->failed = true;
+        return false;
+    }
+    mc777_menu_set_data(inventory, menu, index, value);
+    return true;
+}
+
+/* ClientPacketListener.handleContainerSetSlot */
+static bool mc777_inv_handle_container_set_slot(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    int32_t container_id = 0, state_id = 0;
+    int16_t slot = 0;
+    McItemStack stack;
+    memset(&stack, 0, sizeof(stack));
+    if (!mc_reader_varint(reader, &container_id)
+        || !mc_reader_varint(reader, &state_id)
+        || !mc_reader_i16(reader, &slot)
+        || !mc777_stack_read(&stack, reader, error)) {
+        mc777_stack_clear(&stack);
+        return false;
+    }
+    bool ok = mc_reader_remaining(reader) == 0U;
+    if (ok) {
+        Mc777Menu *menu = container_id == MC777_CONTAINER_ID_INVENTORY
+            ? &inventory->inventory_menu
+            : (container_id == mc777_inv_container_menu(inventory)->container_id
+                ? mc777_inv_container_menu(inventory) : NULL);
+        if (menu != NULL) {
+            /* AbstractContainerMenu.setItem: getSlot throws out of range */
+            if (slot < 0 || slot >= menu->slot_count) {
+                reader->failed = true;
+                ok = false;
+            } else {
+                ok = mc777_menu_set_item(inventory, menu, slot, state_id,
+                    &stack, error);
+            }
+        }
+    }
+    mc777_stack_clear(&stack);
+    return ok;
+}
+
+/* ClientPacketListener.handleItemCooldown */
+static bool mc777_inv_handle_cooldown(McInventory *inventory, McReader *reader,
+    McError *error)
+{
+    Mc777InvId group;
+    int32_t duration = 0;
+    if (!mc777_inv_read_id(reader, &group)
+        || !mc_reader_varint(reader, &duration)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    if (duration == 0) {
+        mc777_inv_remove_cooldown(inventory, &group);
+        return true;
+    }
+    return mc777_inv_add_cooldown(inventory, &group, duration, error);
+}
+
+/* ClientPacketListener.handleMountScreenOpen */
+static bool mc777_inv_handle_mount_screen_open(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    int32_t container_id = 0, columns = 0, entity_id = 0;
+    if (!mc_reader_varint(reader, &container_id)
+        || !mc_reader_varint(reader, &columns)
+        || !mc_reader_i32(reader, &entity_id)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    Mc777Menu *menu = mc777_inv_calloc(1U, sizeof(*menu), error);
+    if (menu == NULL) return false;
+    if (!mc777_menu_open_mount(inventory, menu, container_id, columns,
+            entity_id, error)) {
+        mc777_menu_free(menu);
+        free(menu);
+        return false;
+    }
+    /* setScreen: the old screen's menu is removed */
+    if (inventory->menu_open
+        && !mc777_menu_removed(inventory, &inventory->open_menu, error)) {
+        mc777_menu_free(menu);
+        free(menu);
+        return false;
+    }
+    mc777_menu_free(&inventory->open_menu);
+    inventory->open_menu = *menu;
+    inventory->menu_open = true;
+    free(menu);
+    return true;
+}
+
+/* ClientPacketListener.handleOpenScreen (MenuScreens.create) */
+static bool mc777_inv_handle_open_screen(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    int32_t container_id = 0, menu_type = 0;
+    if (!mc_reader_varint(reader, &container_id)
+        || !mc_reader_varint(reader, &menu_type)) {
+        return false;
+    }
+    /* ByteBufCodecs.registry(Registries.MENU): byIdOrThrow */
+    if (menu_type < 0 || menu_type >= MC777_MENU_TYPE_COUNT) {
+        reader->failed = true;
+        return false;
+    }
+    /* ComponentSerialization.TRUSTED_STREAM_CODEC title */
+    if (!mc777_inv_read_tag(reader) || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    Mc777Menu *menu = mc777_inv_calloc(1U, sizeof(*menu), error);
+    if (menu == NULL) return false;
+    if (!mc777_menu_open(inventory, menu, container_id, menu_type, error)) {
+        mc777_menu_free(menu);
+        free(menu);
+        return false;
+    }
+    if (inventory->menu_open
+        && !mc777_menu_removed(inventory, &inventory->open_menu, error)) {
+        mc777_menu_free(menu);
+        free(menu);
+        return false;
+    }
+    mc777_menu_free(&inventory->open_menu);
+    inventory->open_menu = *menu;
+    inventory->menu_open = true;
+    free(menu);
+    return true;
+}
+
+/* ClientPacketListener.handleSetCursorItem */
+static bool mc777_inv_handle_set_cursor_item(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    McItemStack stack;
+    memset(&stack, 0, sizeof(stack));
+    bool ok = mc777_stack_read(&stack, reader, error)
+        && mc_reader_remaining(reader) == 0U;
+    if (ok) {
+        ok = mc777_menu_set_carried(mc777_inv_container_menu(inventory),
+            &stack, error);
+    }
+    mc777_stack_clear(&stack);
+    return ok;
+}
+
+/* ClientPacketListener.handleSetHeldSlot */
+static bool mc777_inv_handle_set_held_slot(McInventory *inventory,
+    McReader *reader)
+{
+    int32_t slot = 0;
+    if (!mc_reader_varint(reader, &slot) || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* Inventory.isHotbarSlot, then Inventory.setSelectedSlot */
+    mc777_inv_set_selected(inventory, slot);
+    return true;
+}
+
+/* ClientPacketListener.handleSetPlayerInventory */
+static bool mc777_inv_handle_set_player_inventory(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    int32_t slot = 0;
+    McItemStack stack;
+    memset(&stack, 0, sizeof(stack));
+    if (!mc_reader_varint(reader, &slot)
+        || !mc777_stack_read(&stack, reader, error)) {
+        mc777_stack_clear(&stack);
+        return false;
+    }
+    if (mc_reader_remaining(reader) != 0U) {
+        mc777_stack_clear(&stack);
+        return false;
+    }
+    /* Inventory.setItem: items.set(-1) throws, slots past 42 are ignored */
+    if (slot < 0) {
+        mc777_stack_clear(&stack);
+        reader->failed = true;
+        return false;
+    }
+    if (slot < MC777_INV_SIZE) {
+        mc777_stack_clear(&inventory->items[slot]);
+        inventory->items[slot] = stack;
+    } else {
+        mc777_stack_clear(&stack);
+    }
+    return true;
+}
+
+/* ItemCost.STREAM_CODEC (the DataComponentExactPredicate list stored as an added-only patch, unnormalized) */
+static bool mc777_inv_read_item_cost(McReader *reader, McItemStack *cost,
+    McError *error)
+{
+    int32_t item_id = 0, count = 0, components = 0;
+    memset(cost, 0, sizeof(*cost));
+    if (!mc_reader_varint(reader, &item_id)) return false;
+    if (item_id < 0 || item_id >= MC777_GEN_ITEM_COUNT) {
+        reader->failed = true;
+        return false;
+    }
+    if (!mc_reader_varint(reader, &count)
+        || !mc777_inv_read_count(reader, &components)) {
+        return false;
+    }
+    const size_t start = reader->offset;
+    for (int32_t i = 0; i < components; i++) {
+        int32_t type = 0;
+        if (!mc_reader_varint(reader, &type)) return false;
+        /* TypedDataComponent.STREAM_CODEC */
+        if (type < 0 || type >= MC777_DC_TYPE_COUNT
+            || !mc777_component_skip(type, reader) || reader->failed) {
+            reader->failed = true;
+            return false;
+        }
+    }
+    cost->item_id = item_id;
+    cost->count = count;
+    if (components == 0) return true;
+    const size_t body = reader->offset - start;
+    const size_t size = mc777_inv_varint_size(components) + 1U + body;
+    cost->components = mc777_inv_calloc(size, 1U, error);
+    if (cost->components == NULL) return false;
+    McPacket packet;
+    mc_packet_init(&packet, cost->components, size);
+    mc_packet_varint(&packet, components);
+    mc_packet_varint(&packet, 0);
+    mc_packet_bytes(&packet, reader->data + start, body);
+    cost->components_size = size;
+    if (packet.failed) {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+        return false;
+    }
+    return true;
+}
+
+/* MerchantOffer.createFromStream */
+static bool mc777_inv_read_offer(McReader *reader, Mc777MerchantOffer *offer,
+    McError *error)
+{
+    bool has_cost_b = false, exhausted = false;
+    if (!mc777_inv_read_item_cost(reader, &offer->cost_a, error)
+        || !mc777_stack_read(&offer->result, reader, error)) {
+        return false;
+    }
+    /* ItemStack.STREAM_CODEC: "Empty ItemStack not allowed" */
+    if (mc777_stack_is_empty(&offer->result)) {
+        reader->failed = true;
+        return false;
+    }
+    if (!mc_reader_bool(reader, &has_cost_b)) return false;
+    if (has_cost_b && !mc777_inv_read_item_cost(reader, &offer->cost_b, error)) {
+        return false;
+    }
+    if (!mc_reader_bool(reader, &exhausted)
+        || !mc_reader_i32(reader, &offer->uses)
+        || !mc_reader_i32(reader, &offer->max_uses)
+        || !mc_reader_i32(reader, &offer->xp)
+        || !mc_reader_i32(reader, &offer->special_price_diff)
+        || !mc_reader_float(reader, &offer->price_multiplier)
+        || !mc_reader_i32(reader, &offer->demand)) {
+        return false;
+    }
+    offer->out_of_stock = exhausted;
+    /* MerchantOffer.setToOutOfStock */
+    if (exhausted) offer->uses = offer->max_uses;
+    return true;
+}
+
+/* ClientPacketListener.handleMerchantOffers */
+static bool mc777_inv_handle_merchant_offers(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    int32_t container_id = 0, count = 0, level = 0, xp = 0;
+    bool show_progress = false, can_restock = false;
+    if (!mc_reader_varint(reader, &container_id)
+        || !mc777_inv_read_count(reader, &count)) {
+        return false;
+    }
+    Mc777MerchantOffer *offers = mc777_inv_calloc((size_t)count,
+        sizeof(*offers), error);
+    if (offers == NULL) return false;
+    bool ok = true;
+    for (int32_t i = 0; ok && i < count; i++) {
+        ok = mc777_inv_read_offer(reader, &offers[i], error);
+    }
+    ok = ok && mc_reader_varint(reader, &level) && mc_reader_varint(reader, &xp)
+        && mc_reader_bool(reader, &show_progress)
+        && mc_reader_bool(reader, &can_restock)
+        && mc_reader_remaining(reader) == 0U;
+    Mc777Menu *menu = mc777_inv_container_menu(inventory);
+    if (!ok || menu->container_id != container_id
+        || !inventory->menu_open || menu->menu_type != MC_MENU_MERCHANT) {
+        mc777_inv_offers_free(offers, (size_t)count);
+        return ok;
+    }
+    /* MerchantMenu.setOffers, setXp, setMerchantLevel, setShowProgressBar, setCanRestock */
+    mc777_inv_offers_free(menu->offers, menu->offer_count);
+    menu->offers = offers;
+    menu->offer_count = (size_t)count;
+    menu->merchant_xp = xp;
+    menu->merchant_level = level;
+    menu->merchant_show_progress = show_progress;
+    menu->merchant_can_restock = can_restock;
+    return true;
+}
+
+/* ByteBufCodecs.holderSet(Registries.ITEM) decode; *tag (owned) or *items (owned) */
+static bool mc777_inv_read_item_holder_set(const McInventory *inventory,
+    McReader *reader, char **tag, int32_t **items, size_t *count,
+    McError *error)
+{
+    int32_t encoded = 0;
+    *tag = NULL;
+    *items = NULL;
+    *count = 0U;
+    if (!mc_reader_varint(reader, &encoded)) return false;
+    if (encoded == 0) {
+        Mc777InvId name;
+        if (!mc777_inv_read_id(reader, &name)) return false;
+        /* Registry.get(TagKey).orElseThrow() */
+        if (mc777_inv_tag_find(inventory, "minecraft:item", &name) == NULL) {
+            reader->failed = true;
+            return false;
+        }
+        *tag = mc777_inv_id_dup(&name, error);
+        return *tag != NULL;
+    }
+    /* new ArrayList(Math.min(count, 65536)) throws for a negative count */
+    if (encoded < 0 || (size_t)(encoded - 1) > mc_reader_remaining(reader)) {
+        reader->failed = true;
+        return false;
+    }
+    const size_t size = (size_t)(encoded - 1);
+    int32_t *ids = mc777_inv_calloc(size, sizeof(*ids), error);
+    if (ids == NULL) return false;
+    for (size_t i = 0U; i < size; i++) {
+        if (!mc_reader_varint(reader, &ids[i])) {
+            free(ids);
+            return false;
+        }
+        if (ids[i] < 0 || ids[i] >= MC777_GEN_ITEM_COUNT) {
+            reader->failed = true;
+            free(ids);
+            return false;
+        }
+    }
+    *items = ids;
+    *count = size;
+    return true;
+}
+
+/* SlotDisplay.STREAM_CODEC decode (the value is not kept) */
+static bool mc777_inv_skip_slot_display(const McInventory *inventory,
+    McReader *reader, int depth, McError *error)
+{
+    int32_t type = 0;
+    if (depth > MC777_INV_SLOT_DISPLAY_DEPTH || !mc_reader_varint(reader, &type)
+        || type < 0 || type >= MC777_INV_SLOT_DISPLAY_TYPES) {
+        reader->failed = true;
+        return false;
+    }
+    switch (type) {
+    case MC777_INV_DISPLAY_EMPTY:
+    case MC777_INV_DISPLAY_ANY_FUEL:
+        return true;
+    case MC777_INV_DISPLAY_WITH_ANY_POTION:
+        return mc777_inv_skip_slot_display(inventory, reader, depth + 1, error);
+    case MC777_INV_DISPLAY_ONLY_WITH_COMPONENT: {
+        int32_t component = 0;
+        if (!mc777_inv_skip_slot_display(inventory, reader, depth + 1, error)
+            || !mc_reader_varint(reader, &component)) {
+            return false;
+        }
+        if (component < 0 || component >= MC777_DC_TYPE_COUNT) {
+            reader->failed = true;
+            return false;
+        }
+        return true;
+    }
+    case MC777_INV_DISPLAY_ITEM: {
+        int32_t item = 0;
+        if (!mc_reader_varint(reader, &item)) return false;
+        if (item < 0 || item >= MC777_GEN_ITEM_COUNT) {
+            reader->failed = true;
+            return false;
+        }
+        return true;
+    }
+    case MC777_INV_DISPLAY_ITEM_STACK: {
+        /* ItemStackTemplate.STREAM_CODEC */
+        int32_t item = 0, count = 0;
+        Mc777InvPatchEntry *entries = NULL;
+        size_t entry_count = 0U;
+        if (!mc_reader_varint(reader, &item)) return false;
+        if (item < 0 || item >= MC777_GEN_ITEM_COUNT) {
+            reader->failed = true;
+            return false;
+        }
+        if (!mc_reader_varint(reader, &count)
+            || !mc777_inv_patch_decode(reader, &entries, &entry_count, error)) {
+            return false;
+        }
+        free(entries);
+        /* "Item must be non-empty" */
+        if (count == 0 || item == 0) {
+            reader->failed = true;
+            return false;
+        }
+        return true;
+    }
+    case MC777_INV_DISPLAY_TAG: {
+        char *tag = NULL;
+        int32_t *items = NULL;
+        size_t count = 0U;
+        const bool ok = mc777_inv_read_item_holder_set(inventory, reader, &tag,
+            &items, &count, error);
+        free(tag);
+        free(items);
+        return ok;
+    }
+    case MC777_INV_DISPLAY_DYED:
+    case MC777_INV_DISPLAY_WITH_REMAINDER:
+        return mc777_inv_skip_slot_display(inventory, reader, depth + 1, error)
+            && mc777_inv_skip_slot_display(inventory, reader, depth + 1, error);
+    case MC777_INV_DISPLAY_SMITHING_TRIM: {
+        int32_t pattern = 0;
+        if (!mc777_inv_skip_slot_display(inventory, reader, depth + 1, error)
+            || !mc777_inv_skip_slot_display(inventory, reader, depth + 1, error)
+            || !mc_reader_varint(reader, &pattern)) {
+            return false;
+        }
+        /* TrimPattern.STREAM_CODEC: ByteBufCodecs.holder (0 = direct) */
+        if (pattern == 0) {
+            Mc777InvId asset;
+            bool decal = false;
+            return mc777_inv_read_id(reader, &asset) && mc777_inv_read_tag(reader)
+                && mc_reader_bool(reader, &decal);
+        }
+        if (pattern < 0 || (size_t)(pattern - 1)
+                >= mc777_inv_registry_size(inventory, "minecraft:trim_pattern")) {
+            reader->failed = true;
+            return false;
+        }
+        return true;
+    }
+    default: {
+        /* MC777_INV_DISPLAY_COMPOSITE */
+        int32_t count = 0;
+        if (!mc777_inv_read_count(reader, &count)) return false;
+        for (int32_t i = 0; i < count; i++) {
+            if (!mc777_inv_skip_slot_display(inventory, reader, depth + 1,
+                    error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    }
+}
+
+/* ClientPacketListener.handleUpdateRecipes (ClientRecipeContainer) */
+static bool mc777_inv_handle_update_recipes(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    Mc777ItemSet sets[MC777_RECIPE_SET_COUNT];
+    Mc777Ingredient *stonecutter = NULL;
+    int32_t set_count = 0, entry_count = 0;
+    size_t parsed = 0U;
+    bool ok = true;
+    memset(sets, 0, sizeof(sets));
+    if (!mc777_inv_read_count(reader, &set_count)) return false;
+    for (int32_t i = 0; ok && i < set_count; i++) {
+        Mc777InvId key;
+        int32_t count = 0;
+        ok = mc777_inv_read_id(reader, &key) && mc777_inv_read_count(reader, &count);
+        if (!ok) break;
+        int32_t *items = mc777_inv_calloc((size_t)count, sizeof(*items), error);
+        if (items == NULL) {
+            ok = false;
+            break;
+        }
+        for (int32_t j = 0; ok && j < count; j++) {
+            ok = mc_reader_varint(reader, &items[j]);
+            /* Item.STREAM_CODEC: byIdOrThrow */
+            if (ok && (items[j] < 0 || items[j] >= MC777_GEN_ITEM_COUNT)) {
+                reader->failed = true;
+                ok = false;
+            }
+        }
+        size_t set = MC777_RECIPE_SET_COUNT;
+        if (ok && key.ns.size == 0U) key.ns = mc777_inv_id_ns(&key);
+        for (size_t s = 0U; ok && s < MC777_RECIPE_SET_COUNT; s++) {
+            const size_t length = strlen(mc777_inv_recipe_set_names[s]);
+            if (key.ns.size == sizeof(mc777_inv_default_ns) - 1U
+                && memcmp(key.ns.data, mc777_inv_default_ns, key.ns.size) == 0
+                && key.path.size == length
+                && memcmp(key.path.data, mc777_inv_recipe_set_names[s], length) == 0) {
+                set = s;
+            }
+        }
+        if (!ok || set == MC777_RECIPE_SET_COUNT) {
+            /* a key no client lookup uses */
+            free(items);
+            continue;
+        }
+        /* HashMap.put: a repeated key keeps the last set */
+        free(sets[set].items);
+        sets[set].items = items;
+        sets[set].count = (size_t)count;
+        sets[set].present = true;
+    }
+    ok = ok && mc777_inv_read_count(reader, &entry_count);
+    if (ok) {
+        stonecutter = mc777_inv_calloc((size_t)entry_count, sizeof(*stonecutter),
+            error);
+        ok = stonecutter != NULL;
+    }
+    for (int32_t i = 0; ok && i < entry_count; i++) {
+        Mc777Ingredient *ingredient = &stonecutter[i];
+        ok = mc777_inv_read_item_holder_set(inventory, reader, &ingredient->tag,
+            &ingredient->items, &ingredient->count, error);
+        parsed = (size_t)i + 1U;
+        if (ok && ingredient->tag == NULL) {
+            /* new Ingredient(HolderSet): not empty, no air */
+            if (ingredient->count == 0U) ok = false;
+            for (size_t j = 0U; ok && j < ingredient->count; j++) {
+                if (ingredient->items[j] == 0) ok = false;
+            }
+            if (!ok) reader->failed = true;
+        }
+        ok = ok && mc777_inv_skip_slot_display(inventory, reader, 0, error);
+    }
+    ok = ok && mc_reader_remaining(reader) == 0U;
+    if (!ok) {
+        for (size_t s = 0U; s < MC777_RECIPE_SET_COUNT; s++) free(sets[s].items);
+        for (size_t i = 0U; stonecutter != NULL && i < parsed; i++) {
+            free(stonecutter[i].tag);
+            free(stonecutter[i].items);
+        }
+        free(stonecutter);
+        return false;
+    }
+    mc777_inv_recipes_free(inventory);
+    memcpy(inventory->recipe_sets, sets, sizeof(sets));
+    inventory->stonecutter = stonecutter;
+    inventory->stonecutter_count = (size_t)entry_count;
+    return true;
+}
+
+/* releases parsed update_tags payloads */
+static void mc777_inv_tag_payloads_free(Mc777InvTagPayload *payloads,
+    size_t count)
+{
+    if (payloads == NULL) return;
+    for (size_t i = 0U; i < count; i++) {
+        mc777_inv_tags_free(payloads[i].tags, payloads[i].tag_count);
+    }
+    free(payloads);
+}
+
+/* TagNetworkSerialization.NetworkPayload.STREAM_CODEC decode (a repeated tag keeps the last list) */
+static bool mc777_inv_read_tag_payload(McReader *reader,
+    Mc777InvTagPayload *payload, McError *error)
+{
+    int32_t count = 0;
+    if (!mc777_inv_read_id(reader, &payload->registry)
+        || !mc777_inv_read_count(reader, &count)) {
+        return false;
+    }
+    payload->tags = mc777_inv_calloc((size_t)count, sizeof(Mc777Tag), error);
+    if (payload->tags == NULL) return false;
+    for (int32_t i = 0; i < count; i++) {
+        Mc777InvId name;
+        int32_t size = 0;
+        if (!mc777_inv_read_id(reader, &name)
+            || !mc777_inv_read_count(reader, &size)) {
+            return false;
+        }
+        int32_t *ids = mc777_inv_calloc((size_t)size, sizeof(*ids), error);
+        if (ids == NULL) return false;
+        for (int32_t j = 0; j < size; j++) {
+            if (!mc_reader_varint(reader, &ids[j])) {
+                free(ids);
+                return false;
+            }
+        }
+        size_t slot = 0U;
+        while (slot < payload->tag_count
+            && !mc777_inv_id_matches(payload->tags[slot].name, &name)) {
+            slot++;
+        }
+        if (slot == payload->tag_count) {
+            payload->tags[slot].name = mc777_inv_id_dup(&name, error);
+            if (payload->tags[slot].name == NULL) {
+                free(ids);
+                return false;
+            }
+            payload->tag_count++;
+        } else {
+            free(payload->tags[slot].ids);
+        }
+        /* deserializeTagsFromNetwork drops ids the registry lacks; a lookup
+         * by a valid id cannot tell the difference */
+        payload->tags[slot].ids = ids;
+        payload->tags[slot].count = (size_t)size;
+    }
+    return true;
+}
+
+/* ClientboundUpdateTagsPacket.STREAM_CODEC decode into payloads */
+static bool mc777_inv_read_tags_packet(McReader *reader,
+    Mc777InvTagPayload **payloads, size_t *count, McError *error)
+{
+    int32_t registries = 0;
+    *payloads = NULL;
+    *count = 0U;
+    if (!mc777_inv_read_count(reader, &registries)) return false;
+    Mc777InvTagPayload *parsed = mc777_inv_calloc((size_t)registries,
+        sizeof(*parsed), error);
+    if (parsed == NULL) return false;
+    for (int32_t i = 0; i < registries; i++) {
+        *count = (size_t)i + 1U;
+        *payloads = parsed;
+        if (!mc777_inv_read_tag_payload(reader, &parsed[i], error)) return false;
+    }
+    *payloads = parsed;
+    *count = (size_t)registries;
+    return mc_reader_remaining(reader) == 0U;
+}
+
+/* Registry.PendingTags.apply per registry (IdentityHashMap: a repeated registry keeps the last payload) */
+static bool mc777_inv_apply_tags(McInventory *inventory,
+    Mc777InvTagPayload *payloads, size_t count, McError *error)
+{
+    for (size_t i = 0U; i < count; i++) {
+        if (mc777_inv_registry_obtain(inventory, &payloads[i].registry, error)
+            == NULL) {
+            return false;
+        }
+    }
+    for (size_t i = 0U; i < count; i++) {
+        Mc777Registry *registry = mc777_inv_registry_find(inventory,
+            &payloads[i].registry);
+        mc777_inv_tags_free(registry->tags, registry->tag_count);
+        registry->tags = payloads[i].tags;
+        registry->tag_count = payloads[i].tag_count;
+        payloads[i].tags = NULL;
+        payloads[i].tag_count = 0U;
+    }
+    return true;
+}
+
+/* ClientPacketListener.handleUpdateTags / ClientConfigurationPacketListenerImpl.handleUpdateTags */
+static bool mc777_inv_handle_update_tags(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    Mc777InvTagPayload *payloads = NULL;
+    size_t count = 0U;
+    const bool ok = mc777_inv_read_tags_packet(reader, &payloads, &count, error)
+        && mc777_inv_apply_tags(inventory, payloads, count, error);
+    mc777_inv_tag_payloads_free(payloads, count);
+    return ok;
+}
+
+/* CommonPlayerSpawnInfo.STREAM_CODEC (read as the LOCAL-PLAYER slot reads it) */
+static bool mc777_inv_read_spawn_info(McReader *reader)
+{
+    int32_t dimension_type = 0, game_mode = 0, previous = 0;
+    int32_t portal_cooldown = 0, sea_level = 0;
+    int64_t seed = 0;
+    bool debug = false, flat = false, has_death_location = false;
+    McBytes dimension;
+    if (!mc_reader_varint(reader, &dimension_type)
+        || !mc_reader_string_bounded(reader, MC777_INV_ID_MAX, &dimension)
+        || !mc_reader_i64(reader, &seed)
+        || !mc_reader_varint(reader, &game_mode)
+        || !mc_reader_varint(reader, &previous)
+        || !mc_reader_bool(reader, &debug) || !mc_reader_bool(reader, &flat)
+        || !mc_reader_bool(reader, &has_death_location)) {
+        return false;
+    }
+    if (has_death_location
+        && (!mc_reader_string_bounded(reader, MC777_INV_ID_MAX, &dimension)
+            || !mc_reader_skip(reader, 8U))) {
+        return false;
+    }
+    return mc_reader_varint(reader, &portal_cooldown)
+        && mc_reader_varint(reader, &sea_level);
+}
+
+/* ClientPacketListener.handleLogin: new MultiPlayerGameMode, new LocalPlayer, new ClientRecipeContainer */
+static bool mc777_inv_handle_login(McInventory *inventory, McReader *reader,
+    McError *error)
+{
+    int32_t entity_id = 0, level_count = 0, max_players = 0;
+    int32_t chunk_radius = 0, simulation = 0;
+    bool hardcore = false, reduced_debug = false, show_death = false;
+    bool limited_crafting = false, online_mode = false, secure_chat = false;
+    if (!mc_reader_i32(reader, &entity_id) || !mc_reader_bool(reader, &hardcore)
+        || !mc777_inv_read_count(reader, &level_count)) {
+        return false;
+    }
+    for (int32_t i = 0; i < level_count; i++) {
+        McBytes level;
+        if (!mc_reader_string_bounded(reader, MC777_INV_ID_MAX, &level)) {
+            return false;
+        }
+    }
+    if (!mc_reader_varint(reader, &max_players)
+        || !mc_reader_varint(reader, &chunk_radius)
+        || !mc_reader_varint(reader, &simulation)
+        || !mc_reader_bool(reader, &reduced_debug)
+        || !mc_reader_bool(reader, &show_death)
+        || !mc_reader_bool(reader, &limited_crafting)
+        || !mc777_inv_read_spawn_info(reader)
+        || !mc_reader_bool(reader, &online_mode)
+        || !mc_reader_bool(reader, &secure_chat)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    if (!mc777_inv_new_player(inventory, error)) return false;
+    mc777_gm_on_login(inventory);
+    mc777_inv_recipes_free(inventory);
+    return true;
+}
+
+/* ClientPacketListener.handleRespawn: LocalPlayer.closeContainer, then a new LocalPlayer */
+static bool mc777_inv_handle_respawn(McInventory *inventory, McReader *reader,
+    McError *error)
+{
+    uint8_t keep_data = 0U;
+    if (!mc777_inv_read_spawn_info(reader) || !mc_reader_u8(reader, &keep_data)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* oldPlayer.hasContainerOpen() */
+    if (inventory->menu_open && !mc777_gm_close_container(inventory, error)) {
+        return false;
+    }
+    return mc777_inv_new_player(inventory, error);
+}
+
+/* failure code of a handler: body errors, trailing bytes, or a step that set none */
+static bool mc777_inv_packet_failed(const McReader *reader, McError *error)
+{
+    if (reader->failed) {
+        mc777_set_error(error, MC_ERROR_INVALID_PACKET_BODY);
+    } else if (mc_reader_remaining(reader) != 0U) {
+        mc777_set_error(error, MC_ERROR_TRAILING_BYTES);
+    } else {
+        mc777_set_error(error, MC_ERROR_INTERNAL);
+    }
+    return false;
+}
+
+/* ClientPacketListener.handle* for the PLAY packets listed in api.h */
+static bool mc777_inv_apply_packet(McInventory *inventory, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error)
+{
+    static const unsigned char empty_payload[1] = {0};
+    McReader reader;
+    bool ok = true;
+    mc_reader_init(&reader, payload != NULL ? payload : empty_payload,
+        payload != NULL ? size : 0U);
+    switch (packet_id) {
+    case MC777_INV_CB_CONTAINER_CLOSE:
+        ok = mc777_inv_handle_container_close(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_CONTAINER_SET_CONTENT:
+        ok = mc777_inv_handle_container_content(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_CONTAINER_SET_DATA:
+        ok = mc777_inv_handle_container_set_data(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_CONTAINER_SET_SLOT:
+        ok = mc777_inv_handle_container_set_slot(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_COOLDOWN:
+        ok = mc777_inv_handle_cooldown(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_MOUNT_SCREEN_OPEN:
+        ok = mc777_inv_handle_mount_screen_open(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_LOGIN:
+        ok = mc777_inv_handle_login(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_MERCHANT_OFFERS:
+        ok = mc777_inv_handle_merchant_offers(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_OPEN_SCREEN:
+        ok = mc777_inv_handle_open_screen(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_RESPAWN:
+        ok = mc777_inv_handle_respawn(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_SET_CURSOR_ITEM:
+        ok = mc777_inv_handle_set_cursor_item(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_SET_HELD_SLOT:
+        ok = mc777_inv_handle_set_held_slot(inventory, &reader);
+        break;
+    case MC777_INV_CB_SET_PLAYER_INVENTORY:
+        ok = mc777_inv_handle_set_player_inventory(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_UPDATE_RECIPES:
+        ok = mc777_inv_handle_update_recipes(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_UPDATE_TAGS:
+        ok = mc777_inv_handle_update_tags(inventory, &reader, error);
+        break;
+    default:
+        return true;
+    }
+    return ok ? true : mc777_inv_packet_failed(&reader, error);
+}
+
+/* ---- CONFIGURATION packets ---- */
+
+/* ClientConfigurationPacketListenerImpl.handleRegistryData (RegistryDataCollector.appendContents) */
+static bool mc777_inv_handle_registry_data(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    Mc777InvId registry_name;
+    int32_t count = 0;
+    if (!mc777_inv_read_id(reader, &registry_name)
+        || !mc777_inv_read_count(reader, &count)) {
+        return false;
+    }
+    char **keys = mc777_inv_calloc((size_t)count, sizeof(*keys), error);
+    if (keys == NULL) return false;
+    bool ok = true;
+    for (int32_t i = 0; ok && i < count; i++) {
+        Mc777InvId key;
+        bool has_data = false;
+        ok = mc777_inv_read_id(reader, &key) && mc_reader_bool(reader, &has_data)
+            && (!has_data || mc777_inv_read_tag(reader));
+        if (ok) {
+            keys[i] = mc777_inv_id_dup(&key, error);
+            ok = keys[i] != NULL;
+        }
+    }
+    ok = ok && mc_reader_remaining(reader) == 0U;
+    Mc777Registry *registry = ok
+        ? mc777_inv_registry_obtain(inventory, &registry_name, error) : NULL;
+    char **grown = NULL;
+    if (registry != NULL && registry->key_count <= SIZE_MAX / sizeof(char *)
+            - (size_t)count - 1U) {
+        grown = realloc(registry->keys,
+            (registry->key_count + (size_t)count + 1U) * sizeof(char *));
+    }
+    if (grown == NULL) {
+        if (registry != NULL) mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+        mc777_inv_keys_free(keys, (size_t)count);
+        return false;
+    }
+    /* ContentsCollector.append: the entries of a registry accumulate */
+    memcpy(grown + registry->key_count, keys, (size_t)count * sizeof(char *));
+    registry->keys = grown;
+    registry->key_count += (size_t)count;
+    free(keys);
+    return true;
+}
+
+/* ClientConfigurationPacketListenerImpl.handleEnabledFeatures (FeatureFlagRegistry.fromNames) */
+static bool mc777_inv_handle_enabled_features(McInventory *inventory,
+    McReader *reader)
+{
+    static const char *const names[4] = {
+        "minecraft:vanilla", "minecraft:trade_rebalance",
+        "minecraft:redstone_experiments", "minecraft:minecart_improvements"
+    };
+    int32_t count = 0;
+    uint32_t features = 0U;
+    if (!mc777_inv_read_count(reader, &count)) return false;
+    for (int32_t i = 0; i < count; i++) {
+        Mc777InvId id;
+        if (!mc777_inv_read_id(reader, &id)) return false;
+        /* unknown flags are logged and ignored */
+        for (uint32_t bit = 0U; bit < 4U; bit++) {
+            if (mc777_inv_id_matches(names[bit], &id)) features |= 1U << bit;
+        }
+    }
+    if (mc_reader_remaining(reader) != 0U) return false;
+    inventory->enabled_features = features;
+    return true;
+}
+
+/* ClientConfigurationPacketListenerImpl: registry_data keys, update_tags, update_enabled_features */
+static bool mc777_inv_apply_configuration_packet(McInventory *inventory,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error)
+{
+    static const unsigned char empty_payload[1] = {0};
+    McReader reader;
+    bool ok = true;
+    mc_reader_init(&reader, payload != NULL ? payload : empty_payload,
+        payload != NULL ? size : 0U);
+    switch (packet_id) {
+    case MC777_INV_CFG_REGISTRY_DATA:
+        ok = mc777_inv_handle_registry_data(inventory, &reader, error);
+        break;
+    case MC777_INV_CFG_UPDATE_ENABLED_FEATURES:
+        ok = mc777_inv_handle_enabled_features(inventory, &reader);
+        break;
+    case MC777_INV_CFG_UPDATE_TAGS:
+        /* RegistryDataCollector.appendTags; applied here at once */
+        ok = mc777_inv_handle_update_tags(inventory, &reader, error);
+        break;
+    default:
+        return true;
+    }
+    return ok ? true : mc777_inv_packet_failed(&reader, error);
 }
 
 /* ===== MEDIUM INVENTORY END ===== */
