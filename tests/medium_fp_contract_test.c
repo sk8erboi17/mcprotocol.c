@@ -6,10 +6,11 @@
  * with MC_ERROR_FP_CONTRACTION. The Makefile builds this file twice:
  *
  * - with the normal flags: MEDIUM must be accepted;
- * - with -ffp-contract=fast and MC_TEST_FP_CONTRACT_FAST: MEDIUM must be
- *   refused wherever the target has fused multiply-add instructions (every
- *   arm64 target, x86-64 with FMA enabled). Without them the compiler cannot
- *   contract, the physics stays exact and MEDIUM must still be accepted.
+ * - with -O2 -ffp-contract=fast and MC_TEST_FP_CONTRACT_FAST: MEDIUM must
+ *   be refused wherever the target has fused multiply-add instructions
+ *   (every arm64 target, x86-64 with FMA enabled). Without them the compiler
+ *   cannot contract, the physics stays exact and MEDIUM must still be
+ *   accepted.
  */
 #include "api.h"
 

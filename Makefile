@@ -182,14 +182,15 @@ test-medium-traces: tests/medium_trace_test
 # The contraction guard: built as usual, MEDIUM runs; built with
 # -ffp-contract=fast (clang then ignores the pragmas in api.c), every MEDIUM
 # constructor must refuse with MC_ERROR_FP_CONTRACTION on targets that have
-# fused multiply-add instructions.
+# fused multiply-add instructions. The second build forces -O2: at -O0
+# nothing is fused, so there is nothing to refuse.
 test-medium-fp-contract: tests/medium_fp_contract_test \
 		tests/medium_fp_contract_fast_test
 	./tests/medium_fp_contract_test
 	./tests/medium_fp_contract_fast_test
 
 tests/medium_fp_contract_fast_test: tests/medium_fp_contract_test.c api.c api.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O2 -std=c11 $(WARNINGS) -UNDEBUG \
 		-ffp-contract=fast -DMC_TEST_FP_CONTRACT_FAST \
 		-I. $< api.c -lz -o $@
 
