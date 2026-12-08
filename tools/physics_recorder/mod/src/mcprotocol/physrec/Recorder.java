@@ -130,7 +130,7 @@ public final class Recorder {
 
     /** PacketDecoder.decode HEAD (netty thread): one whole frame, id included. */
     public static void decodeHead(ByteBuf input) {
-        if (!capturing) {
+        if (!capturing && !InvRecorder.wantsBytes()) {
             return;
         }
         byte[] bytes = new byte[input.readableBytes()];
@@ -138,12 +138,16 @@ public final class Recorder {
         DECODING.set(bytes);
     }
 
-    /** PacketDecoder.decode TAIL (netty thread). */
-    public static void decodeTail(List<Object> out) {
+    /** PacketDecoder.decode TAIL (netty thread); the inventory/light recorder gets every frame too. */
+    public static void decodeTail(Object decoder, List<Object> out) {
         byte[] bytes = DECODING.get();
         DECODING.remove();
         if (bytes != null && !out.isEmpty()) {
-            DECODED.put(out.get(out.size() - 1), bytes);
+            Object packet = out.get(out.size() - 1);
+            if (capturing) {
+                DECODED.put(packet, bytes);
+            }
+            InvRecorder.decoded(decoder, packet, bytes);
         }
     }
 
@@ -615,6 +619,11 @@ public final class Recorder {
 
     /** Non-air blocks of the region as fill/block lines (greedy box merge, x then z then y). */
     private static void appendRegion(StringBuilder t, ClientLevel level, int[] r) {
+        appendRegion(t, level, r, "block", true);
+    }
+
+    /** Same, with the keyword used for single blocks ("block" in mcphys/mcinv, "set" in mclight). */
+    static void appendRegion(StringBuilder t, ClientLevel level, int[] r, String single, boolean countLine) {
         int x0 = r[0], y0 = Math.max(r[1], level.getMinY()), z0 = r[2];
         int x1 = r[3], y1 = Math.min(r[4], level.getMaxY()), z1 = r[5];
         int sx = x1 - x0 + 1, sy = y1 - y0 + 1, sz = z1 - z0 + 1;
@@ -658,7 +667,7 @@ public final class Recorder {
                         }
                     }
                     if (x == ex && y == ey && z == ez) {
-                        t.append("block ").append(x0 + x).append(' ').append(y0 + y).append(' ').append(z0 + z)
+                        t.append(single).append(' ').append(x0 + x).append(' ').append(y0 + y).append(' ').append(z0 + z)
                             .append(' ').append(id);
                     } else {
                         t.append("fill ").append(x0 + x).append(' ').append(y0 + y).append(' ').append(z0 + z)
@@ -670,7 +679,9 @@ public final class Recorder {
                 }
             }
         }
-        t.append("#@ region-lines ").append(lines).append('\n');
+        if (countLine) {
+            t.append("#@ region-lines ").append(lines).append('\n');
+        }
     }
 
     private static boolean same(int[] ids, boolean[] done, int id, int index) {

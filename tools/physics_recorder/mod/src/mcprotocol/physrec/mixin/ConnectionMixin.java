@@ -2,6 +2,7 @@ package mcprotocol.physrec.mixin;
 
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
+import mcprotocol.physrec.InvRecorder;
 import mcprotocol.physrec.Recorder;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.Packet;
@@ -21,5 +22,6 @@ public abstract class ConnectionMixin {
         at = @At("HEAD"))
     private void physrec$send(Packet<?> packet, ChannelFutureListener listener, boolean flush, CallbackInfo ci) {
         Recorder.INSTANCE.onSend((Connection) (Object) this, this.channel, packet);
+        InvRecorder.INSTANCE.onSend(this.channel, packet);
     }
 }

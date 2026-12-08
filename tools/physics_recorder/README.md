@@ -1,4 +1,4 @@
-# physics_recorder: O2 traces from the real 26.3 client
+# physics_recorder: O2, inventory and light traces from the real 26.3 client
 
 This tool records the `source o2` physics traces in `tests/fixtures/physics/o2/`.
 The traces come from the unmodified Minecraft 26.3 client, with a small Fabric
@@ -136,6 +136,88 @@ own arena at x = 256·(i+1)+8, z = 8 on the flat world:
 | item_use_slowdown | shield raised: input scaled by 0.2, no sprint while using |
 | server_teleport | relative player_position packets while walking |
 | wall_stop_sprint | a horizontal collision stops sprinting |
+
+## Inventory and light traces (`mcinv 1`, `mclight 1`)
+
+The same mod also records the client traces of the MEDIUM inventory/light
+plan (`docs/superpowers/plans/2026-12-08-medium-inventory-light.md`, Task
+CLIENT) into `tests/fixtures/inventory/client/` and
+`tests/fixtures/light/client/`. The parsers are
+`tests/medium_inventory_trace_test.c` and `tests/medium_light_trace_test.c`.
+
+    python3 tools/physics_recorder/recorder.py inv-list
+    python3 tools/physics_recorder/recorder.py inv-record              # all
+    python3 tools/physics_recorder/recorder.py inv-record anvil_place torch_place_remove --keep-server --keep-client
+    python3 tools/physics_recorder/recorder.py inv-quit                # stop a kept client
+
+`inv-record` runs next to a physics recording without sharing anything: its
+own server (`local_server.py --port 25568 --dir tools/live/.work/server-25568`,
+override with `MC_INV_SERVER_PORT`), its own game directory
+(`.work/client-inv`), the offline name `PhysBot2` and control port 25602
+(`PHYSREC_INV_PORT`). Before launching it waits until no other recorder
+client (a `KnotClient` with another `-Dphysrec.port`) is running.
+
+For each scenario of `inv_scenarios.py` the driver resets the bot (clear,
+survival, no xp, no other entities), force-loads the scenario spot (512
+blocks apart along x, so the client receives fresh chunks), builds it through
+the console (blocks, container contents with `item replace block`, a villager
+with fixed offers), gives the items with `item replace entity`, teleports the
+bot and sends the scenario to the mod (`{"op":"inv"}`). The mod settles
+(region chunks loaded, no screen, nothing carried, on the ground, no kept
+server packet for 10 ticks; for light also no pending light work), writes the
+setup and runs the steps, one per client tick.
+
+**Inventory.** Steps drive the real screens: synthetic
+`MouseHandler.onMove/onButton` (slot centres from `leftPos`/`topPos`, presses
+at least 320 ms apart, a double click is two presses in one tick) and
+`KeyboardHandler.keyPress/charTyped`; in-world keys go through `KeyMapping`
+and `Minecraft.handleKeybinds`; containers and villagers are opened with
+`Minecraft.startUseItem` on a set `hitResult`. Real mouse and keyboard input
+stays blocked. The trace actions come from hooks, never from the script:
+
+| action | hook |
+|---|---|
+| `click c s b input` | `MultiPlayerGameMode.handleContainerInput` |
+| `button c b` | `MultiPlayerGameMode.handleInventoryButtonClick` (the screen already called `clickMenuButton`) |
+| `slot_state s 0/1` | `MultiPlayerGameMode.handleSlotStateChanged` |
+| `tick` | `MultiPlayerGameMode.tick` (every client tick) |
+| `close` | `LocalPlayer.closeContainer` |
+| `trade i` | `MerchantScreen.postButtonClick` |
+| `rename hex` | `AnvilScreen.onNameChanged` (the name passed to `setItemName`) |
+| `hotbar n`, `swap_offhand`, `drop 0/1`, `use`, `release` | the key handled in `Minecraft.handleKeybinds` |
+| `beacon`, `pick_block`, `pick_entity`, `creative`, ... | the serverbound packet, when it is sent outside the hooks above |
+
+Every serverbound packet sent inside an action is a `send` line (exact wire
+bytes from the connection's encoder); movement/keep-alive packets and packets
+of client operations that are not inventory actions (`use_item_on`,
+`interact`) are `#@ client-send` annotations. After every action except
+`tick` the whole state follows: `expect_menu`, every `expect_slot`,
+`expect_carried`, `expect_selected`, `expect_data` for every data slot and
+`expect_item` 36..42. Under the creative inventory screen the state is the
+`InventoryMenu` (the screen's item list is client-only): each
+`set_creative_mode_slot` it sends is its own `creative slot item` action, and
+the screen's carried stack, picked from the list without a packet, is only a
+`#@ creative screen carried` annotation. Kept clientbound packets (menu, slot, cursor, held
+slot, merchant offers, cooldowns, recipes, tags, game events, experience,
+block updates inside the region) are `packet` lines in the order handled; the
+changed expectations follow at the next tick (or before the next action).
+The setup holds `world`, `player`, `gamemode`, `abilities`, the
+configuration packets the client received at login (`cpacket`
+update_enabled_features, every registry_data, update_tags), the latest PLAY
+update_recipes (and update_tags), then `set_experience` and the player
+inventory as `container_set_content` built from the client state (marked as
+such), `held` and `block` lines for the scenario blocks. Stacks are
+`item count patch`, the patch encoded with `DataComponentPatch.STREAM_CODEC`.
+
+**Light.** The setup is the region (29x29 columns, y -64 up to 20 blocks
+above the ground) as `fill`/`set` lines read from the client, then `begin`
+and the light at the probes (`expect x y z sky block`, from
+`ClientLevel.getBrightness`). Client block changes go through
+`ClientLevel.setServerVerifiedBlockState` (the `block_update` path) and are
+written as `set`/`fill`; server block and light packets for the region
+(`block_update`, `section_blocks_update`, `light_update`, chunks, forget)
+are `packet` lines; every `ClientLevel.update` with pending light work is an
+`update` line.
 
 ## Known limits
 

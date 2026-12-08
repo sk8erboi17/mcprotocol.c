@@ -1,0 +1,59 @@
+mclight 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the parser ignores.
+# Client places lava (emission 15) in a stone basin and removes it.
+# console: fill 25087 -61 -1 25089 -61 1 stone
+scenario lava_light
+source client
+world -64 384 1
+#@ region 25074 -64 -14 25102 -40 14
+fill 25074 -64 -14 25102 -64 14 88  # minecraft:bedrock
+fill 25074 -63 -14 25102 -62 14 10  # minecraft:dirt
+fill 25074 -61 -14 25102 -61 -2 9  # minecraft:grass_block[snowy=false]
+fill 25074 -61 -1 25086 -61 14 9  # minecraft:grass_block[snowy=false]
+fill 25087 -61 -1 25089 -61 1 1  # minecraft:stone
+fill 25090 -61 -1 25102 -61 14 9  # minecraft:grass_block[snowy=false]
+fill 25087 -61 2 25089 -61 14 9  # minecraft:grass_block[snowy=false]
+begin
+# initial light (from the server's chunk data)
+expect 25088 -60 0 15 0
+expect 25089 -60 0 15 0
+expect 25091 -60 0 15 0
+expect 25088 -59 0 15 0
+expect 25088 -60 5 15 0
+expect 25082 -60 0 15 0
+expect 25088 -56 2 15 0
+expect 25090 -60 -3 15 0
+expect 25095 -60 7 15 0
+expect 25088 -61 0 0 0
+#@ step 1 {"do":"set","pos":[25088,-60,0],"block":"lava","wait":10}
+set 25088 -60 0 105  # minecraft:lava[level=0]
+update
+#@ step 2 {"do":"expect","note":"lava","wait":10}
+# lava
+expect 25088 -60 0 14 15
+expect 25089 -60 0 15 14
+expect 25091 -60 0 15 12
+expect 25088 -59 0 15 14
+expect 25088 -60 5 15 10
+expect 25082 -60 0 15 9
+expect 25088 -56 2 15 9
+expect 25090 -60 -3 15 10
+expect 25095 -60 7 15 1
+expect 25088 -61 0 0 0
+#@ step 3 {"do":"set","pos":[25088,-60,0],"block":"air","wait":2}
+set 25088 -60 0 0  # minecraft:air
+update
+#@ step 4 {"do":"expect","note":"lava removed","wait":10}
+# lava removed
+expect 25088 -60 0 15 0
+expect 25089 -60 0 15 0
+expect 25091 -60 0 15 0
+expect 25088 -59 0 15 0
+expect 25088 -60 5 15 0
+expect 25082 -60 0 15 0
+expect 25088 -56 2 15 0
+expect 25090 -60 -3 15 0
+expect 25095 -60 7 15 0
+expect 25088 -61 0 0 0
+end

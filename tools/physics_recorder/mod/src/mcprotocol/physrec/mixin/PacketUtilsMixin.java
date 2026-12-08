@@ -1,5 +1,6 @@
 package mcprotocol.physrec.mixin;
 
+import mcprotocol.physrec.InvRecorder;
 import mcprotocol.physrec.Recorder;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.PacketProcessor;
@@ -19,6 +20,7 @@ public abstract class PacketUtilsMixin {
         CallbackInfo ci) {
         if (processor.isSameThread()) {
             Recorder.INSTANCE.onClientbound(packet, listener);
+            InvRecorder.INSTANCE.onClientbound(packet, listener);
         }
     }
 }

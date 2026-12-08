@@ -1,0 +1,84 @@
+mclight 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the parser ignores.
+# A 3-deep water pool (server built): sky and torch light through water; client adds a water column.
+# console: fill 23549 -63 -3 23555 -61 3 stone
+# console: fill 23550 -63 -2 23554 -61 2 water
+scenario water_attenuation
+source client
+world -64 384 1
+#@ region 23538 -64 -14 23566 -40 14
+fill 23538 -64 -14 23566 -64 14 88  # minecraft:bedrock
+fill 23538 -63 -14 23566 -62 -4 10  # minecraft:dirt
+fill 23538 -63 -3 23548 -62 14 10  # minecraft:dirt
+fill 23549 -63 -3 23555 -61 -3 1  # minecraft:stone
+fill 23556 -63 -3 23566 -62 14 10  # minecraft:dirt
+fill 23549 -63 -2 23549 -61 3 1  # minecraft:stone
+fill 23550 -63 -2 23554 -61 2 89  # minecraft:water[level=0]
+fill 23555 -63 -2 23555 -61 3 1  # minecraft:stone
+fill 23550 -63 3 23554 -61 3 1  # minecraft:stone
+fill 23549 -63 4 23555 -62 14 10  # minecraft:dirt
+fill 23538 -61 -14 23566 -61 -4 9  # minecraft:grass_block[snowy=false]
+fill 23538 -61 -3 23548 -61 14 9  # minecraft:grass_block[snowy=false]
+fill 23556 -61 -3 23566 -61 14 9  # minecraft:grass_block[snowy=false]
+fill 23549 -61 4 23555 -61 14 9  # minecraft:grass_block[snowy=false]
+begin
+# initial light (from the server's chunk data)
+expect 23552 -61 0 14 0
+expect 23552 -62 0 13 0
+expect 23552 -63 0 12 0
+expect 23554 -63 2 12 0
+expect 23552 -60 0 15 0
+expect 23552 -57 0 15 0
+expect 23552 -58 0 15 0
+expect 23552 -59 0 15 0
+#@ step 1 {"do":"expect","note":"pool","wait":5}
+# pool
+expect 23552 -61 0 14 0
+expect 23552 -62 0 13 0
+expect 23552 -63 0 12 0
+expect 23554 -63 2 12 0
+expect 23552 -60 0 15 0
+expect 23552 -57 0 15 0
+expect 23552 -58 0 15 0
+expect 23552 -59 0 15 0
+#@ step 2 {"do":"fill","pos":[23552,-60,0],"to":[23552,-57,0],"block":"water","wait":2}
+fill 23552 -60 0 23552 -57 0 89  # minecraft:water[level=0]
+update
+#@ step 3 {"do":"expect","note":"water column","wait":10}
+# water column
+expect 23552 -61 0 13 0
+expect 23552 -62 0 12 0
+expect 23552 -63 0 11 0
+expect 23554 -63 2 12 0
+expect 23552 -60 0 14 0
+expect 23552 -57 0 14 0
+expect 23552 -58 0 14 0
+expect 23552 -59 0 14 0
+#@ step 4 {"do":"set","pos":[23553,-63,1],"block":"sea_lantern","wait":2}
+set 23553 -63 1 14739  # minecraft:sea_lantern
+update
+#@ step 5 {"do":"expect","note":"sea lantern under water","wait":10}
+# sea lantern under water
+expect 23552 -61 0 13 11
+expect 23552 -62 0 12 12
+expect 23552 -63 0 11 13
+expect 23554 -63 2 12 13
+expect 23552 -60 0 14 10
+expect 23552 -57 0 14 7
+expect 23552 -58 0 14 8
+expect 23552 -59 0 14 9
+#@ step 6 {"do":"fill","pos":[23552,-60,0],"to":[23552,-57,0],"block":"air","wait":2}
+fill 23552 -60 0 23552 -57 0 0  # minecraft:air
+update
+#@ step 7 {"do":"expect","note":"column removed","wait":10}
+# column removed
+expect 23552 -61 0 14 11
+expect 23552 -62 0 13 12
+expect 23552 -63 0 12 13
+expect 23554 -63 2 12 13
+expect 23552 -60 0 15 10
+expect 23552 -57 0 15 7
+expect 23552 -58 0 15 8
+expect 23552 -59 0 15 9
+end

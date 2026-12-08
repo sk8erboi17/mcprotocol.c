@@ -22,6 +22,6 @@ public abstract class PacketDecoderMixin {
     @Inject(method = "decode(Lio/netty/channel/ChannelHandlerContext;Lio/netty/buffer/ByteBuf;Ljava/util/List;)V",
         at = @At("TAIL"))
     private void physrec$tail(ChannelHandlerContext ctx, ByteBuf input, List<Object> out, CallbackInfo ci) {
-        Recorder.decodeTail(out);
+        Recorder.decodeTail(this, out);
     }
 }

@@ -1,0 +1,54 @@
+mclight 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the parser ignores.
+# Client places a torch on the grass and removes it again.
+scenario torch_place_remove
+source client
+world -64 384 1
+#@ region 21490 -64 -14 21518 -40 14
+fill 21490 -64 -14 21518 -64 14 88  # minecraft:bedrock
+fill 21490 -63 -14 21518 -62 14 10  # minecraft:dirt
+fill 21490 -61 -14 21518 -61 14 9  # minecraft:grass_block[snowy=false]
+begin
+# initial light (from the server's chunk data)
+expect 21504 -60 0 15 0
+expect 21505 -60 0 15 0
+expect 21507 -60 0 15 0
+expect 21504 -59 0 15 0
+expect 21504 -60 5 15 0
+expect 21498 -60 0 15 0
+expect 21504 -56 2 15 0
+expect 21506 -60 -3 15 0
+expect 21511 -60 7 15 0
+expect 21504 -61 0 0 0
+#@ step 1 {"do":"set","pos":[21504,-60,0],"block":"torch","wait":10}
+set 21504 -60 0 4926  # minecraft:torch
+update
+#@ step 2 {"do":"expect","note":"torch placed","wait":10}
+# torch placed
+expect 21504 -60 0 15 14
+expect 21505 -60 0 15 13
+expect 21507 -60 0 15 11
+expect 21504 -59 0 15 13
+expect 21504 -60 5 15 9
+expect 21498 -60 0 15 8
+expect 21504 -56 2 15 8
+expect 21506 -60 -3 15 9
+expect 21511 -60 7 15 0
+expect 21504 -61 0 0 0
+#@ step 3 {"do":"set","pos":[21504,-60,0],"block":"air","wait":2}
+set 21504 -60 0 0  # minecraft:air
+update
+#@ step 4 {"do":"expect","note":"torch removed","wait":10}
+# torch removed
+expect 21504 -60 0 15 0
+expect 21505 -60 0 15 0
+expect 21507 -60 0 15 0
+expect 21504 -59 0 15 0
+expect 21504 -60 5 15 0
+expect 21498 -60 0 15 0
+expect 21504 -56 2 15 0
+expect 21506 -60 -3 15 0
+expect 21511 -60 7 15 0
+expect 21504 -61 0 0 0
+end

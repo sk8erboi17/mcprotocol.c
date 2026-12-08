@@ -1,0 +1,66 @@
+mclight 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the parser ignores.
+# Client places glowstone blocks in a cluster and removes one.
+scenario glowstone_cluster
+source client
+world -64 384 1
+#@ region 22002 -64 -14 22030 -40 14
+fill 22002 -64 -14 22030 -64 14 88  # minecraft:bedrock
+fill 22002 -63 -14 22030 -62 14 10  # minecraft:dirt
+fill 22002 -61 -14 22030 -61 14 9  # minecraft:grass_block[snowy=false]
+begin
+# initial light (from the server's chunk data)
+expect 22016 -60 0 15 0
+expect 22017 -60 0 15 0
+expect 22019 -60 0 15 0
+expect 22016 -59 0 15 0
+expect 22016 -60 5 15 0
+expect 22010 -60 0 15 0
+expect 22016 -56 2 15 0
+expect 22018 -60 -3 15 0
+expect 22023 -60 7 15 0
+expect 22016 -61 0 0 0
+expect 22018 -58 2 15 0
+expect 22014 -59 -2 15 0
+#@ step 1 {"do":"set","pos":[22016,-60,0],"block":"glowstone","wait":10}
+set 22016 -60 0 8686  # minecraft:glowstone
+update
+#@ step 2 {"do":"set","pos":[22017,-59,0],"block":"glowstone","wait":2}
+set 22017 -59 0 8686  # minecraft:glowstone
+update
+#@ step 3 {"do":"set","pos":[22015,-58,1],"block":"glowstone","wait":2}
+set 22015 -58 1 8686  # minecraft:glowstone
+update
+#@ step 4 {"do":"expect","note":"cluster","wait":10}
+# cluster
+expect 22016 -60 0 0 15
+expect 22017 -60 0 14 14
+expect 22019 -60 0 15 12
+expect 22016 -59 0 15 14
+expect 22016 -60 5 15 10
+expect 22010 -60 0 15 9
+expect 22016 -56 2 15 11
+expect 22018 -60 -3 15 10
+expect 22023 -60 7 15 1
+expect 22016 -61 0 0 0
+expect 22018 -58 2 15 11
+expect 22014 -59 -2 15 10
+#@ step 5 {"do":"set","pos":[22017,-59,0],"block":"air","wait":2}
+set 22017 -59 0 0  # minecraft:air
+update
+#@ step 6 {"do":"expect","note":"one removed","wait":10}
+# one removed
+expect 22016 -60 0 0 15
+expect 22017 -60 0 15 14
+expect 22019 -60 0 15 12
+expect 22016 -59 0 15 14
+expect 22016 -60 5 15 10
+expect 22010 -60 0 15 9
+expect 22016 -56 2 15 11
+expect 22018 -60 -3 15 10
+expect 22023 -60 7 15 1
+expect 22016 -61 0 0 0
+expect 22018 -58 2 15 11
+expect 22014 -59 -2 15 10
+end

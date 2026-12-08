@@ -1,0 +1,85 @@
+mclight 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the parser ignores.
+# Glowstone at x=15 of a chunk lights the neighbouring chunk; a wall across the border blocks it.
+scenario cross_chunk_update
+source client
+world -64 384 1
+#@ region 25586 -64 -14 25614 -40 14
+fill 25586 -64 -14 25614 -64 14 88  # minecraft:bedrock
+fill 25586 -63 -14 25614 -62 14 10  # minecraft:dirt
+fill 25586 -61 -14 25614 -61 14 9  # minecraft:grass_block[snowy=false]
+begin
+# initial light (from the server's chunk data)
+expect 25599 -60 0 15 0
+expect 25600 -60 0 15 0
+expect 25601 -60 0 15 0
+expect 25595 -60 0 15 0
+expect 25605 -60 0 15 0
+expect 25599 -60 3 15 0
+expect 25602 -58 0 15 0
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+update
+#@ step 1 {"do":"set","pos":[25599,-60,0],"block":"glowstone","wait":10}
+set 25599 -60 0 8686  # minecraft:glowstone
+update
+#@ step 2 {"do":"expect","note":"glowstone at x=15 of chunk","wait":10}
+# glowstone at x=15 of chunk
+expect 25599 -60 0 0 15
+expect 25600 -60 0 15 14
+expect 25601 -60 0 15 13
+expect 25595 -60 0 15 11
+expect 25605 -60 0 15 9
+expect 25599 -60 3 15 12
+expect 25602 -58 0 15 10
+#@ step 3 {"do":"fill","pos":[25600,-60,-3],"to":[25600,-57,3],"block":"stone","wait":2}
+fill 25600 -60 -3 25600 -57 3 1  # minecraft:stone
+update
+#@ step 4 {"do":"expect","note":"wall in the next chunk","wait":10}
+# wall in the next chunk
+expect 25599 -60 0 0 15
+expect 25600 -60 0 0 0
+expect 25601 -60 0 15 5
+expect 25595 -60 0 15 11
+expect 25605 -60 0 15 1
+expect 25599 -60 3 15 12
+expect 25602 -58 0 15 6
+#@ step 5 {"do":"fill","pos":[25600,-60,-3],"to":[25600,-57,3],"block":"air","wait":2}
+fill 25600 -60 -3 25600 -57 3 0  # minecraft:air
+update
+#@ step 6 {"do":"expect","note":"wall removed","wait":10}
+# wall removed
+expect 25599 -60 0 0 15
+expect 25600 -60 0 15 14
+expect 25601 -60 0 15 13
+expect 25595 -60 0 15 11
+expect 25605 -60 0 15 9
+expect 25599 -60 3 15 12
+expect 25602 -58 0 15 10
+#@ step 7 {"do":"set","pos":[25599,-60,0],"block":"air","wait":2}
+set 25599 -60 0 0  # minecraft:air
+update
+#@ step 8 {"do":"expect","note":"glowstone removed","wait":10}
+# glowstone removed
+expect 25599 -60 0 15 0
+expect 25600 -60 0 15 0
+expect 25601 -60 0 15 0
+expect 25595 -60 0 15 0
+expect 25605 -60 0 15 0
+expect 25599 -60 3 15 0
+expect 25602 -58 0 15 0
+end

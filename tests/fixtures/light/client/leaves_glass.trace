@@ -1,0 +1,62 @@
+mclight 1
+# Recorded by tools/physics_recorder (Fabric client mod) on the real 26.3 client.
+# Lines starting with #@ are recorder annotations the parser ignores.
+# Leaves and glass roofs (server built): leaves dampen sky light, glass does not; client swaps them.
+# console: fill 24061 -57 -3 24063 -57 3 oak_leaves[persistent=true]
+# console: fill 24065 -57 -3 24067 -57 3 glass
+scenario leaves_glass
+source client
+world -64 384 1
+#@ region 24050 -64 -14 24078 -40 14
+fill 24050 -64 -14 24078 -64 14 88  # minecraft:bedrock
+fill 24050 -63 -14 24078 -62 14 10  # minecraft:dirt
+fill 24050 -61 -14 24078 -61 14 9  # minecraft:grass_block[snowy=false]
+fill 24061 -57 -3 24063 -57 3 292  # minecraft:oak_leaves[distance=7,persistent=true,waterlogged=false]
+fill 24065 -57 -3 24067 -57 3 661  # minecraft:glass
+begin
+# initial light (from the server's chunk data)
+expect 24062 -58 0 13 0
+expect 24062 -60 0 13 0
+expect 24066 -58 0 15 0
+expect 24066 -60 0 15 0
+expect 24064 -60 0 15 0
+expect 24062 -58 -2 13 0
+update
+update
+update
+update
+update
+update
+update
+#@ step 1 {"do":"expect","note":"leaves left, glass right","wait":5}
+# leaves left, glass right
+expect 24062 -58 0 13 0
+expect 24062 -60 0 13 0
+expect 24066 -58 0 15 0
+expect 24066 -60 0 15 0
+expect 24064 -60 0 15 0
+expect 24062 -58 -2 13 0
+update
+#@ step 2 {"do":"fill","pos":[24061,-57,-3],"to":[24063,-57,3],"block":"glass","wait":2}
+fill 24061 -57 -3 24063 -57 3 661  # minecraft:glass
+update
+#@ step 3 {"do":"expect","note":"all glass","wait":10}
+# all glass
+expect 24062 -58 0 15 0
+expect 24062 -60 0 15 0
+expect 24066 -58 0 15 0
+expect 24066 -60 0 15 0
+expect 24064 -60 0 15 0
+expect 24062 -58 -2 15 0
+#@ step 4 {"do":"fill","pos":[24065,-57,-3],"to":[24067,-57,3],"block":"oak_leaves[persistent=true]","wait":2}
+fill 24065 -57 -3 24067 -57 3 292  # minecraft:oak_leaves[distance=7,persistent=true,waterlogged=false]
+update
+#@ step 5 {"do":"expect","note":"swapped","wait":10}
+# swapped
+expect 24062 -58 0 15 0
+expect 24062 -60 0 15 0
+expect 24066 -58 0 13 0
+expect 24066 -60 0 13 0
+expect 24064 -60 0 15 0
+expect 24062 -58 -2 15 0
+end
