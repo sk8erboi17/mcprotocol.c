@@ -48,6 +48,7 @@ packet 136 09176d696e6563726166743a62726577696e675f696e70757403a20bf709a50b1b6d6
 # the client's state at the start, as packets built from it (not received like this)
 packet 105 000000000025  # set_experience
 packet 18 00b7012e00000000000000000000000000000000000000000000000000000000000000000000000001a60b000000000000000000000000  # container_set_content
+#@ prediction-sequence 35
 held 0
 begin
 expect_menu 0 -1 183

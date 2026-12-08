@@ -998,7 +998,7 @@ final class InventoryScenarios {
         t.gamemode(GameType.CREATIVE);
         t.inv(0, s(Items.DIRT, 3));
         t.begin();
-        t.comment("creative inventory: set_creative_mode_slot with InventoryMenu slot ids, no local change");
+        t.comment("creative inventory screen: the InventoryMenu slot changes locally, then set_creative_mode_slot with its InventoryMenu slot id");
         t.creative(36, s(Items.STONE, 64));
         t.slot(0, 1, 36, s(Items.STONE, 64));
         ItemStack named = s(Items.DIAMOND_SWORD, 1);

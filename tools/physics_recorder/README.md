@@ -185,7 +185,8 @@ stays blocked. The trace actions come from hooks, never from the script:
 | `trade i` | `MerchantScreen.postButtonClick` |
 | `rename hex` | `AnvilScreen.onNameChanged` (the name passed to `setItemName`) |
 | `hotbar n`, `swap_offhand`, `drop 0/1`, `use`, `release` | the key handled in `Minecraft.handleKeybinds` |
-| `beacon`, `pick_block`, `pick_entity`, `creative`, ... | the serverbound packet, when it is sent outside the hooks above |
+| `beacon p s` | `BeaconScreen.BeaconConfirmButton.onPress`, opened by its `set_beacon`: the `closeContainer` it calls next is a `#@ nested close` of the same action |
+| `pick_block`, `pick_entity`, `creative`, ... | the serverbound packet, when it is sent outside the hooks above |
 
 Every serverbound packet sent inside an action is a `send` line (exact wire
 bytes from the connection's encoder); movement/keep-alive packets and packets
@@ -206,7 +207,10 @@ configuration packets the client received at login (`cpacket`
 update_enabled_features, every registry_data, update_tags), the latest PLAY
 update_recipes (and update_tags), then `set_experience` and the player
 inventory as `container_set_content` built from the client state (marked as
-such), `held` and `block` lines for the scenario blocks. Stacks are
+such), `#@ prediction-sequence N` (the client level's
+`BlockStatePredictionHandler.currentSequence()`: the next `use_item` or
+`use_item_on` carries N + 1), `held` and `block` lines for the scenario
+blocks. Stacks are
 `item count patch`, the patch encoded with `DataComponentPatch.STREAM_CODEC`.
 
 **Light.** The setup is the region (29x29 columns, y -64 up to 20 blocks

@@ -970,11 +970,18 @@ public final class InventoryOracle {
             });
         }
 
-        /* MultiPlayerGameMode.handleCreativeModeItemAdd (slot >= 0) /
-         * handleCreativeModeItemDrop (slot -1) */
+        /* The creative inventory screen setting an InventoryMenu slot (slot
+         * >= 0): every CreativeModeInventoryScreen path that calls
+         * MultiPlayerGameMode.handleCreativeModeItemAdd changes the slot
+         * locally first (inventoryMenu.getSlot(i).set as its destroy-item
+         * path does, or inventoryMenu.clicked + broadcastChanges through
+         * CreativeInventoryListener), and the server does not echo it
+         * (setRemoteSlot); then handleCreativeModeItemAdd. Slot -1 is
+         * handleCreativeModeItemDrop. */
         void creative(final int slot, final ItemStack clicked) {
             this.action("creative " + slot + " " + this.stack(clicked), () -> {
                 if (slot >= 0) {
+                    this.player.inventoryMenu.getSlot(slot).set(clicked.copy());
                     if (this.player.hasInfiniteMaterials() && clicked.getItem().requiredFeatures().isSubsetOf(this.level.enabledFeatures())) {
                         this.send(new ServerboundSetCreativeModeSlotPacket(slot, clicked));
                     }
