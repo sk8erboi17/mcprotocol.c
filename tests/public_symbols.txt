@@ -83,6 +83,7 @@ mc_local_player_set_option
 mc_local_player_state
 mc_local_player_tick
 mc_local_player_tick_move
+mc_medium_build_error
 mc_multi_block_change_iterator
 mc_offline_uuid
 mc_packet_arm_animation

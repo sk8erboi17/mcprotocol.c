@@ -122,7 +122,11 @@ typedef enum {
     MC_ERROR_OUT_OF_MEMORY,
     MC_ERROR_IO,
     MC_ERROR_TIMEOUT,
-    MC_ERROR_INTERNAL
+    MC_ERROR_INTERNAL,
+    /* MEDIUM only: this build of api.c fuses floating-point a * b + c into
+     * a multiply-add, so MEDIUM cannot compute as Java does (see
+     * mc_medium_build_error). */
+    MC_ERROR_FP_CONTRACTION
 } McErrorCode;
 
 typedef struct {
@@ -2658,8 +2662,14 @@ void mc_client_traffic(const McClient *client, McTraffic *traffic);
  * -ffast-math) MC_MEDIUM_AVAILABLE is 0, the declarations below are absent
  * and the LOW level builds unchanged. Define MC_DISABLE_MEDIUM to leave
  * MEDIUM out on purpose, or MC_REQUIRE_MEDIUM to make its absence a build
- * error. With GCC compile api.c in ISO mode (-std=c11, as the Makefile does)
- * or with -ffp-contract=off; clang is covered by pragmas inside api.c.
+ * error.
+ *
+ * Contraction of a * b + c into a fused multiply-add cannot be seen by the
+ * preprocessor. api.c turns it off with pragmas, but clang ignores them
+ * under -ffp-contract=fast, and GCC contracts under -ffp-contract=fast or
+ * in GNU modes. So every MEDIUM constructor first runs a runtime probe
+ * (mc_medium_build_error) and refuses with MC_ERROR_FP_CONTRACTION when the
+ * build contracts. Compile api.c with -ffp-contract=off to be safe.
  * ============================================================ */
 
 #if !defined(MC_DISABLE_MEDIUM) && defined(FLT_EVAL_METHOD) \
@@ -2753,6 +2763,14 @@ typedef struct {
  * body without the id; the buffer is valid only during the call. */
 typedef void (*McPacketOutFn)(void *userdata, int32_t packet_id,
     const unsigned char *payload, size_t size);
+
+/* Floating-point build check. Returns NULL when this build of api.c
+ * computes MEDIUM bit for bit as Java does; otherwise a static message
+ * naming the cause (a compiler that contracts a * b + c into a fused
+ * multiply-add). mc_world_create, mc_local_player_create and
+ * mc_session_create run the same check and fail with
+ * MC_ERROR_FP_CONTRACTION (mc_session_create: with this message). */
+const char *mc_medium_build_error(void);
 
 /* World. Block state ids are 26.3 ids (0 <= id < 35723). A world from
  * mc_world_create is a standalone arena: every column starts loaded and

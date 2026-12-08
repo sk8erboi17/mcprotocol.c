@@ -845,6 +845,7 @@ PLAY payloads. The setters cover game mode, abilities, attributes, effects
 and client options.
 
 ```text
+mc_medium_build_error               NULL, or why this build cannot run MEDIUM
 mc_world_create/destroy             standalone world (every column loaded, air)
 mc_world_set_block/get_block        26.3 block state ids (0 <= id < 35723)
 mc_world_apply_packet               chunks, block changes, border, entities
@@ -877,14 +878,29 @@ operations. MEDIUM matches it only when C does the same:
 - **No fast-math.** Do not use `-ffast-math`, `-Ofast` or
   `-ffinite-math-only`. With them MEDIUM is compiled out, and `api.c`
   stops with `#error` if it is forced on.
-- **No contraction into FMA.** For clang, `api.c` sets `#pragma STDC
-  FP_CONTRACT OFF` and `#pragma clang fp contract(off)`, so any flags work.
-  For GCC, ISO modes (`-std=c11`, which the Makefile uses) already imply
-  `-ffp-contract=off`. GNU modes (`-std=gnu11`, or no `-std` at all) default
-  to `-ffp-contract=fast`, so compile `api.c` with `-ffp-contract=off`.
-  `api.c` also sets `#pragma GCC optimize ("fp-contract=off")` in GNU mode,
-  but the flag is the supported way. With any other compiler, make sure it
-  does not contract, then confirm with `make test-medium-traces`.
+- **No contraction into FMA.** Compile `api.c` with `-ffp-contract=off`.
+  `api.c` sets `#pragma STDC FP_CONTRACT OFF` and `#pragma clang fp
+  contract(off)` for clang, and `#pragma GCC optimize ("fp-contract=off")`
+  for GCC in GNU mode, but the pragmas do not cover every flag: clang
+  ignores them under `-ffp-contract=fast`, where 6 of the 61 traces differ
+  in the last bit on arm64. For GCC, ISO modes (`-std=c11`, which the
+  Makefile uses) imply `-ffp-contract=off` unless a flag says otherwise;
+  GNU modes (`-std=gnu11`, or no `-std` at all) default to
+  `-ffp-contract=fast`.
+
+  Because a flag can defeat the pragmas, MEDIUM also checks at run time.
+  `mc_world_create`, `mc_local_player_create` and `mc_session_create` first
+  run a small probe: products that are exact when fused but round to 1 on
+  their own. If the build fuses them, the constructor fails with
+  `MC_ERROR_FP_CONTRACTION` (`mc_session_create` writes the reason into its
+  error buffer), so a contracting build cannot run MEDIUM unnoticed.
+  `mc_medium_build_error()` runs the same probe and returns the reason, or
+  `NULL`. A target without fused multiply-add instructions (x86-64 without
+  `-mfma`) cannot contract, so there `-ffp-contract=fast` is harmless. `make
+  test-medium-fp-contract` builds once as usual (MEDIUM must run) and once
+  with `-ffp-contract=fast` (MEDIUM must refuse where the target has FMA).
+  With any other compiler, make sure it does not contract, then confirm with
+  `make test-medium-traces`.
 
 MEDIUM calls no libm function: `api.c` and `api.h` with `-lz` stay the
 whole build. `Mth.sin` and `Mth.cos` use Mojang's 65,536-entry table.
@@ -928,10 +944,14 @@ make check
 make live-physics      # MEDIUM on a local vanilla 26.3 server; not in `make test`
 ```
 
-`make test` includes two groups of MEDIUM checks. `test-medium` runs the
+`make test` includes three groups of MEDIUM checks. `test-medium` runs the
 per-area unit tests: math, world, block data, movement, fluids and the local
-player. `test-medium-traces` replays the 61 O1/O2 physics traces bit for
-bit.
+player. Every MEDIUM slot is implemented, so `test-medium` sets the
+`MC_*_REQUIRE_PHYSICS` switches and a test that finds a slot still a stub
+fails instead of skipping. `test-medium-traces` replays the 61 O1/O2
+physics traces bit for bit. `test-medium-fp-contract` checks that a build
+that contracts into FMA is refused. `make test-sanitize` runs the MEDIUM
+unit tests and the trace replay too, under ASan and UBSan.
 
 The amalgamation test copies only `api.c` and `api.h` to an isolated temporary
 directory and compiles a consumer with zlib. The export test compares every

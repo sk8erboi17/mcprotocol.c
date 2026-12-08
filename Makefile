@@ -41,14 +41,14 @@ MEDIUM_INTERNAL_BINARIES = \
 	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INTERNAL_TESTS)))
 MEDIUM_LINKED_BINARIES = \
 	$(filter-out $(MEDIUM_INTERNAL_BINARIES),$(MEDIUM_TEST_BINARIES)) \
-	tests/medium_trace_test
+	tests/medium_trace_test tests/medium_fp_contract_test
 
 .PHONY: all clean shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
-	test-medium test-medium-traces live-physics \
+	test-medium test-medium-traces test-medium-fp-contract live-physics \
 	fuzz-build fuzz-smoke check
 
 all: libmcprotocol.a
@@ -116,7 +116,7 @@ generate-check:
 		printf '%s\n' "minecraft-data unavailable: embedded-region integrity checked; full regeneration skipped"; \
 	fi
 
-test: test-unit test-codec test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-stream test-generated test-schema test-medium test-medium-traces
+test: test-unit test-codec test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-stream test-generated test-schema test-medium test-medium-traces test-medium-fp-contract
 
 test-unit: tests/api_test
 	./tests/api_test
@@ -178,6 +178,20 @@ test-medium: $(MEDIUM_TEST_BINARIES)
 
 test-medium-traces: tests/medium_trace_test
 	./tests/medium_trace_test
+
+# The contraction guard: built as usual, MEDIUM runs; built with
+# -ffp-contract=fast (clang then ignores the pragmas in api.c), every MEDIUM
+# constructor must refuse with MC_ERROR_FP_CONTRACTION on targets that have
+# fused multiply-add instructions.
+test-medium-fp-contract: tests/medium_fp_contract_test \
+		tests/medium_fp_contract_fast_test
+	./tests/medium_fp_contract_test
+	./tests/medium_fp_contract_fast_test
+
+tests/medium_fp_contract_fast_test: tests/medium_fp_contract_test.c api.c api.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+		-ffp-contract=fast -DMC_TEST_FP_CONTRACT_FAST \
+		-I. $< api.c -lz -o $@
 
 # Live MEDIUM check: a bot on McSession plays the physics scenarios on a
 # fresh local vanilla 26.3 server (tools/live/local_server.py: Java 25 and
@@ -291,5 +305,6 @@ clean:
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \
-		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test
+		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
+		tests/medium_fp_contract_test tests/medium_fp_contract_fast_test
 	rm -rf build

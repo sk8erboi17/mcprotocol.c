@@ -2470,6 +2470,7 @@ const char *mc_error_name(McErrorCode code)
     case MC_ERROR_IO: return "MC_ERROR_IO";
     case MC_ERROR_TIMEOUT: return "MC_ERROR_TIMEOUT";
     case MC_ERROR_INTERNAL: return "MC_ERROR_INTERNAL";
+    case MC_ERROR_FP_CONTRACTION: return "MC_ERROR_FP_CONTRACTION";
     }
     return "MC_ERROR_UNKNOWN";
 }
@@ -44605,6 +44606,7 @@ static double mc777_math_fma(double a, double b, double c)
 
 /* ---- fdlibm (StrictMath) building blocks ---- */
 
+
 static const double mc777_math_s1 = -0x1.5555555555549p-3;
 static const double mc777_math_s2 = 0x1.111111110f8a6p-7;
 static const double mc777_math_s3 = -0x1.a01a019c161d5p-13;
@@ -58475,9 +58477,50 @@ static bool mc777_public_result(bool ok, McError *error)
     return ok;
 }
 
+/* Java rounds a * b and the following + c separately, so a build that
+ * fuses them into one multiply-add cannot be bit-exact (6 of the 61 traces
+ * differ in the last bit under clang -ffp-contract=fast, which ignores the
+ * pragmas at the top of MEDIUM). The preprocessor cannot see contraction,
+ * so this probe runs it: each product is exact when fused but rounds to 1
+ * on its own (1 - 2^-54 in double, 1 - 2^-26 in float), so a fused
+ * expression is nonzero where separate operations give 0. The operands are
+ * volatile, so every read is its own load, nothing is folded at compile
+ * time and each product has a single use, like the products of the
+ * physics code. It sits after the MEDIUM pragmas, so it is compiled under
+ * the same contraction setting as the physics. */
+static bool mc777_fp_contracts(void)
+{
+    volatile double da = 1.0 + 0x1p-27, db = 1.0 - 0x1p-27;
+    volatile double dc = 1.0, dn = -1.0;
+    volatile float fa = 1.0F + 0x1p-13F, fb = 1.0F - 0x1p-13F;
+    volatile float fc = 1.0F, fn = -1.0F;
+    const double d_add = da * db + dn;
+    const double d_sub = da * db - dc;
+    const double d_rsub = dc - da * db;
+    const float f_add = fa * fb + fn;
+    const float f_sub = fa * fb - fc;
+    const float f_rsub = fc - fa * fb;
+    return d_add != 0.0 || d_sub != 0.0 || d_rsub != 0.0
+        || f_add != 0.0F || f_sub != 0.0F || f_rsub != 0.0F;
+}
+
+#define MC777_FP_CONTRACTION_MESSAGE \
+    "MEDIUM refused: this build of api.c contracts floating-point a * b + c " \
+    "into fused multiply-adds, which Java never does, so the physics would " \
+    "not be bit-exact. Compile api.c with -ffp-contract=off."
+
+const char *mc_medium_build_error(void)
+{
+    return mc777_fp_contracts() ? MC777_FP_CONTRACTION_MESSAGE : NULL;
+}
+
 McWorld *mc_world_create(int32_t min_y, int32_t height, McError *error)
 {
     mc_error_clear(error);
+    if (mc777_fp_contracts()) {
+        mc777_set_error(error, MC_ERROR_FP_CONTRACTION);
+        return NULL;
+    }
     /* DimensionType bounds: 16-aligned, at least one section, inside
      * [-2032, 2031] (MIN_Y, MAX_Y). */
     if (height < 16 || height > 4064 || min_y < -2032 || min_y > 2016
@@ -58558,6 +58601,10 @@ void mc_world_set_prediction_sequence(McWorld *world, int32_t sequence)
 McLocalPlayer *mc_local_player_create(McWorld *world, McError *error)
 {
     mc_error_clear(error);
+    if (mc777_fp_contracts()) {
+        mc777_set_error(error, MC_ERROR_FP_CONTRACTION);
+        return NULL;
+    }
     if (world == NULL) {
         mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
         return NULL;
@@ -58683,6 +58730,10 @@ void mc_local_player_state(const McLocalPlayer *player, McPlayerState *state)
 
 McSession *mc_session_create(char *error, size_t error_size)
 {
+    if (mc777_fp_contracts()) {
+        set_error(error, error_size, "%s", MC777_FP_CONTRACTION_MESSAGE);
+        return NULL;
+    }
     return mc777_session_create(error, error_size);
 }
 
