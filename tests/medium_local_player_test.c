@@ -213,7 +213,6 @@ static McLocalPlayer *t10_player(McWorld *world)
 
 static void t10_player_free(McLocalPlayer *player)
 {
-    mc777_lp_side_purge(player);
     mc_local_player_destroy(player);
 }
 
@@ -1016,8 +1015,8 @@ static void t10_test_options(void)
         input.shift = sequence[i];
         input.sprint = sequence[i];
         mc777_lp_update_keyboard(player, &input);
-        CHECK(mc777_lp_keyboard.shift == toggled[i]);
-        CHECK(mc777_lp_keyboard.sprint == sequence[i]);
+        CHECK(player->client.keyboard.shift == toggled[i]);
+        CHECK(player->client.keyboard.sprint == sequence[i]);
     }
     /* options and toggle state survive a reset */
     McPlayerState state;

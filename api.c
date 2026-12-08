@@ -33010,6 +33010,35 @@ typedef struct {                   /* LocalPlayer, ClientInput, Options, Minecra
     bool out_failed;                 /* an encoder failed during this tick */
 } Mc777LocalFields;
 
+#define MC777_LP_PENDING_MAX 16
+#define MC777_LP_PENDING_BYTES 48
+
+typedef struct {                   /* a serverbound packet sent between ticks */
+    int32_t packet_id;
+    uint8_t size;
+    unsigned char bytes[MC777_LP_PENDING_BYTES];
+} Mc777LpPending;
+
+typedef enum {                     /* LevelLoadTracker.ClientState */
+    MC777_LOAD_NONE = 0,             /* no tracker (level ready) */
+    MC777_LOAD_WAITING_FOR_SERVER,   /* WaitingForServer */
+    MC777_LOAD_WAITING_FOR_PLAYER_CHUNK /* WaitingForPlayerChunk */
+} Mc777LoadStage;
+
+/* Client state around the LocalPlayer object (Minecraft key mappings,
+ * ClientPacketListener, LevelLoadTracker). A respawn replaces the
+ * LocalPlayer and keeps it; a reset clears the queue and the tracker. */
+typedef struct {
+    Mc777Input keyboard;             /* KeyMapping.isDown, read by KeyboardInput.tick */
+    /* packets sent while clientbound packets are handled between ticks;
+     * they go out before the next tick's packets, as Minecraft.runTick
+     * handles packets before ticking */
+    uint8_t pending_count;
+    Mc777LpPending pending[MC777_LP_PENDING_MAX];
+    uint8_t load_stage;              /* Mc777LoadStage */
+    int32_t load_ticks;              /* ticks since startClientLoad */
+} Mc777ClientFields;
+
 struct McLocalPlayer {
     McWorld *world;
     uint8_t sim;                     /* Mc777SimKind */
@@ -33017,6 +33046,7 @@ struct McLocalPlayer {
     Mc777LivingFields living;
     Mc777PlayerFields player;
     Mc777LocalFields local;
+    Mc777ClientFields client;
 };
 
 /* Visitor callbacks; returning false stops the iteration. */
@@ -34074,8 +34104,8 @@ static bool mc777_player_update_is_underwater_base(McLocalPlayer *player) MC777_
 /* --- LOCAL-PLAYER: LocalPlayer --- */
 /* [T10 LOCAL-PLAYER] LocalPlayer.<init> and Options defaults */
 static void mc777_local_player_init(McLocalPlayer *player) MC777_UNUSED;
-/* [T10 LOCAL-PLAYER] forgets the client side state of player (pending answers, LevelLoadTracker) */
-static void mc777_lp_side_purge(const McLocalPlayer *player) MC777_UNUSED;
+/* [T10 LOCAL-PLAYER] forgets the packets queued between ticks and the LevelLoadTracker state */
+static void mc777_lp_client_clear(McLocalPlayer *player) MC777_UNUSED;
 /* [T10 LOCAL-PLAYER] client bookkeeping after a reset (xLast/yLast/zLast, rotations, lastSentInput, positionReminder) */
 static void mc777_local_player_reset_client(McLocalPlayer *player) MC777_UNUSED;
 /* [T10 LOCAL-PLAYER] Options (options.txt keys) */
@@ -55417,45 +55447,6 @@ static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
 #define MC777_LP_FLOAT_MIN_VALUE 0x1p-149F                       /* Float.MIN_VALUE */
 #define MC777_LP_LOAD_TIMEOUT_TICKS 600                          /* LevelLoadTracker.CLIENT_WAIT_TIMEOUT_MS at 20 ticks/s */
 
-/*
- * Client state that Mc777LocalFields has no field for yet (reported to Task
- * 11): packets produced while a clientbound packet is handled between ticks
- * (they belong before the next tick's packets, as Minecraft.runTick handles
- * packets before ticking) and the LevelLoadTracker state. They live in a
- * small table keyed by player, guarded by a spin lock; an entry exists only
- * while it holds something.
- */
-#define MC777_LP_SIDE_CAPACITY 256
-#define MC777_LP_PENDING_MAX 16
-#define MC777_LP_PENDING_BYTES 48
-
-typedef struct {
-    int32_t packet_id;
-    uint8_t size;
-    unsigned char bytes[MC777_LP_PENDING_BYTES];
-} Mc777LpPending;
-
-typedef enum {                     /* LevelLoadTracker.ClientState */
-    MC777_LOAD_NONE = 0,             /* no tracker (level ready) */
-    MC777_LOAD_WAITING_FOR_SERVER,   /* WaitingForServer */
-    MC777_LOAD_WAITING_FOR_PLAYER_CHUNK /* WaitingForPlayerChunk */
-} Mc777LoadStage;
-
-typedef struct {
-    const McLocalPlayer *owner;
-    uint8_t pending_count;
-    uint8_t load_stage;              /* Mc777LoadStage */
-    int32_t load_ticks;              /* ticks since startClientLoad */
-    Mc777LpPending pending[MC777_LP_PENDING_MAX];
-} Mc777LpSide;
-
-static Mc777LpSide mc777_lp_side[MC777_LP_SIDE_CAPACITY];
-static atomic_flag mc777_lp_side_lock = ATOMIC_FLAG_INIT;
-
-/* Keyboard state (KeyMapping.isDown) read by KeyboardInput.tick during the
- * running client tick; Mc777LocalFields has no field for it (reported). */
-static _Thread_local Mc777Input mc777_lp_keyboard;
-
 /* new Vec3(x, y, z): a plain constructor, kept local so packet decoding
  * does not depend on another slot */
 static Mc777Vec3 mc777_lp_vec3(double x, double y, double z)
@@ -55464,48 +55455,14 @@ static Mc777Vec3 mc777_lp_vec3(double x, double y, double z)
     return vector;
 }
 
-static void mc777_lp_lock(void)
+/* forgets the packets queued between ticks and the LevelLoadTracker state (new player or reset) */
+static void mc777_lp_client_clear(McLocalPlayer *player)
 {
-    while (atomic_flag_test_and_set_explicit(&mc777_lp_side_lock,
-        memory_order_acquire)) {
-    }
-}
-
-static void mc777_lp_unlock(void)
-{
-    atomic_flag_clear_explicit(&mc777_lp_side_lock, memory_order_release);
-}
-
-/* side entry of player (lock held); NULL when absent and create is false or the table is full */
-static Mc777LpSide *mc777_lp_side_find(const McLocalPlayer *player, bool create)
-{
-    Mc777LpSide *empty = NULL;
-    for (size_t i = 0; i < MC777_LP_SIDE_CAPACITY; i++) {
-        if (mc777_lp_side[i].owner == player) return &mc777_lp_side[i];
-        if (empty == NULL && mc777_lp_side[i].owner == NULL) empty = &mc777_lp_side[i];
-    }
-    if (!create || empty == NULL) return NULL;
-    memset(empty, 0, sizeof(*empty));
-    empty->owner = player;
-    return empty;
-}
-
-/* frees the entry once it holds nothing (lock held) */
-static void mc777_lp_side_release_if_empty(Mc777LpSide *side)
-{
-    if (side != NULL && side->pending_count == 0U
-        && side->load_stage == (uint8_t)MC777_LOAD_NONE) {
-        side->owner = NULL;
-    }
-}
-
-/* forgets every side state of player (new player, reset or destroy) */
-static void mc777_lp_side_purge(const McLocalPlayer *player)
-{
-    mc777_lp_lock();
-    Mc777LpSide *side = mc777_lp_side_find(player, false);
-    if (side != NULL) side->owner = NULL;
-    mc777_lp_unlock();
+    Mc777ClientFields *client = &player->client;
+    client->pending_count = 0U;
+    memset(client->pending, 0, sizeof(client->pending));
+    client->load_stage = (uint8_t)MC777_LOAD_NONE;
+    client->load_ticks = 0;
 }
 
 /* McPacketOutFn used when the caller passes no sink: packets are dropped */
@@ -55531,40 +55488,27 @@ static void mc777_lp_send(McLocalPlayer *player, int32_t packet_id,
             packet->length);
         return;
     }
-    bool queued = false;
-    if (packet->length <= MC777_LP_PENDING_BYTES) {
-        mc777_lp_lock();
-        Mc777LpSide *side = mc777_lp_side_find(player, true);
-        if (side != NULL && side->pending_count < MC777_LP_PENDING_MAX) {
-            Mc777LpPending *pending = &side->pending[side->pending_count++];
-            pending->packet_id = packet_id;
-            pending->size = (uint8_t)packet->length;
-            if (packet->length != 0U) {
-                memcpy(pending->bytes, packet->data, packet->length);
-            }
-            queued = true;
-        } else {
-            mc777_lp_side_release_if_empty(side);
-        }
-        mc777_lp_unlock();
+    Mc777ClientFields *client = &player->client;
+    if (packet->length > MC777_LP_PENDING_BYTES
+        || client->pending_count >= MC777_LP_PENDING_MAX) {
+        player->local.out_failed = true;
+        return;
     }
-    if (!queued) player->local.out_failed = true;
+    Mc777LpPending *pending = &client->pending[client->pending_count++];
+    pending->packet_id = packet_id;
+    pending->size = (uint8_t)packet->length;
+    if (packet->length != 0U) {
+        memcpy(pending->bytes, packet->data, packet->length);
+    }
 }
 
 /* passes the packets queued since the previous tick to the current sink, in order */
 static void mc777_lp_flush_pending(McLocalPlayer *player)
 {
     Mc777LpPending pending[MC777_LP_PENDING_MAX];
-    size_t count = 0U;
-    mc777_lp_lock();
-    Mc777LpSide *side = mc777_lp_side_find(player, false);
-    if (side != NULL) {
-        count = side->pending_count;
-        memcpy(pending, side->pending, count * sizeof(pending[0]));
-        side->pending_count = 0U;
-        mc777_lp_side_release_if_empty(side);
-    }
-    mc777_lp_unlock();
+    const size_t count = player->client.pending_count;
+    memcpy(pending, player->client.pending, count * sizeof(pending[0]));
+    player->client.pending_count = 0U;
     for (size_t i = 0; i < count; i++) {
         if (player->local.out != NULL) {
             player->local.out(player->local.out_userdata, pending[i].packet_id,
@@ -55576,31 +55520,15 @@ static void mc777_lp_flush_pending(McLocalPlayer *player)
 /* LevelLoadTracker state of player */
 static Mc777LoadStage mc777_lp_load_stage(const McLocalPlayer *player)
 {
-    mc777_lp_lock();
-    Mc777LpSide *side = mc777_lp_side_find(player, false);
-    const Mc777LoadStage stage = side == NULL ? MC777_LOAD_NONE
-                                              : (Mc777LoadStage)side->load_stage;
-    mc777_lp_unlock();
-    return stage;
+    return (Mc777LoadStage)player->client.load_stage;
 }
 
-/* sets the LevelLoadTracker state; false when the table is full */
-static bool mc777_lp_set_load_stage(const McLocalPlayer *player,
+/* sets the LevelLoadTracker state */
+static void mc777_lp_set_load_stage(McLocalPlayer *player,
     Mc777LoadStage stage, bool reset_timer)
 {
-    bool ok = true;
-    mc777_lp_lock();
-    Mc777LpSide *side = mc777_lp_side_find(player,
-        stage != MC777_LOAD_NONE);
-    if (side != NULL) {
-        side->load_stage = (uint8_t)stage;
-        if (reset_timer) side->load_ticks = 0;
-        mc777_lp_side_release_if_empty(side);
-    } else if (stage != MC777_LOAD_NONE) {
-        ok = false;
-    }
-    mc777_lp_unlock();
-    return ok;
+    player->client.load_stage = (uint8_t)stage;
+    if (reset_timer) player->client.load_ticks = 0;
 }
 
 /* ---- serverbound packets ---- */
@@ -55657,7 +55585,7 @@ static uint8_t mc777_lp_input_flags(const Mc777Input *input)
 
 /* ---- LocalPlayer ---- */
 
-/* LocalPlayer field initializers and Options defaults (keeps the side state) */
+/* LocalPlayer field initializers and Options defaults (keeps player->client) */
 static void mc777_lp_init_fields(McLocalPlayer *player)
 {
     memset(&player->local, 0, sizeof(player->local));
@@ -55675,7 +55603,7 @@ static void mc777_lp_init_fields(McLocalPlayer *player)
 /* LocalPlayer.<init> and Options defaults */
 static void mc777_local_player_init(McLocalPlayer *player)
 {
-    mc777_lp_side_purge(player);
+    mc777_lp_client_clear(player);
     mc777_lp_init_fields(player);
 }
 
@@ -55878,7 +55806,7 @@ static float mc777_lp_calculate_impulse(bool positive, bool negative)
 static void mc777_lp_keyboard_input_tick(McLocalPlayer *player)
 {
     Mc777LocalFields *local = &player->local;
-    local->key_presses = mc777_lp_keyboard;
+    local->key_presses = player->client.keyboard;
     const float forward_impulse = mc777_lp_calculate_impulse(
         local->key_presses.forward, local->key_presses.backward);
     const float left_impulse = mc777_lp_calculate_impulse(
@@ -57021,13 +56949,14 @@ static void mc777_lp_update_keyboard(McLocalPlayer *player,
         local->use_clicks++;
     }
     local->use_key_down = input->use;
-    mc777_lp_keyboard.forward = input->forward;
-    mc777_lp_keyboard.backward = input->backward;
-    mc777_lp_keyboard.left = input->left;
-    mc777_lp_keyboard.right = input->right;
-    mc777_lp_keyboard.jump = input->jump;
-    mc777_lp_keyboard.shift = local->shift_toggled;
-    mc777_lp_keyboard.sprint = local->sprint_toggled;
+    Mc777Input *keyboard = &player->client.keyboard;
+    keyboard->forward = input->forward;
+    keyboard->backward = input->backward;
+    keyboard->left = input->left;
+    keyboard->right = input->right;
+    keyboard->jump = input->jump;
+    keyboard->shift = local->shift_toggled;
+    keyboard->sprint = local->sprint_toggled;
 }
 
 /* ClientChunkCache.hasChunk(SectionPos.blockToSectionCoord(x), blockToSectionCoord(z)).
@@ -57045,17 +56974,15 @@ static bool mc777_lp_chunk_loaded_at(const McWorld *world, Mc777BlockPos pos)
 /* ClientPacketListener.tick: LevelLoadTracker.tickClientLoad, isLevelReady, notifyPlayerLoaded */
 static void mc777_lp_tick_level_load(McLocalPlayer *player)
 {
+    Mc777ClientFields *client = &player->client;
     bool waiting_for_chunk = false;
     int32_t ticks = 0;
-    mc777_lp_lock();
-    Mc777LpSide *side = mc777_lp_side_find(player, false);
-    if (side != NULL && side->load_stage != (uint8_t)MC777_LOAD_NONE) {
-        if (side->load_ticks < INT32_MAX) side->load_ticks++;
-        ticks = side->load_ticks;
-        waiting_for_chunk = side->load_stage
+    if (client->load_stage != (uint8_t)MC777_LOAD_NONE) {
+        if (client->load_ticks < INT32_MAX) client->load_ticks++;
+        ticks = client->load_ticks;
+        waiting_for_chunk = client->load_stage
             == (uint8_t)MC777_LOAD_WAITING_FOR_PLAYER_CHUNK;
     }
-    mc777_lp_unlock();
     if (!waiting_for_chunk) return;
     /* WaitingForPlayerChunk.isReady: timeout, or the camera block outside
      * the build height, a spectator or a dead player, else the camera
@@ -57070,7 +56997,7 @@ static void mc777_lp_tick_level_load(McLocalPlayer *player)
             || mc777_lp_chunk_loaded_at(player->world, camera);
     }
     if (!ready) return;
-    (void)mc777_lp_set_load_stage(player, MC777_LOAD_NONE, false);
+    mc777_lp_set_load_stage(player, MC777_LOAD_NONE, false);
     if (!player->local.has_client_loaded) {
         unsigned char storage[1];
         McPacket packet;
@@ -57387,10 +57314,9 @@ static bool mc777_lp_handle_game_event(McLocalPlayer *player, McReader *reader)
         mc777_player_set_game_mode(player, param >= 0 && param <= 3 ? param : 0);
     } else if (event == MC777_GAME_EVENT_LEVEL_CHUNKS_LOAD_START) {
         /* LevelLoadTracker.loadingPacketsReceived */
-        if (mc777_lp_load_stage(player) == MC777_LOAD_WAITING_FOR_SERVER
-            && !mc777_lp_set_load_stage(player,
-                MC777_LOAD_WAITING_FOR_PLAYER_CHUNK, false)) {
-            player->local.out_failed = true;  /* side table full */
+        if (mc777_lp_load_stage(player) == MC777_LOAD_WAITING_FOR_SERVER) {
+            mc777_lp_set_load_stage(player,
+                MC777_LOAD_WAITING_FOR_PLAYER_CHUNK, false);
         }
     }
     return true;
@@ -57858,10 +57784,7 @@ static bool mc777_lp_handle_login(McLocalPlayer *player, McReader *reader,
     mc777_lp_reset_pos(player);
     player->entity.id = info.entity_id;
     mc777_player_set_game_mode(player, 0);
-    if (!mc777_lp_set_load_stage(player, MC777_LOAD_WAITING_FOR_SERVER, true)) {
-        mc777_set_error(error, MC_ERROR_BUFFER_LIMIT);
-        return false;
-    }
+    mc777_lp_set_load_stage(player, MC777_LOAD_WAITING_FOR_SERVER, true);
     mc777_player_set_game_mode(player, info.game_mode);
     return true;
 }
@@ -57939,10 +57862,7 @@ static bool mc777_lp_handle_respawn(McLocalPlayer *player, McReader *reader,
     }
     free(old_living);
     player->local.has_client_loaded = false;
-    if (!mc777_lp_set_load_stage(player, MC777_LOAD_WAITING_FOR_SERVER, true)) {
-        mc777_set_error(error, MC_ERROR_BUFFER_LIMIT);
-        return false;
-    }
+    mc777_lp_set_load_stage(player, MC777_LOAD_WAITING_FOR_SERVER, true);
     /* gameMode.adjustPlayer(newPlayer) with the old local mode, portal
      * effect carried over, then setLocalMode(spawnInfo.gameType()) */
     mc777_player_set_game_mode(player, old_game_mode);
@@ -58532,10 +58452,7 @@ static void mc777_session_set_callbacks(McSession *session,
 static void mc777_session_destroy(McSession *session)
 {
     if (session->client != NULL) mc_client_destroy(session->client);
-    if (session->player != NULL) {
-        mc777_lp_side_purge(session->player);
-        mc_local_player_destroy(session->player);
-    }
+    if (session->player != NULL) mc_local_player_destroy(session->player);
     if (session->world != NULL) mc_world_destroy(session->world);
     free(session);
 }
@@ -58667,8 +58584,6 @@ McLocalPlayer *mc_local_player_create(McWorld *world, McError *error)
 void mc_local_player_destroy(McLocalPlayer *player)
 {
     if (player == NULL) return;
-    /* the side-table entry must not outlive the player (its address may be reused) */
-    mc777_lp_side_purge(player);
     mc777_entity_free(player);
     free(player);
 }
