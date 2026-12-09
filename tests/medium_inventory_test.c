@@ -8,9 +8,10 @@
  * STREAM_CODEC of each clientbound packet) against the vanilla registries.
  *
  * The slots this one calls (HASH component codecs, ITEMDATA prototypes,
- * MENUS-A menus, GAMEMODE) can still be stubs on this branch: each group
- * of checks that needs one is detected at run time and reported as SKIP
- * instead of being run.
+ * MENUS-A menus, GAMEMODE) are detected at run time: a group of checks that
+ * needs one that is a stub reports SKIP, and MC_INVENTORY_REQUIRE_SLOTS=1
+ * (make test-medium-inventory, make test-sanitize) turns that SKIP into a
+ * failure.
  *
  * The test includes api.c to reach the static internals and is not linked
  * with a second copy (Makefile), so it needs no shadow defines. */
@@ -65,10 +66,19 @@ static void check(bool condition, const char *what)
     }
 }
 
+/* MC_INVENTORY_REQUIRE_SLOTS=1 (set by make test-medium-inventory and the
+ * sanitizer suite): every slot is implemented, so a group that finds one of
+ * them still a stub fails instead of being skipped. */
 static void skip(const char *what, const char *needs)
 {
+    const char *require = getenv("MC_INVENTORY_REQUIRE_SLOTS");
     skipped++;
     printf("SKIP medium inventory: %s (needs %s)\n", what, needs);
+    if (require != NULL && strcmp(require, "1") == 0) {
+        fprintf(stderr, "FAIL medium inventory: %s skipped under "
+            "MC_INVENTORY_REQUIRE_SLOTS=1 (%s is a stub)\n", what, needs);
+        failures++;
+    }
 }
 
 static int nibble(char c)

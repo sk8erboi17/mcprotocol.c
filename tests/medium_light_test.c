@@ -3259,10 +3259,17 @@ static void light_engine_checks(void)
     lt_registry_checks();
     const size_t count = sizeof(lt_scenarios) / sizeof(lt_scenarios[0]);
     for (size_t i = 0U; i < count; i++) lt_run(lt_scenarios[i].name, lt_scenarios[i].ops, false);
-    /* with LIGHTDATA's generated table, when it is there */
+    /* again with LIGHTDATA's generated table; MC_LIGHT_REQUIRE_DATA=1 (make
+     * test-medium-inventory, make test-sanitize) fails when it is missing */
     const Mc777BlockLight *stone = mc777_block_light(1);
     if (stone != NULL && stone->dampening == 15U) {
         for (size_t i = 0U; i < count; i++) lt_run(lt_scenarios[i].name, lt_scenarios[i].ops, true);
+    } else {
+        const char *require = getenv("MC_LIGHT_REQUIRE_DATA");
+        printf("SKIP medium light: %zu scenarios with the generated light table "
+            "(GENERATED-777-LIGHT is a stub)\n", count);
+        check(require == NULL || strcmp(require, "1") != 0,
+            "the GENERATED-777-LIGHT table is required (MC_LIGHT_REQUIRE_DATA=1)");
     }
     lt_world_reset(false, 0, 16);
 }

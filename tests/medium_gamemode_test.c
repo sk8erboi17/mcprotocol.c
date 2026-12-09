@@ -9,8 +9,10 @@
  *
  * The encoder, map-order and classification tests run on their own. The
  * behaviour tests need the INVENTORY, MENUS-A, HASH and ITEMDATA slots;
- * while those are stubs they print SKIP. The test includes api.c to reach
- * the static internals and is not linked with a second copy (Makefile). */
+ * while those are stubs they print SKIP, and MC_GAMEMODE_REQUIRE_SLOTS=1
+ * (make test-medium-inventory, make test-sanitize) turns that SKIP into a
+ * failure. The test includes api.c to reach the static internals and is
+ * not linked with a second copy (Makefile). */
 #include "api.c"
 
 #include <stdio.h>
@@ -38,10 +40,19 @@ static void check(bool condition, const char *what)
     }
 }
 
+/* MC_GAMEMODE_REQUIRE_SLOTS=1 (set by make test-medium-inventory and the
+ * sanitizer suite): every slot is implemented, so a behaviour group that
+ * finds one of them still a stub fails instead of being skipped. */
 static void skip(const char *what, const char *reason)
 {
+    const char *require = getenv("MC_GAMEMODE_REQUIRE_SLOTS");
     skipped++;
     printf("SKIP medium gamemode %s (%s)\n", what, reason);
+    if (require != NULL && strcmp(require, "1") == 0) {
+        fprintf(stderr, "FAIL medium gamemode: %s skipped under "
+            "MC_GAMEMODE_REQUIRE_SLOTS=1 (%s)\n", what, reason);
+        failures++;
+    }
 }
 
 static int hex_value(char c)

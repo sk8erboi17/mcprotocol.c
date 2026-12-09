@@ -191,9 +191,16 @@ test-medium-traces: tests/medium_trace_test
 	./tests/medium_trace_test
 
 # MEDIUM inventory, containers, offhand and light: the per-slot unit tests
-# and the mcinv/mclight trace replay.
+# and the mcinv/mclight trace replay. Every slot is implemented, so a test
+# that finds one still a stub fails instead of printing SKIP.
+MEDIUM_REQUIRE_INVENTORY = MC_MENUS_REQUIRE_INVENTORY=1 MC_MENUS_B_REQUIRE=1 \
+	MC_INVENTORY_REQUIRE_SLOTS=1 MC_GAMEMODE_REQUIRE_SLOTS=1 \
+	MC_LIGHT_REQUIRE_DATA=1
+
 test-medium-inventory: $(MEDIUM_INVENTORY_TEST_BINARIES)
-	@for test in $(MEDIUM_INVENTORY_TEST_BINARIES); do ./$$test || exit 1; done
+	@for test in $(MEDIUM_INVENTORY_TEST_BINARIES); do \
+		$(MEDIUM_REQUIRE_INVENTORY) ./$$test || exit 1; \
+	done
 
 test-medium-inventory-traces: $(MEDIUM_INVENTORY_TRACE_BINARIES)
 	./tests/medium_inventory_trace_test
