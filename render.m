@@ -14,6 +14,7 @@
 #include "api.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -101,6 +102,9 @@ static int hex4(const char *s, unsigned *out)
 
 static size_t put_utf8(char *out, unsigned cp)
 {
+    /* U+0000 is written as the two bytes C0 80 (modified UTF-8) so that a
+     * string holding it (the font grids do) is not cut at the NUL */
+    if (cp == 0U) { out[0] = (char)0xC0; out[1] = (char)0x80; return 2; }
     if (cp < 0x80U) { out[0] = (char)cp; return 1; }
     if (cp < 0x800U) {
         out[0] = (char)(0xC0U | (cp >> 6));
@@ -2465,6 +2469,490 @@ static void hm_emit_outline(HMesher *m, HVertexBuf *buf, double x0, double y0, d
     }
 }
 
+/* ------------------------------------------------------------------------
+ * HUD: the vanilla bitmap font, text and rectangles as quads, and the lines
+ * of the F3 debug screen. Pure C: the Metal side only uploads the texture and
+ * draws the vertices.
+ * ---------------------------------------------------------------------- */
+
+#define HFONT_MAX_GLYPHS 256
+
+typedef struct {
+    int n;
+    int cp[HFONT_MAX_GLYPHS];
+    int cx[HFONT_MAX_GLYPHS], cy[HFONT_MAX_GLYPHS];  /* top-left texel of the glyph cell */
+    uint8_t gw[HFONT_MAX_GLYPHS];    /* visible width in texels, trailing empty columns removed */
+    uint8_t adv[HFONT_MAX_GLYPHS];   /* advance in GUI pixels: gw + 1 (a space glyph: its own) */
+    int ascii[128];                  /* glyph of a code point below 128, -1 when none */
+    int cellW, cellH;                /* one cell of the font page, in texels */
+    int height, ascent;              /* the provider's "height" (8) and "ascent" (7) */
+    int texW, texH;                  /* the font page plus 8 rows holding a solid white block */
+    uint8_t *rgba;                   /* texW * texH * 4, malloc'd */
+    int solidX, solidY;              /* first texel of the solid 8x8 block */
+    int fallback;                    /* glyph drawn for an unknown character: '?' */
+} HFont;
+
+/* The next code point of a UTF-8 string and the pointer past it (a bad
+ * sequence gives U+FFFD and skips one byte). The caller stops at the NUL. */
+static int hfont_next_cp(const unsigned char **p)
+{
+    const unsigned char *s = *p;
+    int cp, n, i;
+
+    if (s[0] < 0x80U) { *p = s + 1; return s[0]; }
+    if ((s[0] & 0xE0U) == 0xC0U) { cp = s[0] & 0x1F; n = 1; }
+    else if ((s[0] & 0xF0U) == 0xE0U) { cp = s[0] & 0x0F; n = 2; }
+    else if ((s[0] & 0xF8U) == 0xF0U) { cp = s[0] & 0x07; n = 3; }
+    else { *p = s + 1; return 0xFFFD; }
+    for (i = 1; i <= n; i++) {
+        if ((s[i] & 0xC0U) != 0x80U) { *p = s + i; return 0xFFFD; }
+        cp = (cp << 6) | (int)(s[i] & 0x3FU);
+    }
+    *p = s + n + 1;
+    return cp;
+}
+
+static void hfont_free(HFont *f)
+{
+    free(f->rgba);
+    memset(f, 0, sizeof(*f));
+}
+
+static int hfont_add(HFont *f, int cp, int cx, int cy, int gw, int adv)
+{
+    int i;
+
+    for (i = 0; i < f->n; i++) {
+        if (f->cp[i] == cp) break;
+    }
+    if (i == f->n) {
+        if (f->n >= HFONT_MAX_GLYPHS) return -1;
+        f->n++;
+    }
+    f->cp[i] = cp;
+    f->cx[i] = cx;
+    f->cy[i] = cy;
+    f->gw[i] = (uint8_t)gw;
+    f->adv[i] = (uint8_t)adv;
+    if (cp >= 0 && cp < 128) f->ascii[cp] = i;
+    return i;
+}
+
+static int hfont_find(const HFont *f, int cp)
+{
+    int i;
+
+    if (cp >= 0 && cp < 128) {
+        if (f->ascii[cp] >= 0) return f->ascii[cp];
+    } else {
+        for (i = 0; i < f->n; i++) {
+            if (f->cp[i] == cp) return i;
+        }
+    }
+    return f->fallback;
+}
+
+/* Loads the ASCII bitmap page of the default font from the assets:
+ * minecraft/font/include/default.json names the provider (file, chars grid,
+ * height, ascent), minecraft/font/include/space.json the space advances and
+ * minecraft/textures/<file> is the page. Glyph widths are computed like the
+ * vanilla BitmapProvider: the last texel column holding a visible pixel, plus
+ * one pixel of spacing. Returns 0 on success. */
+static int hfont_load(HFont *f, const char *assets_root)
+{
+    char path[1100];
+    size_t n = 0, row, col;
+    char *data;
+    HJson *defs = NULL, *space = NULL;
+    const HJson *providers, *prov = NULL, *chars;
+    const char *file = NULL;
+    HImage img;
+    int rows, cols = 0, i, y, x;
+
+    memset(f, 0, sizeof(*f));
+    memset(&img, 0, sizeof(img));
+    for (i = 0; i < 128; i++) f->ascii[i] = -1;
+    f->fallback = -1;
+    snprintf(path, sizeof(path), "%s/minecraft/font/include/default.json", assets_root);
+    data = read_file(path, &n);
+    if (data == NULL) return -1;
+    defs = hjson_parse(data, n);
+    free(data);
+    providers = hjson_get(defs, "providers");
+    for (i = 0; (prov = hjson_at(providers, (size_t)i)) != NULL; i++) {
+        const char *type = hjson_str(hjson_get(prov, "type"), "");
+        const char *name = hjson_str(hjson_get(prov, "file"), "");
+        size_t len = strlen(name);
+
+        if (strcmp(type, "bitmap") == 0 && len >= 14U &&
+                strcmp(name + len - 14U, "font/ascii.png") == 0) {
+            file = name;
+            break;
+        }
+    }
+    if (file == NULL) { hjson_free(defs); return -1; }
+    chars = hjson_get(prov, "chars");
+    f->height = (int)hjson_num(hjson_get(prov, "height"), 8.0);
+    f->ascent = (int)hjson_num(hjson_get(prov, "ascent"), 7.0);
+    snprintf(path, sizeof(path), "%s/minecraft/textures/%s", assets_root, strip_ns(file));
+    data = read_file(path, &n);
+    if (data == NULL || hpng_decode((const uint8_t *)data, n, &img) != 0) {
+        free(data);
+        hjson_free(defs);
+        return -1;
+    }
+    free(data);
+    rows = chars != NULL ? (int)chars->count : 0;
+    if (rows > 0) {
+        const unsigned char *p = (const unsigned char *)hjson_str(hjson_at(chars, 0), "");
+
+        while (*p != 0U) { (void)hfont_next_cp(&p); cols++; }
+    }
+    if (rows <= 0 || cols <= 0 || img.width % cols != 0 || img.height % rows != 0 ||
+            f->height <= 0) {
+        free(img.rgba);
+        hjson_free(defs);
+        return -1;
+    }
+    f->cellW = img.width / cols;
+    f->cellH = img.height / rows;
+    f->texW = img.width;
+    f->texH = img.height + 8;
+    f->rgba = calloc((size_t)f->texW * (size_t)f->texH * 4U, 1);
+    if (f->rgba == NULL) { free(img.rgba); hjson_free(defs); return -1; }
+    memcpy(f->rgba, img.rgba, (size_t)img.width * (size_t)img.height * 4U);
+    f->solidX = 0;
+    f->solidY = img.height;
+    memset(f->rgba + (size_t)f->solidY * (size_t)f->texW * 4U, 255,
+        (size_t)8 * (size_t)f->texW * 4U);
+    for (row = 0; row < (size_t)rows; row++) {
+        const unsigned char *p = (const unsigned char *)hjson_str(hjson_at(chars, row), "");
+
+        for (col = 0; *p != 0U && col < (size_t)cols; col++) {
+            int cp = hfont_next_cp(&p), gw = 0;
+            int ox = (int)col * f->cellW, oy = (int)row * f->cellH;
+
+            if (cp == 0) continue;   /* an unused cell */
+            for (x = f->cellW - 1; x >= 0 && gw == 0; x--) {
+                for (y = 0; y < f->cellH; y++) {
+                    if (img.rgba[((size_t)(oy + y) * (size_t)img.width + (size_t)(ox + x)) * 4U + 3U] != 0U) {
+                        gw = x + 1;
+                        break;
+                    }
+                }
+            }
+            if (hfont_add(f, cp, ox, oy, gw,
+                    (int)(0.5 + (double)gw * (double)f->height / (double)f->cellH) + 1) < 0) {
+                break;
+            }
+        }
+    }
+    free(img.rgba);
+    /* the space provider: advances without a glyph; it comes first in the
+     * font, so it wins over the page */
+    snprintf(path, sizeof(path), "%s/minecraft/font/include/space.json", assets_root);
+    data = read_file(path, &n);
+    space = data != NULL ? hjson_parse(data, n) : NULL;
+    free(data);
+    {
+        const HJson *sp = hjson_at(hjson_get(space, "providers"), 0);
+        const HJson *adv = hjson_get(sp, "advances");
+        size_t k;
+
+        for (k = 0; adv != NULL && adv->type == HJ_OBJ && k < adv->count; k++) {
+            const unsigned char *key = (const unsigned char *)adv->keys[k];
+            int cp = hfont_next_cp(&key);
+
+            hfont_add(f, cp, 0, 0, 0, (int)hjson_num(adv->items[k], 0.0));
+        }
+    }
+    hjson_free(space);
+    hjson_free(defs);
+    f->fallback = f->ascii[(int)'?'];
+    if (f->fallback < 0 || f->ascii[(int)' '] < 0) { hfont_free(f); return -1; }
+    return 0;
+}
+
+/* Width in GUI pixels of a UTF-8 string. */
+static int hfont_text_width(const HFont *f, const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    int w = 0;
+
+    while (*p != 0U) w += f->adv[hfont_find(f, hfont_next_cp(&p))];
+    return w;
+}
+
+typedef struct {
+    float x, y;       /* GUI pixels, origin top left */
+    float u, v;
+    uint8_t r, g, b, a;
+} HUiVertex;
+
+typedef struct {
+    HUiVertex *v;
+    size_t count, cap;
+} HUiBuf;
+
+static int hui_reserve(HUiBuf *b, size_t extra)
+{
+    if (b->count + extra > b->cap) {
+        size_t cap = b->cap != 0U ? b->cap : 4096U;
+        HUiVertex *grown;
+
+        while (cap < b->count + extra) cap *= 2U;
+        grown = realloc(b->v, cap * sizeof(*grown));
+        if (grown == NULL) return 0;
+        b->v = grown;
+        b->cap = cap;
+    }
+    return 1;
+}
+
+static void hui_quad(HUiBuf *b, float x0, float y0, float x1, float y1, float u0, float v0,
+    float u1, float v1, uint32_t argb)
+{
+    HUiVertex *q;
+    uint8_t r = (uint8_t)(argb >> 16), g = (uint8_t)(argb >> 8), bl = (uint8_t)argb;
+    uint8_t a = (uint8_t)(argb >> 24);
+
+    if (!hui_reserve(b, 4U)) return;
+    q = b->v + b->count;
+    q[0] = (HUiVertex){x0, y0, u0, v0, r, g, bl, a};
+    q[1] = (HUiVertex){x1, y0, u1, v0, r, g, bl, a};
+    q[2] = (HUiVertex){x1, y1, u1, v1, r, g, bl, a};
+    q[3] = (HUiVertex){x0, y1, u0, v1, r, g, bl, a};
+    b->count += 4U;
+}
+
+/* A filled rectangle (x0,y0)-(x1,y1) in GUI pixels, argb colour. */
+static void hui_rect(HUiBuf *b, const HFont *f, float x0, float y0, float x1, float y1,
+    uint32_t argb)
+{
+    float u = ((float)f->solidX + 4.0f) / (float)f->texW;
+    float v = ((float)f->solidY + 4.0f) / (float)f->texH;
+
+    hui_quad(b, x0, y0, x1, y1, u, v, u, v, argb);
+}
+
+static void hui_text_pass(HUiBuf *b, const HFont *f, float x, float y, const char *s,
+    uint32_t argb)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    float pen = x;
+
+    while (*p != 0U) {
+        int g = hfont_find(f, hfont_next_cp(&p));
+
+        if (f->gw[g] != 0U) {
+            float gy = y + (float)(7 - f->ascent);
+            float w = (float)f->gw[g] * (float)f->height / (float)f->cellH;
+
+            hui_quad(b, pen, gy, pen + w, gy + (float)f->height,
+                (float)f->cx[g] / (float)f->texW, (float)f->cy[g] / (float)f->texH,
+                (float)(f->cx[g] + f->gw[g]) / (float)f->texW,
+                (float)(f->cy[g] + f->cellH) / (float)f->texH, argb);
+        }
+        pen += (float)f->adv[g];
+    }
+}
+
+/* Draws a string at (x,y), the top left of its 8 pixel line, and returns its
+ * width. With a shadow the whole string is drawn first one pixel right and
+ * down in the vanilla shadow colour (each channel a quarter, alpha kept). */
+static int hui_text(HUiBuf *b, const HFont *f, float x, float y, const char *s, uint32_t argb,
+    bool shadow)
+{
+    if (shadow) {
+        hui_text_pass(b, f, x + 1.0f, y + 1.0f, s,
+            (argb & 0xFF000000U) | ((argb & 0xFCFCFCU) >> 2));
+    }
+    hui_text_pass(b, f, x, y, s, argb);
+    return hfont_text_width(f, s);
+}
+
+/* The GUI scale of vanilla's "auto": the largest integer such that the GUI
+ * is still 320x240, at least 1. */
+static int hui_gui_scale(int width, int height)
+{
+    int sx = width / 320, sy = height / 240, s = sx < sy ? sx : sy;
+
+    return s < 1 ? 1 : s;
+}
+
+/* ---- the F3 screen ---- */
+
+#define HF3_MAX_LINES 64
+#define HF3_LINE_LEN 160
+#define HF3_TEXT_COLOR 0xFFE0E0E0U
+#define HF3_BACKGROUND 0x90505050U
+
+typedef struct {
+    int n;
+    char text[HF3_MAX_LINES][HF3_LINE_LEN];
+} HF3Lines;
+
+typedef struct {
+    int fps;
+    int sectionsDrawn, sectionsMeshed;
+    int entitiesDrawn, entitiesTotal;
+    double x, y, z;               /* the player's feet */
+    float yaw, pitch;
+    bool haveLight;
+    int sky, block;
+    bool haveBlock;               /* the targeted block */
+    int blockX, blockY, blockZ, blockState;
+    const HBlocks *blocks;
+    bool haveEntity;
+    int entityId, entityType;
+    const char *gpu, *cpu;
+    int displayW, displayH, guiScale;
+    bool haveFrameTimes;
+    double cpuMs, gpuMs;
+    double residentMB, physicalMB;   /* 0 when unknown */
+    size_t vertices;
+    int draws, queued;
+} HF3Info;
+
+static void hf3_add(HF3Lines *l, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+static void hf3_add(HF3Lines *l, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (l->n >= HF3_MAX_LINES) return;
+    va_start(ap, fmt);
+    vsnprintf(l->text[l->n], HF3_LINE_LEN, fmt, ap);
+    va_end(ap);
+    l->n++;
+}
+
+/* Mth.wrapDegrees */
+static float hf3_wrap_degrees(float d)
+{
+    d = fmodf(d, 360.0f);
+    if (d >= 180.0f) d -= 360.0f;
+    if (d < -180.0f) d += 360.0f;
+    return d;
+}
+
+/* Direction.fromYRot(yaw) as a name and the axis it looks along. */
+static const char *hf3_facing(float yaw, const char **towards)
+{
+    static const char *const names[4] = {"south", "west", "north", "east"};
+    static const char *const axes[4] = {"positive Z", "negative X", "negative Z", "positive X"};
+    int i = (int)floor((double)yaw / 90.0 + 0.5) & 3;
+
+    *towards = axes[i];
+    return names[i];
+}
+
+static void hf3_left(HF3Lines *l, const HF3Info *in)
+{
+    int bx = (int)floor(in->x), by = (int)floor(in->y), bz = (int)floor(in->z);
+    const char *towards;
+    const char *facing = hf3_facing(in->yaw, &towards);
+
+    memset(l, 0, sizeof(*l));
+    hf3_add(l, "Minecraft 26.3 (mcprotocol render prototype)");
+    hf3_add(l, "%d fps", in->fps);
+    hf3_add(l, "C: %d/%d sections", in->sectionsDrawn, in->sectionsMeshed);
+    hf3_add(l, "E: %d/%d", in->entitiesDrawn, in->entitiesTotal);
+    hf3_add(l, "");
+    hf3_add(l, "XYZ: %.3f / %.5f / %.3f", in->x, in->y, in->z);
+    hf3_add(l, "Block: %d %d %d", bx, by, bz);
+    hf3_add(l, "Chunk: %d %d %d in %d %d %d", bx & 15, by & 15, bz & 15, bx >> 4, by >> 4,
+        bz >> 4);
+    hf3_add(l, "Facing: %s (Towards %s) (%.1f / %.1f)", facing, towards,
+        (double)hf3_wrap_degrees(in->yaw), (double)hf3_wrap_degrees(in->pitch));
+    if (in->haveLight) {
+        hf3_add(l, "Client Light: %d (%d sky, %d block)",
+            in->sky > in->block ? in->sky : in->block, in->sky, in->block);
+    }
+    if (in->haveBlock) {
+        int k, np = hb_prop_count(in->blocks, in->blockState);
+        const char *name = hb_name(in->blocks, in->blockState);
+
+        hf3_add(l, "");
+        hf3_add(l, "Targeted Block: %d, %d, %d", in->blockX, in->blockY, in->blockZ);
+        hf3_add(l, "%s", name != NULL ? name : "unknown block");
+        for (k = 0; k < np; k++) {
+            const char *key, *value;
+
+            if (hb_prop_at(in->blocks, in->blockState, k, &key, &value)) {
+                hf3_add(l, "%s: %s", key, value);
+            }
+        }
+    }
+    if (in->haveEntity) {
+        if (!in->haveBlock) hf3_add(l, "");
+        hf3_add(l, "Targeted Entity: type %d, id %d", in->entityType, in->entityId);
+    }
+}
+
+static void hf3_right(HF3Lines *l, const HF3Info *in)
+{
+    memset(l, 0, sizeof(*l));
+    if (in->gpu != NULL && in->gpu[0] != '\0') hf3_add(l, "Metal: %s", in->gpu);
+    if (in->cpu != NULL && in->cpu[0] != '\0') hf3_add(l, "CPU: %s", in->cpu);
+    if (in->residentMB > 0.0 && in->physicalMB > 0.0) {
+        hf3_add(l, "Memory: %.0f MB resident of %.0f MB", in->residentMB, in->physicalMB);
+    }
+    hf3_add(l, "");
+    hf3_add(l, "Display: %dx%d (GUI scale %d)", in->displayW, in->displayH, in->guiScale);
+    hf3_add(l, "");
+    if (in->haveFrameTimes) {
+        hf3_add(l, "Frame: CPU %.2f ms / GPU %.2f ms", in->cpuMs, in->gpuMs);
+    }
+    hf3_add(l, "Sections: %d drawn of %d meshed", in->sectionsDrawn, in->sectionsMeshed);
+    hf3_add(l, "Vertices: %zu (%.1f MB)", in->vertices,
+        (double)in->vertices * (double)sizeof(HVertex) / 1048576.0);
+    hf3_add(l, "Draws: %d", in->draws);
+    hf3_add(l, "Mesh queue: %d", in->queued);
+}
+
+/* The vanilla layout of DebugScreenOverlay.renderLines: lines 9 pixels apart
+ * from y = 2, the text at x = 2 (right column: 2 from the right edge), a
+ * translucent grey strip one pixel around each non-empty line. All strips go
+ * first so that a strip never covers the shadow of a neighbouring line. */
+static void hf3_draw(HUiBuf *b, const HFont *f, const HF3Lines *left, const HF3Lines *right,
+    int hudWidth, bool shadow)
+{
+    int pass, i;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < left->n; i++) {
+            int y = 2 + 9 * i, w;
+
+            if (left->text[i][0] == '\0') continue;
+            w = hfont_text_width(f, left->text[i]);
+            if (pass == 0) {
+                hui_rect(b, f, 1.0f, (float)(y - 1), (float)(2 + w + 1), (float)(y + 8),
+                    HF3_BACKGROUND);
+            } else {
+                hui_text(b, f, 2.0f, (float)y, left->text[i], HF3_TEXT_COLOR, shadow);
+            }
+        }
+        for (i = 0; i < right->n; i++) {
+            int y = 2 + 9 * i, w, x;
+
+            if (right->text[i][0] == '\0') continue;
+            w = hfont_text_width(f, right->text[i]);
+            x = hudWidth - 2 - w;
+            if (pass == 0) {
+                hui_rect(b, f, (float)(x - 1), (float)(y - 1), (float)(x + w + 1), (float)(y + 8),
+                    HF3_BACKGROUND);
+            } else {
+                hui_text(b, f, (float)x, (float)y, right->text[i], HF3_TEXT_COLOR, shadow);
+            }
+        }
+    }
+}
+
 /* END PURE C */
 
 #ifndef RENDER_NO_METAL
@@ -2480,6 +2968,8 @@ static void hm_emit_outline(HMesher *m, HVertexBuf *buf, double x0, double y0, d
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 
 /* ---- shaders (compiled at run time) ---- */
 
@@ -2573,6 +3063,29 @@ static const char *const kShaderSource =
     fragment float4 fs_overlay() {
         return float4(1.0, 1.0, 1.0, 0.8);
     }
+
+    struct HudIn {
+        float2 pos [[attribute(0)]];
+        float2 uv [[attribute(1)]];
+        float4 color [[attribute(2)]];
+    };
+    struct HudOut {
+        float4 position [[position]];
+        float2 uv;
+        float4 color;
+    };
+    vertex HudOut vs_hud(HudIn in [[stage_in]], constant float2 &scale [[buffer(1)]]) {
+        HudOut o;
+        o.position = float4(in.pos.x * scale.x - 1.0, 1.0 - in.pos.y * scale.y, 0.0, 1.0);
+        o.uv = in.uv;
+        o.color = in.color;
+        return o;
+    }
+    fragment float4 fs_hud(HudOut in [[stage_in]], texture2d<float> font [[texture(0)]],
+                           sampler smp [[sampler(0)]]) {
+        float4 c = font.sample(smp, in.uv);
+        return float4(in.color.rgb * c.rgb, in.color.a * c.a);
+    }
     );
 
 typedef struct {
@@ -2589,6 +3102,7 @@ typedef struct {
 #define FRAMES_IN_FLIGHT 3
 #define MAX_QUADS_PER_DRAW 65536U
 #define DYN_BUFFER_SIZE (512U * 1024U)
+#define HUD_BUFFER_SIZE (1024U * 1024U)
 
 /* ---- small math ---- */
 
@@ -2777,6 +3291,7 @@ typedef struct {
     const char *screenshot;
     int frames;
     int stats;
+    int f3;              /* start with the F3 debug screen on */
     int distance;
     int width, height;
     int has_yaw, has_pitch;
@@ -2837,7 +3352,7 @@ static const char *assets_find(const char *arg)
 
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay;
+    id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay, psHud;
     id<MTLDepthStencilState> dsWrite, dsNoWrite, dsNone;
     id<MTLSamplerState> sampler;
     id<MTLBuffer> indexBuffer;
@@ -2891,6 +3406,18 @@ static const char *assets_find(const char *arg)
     int statSections, statDrawn, statDraws;
     long statFrames;
 
+    /* the F3 debug screen */
+    HFont hudFont;
+    BOOL hudFontOK, showDebug;
+    id<MTLTexture> fontTexture;
+    id<MTLBuffer> hudRing[FRAMES_IN_FLIGHT];
+    HUiBuf hudBuf;
+    char cpuBrand[128];
+    double physicalMB, residentMB, residentTime;
+    double fpsWindowStart, emaCpu, emaGpu;
+    int fpsFrames, fpsShown;
+    int statEntitiesDrawn;
+
     MTKView *view;
     NSWindow *window;
 }
@@ -2923,6 +3450,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         resultLock = [[NSLock alloc] init];
         statsLock = [[NSLock alloc] init];
         atomic_init(&inflight, 0);
+        showDebug = options.f3 != 0;
         yaw = options.has_yaw ? options.yaw : 0.0f;
         pitch = options.has_pitch ? options.pitch : 0.0f;
         lastChunkX = lastChunkZ = 1 << 30;
@@ -3059,7 +3587,24 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                            vertexDesc:nil depth:YES];
     psOverlay = [self pipelineWithLibrary:lib vertex:@"vs_overlay" fragment:@"fs_overlay" pass:-1
                                     blend:YES vertexDesc:nil depth:YES];
-    if (psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
+    {
+        MTLVertexDescriptor *hd = [[MTLVertexDescriptor alloc] init];
+
+        hd.attributes[0].format = MTLVertexFormatFloat2;
+        hd.attributes[0].offset = offsetof(HUiVertex, x);
+        hd.attributes[0].bufferIndex = 0;
+        hd.attributes[1].format = MTLVertexFormatFloat2;
+        hd.attributes[1].offset = offsetof(HUiVertex, u);
+        hd.attributes[1].bufferIndex = 0;
+        hd.attributes[2].format = MTLVertexFormatUChar4Normalized;
+        hd.attributes[2].offset = offsetof(HUiVertex, r);
+        hd.attributes[2].bufferIndex = 0;
+        hd.layouts[0].stride = sizeof(HUiVertex);
+        hd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        psHud = [self pipelineWithLibrary:lib vertex:@"vs_hud" fragment:@"fs_hud" pass:-1
+                                    blend:YES vertexDesc:hd depth:YES];
+    }
+    if (psHud == nil || psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
             psOverlay == nil) {
         return NO;
     }
@@ -3108,6 +3653,37 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead;
     atlasTexture = [device newTextureWithDescriptor:td];
+    /* the HUD font (the vanilla ASCII page) and what the F3 screen reports about the machine */
+    if (hfont_load(&hudFont, assetsDir) == 0) {
+        MTLTextureDescriptor *fd = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:(NSUInteger)hudFont.texW height:(NSUInteger)hudFont.texH mipmapped:NO];
+        int i;
+
+        fd.usage = MTLTextureUsageShaderRead;
+        fontTexture = [device newTextureWithDescriptor:fd];
+        [fontTexture replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)hudFont.texW,
+            (NSUInteger)hudFont.texH) mipmapLevel:0 withBytes:hudFont.rgba
+            bytesPerRow:(NSUInteger)hudFont.texW * 4U];
+        for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            hudRing[i] = [device newBufferWithLength:HUD_BUFFER_SIZE
+                                             options:MTLResourceStorageModeShared];
+        }
+        hudFontOK = YES;
+    } else {
+        fprintf(stderr, "render: font not found under %s/minecraft/font: no F3 screen\n", assetsDir);
+    }
+    {
+        size_t len = sizeof(cpuBrand);
+        uint64_t mem = 0;
+        size_t memLen = sizeof(mem);
+
+        if (sysctlbyname("machdep.cpu.brand_string", cpuBrand, &len, NULL, 0) != 0) cpuBrand[0] = '\0';
+        cpuBrand[sizeof(cpuBrand) - 1U] = '\0';
+        if (sysctlbyname("hw.memsize", &mem, &memLen, NULL, 0) == 0) {
+            physicalMB = (double)mem / 1048576.0;
+        }
+    }
     inflightSemaphore = dispatch_semaphore_create(FRAMES_IN_FLIGHT);
     workQueue = dispatch_queue_create("high.mesh", DISPATCH_QUEUE_SERIAL);
     statsStart = now_seconds();
@@ -3634,7 +4210,8 @@ static int cmp_far_first(const void *a, const void *b)
     id<MTLRenderCommandEncoder> enc;
     VisibleSection *vis;
     size_t nvis = 0, vertices = 0;
-    int draws = 0, i;
+    int draws = 0, i, entsDrawn = 0;
+    double feetY;
     HVertexBuf dyn;
     int camOrigin[3];
 
@@ -3644,6 +4221,7 @@ static int cmp_far_first(const void *a, const void *b)
     ex = a.x + (b.x - a.x) * partial;
     ey = a.y + (b.y - a.y) * partial;
     ez = a.z + (b.z - a.z) * partial;
+    feetY = ey;
     if ((b.flags & MC_PLAYER_FLAG_CROUCHING) != 0U) eye = 1.27;
     if ((b.flags & MC_PLAYER_FLAG_SWIMMING) != 0U) eye = 0.4;
     ey += eye;
@@ -3881,14 +4459,110 @@ static int cmp_far_first(const void *a, const void *b)
         [enc setVertexBytes:p length:sizeof(p) atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
     }
-    [enc endEncoding];
-    if (drawable != nil) [cb presentDrawable:drawable];
     [statsLock lock];
     statVertices = vertices;
     statSections = (int)sections.count;
     statDrawn = (int)nvis;
     statDraws = draws;
+    statEntitiesDrawn = entsDrawn;
     [statsLock unlock];
+    if (showDebug && hudFontOK) {
+        [self drawDebugScreen:enc width:w height:h slot:slot x:ex y:feetY z:ez];
+    }
+    [enc endEncoding];
+    if (drawable != nil) [cb presentDrawable:drawable];
+}
+
+/* The F3 screen: the lines of hf3_left/hf3_right as quads in GUI pixels, drawn
+ * orthographic and alpha blended after the 3D scene. */
+- (void)drawDebugScreen:(id<MTLRenderCommandEncoder>)enc width:(NSUInteger)w height:(NSUInteger)h
+    slot:(NSUInteger)slot x:(double)fx y:(double)fy z:(double)fz
+{
+    HF3Info in;
+    HF3Lines left, right;
+    McWorld *world = mc_session_world(session);
+    McBlockTarget bt;
+    McEntityTarget et;
+    McError err;
+    int gui = hui_gui_scale((int)w, (int)h);
+    int bx = (int)floor(fx), by = (int)floor(fy), bz = (int)floor(fz);
+    int32_t sky = 0, blk = 0;
+    double now = now_seconds();
+    size_t count, maxVertices = HUD_BUFFER_SIZE / sizeof(HUiVertex);
+    float scale[2];
+
+    if (now - residentTime > 1.0 || residentMB == 0.0) {
+        mach_task_basic_info_data_t info;
+        mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+
+        residentTime = now;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &n) == KERN_SUCCESS) {
+            residentMB = (double)info.resident_size / 1048576.0;
+        }
+    }
+    memset(&in, 0, sizeof(in));
+    in.fps = fpsShown;
+    [statsLock lock];
+    in.sectionsDrawn = statDrawn;
+    in.sectionsMeshed = statSections;
+    in.entitiesDrawn = statEntitiesDrawn;
+    in.vertices = statVertices;
+    in.draws = statDraws;
+    in.haveFrameTimes = emaCpu > 0.0 && emaGpu > 0.0;
+    in.cpuMs = emaCpu;
+    in.gpuMs = emaGpu;
+    [statsLock unlock];
+    in.entitiesTotal = entityCount;
+    in.x = fx; in.y = fy; in.z = fz;
+    in.yaw = yaw; in.pitch = pitch;
+    if (gotPosition && mc_world_light(world, bx, by, bz, &sky, &blk)) {
+        in.haveLight = true;
+        in.sky = (int)sky;
+        in.block = (int)blk;
+    }
+    in.blocks = blocks;
+    mc_error_clear(&err);
+    if (gotPosition && mc_local_player_pick(mc_session_player(session), &bt, &err) && bt.hit) {
+        int state = mc_world_get_block(world, bt.x, bt.y, bt.z);
+
+        if (state >= 0) {
+            in.haveBlock = true;
+            in.blockX = bt.x; in.blockY = bt.y; in.blockZ = bt.z;
+            in.blockState = state;
+        }
+    }
+    mc_error_clear(&err);
+    if (gotPosition && mc_local_player_pick_entity(mc_session_player(session), &et, &err) && et.hit) {
+        in.haveEntity = true;
+        in.entityId = et.entity_id;
+        in.entityType = et.type_id;
+    }
+    in.gpu = device.name.UTF8String;
+    in.cpu = cpuBrand;
+    in.displayW = (int)w;
+    in.displayH = (int)h;
+    in.guiScale = gui;
+    in.residentMB = residentMB;
+    in.physicalMB = physicalMB;
+    in.queued = atomic_load(&inflight) + (ncands - candCursor);
+    hf3_left(&left, &in);
+    hf3_right(&right, &in);
+    hudBuf.count = 0;
+    hf3_draw(&hudBuf, &hudFont, &left, &right, (int)w / gui, true);
+    count = hudBuf.count < maxVertices ? hudBuf.count : maxVertices;
+    count -= count % 4U;
+    if (count == 0U) return;
+    memcpy(hudRing[slot].contents, hudBuf.v, count * sizeof(HUiVertex));
+    scale[0] = 2.0f * (float)gui / (float)w;
+    scale[1] = 2.0f * (float)gui / (float)h;
+    [enc setRenderPipelineState:psHud];
+    [enc setDepthStencilState:dsNone];
+    [enc setVertexBuffer:hudRing[slot] offset:0 atIndex:0];
+    [enc setVertexBytes:scale length:sizeof(scale) atIndex:1];
+    [enc setFragmentTexture:fontTexture atIndex:0];
+    [enc setFragmentSamplerState:sampler atIndex:0];
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(count / 4U) * 6U
+        indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
 }
 
 /* One frame: game step, section scheduling, GPU work. Returns the encoded
@@ -3903,6 +4577,12 @@ static int cmp_far_first(const void *a, const void *b)
     dispatch_semaphore_wait(inflightSemaphore, DISPATCH_TIME_FOREVER);
     cpu0 = now_seconds();
     lastFrameTime = cpu0;
+    fpsFrames++;
+    if (cpu0 - fpsWindowStart >= 0.5) {
+        if (fpsWindowStart > 0.0) fpsShown = (int)((double)fpsFrames / (cpu0 - fpsWindowStart) + 0.5);
+        fpsWindowStart = cpu0;
+        fpsFrames = 0;
+    }
     frameSlot = (frameSlot + 1) % FRAMES_IN_FLIGHT;
     [self pumpGame];
     [self watchLight];
@@ -3928,12 +4608,18 @@ static int cmp_far_first(const void *a, const void *b)
 
             [self->statsLock lock];
             samples_add(&self->gpuSamples, gpu);
+            self->emaGpu = self->emaGpu > 0.0 ? self->emaGpu * 0.9 + gpu * 0.1 : gpu;
             [self->statsLock unlock];
             dispatch_semaphore_signal(sem);
         }];
     }
     [statsLock lock];
-    samples_add(&cpuSamples, (now_seconds() - cpu0) * 1000.0);
+    {
+        double cpu = (now_seconds() - cpu0) * 1000.0;
+
+        samples_add(&cpuSamples, cpu);
+        emaCpu = emaCpu > 0.0 ? emaCpu * 0.9 + cpu * 0.1 : cpu;
+    }
     statFrames++;
     [statsLock unlock];
     if (opt.stats && opt.screenshot != NULL && now_seconds() - statsStart >= 1.0) [self printStats];
@@ -4178,6 +4864,9 @@ static int cmp_far_first(const void *a, const void *b)
     }
     [sections removeAllObjects];
     hm_mesh_free(&workMesh);
+    hfont_free(&hudFont);
+    free(hudBuf.v);
+    hudBuf.v = NULL;
     free(cands);
     cands = NULL;
     if (mesher != NULL) { hm_destroy(mesher); mesher = NULL; }
@@ -4206,6 +4895,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     HighEngine *en = self.engine;
 
     if (e.keyCode == 53) { [en releaseMouse]; return; }   /* Esc */
+    if (e.keyCode == 99) {                                /* F3: the debug screen, also with the mouse free */
+        if (!e.isARepeat) en->showDebug = !en->showDebug;
+        return;
+    }
     if (e.keyCode < 256) en->keys[e.keyCode] = YES;
 }
 
@@ -4267,6 +4960,7 @@ static void usage(const char *prog)
         "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkc]  (dev: keys held for the run)\n"
+        "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
         "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
         "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog);
@@ -4306,6 +5000,7 @@ int main(int argc, char **argv)
             if (sscanf(argv[++i], "%dx%d", &opt.width, &opt.height) != 2) { usage(argv[0]); return 2; }
         } else if (strcmp(a, "--hold") == 0 && more) opt.hold = argv[++i];
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
+        else if (strcmp(a, "--f3") == 0 || strcmp(a, "--debug") == 0) opt.f3 = 1;
         else { usage(argv[0]); return 2; }
     }
     if (opt.host == NULL || opt.host[0] == '\0' || opt.port <= 0 || opt.port > 65535) {

@@ -1356,12 +1356,37 @@ Mojang assets are never committed: `--assets DIR` (or `./assets`, or
 `$MC_ASSETS`) must hold `minecraft/{blockstates,models,textures}` extracted from
 the 26.3 client and `reports/blocks.json` (made by `make high-data`). Click the
 window to capture the mouse; WASD, Space, Shift (sneak), Ctrl (sprint), left and
-right click (attack/use), Esc releases the mouse, Cmd-Q quits. Dev flags:
+right click (attack/use), Esc releases the mouse, Cmd-Q quits. F3 toggles the
+debug screen (also while the mouse is free; on a laptop keyboard it may need
+Fn). Dev flags:
 `--stats` (one line per second: fps, CPU and GPU ms, mesh ms per section),
 `--screenshot out.png --frames N` (offscreen, no window; with `--stats` it prints
-a summary of the N measured frames), `--distance CHUNKS`, `--yaw`, `--pitch`.
+a summary of the N measured frames), `--f3` (or `--debug`: start with the debug
+screen on, so a `--screenshot` shows it), `--distance CHUNKS`, `--yaw`, `--pitch`.
+
+The F3 screen is a 2D pass after the 3D scene (orthographic, alpha blended) in
+the real vanilla font: `minecraft/font/include/default.json` names the ASCII
+bitmap page (`textures/font/ascii.png`), each glyph is as wide as its last lit
+pixel column plus one pixel of spacing, the space advances 4, and a character
+the page lacks is drawn as `?`. Text has the vanilla shadow (one pixel right and
+down, a quarter of the brightness) and each non-empty line a translucent grey
+strip, laid out like DebugScreenOverlay (9 pixel lines from y = 2). The GUI scale
+is the vanilla auto one, `floor(min(w/320, h/240))` of the drawable size in
+pixels, at least 1. Left column: version, fps, `C:` sections drawn/meshed, `E:`
+entities drawn/tracked, `XYZ` (`%.3f / %.5f / %.3f`), `Block`, `Chunk` (position
+in the section, then the section), `Facing` with yaw and pitch, `Client Light`
+from `mc_world_light`, and `Targeted Block` (id and state properties) or
+`Targeted Entity` (type and entity id; the registry names are not exposed by the
+API) when the pick hits. Right column, real data only: the Metal device name,
+the CPU brand string, resident memory of the process, the drawable size and GUI
+scale, CPU/GPU frame times (moving average of the same samples as `--stats`),
+and the section, vertex, draw and mesh queue counters.
+
 `make test-high` runs the mesher unit tests (`tests/high_mesh_test.c` includes
-`render.m` with `RENDER_NO_METAL`, so they need no GPU). Not done yet: entity
+`render.m` with `RENDER_NO_METAL`, so they need no GPU) and the HUD tests
+(`tests/high_text_test.c`: glyph metrics read from the real `ascii.png`, the
+text-to-quads builder with vertex counts, UV bounds and shadow offset, and the
+F3 lines). Not done yet: entity
 models (entities are coloured boxes), particles, sound, GUI, biome colours
 (plains tints only), day/night, block entities (chests, signs, beds).
 
