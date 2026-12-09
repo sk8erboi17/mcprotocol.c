@@ -3404,6 +3404,769 @@ static int hud_armor_points(const char *item_key)
 }
 
 
+/* ===== HUD HANDS BEGIN ===== */
+
+/* First person hands: a port of FirstPersonHandsAndItems (the 20 Hz animation state) and of
+ * FirstPersonHandsAndItemsRenderer (the transforms) of 26.3. The numbers are checked against
+ * the real code by tools/hands_oracle (tests/fixtures/hands/hands.txt, tests/high_hud_test.c).
+ * Matrices are column major like JOML. */
+
+typedef struct { float m[16]; } HMat;
+
+static float hh_sin_tab[65536];
+static int hh_sin_ready;
+
+/* Mth.sin / Mth.cos: the 65536 entry table of the game, not libm. */
+static float hh_sin(float x)
+{
+    if (!hh_sin_ready) {
+        int i;
+
+        for (i = 0; i < 65536; i++) hh_sin_tab[i] = (float)sin((double)i / 10430.378350470453);
+        hh_sin_ready = 1;
+    }
+    return hh_sin_tab[(int)((long long)((double)x * 10430.378350470453) & 65535LL)];
+}
+
+static float hh_cos(float x)
+{
+    (void)hh_sin(0.0f);
+    return hh_sin_tab[(int)((long long)((double)x * 10430.378350470453 + 16384.0) & 65535LL)];
+}
+
+#define HH_PI 3.14159274f
+#define HH_TWO_PI 6.28318548f
+
+static float hh_clamp(float v, float lo, float hi) { return v < lo ? lo : (v < hi ? v : hi); }
+
+static void hm_ident(HMat *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->m[0] = a->m[5] = a->m[10] = a->m[15] = 1.0f;
+}
+
+/* PoseStack.translate: M = M * T */
+static void hm_translate(HMat *a, float x, float y, float z)
+{
+    int r;
+
+    for (r = 0; r < 4; r++) a->m[12 + r] += a->m[r] * x + a->m[4 + r] * y + a->m[8 + r] * z;
+}
+
+static void hm_scale(HMat *a, float x, float y, float z)
+{
+    int r;
+
+    for (r = 0; r < 4; r++) { a->m[r] *= x; a->m[4 + r] *= y; a->m[8 + r] *= z; }
+}
+
+/* M = M * R for a rotation given as a 3x3 (row major) */
+static void hm_mul3(HMat *a, const float r[9])
+{
+    float c[12];
+    int i, j, k;
+
+    for (j = 0; j < 3; j++) {
+        for (i = 0; i < 4; i++) {
+            float s = 0.0f;
+
+            for (k = 0; k < 3; k++) s += a->m[k * 4 + i] * r[k * 3 + j];
+            c[j * 4 + i] = s;
+        }
+    }
+    memcpy(a->m, c, sizeof(c));
+}
+
+/* PoseStack.rotateDegrees(Axis.XP/YP/ZP, deg); a negative angle is Axis.XN etc. */
+static void hm_rot(HMat *a, int axis, float deg)
+{
+    float rad = deg * 0.017453292f, c = cosf(rad), s = sinf(rad), r[9];
+
+    memset(r, 0, sizeof(r));
+    if (axis == 0) { r[0] = 1; r[4] = c; r[5] = -s; r[7] = s; r[8] = c; }
+    else if (axis == 1) { r[0] = c; r[2] = s; r[4] = 1; r[6] = -s; r[8] = c; }
+    else { r[0] = c; r[1] = -s; r[3] = s; r[4] = c; r[8] = 1; }
+    hm_mul3(a, r);
+}
+
+static void hm_apply(const HMat *a, const float p[3], float out[3])
+{
+    out[0] = a->m[0] * p[0] + a->m[4] * p[1] + a->m[8] * p[2] + a->m[12];
+    out[1] = a->m[1] * p[0] + a->m[5] * p[1] + a->m[9] * p[2] + a->m[13];
+    out[2] = a->m[2] * p[0] + a->m[6] * p[1] + a->m[10] * p[2] + a->m[14];
+}
+
+/* ItemUseAnimation ids */
+enum { HUA_NONE, HUA_EAT, HUA_DRINK, HUA_BLOCK, HUA_BOW, HUA_TRIDENT, HUA_CROSSBOW, HUA_SPYGLASS,
+    HUA_TOOT_HORN, HUA_BRUSH, HUA_BUNDLE, HUA_SPEAR };
+enum { HK_EMPTY, HK_ITEM, HK_CROSSBOW };
+
+typedef struct {
+    int right_main;              /* the main arm is the right one */
+    float partial;
+    float attack;                /* avatarRenderState.swingAnimation */
+    int attack_hand;             /* 0 main, 1 off */
+    float h[2], oh[2];           /* mainHandHeight, oldMainHandHeight, off hand */
+    float swap_scale[2];         /* swapAnimationScale of the item (1.0 for all) */
+    float view_x, view_y, x_bob, y_bob;
+    int using_item, use_hand, use_remaining;
+    int use_dur[2], charge_dur[2];
+    int spin;                    /* isAutoSpinAttack */
+    int kind[2];                 /* HK_ */
+    int anim[2];                 /* HUA_ of the item in the hand */
+    int shield[2];               /* the item is a shield (BLOCK without the sword pose) */
+    int sel[2];                  /* HandRenderSelection: hand drawn */
+} HHandIn;
+
+static float hh_lerp(float a, float p0, float p1) { return p0 + a * (p1 - p0); }
+
+static void hh_item_arm_transform(HMat *m, int invert, float inv_h)
+{
+    hm_translate(m, (float)invert * 0.56f, -0.52f + inv_h * -0.6f, -0.72f);
+}
+
+static void hh_attack_transform(HMat *m, int invert, float attack)
+{
+    float y = hh_sin(attack * attack * HH_PI);
+    float xz = hh_sin((float)sqrt((double)attack) * HH_PI);
+
+    hm_rot(m, 1, (float)invert * (45.0f + y * -20.0f));
+    hm_rot(m, 2, (float)invert * xz * -20.0f);
+    hm_rot(m, 0, xz * -80.0f);
+    hm_rot(m, 1, (float)invert * -45.0f);
+}
+
+static void hh_swing_arm(HMat *m, float anim, int invert)
+{
+    float sq = (float)sqrt((double)anim);
+    float xs = -0.4f * hh_sin(sq * HH_PI);
+    float ys = 0.2f * hh_sin(sq * HH_TWO_PI);
+    float zs = -0.2f * hh_sin(anim * HH_PI);
+
+    hm_translate(m, (float)invert * xs, ys, zs);
+    hh_attack_transform(m, invert, anim);
+}
+
+static void hh_eat_transform(HMat *m, float partial, int invert, int remaining, int use_dur)
+{
+    float cur = (float)remaining - partial + 1.0f;
+    float scaled = cur / (float)use_dur;
+    float jiggle;
+
+    if (scaled < 0.8f) hm_translate(m, 0.0f, fabsf(hh_cos(cur / 4.0f * HH_PI) * 0.1f), 0.0f);
+    jiggle = 1.0f - (float)pow((double)scaled, 27.0);
+    hm_translate(m, jiggle * 0.6f * (float)invert, jiggle * -0.5f, jiggle * 0.0f);
+    hm_rot(m, 1, (float)invert * jiggle * 90.0f);
+    hm_rot(m, 0, jiggle * 10.0f);
+    hm_rot(m, 2, (float)invert * jiggle * 30.0f);
+}
+
+static void hh_brush_transform(HMat *m, float partial, int right, int remaining)
+{
+    float rem = fmodf((float)remaining, 10.0f);
+    float delta = rem - partial + 1.0f;
+    float scaled = 1.0f - delta / 10.0f;
+    float angle = -15.0f + 75.0f * hh_cos(scaled * 2.0f * HH_PI);
+
+    if (!right) {
+        hm_translate(m, 0.1f, 0.83f, 0.35f);
+        hm_rot(m, 0, -80.0f);
+        hm_rot(m, 1, -90.0f);
+        hm_rot(m, 0, angle);
+        hm_translate(m, -0.3f, 0.22f, 0.35f);
+    } else {
+        hm_translate(m, -0.25f, 0.22f, 0.35f);
+        hm_rot(m, 0, -80.0f);
+        hm_rot(m, 1, 90.0f);
+        hm_rot(m, 2, 0.0f);
+        hm_rot(m, 0, angle);
+    }
+}
+
+/* the shake and push shared by the bow, the crossbow and the trident */
+static void hh_charge_shake(HMat *m, float held, float power, float push)
+{
+    if (power > 0.1f) {
+        float shake = hh_sin((held - 0.1f) * 1.3f) * (power - 0.1f);
+
+        hm_translate(m, shake * 0.0f, shake * 0.004f, shake * 0.0f);
+    }
+    hm_translate(m, 0.0f, 0.0f, power * push);
+    hm_scale(m, 1.0f, 1.0f, 1.0f + power * 0.2f);
+}
+
+/* renderPlayerArm: the pose of the arm model (the origin of the model part tree) */
+static void hh_player_arm(HMat *m, int right, float inv_h, float attack)
+{
+    float invert = right ? 1.0f : -1.0f;
+    float sq = (float)sqrt((double)attack);
+    float xs = -0.3f * hh_sin(sq * HH_PI);
+    float ys = 0.4f * hh_sin(sq * HH_TWO_PI);
+    float zs = -0.4f * hh_sin(attack * HH_PI);
+    float zr = hh_sin(attack * attack * HH_PI);
+    float yr = hh_sin(sq * HH_PI);
+
+    hm_translate(m, invert * (xs + 0.64000005f), ys + -0.6f + inv_h * -0.6f, zs + -0.71999997f);
+    hm_rot(m, 1, invert * 45.0f);
+    hm_rot(m, 1, invert * yr * 70.0f);
+    hm_rot(m, 2, invert * zr * -20.0f);
+    hm_translate(m, invert * -1.0f, 3.6f, 3.5f);
+    hm_rot(m, 2, invert * 120.0f);
+    hm_rot(m, 0, 200.0f);
+    hm_rot(m, 1, invert * -135.0f);
+    hm_translate(m, invert * 5.6f, 0.0f, 0.0f);
+}
+
+/* submitHandsWithItems + submitArmWithItem for one hand: the pose at which the item (or the
+ * arm model, is_arm = 1) is submitted. Returns 0 when the hand draws nothing. Not ported:
+ * maps (drawn as plain items), the spear use and stab animations (SpearAnimations), the
+ * spyglass scope and the charged crossbow of a loaded bolt (see the README). */
+static int hh_hand_pose(const HHandIn *in, int hand, HMat *out, int *is_arm)
+{
+    HMat m;
+    int main = hand == 0, right = main ? in->right_main : !in->right_main, invert = right ? 1 : -1;
+    float attack = in->attack_hand == hand ? in->attack : 0.0f;
+    float inv_h = in->swap_scale[hand] * (1.0f - hh_lerp(in->partial, in->oh[hand], in->h[hand]));
+    int using_hand = in->using_item && in->use_remaining > 0 && in->use_hand == hand;
+
+    *is_arm = 0;
+    if (!in->sel[hand]) return 0;
+    hm_ident(&m);
+    hm_rot(&m, 0, (in->view_x - in->x_bob) * 0.1f);
+    hm_rot(&m, 1, (in->view_y - in->y_bob) * 0.1f);
+    if (in->kind[hand] == HK_EMPTY) {
+        if (!main) return 0;
+        hh_player_arm(&m, right, inv_h, attack);
+        *is_arm = 1;
+    } else if (in->kind[hand] == HK_CROSSBOW) {
+        hh_item_arm_transform(&m, invert, inv_h);
+        if (using_hand) {
+            float held = (float)in->use_dur[hand] - ((float)in->use_remaining - in->partial + 1.0f);
+            float power = held / (float)in->charge_dur[hand];
+
+            hm_translate(&m, (float)invert * -0.4785682f, -0.094387f, 0.05731531f);
+            hm_rot(&m, 0, -11.935f);
+            hm_rot(&m, 1, (float)invert * 65.3f);
+            hm_rot(&m, 2, (float)invert * -9.785f);
+            if (power > 1.0f) power = 1.0f;
+            hh_charge_shake(&m, held, power, 0.04f);
+            hm_rot(&m, 1, -(float)invert * 45.0f);
+        } else {
+            hh_swing_arm(&m, attack, invert);
+        }
+    } else if (using_hand) {
+        int a = in->anim[hand];
+        float held = (float)in->use_dur[hand] - ((float)in->use_remaining - in->partial + 1.0f);
+
+        if (a != HUA_EAT && a != HUA_DRINK && a != HUA_SPEAR) hh_item_arm_transform(&m, invert, inv_h);
+        switch (a) {
+        case HUA_EAT:
+        case HUA_DRINK:
+            hh_eat_transform(&m, in->partial, invert, in->use_remaining, in->use_dur[hand]);
+            hh_item_arm_transform(&m, invert, inv_h);
+            break;
+        case HUA_BLOCK:
+            if (!in->shield[hand]) {
+                hm_translate(&m, (float)invert * -0.14142136f, 0.08f, 0.14142136f);
+                hm_rot(&m, 0, -102.25f);
+                hm_rot(&m, 1, (float)invert * 13.365f);
+                hm_rot(&m, 2, (float)invert * 78.05f);
+            }
+            break;
+        case HUA_BOW: {
+            float power = held / 20.0f;
+
+            hm_translate(&m, (float)invert * -0.2785682f, 0.18344387f, 0.15731531f);
+            hm_rot(&m, 0, -13.935f);
+            hm_rot(&m, 1, (float)invert * 35.3f);
+            hm_rot(&m, 2, (float)invert * -9.785f);
+            power = (power * power + power * 2.0f) / 3.0f;
+            if (power > 1.0f) power = 1.0f;
+            hh_charge_shake(&m, held, power, 0.04f);
+            hm_rot(&m, 1, -(float)invert * 45.0f);
+            break;
+        }
+        case HUA_TRIDENT: {
+            float power = held / 10.0f;
+
+            hm_translate(&m, (float)invert * -0.5f, 0.7f, 0.1f);
+            hm_rot(&m, 0, -55.0f);
+            hm_rot(&m, 1, (float)invert * 35.3f);
+            hm_rot(&m, 2, (float)invert * -9.785f);
+            if (power > 1.0f) power = 1.0f;
+            hh_charge_shake(&m, held, power, 0.2f);
+            hm_rot(&m, 1, -(float)invert * 45.0f);
+            break;
+        }
+        case HUA_BRUSH:
+            hh_brush_transform(&m, in->partial, right, in->use_remaining);
+            break;
+        case HUA_BUNDLE:
+            hh_swing_arm(&m, attack, invert);
+            break;
+        case HUA_SPEAR:
+            hm_translate(&m, (float)invert * 0.56f, -0.52f, -0.72f);   /* SpearAnimations.firstPersonUse not ported */
+            break;
+        default: break;
+        }
+    } else if (in->spin) {
+        hh_item_arm_transform(&m, invert, inv_h);
+        hm_translate(&m, (float)invert * -0.4f, 0.8f, 0.3f);
+        hm_rot(&m, 1, (float)invert * 65.0f);
+        hm_rot(&m, 2, (float)invert * -85.0f);
+    } else {
+        hh_item_arm_transform(&m, invert, inv_h);
+        if (in->attack_hand == hand) hh_swing_arm(&m, attack, invert);
+    }
+    *out = m;
+    return 1;
+}
+
+/* ---- the animation state (FirstPersonHandsAndItems.tick, LivingEntity.SwingState) ---- */
+
+typedef struct {
+    int vis[2];                  /* item ids shown (0 empty) */
+    float h[2], oh[2];           /* mainHandHeight / offHandHeight and their old values */
+    int sw_active, sw_hand, sw_ticks, sw_dur;
+    float sw_anim, sw_old;
+    int swing_seen;
+    int use_on, use_remaining, use_dur, use_item, use_anim;
+    int use_cool;
+    int force_attack;            /* dev: a pinned swing/use frame */
+} HHands;
+
+typedef struct {
+    int item[2];                 /* the items the player holds now (0 empty) */
+    float swap_scale;            /* Player.getItemSwapScale(1) */
+    int swing_count;             /* mc_local_player_swing_count */
+    int use_key;                 /* the use key is held and the use is possible */
+    int use_anim, use_dur;       /* of the main hand item, from hh_classify_item */
+} HHandsTick;
+
+static void hh_swing_start(HHands *s, int hand)
+{
+    /* SwingState.startIfAble(hand, WHACK, 6) */
+    if (s->sw_active && s->sw_ticks <= s->sw_dur / 2 && s->sw_ticks > 0) return;
+    if (!s->sw_active || s->sw_hand != hand) { s->sw_old = 0.0f; s->sw_anim = 0.0f; }
+    s->sw_active = 1;
+    s->sw_hand = hand;
+    s->sw_dur = 6;
+    s->sw_ticks = 0;
+}
+
+/* SwingState.tick */
+static void hh_swing_tick(HHands *s)
+{
+    s->sw_old = s->sw_anim;
+    if (s->sw_active) {
+        float a = (float)s->sw_ticks / (float)s->sw_dur;
+
+        s->sw_anim = a < 1.0f ? a : 1.0f;
+        if (s->sw_ticks++ > s->sw_dur) { s->sw_active = 0; s->sw_anim = 0.0f; }
+    } else {
+        s->sw_anim = 0.0f;
+    }
+}
+
+static float hh_swing_value(const HHands *s, float partial)
+{
+    return s->sw_anim >= s->sw_old ? hh_lerp(partial, s->sw_old, s->sw_anim)
+                                   : hh_lerp(partial, s->sw_old, s->sw_anim + 1.0f);
+}
+
+static void hh_tick(HHands *s, const HHandsTick *t)
+{
+    float target[2];
+    int hand;
+
+    if (s->swing_seen == -1) s->swing_seen = t->swing_count;
+    if (t->swing_count != s->swing_seen) {
+        s->swing_seen = t->swing_count;
+        hh_swing_start(s, 0);
+    }
+    hh_swing_tick(s);
+    s->oh[0] = s->h[0];
+    s->oh[1] = s->h[1];
+    target[0] = s->vis[0] != t->item[0] ? 0.0f : t->swap_scale * t->swap_scale * t->swap_scale;
+    target[1] = s->vis[1] != t->item[1] ? 0.0f : 1.0f;
+    for (hand = 0; hand < 2; hand++) {
+        s->h[hand] += hh_clamp(target[hand] - s->h[hand], -0.4f, 0.4f);
+        if (s->h[hand] < 0.1f) s->vis[hand] = t->item[hand];
+    }
+    /* the use of the main hand item: Minecraft.startUseItem, then LivingEntity.tickUsingItem */
+    if (s->use_cool > 0) s->use_cool--;
+    if (s->use_on) {
+        if (!t->use_key || s->use_item != t->item[0]) {
+            s->use_on = 0;
+        } else if (--s->use_remaining <= 0) {
+            s->use_on = 0;
+            s->use_cool = 4;
+        }
+    } else if (t->use_key && t->use_anim != HUA_NONE && s->use_cool == 0 && s->vis[0] == t->item[0]) {
+        s->use_on = 1;
+        s->use_item = t->item[0];
+        s->use_anim = t->use_anim;
+        s->use_dur = t->use_dur;
+        s->use_remaining = t->use_dur;
+    }
+}
+
+/* ItemUseAnimation and use duration of an item by its registry name: the stack components
+ * that carry them are not decoded by MEDIUM, so this is a table of the vanilla items. */
+static int hh_classify_item(const char *key, int food, int *dur, int *shield, int *crossbow)
+{
+    static const char *const eat[] = {"apple", "bread", "beef", "porkchop", "chicken", "mutton",
+        "rabbit", "cod", "salmon", "potato", "carrot", "beetroot", "melon_slice", "sweet_berries",
+        "glow_berries", "cookie", "pumpkin_pie", "stew", "soup", "rotten_flesh", "spider_eye",
+        "tropical_fish", "pufferfish", "chorus_fruit", "dried_kelp"};
+    static const char *const always[] = {"golden_apple", "chorus_fruit", "suspicious_stew"};
+    size_t i;
+
+    *dur = 0; *shield = 0; *crossbow = 0;
+    if (key == NULL) return HUA_NONE;
+    if (strncmp(key, "minecraft:", 10) == 0) key += 10;
+    if (strcmp(key, "shield") == 0) { *dur = 72000; *shield = 1; return HUA_BLOCK; }
+    if (strcmp(key, "bow") == 0) { *dur = 72000; return HUA_BOW; }
+    if (strcmp(key, "trident") == 0) { *dur = 72000; return HUA_TRIDENT; }
+    if (strcmp(key, "brush") == 0) { *dur = 200; return HUA_BRUSH; }
+    if (strcmp(key, "crossbow") == 0) { *dur = 72000; *crossbow = 1; return HUA_CROSSBOW; }
+    if (strcmp(key, "potion") == 0 || strcmp(key, "milk_bucket") == 0) { *dur = 32; return HUA_DRINK; }
+    if (strcmp(key, "honey_bottle") == 0) { *dur = 40; return HUA_DRINK; }
+    if (strcmp(key, "dried_kelp") == 0 && food < 20) { *dur = 16; return HUA_EAT; }
+    for (i = 0; i < sizeof(eat) / sizeof(eat[0]); i++) {
+        if (strstr(key, eat[i]) != NULL && strstr(key, "seeds") == NULL && strstr(key, "block") == NULL &&
+            strstr(key, "sword") == NULL && strstr(key, "bucket") == NULL && strstr(key, "bowl") == NULL) {
+            size_t k;
+            int ok = food < 20;
+
+            for (k = 0; k < sizeof(always) / sizeof(always[0]); k++) {
+                if (strstr(key, always[k]) != NULL) ok = 1;
+            }
+            if (!ok) return HUA_NONE;
+            *dur = 32;
+            return HUA_EAT;
+        }
+    }
+    return HUA_NONE;
+}
+
+/* ---- the arm model (PlayerModel arm and sleeve cubes) ---- */
+
+typedef struct {
+    float p[4][3];
+    float uv[4][2];
+    float n[3];
+    uint32_t tint;
+    float depth;
+} HhQuad;
+
+#define HH_MAX_QUADS 600
+
+/* ModelPart.Cube: six polygons from the texture offset, the corner and the size in model
+ * pixels, grown on each side; fills the vertices in the order of the game. */
+static int hh_cube(HhQuad *out, int n, int tu, int tv, float x, float y, float z, float w, float h,
+    float d, float grow)
+{
+    float minx = x - grow, miny = y - grow, minz = z - grow, maxx = x + w + grow, maxy = y + h + grow,
+        maxz = z + d + grow;
+    float v[8][3] = {{minx, miny, minz}, {maxx, miny, minz}, {maxx, maxy, minz}, {minx, maxy, minz},
+        {minx, miny, maxz}, {maxx, miny, maxz}, {maxx, maxy, maxz}, {minx, maxy, maxz}};
+    float u1 = (float)tu + d, u2 = u1 + w, u22 = u2 + w, u3 = u2 + d, u4 = u3 + w;
+    float v1 = (float)tv + d, v2 = v1 + h;
+    /* polygon: vertex indices, U0 V0 U1 V1, normal */
+    static const int idx[6][4] = {{5, 4, 0, 1}, {2, 3, 7, 6}, {0, 4, 7, 3}, {1, 0, 3, 2}, {5, 1, 2, 6},
+        {4, 5, 6, 7}};
+    static const float nrm[6][3] = {{0, -1, 0}, {0, 1, 0}, {-1, 0, 0}, {0, 0, -1}, {1, 0, 0}, {0, 0, 1}};
+    float tex[6][4];
+    int f, k, c;
+
+    tex[0][0] = u1; tex[0][1] = (float)tv; tex[0][2] = u2; tex[0][3] = v1;
+    tex[1][0] = u2; tex[1][1] = v1; tex[1][2] = u22; tex[1][3] = (float)tv;
+    tex[2][0] = (float)tu; tex[2][1] = v1; tex[2][2] = u1; tex[2][3] = v2;
+    tex[3][0] = u1; tex[3][1] = v1; tex[3][2] = u2; tex[3][3] = v2;
+    tex[4][0] = u2; tex[4][1] = v1; tex[4][2] = u3; tex[4][3] = v2;
+    tex[5][0] = u3; tex[5][1] = v1; tex[5][2] = u4; tex[5][3] = v2;
+    for (f = 0; f < 6 && n < HH_MAX_QUADS; f++) {
+        HhQuad *q = &out[n++];
+
+        for (k = 0; k < 4; k++) {
+            for (c = 0; c < 3; c++) q->p[k][c] = v[idx[f][k]][c] / 16.0f;
+        }
+        q->uv[0][0] = tex[f][2] / 64.0f; q->uv[0][1] = tex[f][1] / 64.0f;
+        q->uv[1][0] = tex[f][0] / 64.0f; q->uv[1][1] = tex[f][1] / 64.0f;
+        q->uv[2][0] = tex[f][0] / 64.0f; q->uv[2][1] = tex[f][3] / 64.0f;
+        q->uv[3][0] = tex[f][2] / 64.0f; q->uv[3][1] = tex[f][3] / 64.0f;
+        for (c = 0; c < 3; c++) q->n[c] = nrm[f][c];
+        q->tint = 0xFFFFFFU;
+    }
+    return n;
+}
+
+/* The arm and its sleeve as the model part tree: pivot (-5 2 0) / (5 2 0), zRot +-0.1 */
+static int hh_arm_cubes(HhQuad *out, int right, int slim)
+{
+    int n = 0, first;
+    float w = slim ? 3.0f : 4.0f;
+    float x = right ? (slim ? -2.0f : -3.0f) : -1.0f;
+    HMat m;
+    float zr = right ? 0.1f : -0.1f, c = cosf(zr), s = sinf(zr);
+    int i, k;
+
+    n = hh_cube(out, n, right ? 40 : 32, right ? 16 : 48, x, -2.0f, -2.0f, w, 12.0f, 4.0f, 0.0f);
+    n = hh_cube(out, n, right ? 40 : 48, right ? 32 : 48, x, -2.0f, -2.0f, w, 12.0f, 4.0f, 0.25f);
+    first = 0;
+    /* ModelPart.translateAndRotate: translate(pivot / 16), then rotationZYX */
+    hm_ident(&m);
+    hm_translate(&m, (right ? -5.0f : 5.0f) / 16.0f, 2.0f / 16.0f, 0.0f);
+    m.m[0] = c; m.m[1] = s; m.m[4] = -s; m.m[5] = c;
+    for (i = first; i < n; i++) {
+        float nn[3];
+
+        for (k = 0; k < 4; k++) {
+            float t[3];
+
+            hm_apply(&m, out[i].p[k], t);
+            memcpy(out[i].p[k], t, sizeof(t));
+        }
+        nn[0] = c * out[i].n[0] - s * out[i].n[1];
+        nn[1] = s * out[i].n[0] + c * out[i].n[1];
+        nn[2] = out[i].n[2];
+        memcpy(out[i].n, nn, sizeof(nn));
+    }
+    return n;
+}
+
+typedef struct {
+    int gw, gh;                  /* GUI size the vertices are written in */
+    float aspect;
+    float light;                 /* lightmap brightness 0..1 */
+    float warm;                  /* block light warmth 0..1 */
+    float dir[2][3];             /* the two diffuse lights in camera space */
+    const char *skin;            /* textures/entity/player/{wide,slim}/NAME */
+    int slim;
+} HHandsView;
+
+/* Projects the quads (camera space, the hand projection: fov 70, near 0.05), culls the back
+ * faces, lights them like entities (Lighting.java two lights + the lightmap) and emits them
+ * far to near into the HUD batch. Painter order replaces the depth buffer the game clears
+ * for the hand pass. */
+static void hh_emit(HhQuad *q, int n, const HHandsView *v)
+{
+    int idx[HH_MAX_QUADS], i, k, c;
+    float th = tanf(35.0f * 0.017453292f);
+
+    for (i = 0; i < n; i++) {
+        float cen[3] = {0, 0, 0}, nn[3], len;
+
+        idx[i] = i;
+        for (k = 0; k < 4; k++) for (c = 0; c < 3; c++) cen[c] += q[i].p[k][c] * 0.25f;
+        len = sqrtf(q[i].n[0] * q[i].n[0] + q[i].n[1] * q[i].n[1] + q[i].n[2] * q[i].n[2]);
+        for (c = 0; c < 3; c++) nn[c] = len > 0.0f ? q[i].n[c] / len : 0.0f;
+        /* facing: normal against the direction to the eye (the origin) */
+        if (nn[0] * -cen[0] + nn[1] * -cen[1] + nn[2] * -cen[2] <= 0.0f) { q[i].depth = 1e9f; continue; }
+        q[i].depth = -cen[2];
+        for (c = 0; c < 3; c++) q[i].n[c] = nn[c];
+    }
+    for (;;) {                   /* insertion sort, farthest first (n is small) */
+        int swapped = 0;
+
+        for (i = 0; i + 1 < n; i++) {
+            if (q[idx[i]].depth < q[idx[i + 1]].depth) {
+                int t = idx[i]; idx[i] = idx[i + 1]; idx[i + 1] = t; swapped = 1;
+            }
+        }
+        if (!swapped) break;
+    }
+    for (i = 0; i < n; i++) {
+        const HhQuad *a = &q[idx[i]];
+        float shade, tint[3], ext = 0.0f;
+        int ok = a->depth < 1e8f, div, si, ti, behind = 0;
+        uint32_t col;
+
+        if (!ok) continue;
+        for (k = 0; k < 4; k++) {
+            float z = -a->p[k][2], x, y;
+
+            if (z < 0.05f) { behind = 1; continue; }
+            x = a->p[k][0] / (z * th * v->aspect) * 0.5f * (float)v->gw;
+            y = a->p[k][1] / (z * th) * 0.5f * (float)v->gh;
+            if (fabsf(x) > ext) ext = fabsf(x);
+            if (fabsf(y) > ext) ext = fabsf(y);
+        }
+        shade = hud_diffuse(a->n, v->dir[0], v->dir[1]) * v->light;
+        for (c = 0; c < 3; c++) tint[c] = (float)((a->tint >> (16 - 8 * c)) & 255U) * shade;
+        tint[1] *= 1.0f - 0.15f * v->warm; tint[2] *= 1.0f - 0.35f * v->warm;
+        col = 0xFF000000U | ((uint32_t)(tint[0] > 255.0f ? 255.0f : tint[0]) << 16) |
+            ((uint32_t)(tint[1] > 255.0f ? 255.0f : tint[1]) << 8) |
+            (uint32_t)(tint[2] > 255.0f ? 255.0f : tint[2]);
+        /* the batch interpolates texture coordinates in screen space: a large quad is cut
+         * into cells so that the perspective error stays below a texel */
+        div = behind ? 8 : (int)ceilf(ext / 12.0f);
+        if (div < 1) div = 1;
+        if (div > 12) div = 12;
+        for (ti = 0; ti < div; ti++) {
+            for (si = 0; si < div; si++) {
+                float cell[8][5], out[8][5];
+                int m = 0, j, nin = 4;
+                float s0 = (float)si / (float)div, s1 = (float)(si + 1) / (float)div;
+                float t0 = (float)ti / (float)div, t1 = (float)(ti + 1) / (float)div;
+                const float ss[4] = {s0, s1, s1, s0}, tt[4] = {t0, t0, t1, t1};
+
+                for (j = 0; j < 4; j++) {
+                    float u = ss[j], w = tt[j];
+
+                    for (c = 0; c < 3; c++) {
+                        float lo = a->p[0][c] + (a->p[1][c] - a->p[0][c]) * u;
+                        float hi = a->p[3][c] + (a->p[2][c] - a->p[3][c]) * u;
+
+                        cell[j][c] = lo + (hi - lo) * w;
+                    }
+                    for (c = 0; c < 2; c++) {
+                        float lo = a->uv[0][c] + (a->uv[1][c] - a->uv[0][c]) * u;
+                        float hi = a->uv[3][c] + (a->uv[2][c] - a->uv[3][c]) * u;
+
+                        cell[j][3 + c] = lo + (hi - lo) * w;
+                    }
+                }
+                /* clip against the near plane z = -0.05 (Sutherland-Hodgman) */
+                for (j = 0; j < nin; j++) {
+                    const float *p0 = cell[j], *p1 = cell[(j + 1) % nin];
+                    int in0 = -p0[2] >= 0.05f, in1 = -p1[2] >= 0.05f;
+
+                    if (in0) { memcpy(out[m++], p0, sizeof(out[0])); }
+                    if (in0 != in1) {
+                        float t = (-0.05f - p0[2]) / (p1[2] - p0[2]);
+
+                        for (c = 0; c < 5; c++) out[m][c] = p0[c] + (p1[c] - p0[c]) * t;
+                        m++;
+                    }
+                }
+                if (m < 3) continue;
+                for (j = 0; j < m; j++) {
+                    float z = -out[j][2];
+
+                    out[j][0] = (out[j][0] / (z * th * v->aspect) * 0.5f + 0.5f) * (float)v->gw;
+                    out[j][1] = (0.5f - out[j][1] / (z * th) * 0.5f) * (float)v->gh;
+                }
+                {
+                    int first = 1, kk = 1;
+
+                    /* a fan of quads: (0 1 2 3), (0 3 4 5), ...; a short last quad repeats its corner */
+                    while (kk + 1 < m) {
+                        int q2 = kk + 1, q3 = kk + 2 < m ? kk + 2 : kk + 1, vi[4], e;
+
+                        vi[0] = 0; vi[1] = kk; vi[2] = q2; vi[3] = q3;
+                        for (e = 0; e < 4; e++) {
+                            hud_vert(out[vi[e]][0], out[vi[e]][1], 0.0f, out[vi[e]][3], out[vi[e]][4], col);
+                        }
+                        kk += 2;
+                        first = 0;
+                    }
+                    (void)first;
+                }
+            }
+        }
+    }
+}
+
+/* the camera-space light directions of the world lights (yaw, pitch in degrees) */
+static void hh_light_dirs(float yaw_deg, float pitch_deg, float out[2][3])
+{
+    static const float L[2][3] = {{0.2f, 1.0f, -0.7f}, {-0.2f, 1.0f, 0.7f}};
+    float y = yaw_deg * 0.017453292f, p = pitch_deg * 0.017453292f;
+    float f[3] = {-sinf(y) * cosf(p), -sinf(p), cosf(y) * cosf(p)};
+    float r[3] = {-cosf(y), 0.0f, -sinf(y)};
+    float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        out[i][0] = L[i][0] * r[0] + L[i][1] * r[1] + L[i][2] * r[2];
+        out[i][1] = L[i][0] * u[0] + L[i][1] * u[1] + L[i][2] * u[2];
+        out[i][2] = -(L[i][0] * f[0] + L[i][1] * f[1] + L[i][2] * f[2]);
+    }
+}
+
+/* The textured quads of the held item in camera space for a hand pose */
+static int hh_item_quads(HhQuad *out, const HItemMesh *mesh, const HMat *pose, int left)
+{
+    int n = 0, pi, qi, k, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        HDisp d = part->disp[left && part->disp[HD_FP_LEFT].present ? HD_FP_LEFT : HD_FP_RIGHT];
+
+        if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }
+        for (qi = 0; qi < part->nq && n < HH_MAX_QUADS; qi++) {
+            const Quad *q = &part->q[qi];
+            HhQuad *o = &out[n++];
+            float e1[3], e2[3];
+
+            for (k = 0; k < 4; k++) {
+                float t[3];
+
+                hud_display_point(&d, q->p[k], t);
+                hm_apply(pose, t, o->p[k]);
+                o->uv[k][0] = q->uv[k][0];
+                o->uv[k][1] = q->uv[k][1];
+            }
+            for (c = 0; c < 3; c++) { e1[c] = o->p[1][c] - o->p[0][c]; e2[c] = o->p[2][c] - o->p[1][c]; }
+            o->n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            o->n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            o->n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            o->tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+        }
+    }
+    return n;
+}
+
+
+/* Draws the hands (the item or the arm model of each) into the HUD batch. */
+static void hh_draw(const HHandIn *in, const int item_id[2], const HHandsView *v)
+{
+    static HhQuad quads[HH_MAX_QUADS];
+    int hand;
+
+    for (hand = 0; hand < 2; hand++) {
+        HMat pose;
+        int is_arm, n = 0, left = hand == 0 ? !in->right_main : in->right_main, i, k, c;
+
+        if (!hh_hand_pose(in, hand, &pose, &is_arm)) continue;
+        if (is_arm) {
+            char name[96];
+            Sprite *sp;
+
+            n = hh_arm_cubes(quads, !left, v->slim);
+            snprintf(name, sizeof(name), "entity/player/%s/%s", v->slim ? "slim" : "wide", v->skin);
+            sp = get_sprite(hud_mesher, name);
+            for (i = 0; i < n; i++) {
+                float nn[3];
+
+                for (k = 0; k < 4; k++) {
+                    float t[3];
+
+                    hm_apply(&pose, quads[i].p[k], t);
+                    memcpy(quads[i].p[k], t, sizeof(t));
+                    quads[i].uv[k][0] = sp->u0 + quads[i].uv[k][0] * (sp->u1 - sp->u0);
+                    quads[i].uv[k][1] = sp->v0 + quads[i].uv[k][1] * (sp->v1 - sp->v0);
+                }
+                for (c = 0; c < 3; c++) {
+                    nn[c] = pose.m[c] * quads[i].n[0] + pose.m[4 + c] * quads[i].n[1] + pose.m[8 + c] * quads[i].n[2];
+                }
+                memcpy(quads[i].n, nn, sizeof(nn));
+            }
+        } else {
+            const HItemMesh *mesh = item_id[hand] > 0 ?
+                hud_item_cached(hud_mesher, item_id[hand], left ? HC_FP_LEFT : HC_FP_RIGHT) : NULL;
+
+            if (mesh == NULL) continue;
+            n = hh_item_quads(quads, mesh, &pose, left);
+        }
+        hh_emit(quads, n, v);
+    }
+}
+
+/* ===== HUD HANDS END ===== */
+
 /* ---- the frame: hotbar, status bars, container screens ---- */
 
 typedef struct {
@@ -3415,6 +4178,10 @@ typedef struct {
     McInventory *inv;
     McPlayerVitals vit;
     uint32_t flags;          /* McPlayerState.flags */
+    int draw_hands;
+    HHandIn hand_in;
+    int hand_item[2];
+    HHandsView hand_view;
 } HudFrame;
 
 typedef struct {
@@ -3700,6 +4467,13 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
     hud_mesher = m;
     hud_batch = main;
     if (inv == NULL || !f->show_hud) { hud_batch = NULL; return; }
+    if (f->draw_hands) {
+        HHandsView hv = f->hand_view;
+
+        hv.gw = gw; hv.gh = gh;
+        hv.aspect = (float)f->w / (float)f->h;
+        hh_draw(&f->hand_in, f->hand_item, &hv);
+    }
     start = main->n;
     (void)start;
     selected = mc_inventory_selected_slot(inv);
@@ -4126,6 +4900,9 @@ typedef struct {
     float partial;
     float fov;           /* --fov DEG */
     float wait;          /* --wait S: seconds before the screenshot is taken */
+    const char *skin;    /* --skin NAME[:slim]: the arm skin (default steve) */
+    int left_handed;     /* --left-handed: the main arm is the left one */
+    const char *use_pose; /* --use eat|drink|bow|block|brush|trident|crossbow: pin the use animation (with --tick) */
     const char *fake_menu; /* dev: --fake-menu chest|furnace|crafting|dispenser|hopper: injects an open_screen */
 } Options;
 
@@ -4217,6 +4994,9 @@ static const char *assets_find(const char *arg)
     BOOL mouseLeft, mouseRight, captured;
     long ticks;
     int tickWarned;
+    HHands hands;
+    int handsSince, lastMainItem;
+    float xBob, yBob, xBobO, yBobO;
     BOOL joinedView;
 
     NSMutableDictionary<NSNumber *, SectionGPU *> *sections;
@@ -4685,6 +5465,31 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         in.forward = in.backward = in.left = in.right = in.jump = in.shift = in.sprint = false;
     }
     prevState = curState;
+    {
+        McInventory *hinv = mc_session_inventory(session);
+        McPlayerVitals hv;
+        HHandsTick ht;
+        const McItemStack *ms = mc_inventory_item(hinv, mc_inventory_selected_slot(hinv));
+        const McItemStack *os = mc_inventory_item(hinv, MC_INVENTORY_SLOT_OFFHAND);
+        int dur = 0, shield = 0, xbow = 0;
+
+        memset(&ht, 0, sizeof(ht));
+        ht.item[0] = ms != NULL && !mc_item_stack_is_empty(ms) ? ms->item_id : 0;
+        ht.item[1] = os != NULL && !mc_item_stack_is_empty(os) ? os->item_id : 0;
+        mc_local_player_vitals(mc_session_player(session), &hv);
+        if (hands.swing_seen == 0 && ticks == 0) hands.swing_seen = -1;
+        if (ht.item[0] != lastMainItem) { handsSince = 0; lastMainItem = ht.item[0]; } else if (handsSince < 100) handsSince++;
+        ht.swap_scale = handsSince <= 12 ? mc_local_player_attack_strength(mc_session_player(session), 1.0f) : 1.0f;
+        ht.swing_count = mc_local_player_swing_count(mc_session_player(session));
+        ht.use_key = in.use && gotPosition;
+        ht.use_anim = ht.item[0] > 0 ? hh_classify_item(mc_item_key(ht.item[0]), hv.food, &dur, &shield, &xbow) : HUA_NONE;
+        ht.use_dur = dur;
+        if (gotPosition) hh_tick(&hands, &ht);
+        /* LocalPlayer.aiStep: the camera lags behind the view by half the difference per tick */
+        xBobO = xBob; yBobO = yBob;
+        xBob += (pitch - xBob) * 0.5f;
+        yBob += (yaw - yBob) * 0.5f;
+    }
     error[0] = '\0';
     if (mc_session_tick(session, &in, error, sizeof(error)) != 0 && tickWarned < 3) {
         /* a refused use or attack (an item MEDIUM does not model) is not a disconnect */
@@ -4973,7 +5778,7 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     double eye = 1.62;
     float fyaw = yaw * 3.14159265f / 180.0f, fpitch = pitch * 3.14159265f / 180.0f;
     float fwd[3], right[3], up[3], proj[16], viewm[16], vp[16];
-    float aspect = (float)w / (float)h, fov = 70.0f * 3.14159265f / 180.0f;
+    float aspect = (float)w / (float)h, fov = (opt.fov > 0.0f ? opt.fov : 70.0f) * 3.14159265f / 180.0f;
     float f = 1.0f / tanf(fov * 0.5f), nearz = 0.05f, farz = 1024.0f;
     float planes[6][4];
     FrameUniforms *u;
@@ -5383,6 +6188,112 @@ static int item_id_by_name(const char *name)
     f.inv = inv;
     f.flags = curState.flags;
     mc_local_player_vitals(mc_session_player(session), &f.vit);
+    f.draw_hands = f.show_hud && f.vit.game_mode != MC_GAME_MODE_SPECTATOR;
+    if (f.draw_hands) {
+        HHandIn *hi = &f.hand_in;
+        const McItemStack *ms = mc_inventory_item(inv, mc_inventory_selected_slot(inv));
+        const McItemStack *os = mc_inventory_item(inv, MC_INVENTORY_SLOT_OFFHAND);
+        double part = accumulator / 0.05;
+        float pt;
+        int hand, dur, shield, xbow;
+
+        if (part > 1.0) part = 1.0;
+        if (part < 0.0) part = 0.0;
+        pt = opt.has_tick ? opt.partial : (float)part;
+        memset(hi, 0, sizeof(*hi));
+        hi->right_main = !opt.left_handed;
+        hi->partial = pt;
+        hi->attack = hh_swing_value(&hands, pt);
+        hi->attack_hand = hands.sw_hand;
+        for (hand = 0; hand < 2; hand++) {
+            const McItemStack *st = hand == 0 ? ms : os;
+
+            f.hand_item[hand] = hands.vis[hand];
+            hi->h[hand] = hands.h[hand];
+            hi->oh[hand] = hands.oh[hand];
+            hi->swap_scale[hand] = 1.0f;
+            hi->sel[hand] = 1;
+            (void)st;
+            dur = 0; shield = 0; xbow = 0;
+            (void)hh_classify_item(f.hand_item[hand] > 0 ? mc_item_key(f.hand_item[hand]) : NULL, 0, &dur, &shield, &xbow);
+            hi->kind[hand] = f.hand_item[hand] <= 0 ? HK_EMPTY : (xbow ? HK_CROSSBOW : HK_ITEM);
+            hi->shield[hand] = shield;
+            hi->charge_dur[hand] = 25;
+        }
+        hi->view_x = pitch;
+        hi->view_y = yaw;
+        hi->x_bob = xBobO + (xBob - xBobO) * pt;
+        hi->y_bob = yBobO + (yBob - yBobO) * pt;
+        if (hands.use_on) {
+            hi->using_item = 1;
+            hi->use_hand = 0;
+            hi->use_remaining = hands.use_remaining;
+            hi->use_dur[0] = hands.use_dur;
+            hi->anim[0] = hands.use_anim;
+        }
+        if (opt.has_tick) {
+            /* a pinned frame: the swing, or the use animation of --use, at tick N + partial */
+            hi->view_x = hi->x_bob = pitch;
+            hi->view_y = hi->y_bob = yaw;
+            hi->h[0] = hi->oh[0] = 1.0f;
+            hi->attack = 0.0f;
+            hi->using_item = 0;
+            if (opt.use_pose != NULL) {
+                static const struct { const char *n; int a, d; } poses[] = {
+                    {"eat", HUA_EAT, 32}, {"drink", HUA_DRINK, 32}, {"bow", HUA_BOW, 72000},
+                    {"block", HUA_BLOCK, 72000}, {"brush", HUA_BRUSH, 200}, {"trident", HUA_TRIDENT, 72000},
+                    {"crossbow", HUA_CROSSBOW, 72000}
+                };
+                size_t k;
+
+                for (k = 0; k < sizeof(poses) / sizeof(poses[0]); k++) {
+                    if (strcmp(poses[k].n, opt.use_pose) == 0) {
+                        hi->using_item = 1;
+                        hi->use_hand = 0;
+                        hi->use_dur[0] = poses[k].d;
+                        hi->use_remaining = poses[k].d - (int)opt.tick;
+                        hi->anim[0] = poses[k].a;
+                    }
+                }
+            } else {
+                float a0 = (float)opt.tick / 6.0f, a1 = (float)(opt.tick + 1) / 6.0f;
+
+                if (a0 > 1.0f) a0 = 1.0f;
+                if (a1 > 1.0f) a1 = 1.0f;
+                hi->attack = a0 + opt.partial * (a1 - a0);
+                hi->attack_hand = 0;
+            }
+        }
+        {
+            McWorld *hw = mc_session_world(session);
+            int32_t sky = 15, blk = 0;
+            float l, v, g;
+
+            if (hw != NULL) {
+                (void)mc_world_light(hw, (int32_t)floor(curState.x), (int32_t)floor(curState.y + 1.62),
+                    (int32_t)floor(curState.z), &sky, &blk);
+            }
+            l = (float)(sky > blk ? sky : blk) / 15.0f;
+            v = l / (4.0f - 3.0f * l);
+            g = 1.0f - powf(1.0f - v, 4.0f);
+            f.hand_view.light = v + 0.5f * (g - v);
+            f.hand_view.warm = (float)(blk - sky) / 15.0f * 2.0f;
+            if (f.hand_view.warm < 0.0f) f.hand_view.warm = 0.0f;
+            if (f.hand_view.warm > 1.0f) f.hand_view.warm = 1.0f;
+        }
+        hh_light_dirs(yaw, pitch, f.hand_view.dir);
+        f.hand_view.skin = "steve";
+        f.hand_view.slim = 0;
+        if (opt.skin != NULL) {
+            static char skinName[64];
+            char *colon;
+
+            snprintf(skinName, sizeof(skinName), "%s", opt.skin);
+            colon = strchr(skinName, ':');
+            if (colon != NULL) { *colon = '\0'; f.hand_view.slim = 1; }
+            f.hand_view.skin = skinName;
+        }
+    }
     if (pthread_mutex_trylock(&mesher->lock) != 0) return;
     if (!crumbleReady) {
         for (i = 0; i < 10; i++) {
@@ -5735,6 +6646,17 @@ static int item_id_by_name(const char *name)
         McPlayerVitals vv;
 
         mc_local_player_vitals(mc_session_player(session), &vv);
+        McBreakState bsd;
+        McBlockTarget tg;
+        McError er;
+
+        memset(&bsd, 0, sizeof(bsd));
+        memset(&tg, 0, sizeof(tg));
+        mc_error_clear(&er);
+        (void)mc_inventory_break_state(mc_session_inventory(session), &bsd);
+        (void)mc_local_player_pick(mc_session_player(session), &tg, &er);
+        fprintf(stderr, "render: break destroying %d at %d %d %d progress %.3f; target hit %d at %d %d %d face %d\n",
+            bsd.destroying, bsd.x, bsd.y, bsd.z, (double)bsd.progress, tg.hit, tg.x, tg.y, tg.z, tg.face);
         fprintf(stderr, "render: vitals health %.1f/%.1f absorption %.1f food %d sat %.1f air %d xp %d lvl %d %.2f game mode %d effects %#x\n",
             (double)vv.health, (double)vv.max_health, (double)vv.absorption, vv.food, (double)vv.saturation,
             vv.air_supply, vv.xp_total, vv.xp_level, (double)vv.xp_progress, vv.game_mode, vv.effects);
@@ -5981,6 +6903,9 @@ int main(int argc, char **argv)
         } else if (strcmp(a, "--hold") == 0 && more) opt.hold = argv[++i];
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
         else if (strcmp(a, "--no-hud") == 0) opt.no_hud = 1;
+        else if (strcmp(a, "--skin") == 0 && more) opt.skin = argv[++i];
+        else if (strcmp(a, "--left-handed") == 0) opt.left_handed = 1;
+        else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];
         else if (strcmp(a, "--fake-menu") == 0 && more) opt.fake_menu = argv[++i];
         else if (strcmp(a, "--wait") == 0 && more) opt.wait = (float)atof(argv[++i]);
         else if (strcmp(a, "--inventory") == 0) opt.inventory = 1;

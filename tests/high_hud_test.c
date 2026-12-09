@@ -272,6 +272,170 @@ static void test_draw(HMesher *m)
     free(c.v);
 }
 
+
+/* ---- first person hands against the Mojang oracle (tests/fixtures/hands/hands.txt) ---- */
+
+typedef struct {
+    const char *name;
+    int main_item, off_item;     /* 0 empty; else a code of ITEMS below */
+    int left;                    /* the main arm is the left one */
+    float partial, attack;
+    int attack_hand;
+    float h[2], oh[2];
+    float vx, vy, bx, by;
+    int using_item, use_hand, remaining, dur[2], charge[2];
+    int spin;
+} HandScenario;
+
+enum { I_NONE, I_SWORD, I_APPLE, I_POTION, I_BREAD, I_STONE, I_BOW, I_SHIELD, I_TRIDENT, I_BRUSH,
+    I_BUNDLE, I_CROSSBOW, I_TORCH };
+static const int ITEM_ANIM[] = {HUA_NONE, HUA_NONE, HUA_EAT, HUA_DRINK, HUA_EAT, HUA_NONE, HUA_BOW,
+    HUA_BLOCK, HUA_TRIDENT, HUA_BRUSH, HUA_BUNDLE, HUA_CROSSBOW, HUA_NONE};
+
+#define A1 {1, 1}
+static const HandScenario HAND_SCENARIOS[] = {
+    {"arm_a0.0_h1.0", 0, 0, 0, 0.5f, 0.0f, 0, {0, 1}, {0, 1}, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"arm_a0.0_h0.5", 0, 0, 0, 0.5f, 0.0f, 0, {0.5f, 1}, {0.5f, 1}, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"arm_a0.3_h1.0", 0, 0, 0, 0.5f, 0.3f, 0, {0, 1}, {0, 1}, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"arm_a0.3_h0.5", 0, 0, 0, 0.5f, 0.3f, 0, {0.5f, 1}, {0.5f, 1}, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"arm_a0.7_h1.0", 0, 0, 0, 0.5f, 0.7f, 0, {0, 1}, {0, 1}, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"arm_a0.7_h0.5", 0, 0, 0, 0.5f, 0.7f, 0, {0.5f, 1}, {0.5f, 1}, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"sword_a0.0", I_SWORD, 0, 0, 0, 0.0f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"sword_a0.25", I_SWORD, 0, 0, 0, 0.25f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"sword_a0.6", I_SWORD, 0, 0, 0, 0.6f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"sword_a0.95", I_SWORD, 0, 0, 0, 0.95f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"sword_equip", I_SWORD, 0, 0, 0.5f, 0.0f, 0, {0.6f, 1}, {0.2f, 1}, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"sword_offshield", I_SWORD, I_SHIELD, 0, 0.25f, 0.0f, 0, {1, 0.75f}, {1, 0.5f}, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"sword_left", I_SWORD, 0, 1, 0, 0.4f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"swing_off", I_SWORD, I_TORCH, 0, 0, 0.4f, 1, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"bob", I_APPLE, 0, 0, 0, 0.0f, 0, A1, A1, 30, -50, 25, -40, 0, 0, 0, {0}, {0}, 0},
+    {"eat_r30", I_APPLE, 0, 0, 0.3f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 30, {32, 0}, {0}, 0},
+    {"eat_r20", I_APPLE, 0, 0, 0.3f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 20, {32, 0}, {0}, 0},
+    {"eat_r8", I_APPLE, 0, 0, 0.3f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 8, {32, 0}, {0}, 0},
+    {"eat_r2", I_APPLE, 0, 0, 0.3f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 2, {32, 0}, {0}, 0},
+    {"drink_left", I_POTION, 0, 1, 0.6f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 10, {32, 0}, {0}, 0},
+    {"eat_off", I_STONE, I_BREAD, 0, 0.1f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 1, 15, {0, 32}, {0}, 0},
+    {"bow_r71990", I_BOW, 0, 0, 0.4f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 71990, {72000, 0}, {0}, 0},
+    {"bow_r71980", I_BOW, 0, 0, 0.4f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 71980, {72000, 0}, {0}, 0},
+    {"bow_r71960", I_BOW, 0, 0, 0.4f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 71960, {72000, 0}, {0}, 0},
+    {"bow_r71930", I_BOW, 0, 0, 0.4f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 71930, {72000, 0}, {0}, 0},
+    {"bow_idle", I_BOW, 0, 0, 0, 0.0f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"shield_block", I_SHIELD, 0, 0, 0, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 72000, {72000, 0}, {0}, 0},
+    {"trident_r", I_TRIDENT, 0, 0, 0.5f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 71985, {72000, 0}, {0}, 0},
+    {"brush_r200", I_BRUSH, 0, 0, 0.5f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 200, {200, 0}, {0}, 0},
+    {"brush_r195", I_BRUSH, 0, 0, 0.5f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 195, {200, 0}, {0}, 0},
+    {"brush_r191", I_BRUSH, 0, 0, 0.5f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 191, {200, 0}, {0}, 0},
+    {"brush_left", I_BRUSH, 0, 1, 0.5f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 195, {200, 0}, {0}, 0},
+    {"bundle_use", I_BUNDLE, 0, 0, 0, 0.3f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 5, {200, 0}, {0}, 0},
+    {"crossbow_idle", I_CROSSBOW, 0, 0, 0, 0.0f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"crossbow_swing", I_CROSSBOW, 0, 0, 0, 0.5f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 0},
+    {"crossbow_load_r24", I_CROSSBOW, 0, 0, 0.5f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 24, {25, 0}, {25, 0}, 0},
+    {"crossbow_load_r15", I_CROSSBOW, 0, 0, 0.5f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 15, {25, 0}, {25, 0}, 0},
+    {"crossbow_load_r5", I_CROSSBOW, 0, 0, 0.5f, 0.0f, 0, A1, A1, 0, 0, 0, 0, 1, 0, 5, {25, 0}, {25, 0}, 0},
+    {"spin", I_TRIDENT, 0, 0, 0, 0.0f, 0, A1, A1, 0, 0, 0, 0, 0, 0, 0, {0}, {0}, 1},
+};
+
+static void hand_input(const HandScenario *sc, HHandIn *in)
+{
+    int hand;
+
+    memset(in, 0, sizeof(*in));
+    in->right_main = !sc->left;
+    in->partial = sc->partial;
+    in->attack = sc->attack;
+    in->attack_hand = sc->attack_hand;
+    in->view_x = sc->vx; in->view_y = sc->vy; in->x_bob = sc->bx; in->y_bob = sc->by;
+    in->using_item = sc->using_item;
+    in->use_hand = sc->use_hand;
+    in->use_remaining = sc->remaining;
+    in->spin = sc->spin;
+    for (hand = 0; hand < 2; hand++) {
+        int item = hand == 0 ? sc->main_item : sc->off_item;
+
+        in->h[hand] = sc->h[hand]; in->oh[hand] = sc->oh[hand];
+        in->swap_scale[hand] = 1.0f;
+        in->use_dur[hand] = sc->dur[hand];
+        in->charge_dur[hand] = sc->charge[hand];
+        in->sel[hand] = 1;
+        in->kind[hand] = item == I_NONE ? HK_EMPTY : (item == I_CROSSBOW ? HK_CROSSBOW : HK_ITEM);
+        in->anim[hand] = ITEM_ANIM[item];
+        in->shield[hand] = item == I_SHIELD;
+    }
+}
+
+static void test_hands(void)
+{
+    FILE *fp = fopen("tests/fixtures/hands/hands.txt", "r");
+    char line[2048];
+    int compared = 0;
+
+    if (fp == NULL) {
+        puts("SKIP high hands (tests/fixtures/hands/hands.txt not found)");
+        return;
+    }
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char name[64], hand[8], *rest;
+        float want[16], got;
+        size_t i;
+        const HandScenario *sc = NULL;
+        HHandIn in;
+        HMat pose;
+        int is_arm, k, n;
+        char msg[160];
+
+        if (line[0] == '#') continue;
+        if (sscanf(line, "%63s %7s%n", name, hand, &n) != 2) continue;
+        rest = line + n;
+        for (k = 0; k < 16; k++) {
+            char *end;
+
+            want[k] = strtof(rest, &end);
+            rest = end;
+        }
+        for (i = 0; i < sizeof(HAND_SCENARIOS) / sizeof(HAND_SCENARIOS[0]); i++) {
+            if (strcmp(HAND_SCENARIOS[i].name, name) == 0) sc = &HAND_SCENARIOS[i];
+        }
+        snprintf(msg, sizeof(msg), "hands scenario %s is in the test table", name);
+        check(sc != NULL, msg);
+        if (sc == NULL) continue;
+        hand_input(sc, &in);
+        check(hh_hand_pose(&in, strcmp(hand, "off") == 0, &pose, &is_arm) != 0, "hand is drawn");
+        /* the oracle records the pose after ItemTransform.apply: translate(-0.5) for an item
+         * without a display transform; the HUD applies the display transform per vertex */
+        if (!is_arm) hm_translate(&pose, -0.5f, -0.5f, -0.5f);
+        for (k = 0; k < 16; k++) {
+            got = pose.m[k];
+            snprintf(msg, sizeof(msg), "hands %s %s m[%d]", name, hand, k);
+            check_near(got, want[k], 2e-4f, msg);
+        }
+        compared++;
+    }
+    fclose(fp);
+    check(compared >= 40, "hands: the oracle fixture was compared");
+    /* SwingState / equip animation: the equip height climbs 0.4 per tick to the swap scale */
+    {
+        HHands st;
+        HHandsTick t;
+        int i;
+
+        memset(&st, 0, sizeof(st));
+        memset(&t, 0, sizeof(t));
+        st.swing_seen = -1;
+        t.item[0] = 5; t.swap_scale = 1.0f;
+        hh_tick(&st, &t);
+        check_near(st.h[0], 0.0f, 1e-6f, "hands: a new item starts lowered");
+        check_int(st.vis[0], 5, "hands: the lowered hand shows the new item");
+        for (i = 0; i < 3; i++) hh_tick(&st, &t);
+        check_near(st.h[0], 1.0f, 1e-6f, "hands: the equip animation ends at 1");
+        t.swing_count = 1;
+        hh_tick(&st, &t);
+        check_int(st.sw_active, 1, "hands: a swing starts");
+        check_near(hh_swing_value(&st, 0.0f), 0.0f, 1e-6f, "hands: swing animation at tick 0");
+        hh_tick(&st, &t);
+        check_near(hh_swing_value(&st, 1.0f), 1.0f / 6.0f, 1e-6f, "hands: swing animation at tick 1");
+    }
+}
+
 int main(void)
 {
     char assets[1100], path[1200];
@@ -280,6 +444,7 @@ int main(void)
 
     test_scale_and_layout();
     test_screens();
+    test_hands();
     if (!find_assets_dir(assets, sizeof(assets))) {
         puts("SKIP high hud model tests (no assets: set HIGH_ASSETS or MC_ASSETS)");
     } else {
