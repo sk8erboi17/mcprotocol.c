@@ -5223,6 +5223,1460 @@ static void hh_draw(const HHandIn *in, const int item_id[2], const HHandsView *v
 
 /* ===== HUD HANDS END ===== */
 
+/* ===== HUD CHAT BEGIN ===== */
+/* Chat, pause menu and player list: the text component decoder (network NBT),
+ * styled text with vanilla widths, word wrapping, ChatComponent (the log, the
+ * ten second fade, scrolling), the chat edit box, PauseScreen buttons and
+ * PlayerTabOverlay. Pure C like the HUD region so tests/high_chat_test.c runs
+ * without Metal. Everything is in GUI pixels and writes into the current
+ * hud_batch. Ports of ChatComponent, ChatScreen, EditBox, PauseScreen,
+ * PlayerTabOverlay, Hud.extractOverlayMessage and StringSplitter.splitLines. */
+
+#define HC_BOLD 1U
+#define HC_ITALIC 2U
+#define HC_UNDERLINE 4U
+#define HC_STRIKE 8U
+#define HC_OBFUSCATED 16U
+#define HC_ALLFLAGS 31U
+#define HC_NOCOLOR 0xFFFFFFFFU
+#define HC_UNUSED __attribute__((unused))
+
+typedef struct { int start, len; uint32_t color; uint8_t fl; } HcSpan;
+typedef struct { char *s; int len, cap; HcSpan *sp; int nsp, capsp; } HcText;
+typedef struct { uint32_t color; uint8_t set, val; } HcStyle;   /* Style: colour and tri-state flags */
+
+static const uint32_t HC_COLORS[16] = {
+    0x000000U, 0x0000AAU, 0x00AA00U, 0x00AAAAU, 0xAA0000U, 0xAA00AAU, 0xFFAA00U, 0xAAAAAAU,
+    0x555555U, 0x5555FFU, 0x55FF55U, 0x55FFFFU, 0xFF5555U, 0xFF55FFU, 0xFFFF55U, 0xFFFFFFU
+};
+static const char *const HC_COLOR_NAMES[16] = {
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray",
+    "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white"
+};
+
+static const char *(*hc_lang_override)(const char *key);
+
+static const char *hc_lang(const char *key)
+{
+    return hc_lang_override != NULL ? hc_lang_override(key) : hud_lang_get(key);
+}
+
+static HcStyle hc_style_none(void)
+{
+    HcStyle s;
+
+    s.color = HC_NOCOLOR; s.set = 0; s.val = 0;
+    return s;
+}
+
+/* Style.applyTo: the child's own fields win over the parent's. */
+static HcStyle hc_style_merge(HcStyle p, HcStyle c)
+{
+    HcStyle r;
+
+    r.color = c.color != HC_NOCOLOR ? c.color : p.color;
+    r.set = (uint8_t)(p.set | c.set);
+    r.val = (uint8_t)((p.val & (uint8_t)~c.set) | (c.val & c.set));
+    return r;
+}
+
+static void hc_text_free(HcText *t)
+{
+    free(t->s);
+    free(t->sp);
+    memset(t, 0, sizeof(*t));
+}
+
+static void hc_text_put(HcText *t, const char *s, int n, uint32_t color, uint8_t fl)
+{
+    if (n <= 0) return;
+    if (t->len + n + 1 > t->cap) {
+        int cap = t->cap > 0 ? t->cap : 64;
+        char *g;
+
+        while (cap < t->len + n + 1) cap *= 2;
+        g = realloc(t->s, (size_t)cap);
+        if (g == NULL) return;
+        t->s = g;
+        t->cap = cap;
+    }
+    if (t->nsp > 0 && t->sp[t->nsp - 1].color == color && t->sp[t->nsp - 1].fl == fl &&
+            t->sp[t->nsp - 1].start + t->sp[t->nsp - 1].len == t->len) {
+        t->sp[t->nsp - 1].len += n;
+    } else {
+        if (t->nsp == t->capsp) {
+            int cap = t->capsp > 0 ? t->capsp * 2 : 8;
+            HcSpan *g = realloc(t->sp, (size_t)cap * sizeof(HcSpan));
+
+            if (g == NULL) return;
+            t->sp = g;
+            t->capsp = cap;
+        }
+        t->sp[t->nsp].start = t->len;
+        t->sp[t->nsp].len = n;
+        t->sp[t->nsp].color = color;
+        t->sp[t->nsp].fl = fl;
+        t->nsp++;
+    }
+    memcpy(t->s + t->len, s, (size_t)n);
+    t->len += n;
+    t->s[t->len] = '\0';
+}
+
+/* A literal run in a style; "section sign + code" sequences change the style as
+ * StringDecomposer.iterateFormatted does (a colour resets the flags, r resets all). */
+static void hc_add_literal(HcText *t, const char *s, int n, HcStyle st)
+{
+    int i = 0, from = 0;
+    HcStyle cur = st;
+
+    while (i < n) {
+        if ((unsigned char)s[i] == 0xC2U && i + 1 < n && (unsigned char)s[i + 1] == 0xA7U) {
+            int code, k;
+
+            hc_text_put(t, s + from, i - from, cur.color, (uint8_t)(cur.val & cur.set));
+            if (i + 2 >= n) { from = n; i = n; break; }
+            code = tolower((unsigned char)s[i + 2]);
+            for (k = 0; k < 16; k++) {
+                if (code == "0123456789abcdef"[k]) {
+                    cur.color = HC_COLORS[k]; cur.set = HC_ALLFLAGS; cur.val = 0;
+                }
+            }
+            if (code == 'r') { cur.color = HC_NOCOLOR; cur.set = HC_ALLFLAGS; cur.val = 0; }
+            else if (code == 'k') { cur.set |= HC_OBFUSCATED; cur.val |= HC_OBFUSCATED; }
+            else if (code == 'l') { cur.set |= HC_BOLD; cur.val |= HC_BOLD; }
+            else if (code == 'm') { cur.set |= HC_STRIKE; cur.val |= HC_STRIKE; }
+            else if (code == 'n') { cur.set |= HC_UNDERLINE; cur.val |= HC_UNDERLINE; }
+            else if (code == 'o') { cur.set |= HC_ITALIC; cur.val |= HC_ITALIC; }
+            i += 3;
+            from = i;
+            continue;
+        }
+        i++;
+    }
+    hc_text_put(t, s + from, n - from, cur.color, (uint8_t)(cur.val & cur.set));
+}
+
+/* ---- network NBT ---- */
+
+typedef struct HcNbt {
+    int type;
+    char *name;
+    char *str;
+    double num;
+    struct HcNbt *kid;
+    int nkid;
+} HcNbt;
+
+typedef struct { const uint8_t *p, *end; int bad; } HcRd;
+
+static uint32_t hc_rd(HcRd *r, int n)
+{
+    uint32_t v = 0;
+    int i;
+
+    if (r->end - r->p < n) { r->bad = 1; r->p = r->end; return 0; }
+    for (i = 0; i < n; i++) v = (v << 8) | r->p[i];
+    r->p += n;
+    return v;
+}
+
+static uint64_t hc_rd64(HcRd *r)
+{
+    uint64_t hi = hc_rd(r, 4), lo = hc_rd(r, 4);
+
+    return (hi << 32) | lo;
+}
+
+static void hc_nbt_free(HcNbt *n)
+{
+    int i;
+
+    for (i = 0; i < n->nkid; i++) hc_nbt_free(&n->kid[i]);
+    free(n->kid);
+    free(n->name);
+    free(n->str);
+    memset(n, 0, sizeof(*n));
+}
+
+static char *hc_rd_string(HcRd *r)
+{
+    uint32_t len = hc_rd(r, 2);
+    char *s;
+
+    if (r->bad || (size_t)(r->end - r->p) < len) { r->bad = 1; return NULL; }
+    s = malloc((size_t)len + 1U);
+    if (s == NULL) { r->bad = 1; return NULL; }
+    memcpy(s, r->p, len);
+    s[len] = '\0';
+    r->p += len;
+    return s;
+}
+
+static int hc_nbt_payload(HcRd *r, int type, HcNbt *n, int depth)
+{
+    n->type = type;
+    if (depth > 48 || r->bad) return 0;
+    switch (type) {
+    case 1: n->num = (double)(int8_t)hc_rd(r, 1); break;
+    case 2: n->num = (double)(int16_t)hc_rd(r, 2); break;
+    case 3: n->num = (double)(int32_t)hc_rd(r, 4); break;
+    case 4: n->num = (double)(int64_t)hc_rd64(r); break;
+    case 5: {
+        uint32_t u = hc_rd(r, 4);
+        float f;
+
+        memcpy(&f, &u, sizeof(f));
+        n->num = (double)f;
+        break;
+    }
+    case 6: {
+        uint64_t u = hc_rd64(r);
+        double d;
+
+        memcpy(&d, &u, sizeof(d));
+        n->num = d;
+        break;
+    }
+    case 7: case 11: case 12: {
+        uint32_t cnt = hc_rd(r, 4);
+        size_t bytes = (size_t)cnt * (type == 7 ? 1U : type == 11 ? 4U : 8U);
+
+        if (r->bad || (size_t)(r->end - r->p) < bytes) { r->bad = 1; return 0; }
+        r->p += bytes;
+        break;
+    }
+    case 8:
+        n->str = hc_rd_string(r);
+        break;
+    case 9: {
+        int et = (int)hc_rd(r, 1);
+        uint32_t cnt = hc_rd(r, 4);
+        uint32_t i;
+
+        if (r->bad || cnt > (uint32_t)(r->end - r->p) + 1U) { r->bad = 1; return 0; }
+        if (cnt == 0U) break;
+        if (et == 0) { r->bad = 1; return 0; }
+        n->kid = calloc(cnt, sizeof(HcNbt));
+        if (n->kid == NULL) { r->bad = 1; return 0; }
+        for (i = 0; i < cnt; i++) {
+            n->nkid = (int)i + 1;
+            if (!hc_nbt_payload(r, et, &n->kid[i], depth + 1)) return 0;
+        }
+        break;
+    }
+    case 10: {
+        int cap = 0;
+
+        for (;;) {
+            int kt = (int)hc_rd(r, 1);
+            char *name;
+
+            if (r->bad) return 0;
+            if (kt == 0) break;
+            name = hc_rd_string(r);
+            if (name == NULL) return 0;
+            if (n->nkid == cap) {
+                int ncap = cap > 0 ? cap * 2 : 8;
+                HcNbt *g = realloc(n->kid, (size_t)ncap * sizeof(HcNbt));
+
+                if (g == NULL) { free(name); r->bad = 1; return 0; }
+                n->kid = g;
+                cap = ncap;
+            }
+            memset(&n->kid[n->nkid], 0, sizeof(HcNbt));
+            n->kid[n->nkid].name = name;
+            n->nkid++;
+            if (!hc_nbt_payload(r, kt, &n->kid[n->nkid - 1], depth + 1)) return 0;
+        }
+        break;
+    }
+    default:
+        r->bad = 1;
+        return 0;
+    }
+    return !r->bad;
+}
+
+/* An anonymous network NBT value (type byte, no name), as the 26.x text components
+ * are sent. 1 on success; on failure the partial tree is freed. */
+static int hc_nbt_parse(const uint8_t *p, size_t size, HcNbt *out, size_t *used)
+{
+    HcRd r;
+    int type;
+
+    memset(out, 0, sizeof(*out));
+    r.p = p; r.end = p + size; r.bad = 0;
+    type = (int)hc_rd(&r, 1);
+    if (r.bad || type == 0 || !hc_nbt_payload(&r, type, out, 0)) {
+        hc_nbt_free(out);
+        return 0;
+    }
+    if (used != NULL) *used = (size_t)(r.p - p);
+    return 1;
+}
+
+static const HcNbt *hc_nbt_get(const HcNbt *c, const char *key)
+{
+    int i;
+
+    if (c == NULL || c->type != 10) return NULL;
+    for (i = 0; i < c->nkid; i++) {
+        if (c->kid[i].name != NULL && strcmp(c->kid[i].name, key) == 0) return &c->kid[i];
+    }
+    return NULL;
+}
+
+/* ---- text components ---- */
+
+static uint32_t hc_color_by_name(const char *s)
+{
+    int i;
+
+    if (s == NULL) return HC_NOCOLOR;
+    if (s[0] == '#' && strlen(s) == 7U) {
+        char *end = NULL;
+        unsigned long v = strtoul(s + 1, &end, 16);
+
+        return end != NULL && *end == '\0' ? (uint32_t)v & 0xFFFFFFU : HC_NOCOLOR;
+    }
+    for (i = 0; i < 16; i++) if (strcmp(s, HC_COLOR_NAMES[i]) == 0) return HC_COLORS[i];
+    return HC_NOCOLOR;
+}
+
+static HcStyle hc_comp_style(const HcNbt *c)
+{
+    static const char *const keys[5] = {"bold", "italic", "underlined", "strikethrough", "obfuscated"};
+    HcStyle s = hc_style_none();
+    const HcNbt *col;
+    int i;
+
+    if (c == NULL || c->type != 10) return s;
+    col = hc_nbt_get(c, "color");
+    if (col != NULL && col->type == 8) s.color = hc_color_by_name(col->str);
+    for (i = 0; i < 5; i++) {
+        const HcNbt *f = hc_nbt_get(c, keys[i]);
+
+        if (f != NULL && f->type == 1) {
+            s.set |= (uint8_t)(1U << i);
+            if (f->num != 0.0) s.val |= (uint8_t)(1U << i);
+        }
+    }
+    return s;
+}
+
+static void hc_comp_append(HcText *t, const HcNbt *c, HcStyle inh, int depth);
+
+static void hc_add_number(HcText *t, const HcNbt *c, HcStyle st)
+{
+    char buf[48];
+
+    if (c->type >= 5) snprintf(buf, sizeof(buf), "%g", c->num);
+    else snprintf(buf, sizeof(buf), "%lld", (long long)c->num);
+    hc_add_literal(t, buf, (int)strlen(buf), st);
+}
+
+/* TranslatableContents: the language string with %s, %d, %1$s and %% filled from "with". */
+static void hc_translate(HcText *t, const char *key, const char *fallback, const HcNbt *with,
+    HcStyle st, int depth)
+{
+    const char *fmt = hc_lang(key), *p, *lit;
+    int next = 0, nargs = with != NULL && with->type == 9 ? with->nkid : 0;
+
+    if (fmt == NULL) fmt = fallback != NULL ? fallback : key;
+    p = lit = fmt;
+    while (*p != '\0') {
+        int idx;
+        const char *q;
+
+        if (*p != '%') { p++; continue; }
+        hc_add_literal(t, lit, (int)(p - lit), st);
+        p++;
+        if (*p == '%') { hc_add_literal(t, "%", 1, st); p++; lit = p; continue; }
+        idx = next;
+        q = p;
+        if (*q >= '0' && *q <= '9') {
+            int v = 0;
+
+            while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; }
+            if (*q == '$') { idx = v - 1; p = q + 1; } else { lit = p - 1; continue; }
+        } else {
+            next++;
+        }
+        if (*p == 's' || *p == 'd') {
+            if (idx >= 0 && idx < nargs) hc_comp_append(t, &with->kid[idx], st, depth + 1);
+            p++;
+        } else if (*p != '\0') {
+            p++;
+        }
+        lit = p;
+    }
+    hc_add_literal(t, lit, (int)(p - lit), st);
+}
+
+/* Appends one component (a string tag, a compound or a list) with the style it inherits. */
+static void hc_comp_append(HcText *t, const HcNbt *c, HcStyle inh, int depth)
+{
+    HcStyle st;
+    const HcNbt *v, *extra;
+    int i;
+
+    if (c == NULL || depth > 40) return;
+    if (c->type == 8) { if (c->str != NULL) hc_add_literal(t, c->str, (int)strlen(c->str), inh); return; }
+    if (c->type >= 1 && c->type <= 6) { hc_add_number(t, c, inh); return; }
+    if (c->type == 9) {
+        /* a list: the first element with the others appended as its siblings */
+        HcStyle first;
+
+        if (c->nkid == 0) return;
+        first = hc_style_merge(inh, hc_comp_style(&c->kid[0]));
+        hc_comp_append(t, &c->kid[0], inh, depth + 1);
+        for (i = 1; i < c->nkid; i++) hc_comp_append(t, &c->kid[i], first, depth + 1);
+        return;
+    }
+    if (c->type != 10) return;
+    st = hc_style_merge(inh, hc_comp_style(c));
+    v = hc_nbt_get(c, "text");
+    if (v != NULL) {
+        if (v->type == 8) { if (v->str != NULL) hc_add_literal(t, v->str, (int)strlen(v->str), st); }
+        else if (v->type >= 1 && v->type <= 6) hc_add_number(t, v, st);
+    } else if ((v = hc_nbt_get(c, "translate")) != NULL && v->type == 8 && v->str != NULL) {
+        const HcNbt *fb = hc_nbt_get(c, "fallback");
+
+        hc_translate(t, v->str, fb != NULL && fb->type == 8 ? fb->str : NULL, hc_nbt_get(c, "with"), st, depth);
+    } else if ((v = hc_nbt_get(c, "keybind")) != NULL && v->type == 8 && v->str != NULL) {
+        const char *name = hc_lang(v->str);
+
+        hc_add_literal(t, name != NULL ? name : v->str, (int)strlen(name != NULL ? name : v->str), st);
+    } else if ((v = hc_nbt_get(c, "selector")) != NULL && v->type == 8 && v->str != NULL) {
+        hc_add_literal(t, v->str, (int)strlen(v->str), st);
+    }
+    extra = hc_nbt_get(c, "extra");
+    if (extra != NULL && extra->type == 9) {
+        for (i = 0; i < extra->nkid; i++) hc_comp_append(t, &extra->kid[i], st, depth + 1);
+    }
+}
+
+/* Decodes a network NBT text component; used (optional) gets the bytes it took, so that two
+ * components in a row (header and footer of the player list) can be read. 0 when the bytes
+ * are not a component. */
+static int hc_component_decode(const uint8_t *p, size_t size, HcText *out, size_t *used)
+{
+    HcNbt n;
+
+    memset(out, 0, sizeof(*out));
+    if (!hc_nbt_parse(p, size, &n, used)) return 0;
+    hc_comp_append(out, &n, hc_style_none(), 0);
+    hc_nbt_free(&n);
+    return 1;
+}
+
+/* A plain string (with legacy section sign codes) as a text. */
+static void hc_text_plain_set(HcText *t, const char *s, HcStyle st)
+{
+    memset(t, 0, sizeof(*t));
+    hc_add_literal(t, s, (int)strlen(s), st);
+}
+
+/* ---- widths and wrapping ---- */
+
+static int hc_char_adv(int c, uint8_t fl)
+{
+    return hud_glyph_advance(c) + ((fl & HC_BOLD) != 0U ? 1 : 0);
+}
+
+static const HcSpan *hc_span_at(const HcText *t, int byte)
+{
+    int i;
+
+    for (i = 0; i < t->nsp; i++) {
+        if (byte >= t->sp[i].start && byte < t->sp[i].start + t->sp[i].len) return &t->sp[i];
+    }
+    return NULL;
+}
+
+static int hc_text_width_range(const HcText *t, int from, int to)
+{
+    int w = 0, i = from;
+
+    hud_font_init();
+    while (i < to) {
+        const char *p = t->s + i;
+        const HcSpan *sp = hc_span_at(t, i);
+        int c = hud_next_char(&p);
+
+        w += hc_char_adv(c, sp != NULL ? sp->fl : 0U);
+        i = (int)(p - t->s);
+    }
+    return w;
+}
+
+/* Font.width(Component) */
+static int hc_text_width(const HcText *t)
+{
+    return t->s != NULL ? hc_text_width_range(t, 0, t->len) : 0;
+}
+
+/* The bytes [a, b) of t as a new text, with an optional leading plain space. */
+static void hc_text_sub(const HcText *t, int a, int b, int indent, HcText *out)
+{
+    int i;
+
+    memset(out, 0, sizeof(*out));
+    if (indent) hc_text_put(out, " ", 1, HC_NOCOLOR, 0U);
+    for (i = 0; i < t->nsp; i++) {
+        int s0 = t->sp[i].start > a ? t->sp[i].start : a;
+        int s1 = t->sp[i].start + t->sp[i].len < b ? t->sp[i].start + t->sp[i].len : b;
+
+        if (s1 > s0) hc_text_put(out, t->s + s0, s1 - s0, t->sp[i].color, t->sp[i].fl);
+    }
+}
+
+typedef struct { HcText *line; int n, cap; } HcLines;
+
+static void hc_lines_free(HcLines *l)
+{
+    int i;
+
+    for (i = 0; i < l->n; i++) hc_text_free(&l->line[i]);
+    free(l->line);
+    memset(l, 0, sizeof(*l));
+}
+
+static void hc_lines_add(HcLines *l, HcText line)
+{
+    if (l->n == l->cap) {
+        int cap = l->cap > 0 ? l->cap * 2 : 8;
+        HcText *g = realloc(l->line, (size_t)cap * sizeof(HcText));
+
+        if (g == NULL) { hc_text_free(&line); return; }
+        l->line = g;
+        l->cap = cap;
+    }
+    l->line[l->n++] = line;
+}
+
+/* StringSplitter.splitLines: breaks at the last space before the width is exceeded (or
+ * in the word when there is none) and at newlines. indent adds the space that
+ * ComponentRenderUtils.wrapComponents puts before a wrapped line (chat). A text with no
+ * lines gives one empty line. */
+static void hc_wrap(const HcText *t, int maxw, int indent, HcLines *out)
+{
+    int start = 0, wrapped = 0, force_nl = 0, len = t->s != NULL ? t->len : 0;
+    HcText line;
+
+    memset(out, 0, sizeof(*out));
+    if (maxw < 1) maxw = 1;
+    hud_font_init();
+    while (start < len) {
+        int i = start, w = 0, last_space = -1, had_nz = 0, brk = -1;
+
+        while (i < len) {
+            const char *p = t->s + i;
+            const HcSpan *sp = hc_span_at(t, i);
+            int c = hud_next_char(&p), adv, next = (int)(p - t->s);
+
+            if (c == '\n') { brk = i; break; }
+            if (c == ' ') last_space = i;
+            adv = hc_char_adv(c, sp != NULL ? sp->fl : 0U);
+            w += adv;
+            if (!had_nz || !(w > maxw)) {
+                if (adv != 0) had_nz = 1;
+                i = next;
+                continue;
+            }
+            brk = last_space != -1 ? last_space : i;
+            break;
+        }
+        if (brk < 0) break;
+        {
+            char tail = t->s[brk];
+            int skip = (tail == '\n' || tail == ' ') ? 1 : 0;
+
+            hc_text_sub(t, start, brk, wrapped && indent, &line);
+            hc_lines_add(out, line);
+            wrapped = tail != '\n';
+            force_nl = tail == '\n';
+            start = brk + skip;
+        }
+    }
+    if (start < len) {
+        hc_text_sub(t, start, len, wrapped && indent, &line);
+        hc_lines_add(out, line);
+    } else if (force_nl) {
+        memset(&line, 0, sizeof(line));
+        hc_lines_add(out, line);
+    }
+    if (out->n == 0) {
+        memset(&line, 0, sizeof(line));
+        hc_lines_add(out, line);
+    }
+}
+
+/* ---- drawing styled text ---- */
+
+static uint32_t hc_obf_seed;     /* changes every frame: ObfuscatedFont picks a new glyph each time */
+
+static void hc_glyph(int g, float x, float y, uint32_t argb, int italic)
+{
+    Sprite *s = get_sprite(hud_mesher, "font/ascii");
+    float w, h, du, dv, u0, u1, v0, v1, gw = (float)hud_glyph_w[g];
+    float st = italic ? 1.0f : 0.0f, sb = italic ? -1.0f : 0.0f;   /* BakedSheetGlyph.shearTop/Bottom for a glyph 0..8 */
+
+    if (s == NULL) return;
+    w = (float)s->w; h = (float)s->h;
+    du = s->u1 - s->u0; dv = s->v1 - s->v0;
+    u0 = s->u0 + (float)((g & 15) * 8) / w * du;
+    u1 = s->u0 + ((float)((g & 15) * 8) + gw) / w * du;
+    v0 = s->v0 + (float)((g >> 4) * 8) / h * dv;
+    v1 = s->v0 + (float)((g >> 4) * 8 + 8) / h * dv;
+    hud_vert(x + st, y, 0.0f, u0, v0, argb);
+    hud_vert(x + sb, y + 8.0f, 0.0f, u0, v1, argb);
+    hud_vert(x + gw + sb, y + 8.0f, 0.0f, u1, v1, argb);
+    hud_vert(x + gw + st, y, 0.0f, u1, v0, argb);
+}
+
+/* A glyph of the same advance as c, picked from the frame seed and the position. */
+static int hc_obfuscated(int c, int pos)
+{
+    int cand[96], n = 0, g, adv = hud_glyph_advance(c);
+
+    for (g = 33; g < 127; g++) if (hud_glyph_w[g] > 0U && hud_glyph_advance(g) == adv) cand[n++] = g;
+    if (n == 0) return c;
+    {
+        uint32_t h = hc_obf_seed + (uint32_t)pos * 2654435761U;
+
+        h ^= h >> 16; h *= 0x7feb352dU; h ^= h >> 15; h *= 0x846ca68bU; h ^= h >> 16;
+        return cand[h % (uint32_t)n];
+    }
+}
+
+/* Font.drawInBatch of a styled text at (x, y), the top-left of the line, in GUI pixels.
+ * alpha 0..255 multiplies the text; the shadow is a quarter of the brightness one pixel
+ * down and right. Bold draws a glyph twice one pixel apart, italic shears the glyph,
+ * underline and strikethrough are bars (Font.StringRenderOutput). */
+static void hc_draw_text(int x, int y, const HcText *t, int alpha, int shadow)
+{
+    int pass;
+
+    hud_font_init();
+    if (t->s == NULL || alpha < 4) return;
+    for (pass = shadow ? 0 : 1; pass < 2; pass++) {
+        float off = pass == 0 ? 1.0f : 0.0f, cx = (float)x;
+        int i = 0;
+
+        while (i < t->len) {
+            const char *p = t->s + i;
+            const HcSpan *sp = hc_span_at(t, i);
+            uint8_t fl = sp != NULL ? sp->fl : 0U;
+            uint32_t rgb = sp != NULL && sp->color != HC_NOCOLOR ? sp->color : 0xFFFFFFU;
+            uint32_t col = ((uint32_t)alpha << 24) | rgb;
+            int c = hud_next_char(&p), adv = hc_char_adv(c, fl), g = (c < 32 || c > 126) ? '?' : c;
+            float x0 = i == 0 ? cx - 1.0f : cx;
+
+            if (pass == 0) col = hud_scale_rgb(col, 0.25f);
+            if ((fl & HC_OBFUSCATED) != 0U && c != ' ') g = hc_obfuscated(g, i);
+            if (c != ' ' && hud_glyph_w[g] > 0U) {
+                hc_glyph(g, cx + off, (float)y + off, col, (fl & HC_ITALIC) != 0U);
+                if ((fl & HC_BOLD) != 0U) hc_glyph(g, cx + off + 1.0f, (float)y + off, col, (fl & HC_ITALIC) != 0U);
+            }
+            if ((fl & HC_STRIKE) != 0U) {
+                hud_fill(x0 + off, (float)y + 3.5f + off, cx + (float)adv + off, (float)y + 4.5f + off, col);
+            }
+            if ((fl & HC_UNDERLINE) != 0U) {
+                hud_fill(x0 + off, (float)y + 8.0f + off, cx + (float)adv + off, (float)y + 9.0f + off, col);
+            }
+            cx += (float)adv;
+            i = (int)(p - t->s);
+        }
+    }
+}
+
+/* ---- ChatComponent: the log ---- */
+
+#define HC_CHAT_WIDTH 320       /* ChatComponent.getWidth(1.0) */
+#define HC_CHAT_MAX_LINES 100
+#define HC_CHAT_HISTORY 100
+
+typedef struct { HcText t; int added; int end; } HcLine;
+
+typedef struct {
+    HcLine *line;               /* trimmedMessages: index 0 is the newest line */
+    int n, cap;
+    int scroll, new_since_scroll;
+    char *recent[HC_CHAT_HISTORY];
+    int nrecent;
+    uint64_t serial;            /* the next MEDIUM chat line serial to take */
+} HcChat;
+
+/* ChatComponent.getLinesPerPage: 180 px high with the chat open, 90 px otherwise. */
+static int hc_lines_per_page(int focused)
+{
+    return (focused ? 180 : 90) / 9;
+}
+
+static void hc_chat_free(HcChat *c)
+{
+    int i;
+
+    for (i = 0; i < c->n; i++) hc_text_free(&c->line[i].t);
+    free(c->line);
+    for (i = 0; i < c->nrecent; i++) free(c->recent[i]);
+    memset(c, 0, sizeof(*c));
+}
+
+/* ChatComponent.scrollChat */
+static void hc_chat_scroll(HcChat *c, int dir, int per_page)
+{
+    c->scroll += dir;
+    if (c->scroll > c->n - per_page) c->scroll = c->n - per_page;
+    if (c->scroll <= 0) { c->scroll = 0; c->new_since_scroll = 0; }
+}
+
+/* ChatComponent.addMessage: the message is wrapped to the chat width and its lines go to the
+ * front of the log (the last line of a message ends up newest); at most 100 lines are kept.
+ * With the chat screen open and scrolled up the view stays on what it showed. */
+static void hc_chat_add(HcChat *c, const HcText *msg, int tick, int focused)
+{
+    HcLines w;
+    int i;
+
+    hc_wrap(msg, HC_CHAT_WIDTH, 1, &w);
+    for (i = 0; i < w.n; i++) {
+        if (focused && c->scroll > 0) {
+            c->new_since_scroll = 1;
+            hc_chat_scroll(c, 1, hc_lines_per_page(1));
+        }
+        if (c->n == c->cap) {
+            int cap = c->cap > 0 ? c->cap * 2 : 128;
+            HcLine *g = realloc(c->line, (size_t)cap * sizeof(HcLine));
+
+            if (g == NULL) break;
+            c->line = g;
+            c->cap = cap;
+        }
+        memmove(c->line + 1, c->line, (size_t)c->n * sizeof(HcLine));
+        c->line[0].t = w.line[i];
+        memset(&w.line[i], 0, sizeof(HcText));
+        c->line[0].added = tick;
+        c->line[0].end = i == w.n - 1;
+        c->n++;
+        while (c->n > HC_CHAT_MAX_LINES) hc_text_free(&c->line[--c->n].t);
+    }
+    hc_lines_free(&w);
+}
+
+/* ChatComponent.addRecentChat: the sent-message history of the Up and Down keys. */
+static void hc_chat_recent_add(HcChat *c, const char *msg)
+{
+    if (c->nrecent > 0 && strcmp(c->recent[c->nrecent - 1], msg) == 0) return;
+    if (c->nrecent >= HC_CHAT_HISTORY) {
+        free(c->recent[0]);
+        memmove(c->recent, c->recent + 1, (size_t)(HC_CHAT_HISTORY - 1) * sizeof(char *));
+        c->nrecent--;
+    }
+    c->recent[c->nrecent] = strdup(msg);
+    if (c->recent[c->nrecent] != NULL) c->nrecent++;
+}
+
+/* AlphaCalculator.timeBased: opaque for 9 seconds, then gone after 10 (200 ticks). */
+static float hc_chat_alpha(int tick, int added)
+{
+    double t = (double)(tick - added) / 200.0;
+
+    t = 1.0 - t;
+    t *= 10.0;
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    t *= t;
+    return (float)t;
+}
+
+static int hc_chan(float v)
+{
+    return (int)floorf(v * 255.0f);          /* ARGB.as8BitChannel */
+}
+
+/* ChatComponent.extractRenderState: the lines above the hotbar (chat bottom 40 px up), a
+ * black strip per line with half of the line's opacity, the text, and a scroll bar when
+ * more lines exist than fit. focused is the chat screen: every line fully visible. */
+static void hc_chat_draw(const HcChat *c, int gw, int gh, int tick, int focused)
+{
+    const int per_page = hc_lines_per_page(focused), bottom = gh - 40, max_w = HC_CHAT_WIDTH;
+    int pass, i, count = 0, n = c->n - c->scroll < per_page ? c->n - c->scroll : per_page;
+
+    (void)gw;
+    for (pass = 0; pass < 2; pass++) {
+        count = 0;
+        for (i = n - 1; i >= 0; i--) {
+            const HcLine *l = &c->line[i + c->scroll];
+            float a = focused ? 1.0f : hc_chat_alpha(tick, l->added);
+            int eb, et;
+
+            if (!(a > 1.0e-5f)) continue;
+            count++;
+            eb = bottom - i * 9;
+            et = eb - 9;
+            if (pass == 0) {
+                hud_fill(0.0f, (float)et, (float)(max_w + 12), (float)eb,
+                    (uint32_t)hc_chan(a * 0.5f) << 24);
+            } else {
+                hc_draw_text(4, eb - 8, &l->t, hc_chan(a), 1);
+            }
+        }
+    }
+    if (c->n > 0 && focused) {
+        int chat_h = count * 9, virt = c->n * 9, y = c->scroll * chat_h / c->n - bottom;
+
+        if (virt != chat_h) {
+            int h = chat_h * chat_h / virt, alpha = y > 0 ? 170 : 96;
+            uint32_t col = c->new_since_scroll ? 13382451U : 3355562U;
+            int x = max_w + 4 + 4;
+
+            hud_fill((float)x, (float)(-y - h), (float)(x + 2), (float)(-y), ((uint32_t)alpha << 24) | col);
+            hud_fill((float)(x + 1), (float)(-y - h), (float)(x + 2), (float)(-y), ((uint32_t)alpha << 24) | 13421772U);
+        }
+    }
+}
+
+/* ---- EditBox and the ChatScreen input ---- */
+
+#define HC_EDIT_MAX 256          /* EditBox.setMaxLength(256) */
+
+typedef struct {
+    char v[4 * HC_EDIT_MAX + 4];
+    int len, cur, hi;            /* byte offsets: cursor and the other end of the selection */
+} HcEdit;
+
+static int hc_u8_prev(const char *s, int i)
+{
+    if (i <= 0) return 0;
+    i--;
+    while (i > 0 && ((unsigned char)s[i] & 0xC0U) == 0x80U) i--;
+    return i;
+}
+
+static int hc_u8_next(const char *s, int len, int i)
+{
+    if (i >= len) return len;
+    i++;
+    while (i < len && ((unsigned char)s[i] & 0xC0U) == 0x80U) i++;
+    return i;
+}
+
+static int hc_u8_count(const char *s, int from, int to)
+{
+    int n = 0, i;
+
+    for (i = from; i < to; i++) if (((unsigned char)s[i] & 0xC0U) != 0x80U) n++;
+    return n;
+}
+
+static void hc_edit_sel(const HcEdit *e, int *lo, int *hi)
+{
+    *lo = e->cur < e->hi ? e->cur : e->hi;
+    *hi = e->cur < e->hi ? e->hi : e->cur;
+}
+
+/* EditBox.insertText: replaces the selection; characters the chat refuses (controls, DEL, the
+ * section sign) are dropped as StringUtil.isAllowedChatCharacter says; the box keeps at most 256. */
+static void hc_edit_insert(HcEdit *e, const char *text)
+{
+    char tmp[4 * HC_EDIT_MAX + 4];
+    int lo, hi, n = 0, i, room, kept = 0, tl = (int)strlen(text);
+
+    for (i = 0; i < tl && n < (int)sizeof(tmp) - 4; i++) {
+        unsigned char c = (unsigned char)text[i];
+
+        if (c == 0xC2U && i + 1 < tl && (unsigned char)text[i + 1] == 0xA7U) { i++; continue; }
+        if (c < 32U || c == 127U) continue;
+        tmp[n++] = (char)c;
+    }
+    hc_edit_sel(e, &lo, &hi);
+    room = HC_EDIT_MAX - (hc_u8_count(e->v, 0, e->len) - hc_u8_count(e->v, lo, hi));
+    if (room < 0) room = 0;
+    for (i = 0; i < n; i = hc_u8_next(tmp, n, i)) {
+        if (kept == room) { n = i; break; }
+        kept++;
+    }
+    if (e->len - (hi - lo) + n > (int)sizeof(e->v) - 1) return;
+    memmove(e->v + lo + n, e->v + hi, (size_t)(e->len - hi));
+    memcpy(e->v + lo, tmp, (size_t)n);
+    e->len = e->len - (hi - lo) + n;
+    e->v[e->len] = '\0';
+    e->cur = e->hi = lo + n;
+}
+
+static void hc_edit_set(HcEdit *e, const char *text)
+{
+    memset(e, 0, sizeof(*e));
+    hc_edit_insert(e, text);
+}
+
+static void hc_edit_cursor(HcEdit *e, int pos, int shift)
+{
+    e->cur = pos < 0 ? 0 : pos > e->len ? e->len : pos;
+    if (!shift) e->hi = e->cur;
+}
+
+/* StringSplitter.getWordPosition with stripSpaces. */
+static int hc_word_pos(const char *s, int len, int dir, int from)
+{
+    int r = from;
+
+    if (dir < 0) {
+        while (r > 0 && (s[r - 1] == ' ' || s[r - 1] == '\n')) r--;
+        while (r > 0 && s[r - 1] != ' ' && s[r - 1] != '\n') r--;
+    } else {
+        while (r < len && s[r] != ' ' && s[r] != '\n') r++;
+        while (r < len && (s[r] == ' ' || s[r] == '\n')) r++;
+    }
+    return r;
+}
+
+/* EditBox.deleteText: the selection, or one character (a word with word set) either side. */
+static void hc_edit_delete(HcEdit *e, int dir, int word)
+{
+    int lo, hi;
+
+    hc_edit_sel(e, &lo, &hi);
+    if (lo == hi) {
+        if (dir < 0) {
+            lo = word ? hc_word_pos(e->v, e->len, -1, e->cur) : hc_u8_prev(e->v, e->cur);
+            hi = e->cur;
+        } else {
+            lo = e->cur;
+            hi = word ? hc_word_pos(e->v, e->len, 1, e->cur) : hc_u8_next(e->v, e->len, e->cur);
+        }
+    }
+    if (lo == hi) return;
+    memmove(e->v + lo, e->v + hi, (size_t)(e->len - hi));
+    e->len -= hi - lo;
+    e->v[e->len] = '\0';
+    e->cur = e->hi = lo;
+}
+
+static int hc_plain_width(const char *s, int n)
+{
+    int w = 0, i = 0;
+
+    hud_font_init();
+    while (i < n) {
+        const char *p = s + i;
+        int c = hud_next_char(&p);
+
+        w += hud_glyph_advance(c);
+        i = (int)(p - s);
+    }
+    return w;
+}
+
+#define HC_EDIT_COLOR 0xFFE0E0E0U       /* EditBox.textColor */
+
+/* EditBox.extractWidgetRenderState for the unbordered chat input at (x, y), width wide: the text
+ * scrolled to keep the cursor visible, the selection, and the cursor: a bar between characters
+ * or an underscore at the end (blinking: blink is the phase). */
+static void hc_edit_draw(const HcEdit *e, int x, int y, int width, int blink)
+{
+    int disp = 0, dlen, lo, hi, draw_x = x, cursor_x, insert;
+    HcText tmp;
+
+    while (disp < e->cur && hc_plain_width(e->v + disp, e->cur - disp) > width) disp = hc_u8_next(e->v, e->len, disp);
+    dlen = 0;
+    while (disp + dlen < e->len) {
+        int nx = hc_u8_next(e->v, e->len, disp + dlen);
+
+        if (hc_plain_width(e->v + disp, nx - disp) > width) break;
+        dlen = nx - disp;
+    }
+    if (e->cur > disp) {
+        int half = e->cur - disp < dlen ? e->cur - disp : dlen;
+
+        hc_text_plain_set(&tmp, "", hc_style_none());
+        hc_text_put(&tmp, e->v + disp, half, 0xE0E0E0U, 0U);
+        hc_draw_text(x, y, &tmp, 255, 1);
+        draw_x += hc_plain_width(e->v + disp, half) + 1;
+        hc_text_free(&tmp);
+    }
+    insert = e->cur < e->len || hc_u8_count(e->v, 0, e->len) >= HC_EDIT_MAX;
+    cursor_x = draw_x;
+    if (insert) { cursor_x = draw_x - 1; draw_x--; }
+    if (e->cur < disp + dlen) {
+        memset(&tmp, 0, sizeof(tmp));
+        hc_text_put(&tmp, e->v + e->cur, disp + dlen - e->cur, 0xE0E0E0U, 0U);
+        hc_draw_text(draw_x, y, &tmp, 255, 1);
+        hc_text_free(&tmp);
+    }
+    hc_edit_sel(e, &lo, &hi);
+    if (lo != hi) {
+        int hl = e->hi < disp ? disp : e->hi > disp + dlen ? disp + dlen : e->hi;
+        int hx = x + hc_plain_width(e->v + disp, hl - disp) - 1;
+        int a = cursor_x < x + width ? cursor_x : x + width, b = hx < x + width ? hx : x + width;
+
+        hud_fill((float)(a < b ? a : b), (float)(y - 1), (float)(a < b ? b : a), (float)(y + 10), 0xA00000FFU);
+    }
+    if (blink) {
+        if (insert) {
+            hud_fill((float)cursor_x, (float)(y - 1), (float)(cursor_x + 1), (float)(y + 10), HC_EDIT_COLOR);
+        } else {
+            memset(&tmp, 0, sizeof(tmp));
+            hc_text_put(&tmp, "_", 1, 0xE0E0E0U, 0U);
+            hc_draw_text(cursor_x, y, &tmp, 255, 1);
+            hc_text_free(&tmp);
+        }
+    }
+}
+
+typedef struct {
+    HcEdit edit;
+    int history_pos;
+    char history_buf[4 * HC_EDIT_MAX + 4];
+} HcChatUi;
+
+/* ChatScreen.init: the history position is past the newest entry. */
+static void hc_ui_open(HcChatUi *ui, const HcChat *chat, const char *initial)
+{
+    memset(ui, 0, sizeof(*ui));
+    ui->history_pos = chat->nrecent;
+    hc_edit_set(&ui->edit, initial);
+}
+
+/* ChatScreen.moveInHistory */
+static void hc_ui_history(HcChatUi *ui, const HcChat *chat, int dir)
+{
+    int np = ui->history_pos + dir, max = chat->nrecent;
+
+    if (np < 0) np = 0;
+    if (np > max) np = max;
+    if (np == ui->history_pos) return;
+    if (np == max) {
+        ui->history_pos = max;
+        hc_edit_set(&ui->edit, ui->history_buf);
+    } else {
+        if (ui->history_pos == max) snprintf(ui->history_buf, sizeof(ui->history_buf), "%s", ui->edit.v);
+        hc_edit_set(&ui->edit, chat->recent[np]);
+        ui->history_pos = np;
+    }
+}
+
+/* StringUtils.normalizeSpace(message.trim()) and the 256 limit of ChatScreen.normalizeChatMessage. */
+static void hc_normalize(const char *in, char *out, size_t size)
+{
+    size_t n = 0;
+    int pending = 0;
+
+    for (; *in != '\0' && n + 2U < size; in++) {
+        if (*in == ' ' || *in == '\t' || *in == '\n') { pending = n > 0U; continue; }
+        if (pending) { out[n++] = ' '; pending = 0; }
+        out[n++] = *in;
+    }
+    out[n] = '\0';
+}
+
+enum { HC_K_NONE, HC_K_LEFT, HC_K_RIGHT, HC_K_UP, HC_K_DOWN, HC_K_HOME, HC_K_END, HC_K_BACKSPACE,
+    HC_K_DELETE, HC_K_ENTER, HC_K_PGUP, HC_K_PGDN, HC_K_ESC, HC_K_SELECT_ALL, HC_K_COPY, HC_K_CUT };
+enum { HC_ACT_NONE, HC_ACT_CLOSE, HC_ACT_SEND };
+
+/* ChatScreen.keyPressed with EditBox.keyPressed: Enter normalizes the box, remembers a non-empty
+ * message in the history and closes the screen (send_out is empty when nothing is to be sent);
+ * Esc closes; Up and Down walk the history; Page Up and Down scroll the log. Copy and cut put the
+ * selection in clip (empty when nothing was selected). shift extends the selection, word is the
+ * word-wise modifier (Ctrl, or Option on macOS). */
+static int hc_chat_key(HcChatUi *ui, HcChat *chat, int key, int shift, int word, char *send_out,
+    size_t send_size, char *clip, size_t clip_size)
+{
+    HcEdit *e = &ui->edit;
+    int lo, hi;
+
+    send_out[0] = '\0';
+    clip[0] = '\0';
+    switch (key) {
+    case HC_K_ESC: return HC_ACT_CLOSE;
+    case HC_K_ENTER:
+        hc_normalize(e->v, send_out, send_size);
+        if (send_out[0] != '\0') hc_chat_recent_add(chat, send_out);
+        return HC_ACT_CLOSE;
+    case HC_K_UP: hc_ui_history(ui, chat, -1); break;
+    case HC_K_DOWN: hc_ui_history(ui, chat, 1); break;
+    case HC_K_PGUP: hc_chat_scroll(chat, hc_lines_per_page(1) - 1, hc_lines_per_page(1)); break;
+    case HC_K_PGDN: hc_chat_scroll(chat, -hc_lines_per_page(1) + 1, hc_lines_per_page(1)); break;
+    case HC_K_LEFT:
+        hc_edit_cursor(e, word ? hc_word_pos(e->v, e->len, -1, e->cur) : hc_u8_prev(e->v, e->cur), shift);
+        break;
+    case HC_K_RIGHT:
+        hc_edit_cursor(e, word ? hc_word_pos(e->v, e->len, 1, e->cur) : hc_u8_next(e->v, e->len, e->cur), shift);
+        break;
+    case HC_K_HOME: hc_edit_cursor(e, 0, shift); break;
+    case HC_K_END: hc_edit_cursor(e, e->len, shift); break;
+    case HC_K_BACKSPACE: hc_edit_delete(e, -1, word); break;
+    case HC_K_DELETE: hc_edit_delete(e, 1, word); break;
+    case HC_K_SELECT_ALL: e->cur = e->len; e->hi = 0; break;
+    case HC_K_COPY: case HC_K_CUT:
+        hc_edit_sel(e, &lo, &hi);
+        if (hi > lo && (size_t)(hi - lo) < clip_size) {
+            memcpy(clip, e->v + lo, (size_t)(hi - lo));
+            clip[hi - lo] = '\0';
+        }
+        if (key == HC_K_CUT) hc_edit_delete(e, 1, 0);
+        break;
+    default: break;
+    }
+    return HC_ACT_NONE;
+}
+
+/* ChatScreen.extractRenderState: the input strip (black, half opaque) and the box, over the log
+ * drawn with every line visible. Called by the frame in the chat screen. */
+static void hc_chat_screen_draw(const HcChat *chat, const HcEdit *e, int gw, int gh, int tick, int blink)
+{
+    hc_chat_draw(chat, gw, gh, tick, 1);
+    hud_fill(2.0f, (float)(gh - 14), (float)(gw - 2), (float)(gh - 2), 0x80000000U);
+    hc_edit_draw(e, 4, gh - 12, gw - 4, blink);
+}
+
+/* Hud.extractOverlayMessage: the action bar, centred 68 px above the bottom, fading out in
+ * its last second (remaining is the time left in ticks including the partial tick). */
+static void hc_overlay_draw(const HcText *t, float remaining, int gw, int gh)
+{
+    int alpha = (int)(remaining * 255.0f / 20.0f);
+
+    if (t == NULL || t->s == NULL || remaining <= 0.0f) return;
+    if (alpha > 255) alpha = 255;
+    if (alpha <= 0) return;
+    hc_draw_text(gw / 2 - hc_text_width(t) / 2, gh - 68 - 4, t, alpha, 1);
+}
+
+/* ---- PauseScreen ---- */
+
+enum { HC_BTN_BACK = 1, HC_BTN_ADV, HC_BTN_STATS, HC_BTN_BUG, HC_BTN_FEEDBACK, HC_BTN_FRIENDS,
+    HC_BTN_REPORT, HC_BTN_OPTIONS, HC_BTN_WORLD, HC_BTN_DISCONNECT };
+#define HC_PAUSE_BUTTONS 10
+
+typedef struct {
+    int id, x, y, w, h;
+    const char *label;          /* NULL for the icon buttons */
+    const char *icon;           /* sprite of an icon button, else NULL */
+    int active;
+} HcButton;
+
+static const char *hc_label(const char *key, const char *fallback)
+{
+    const char *s = hc_lang(key);
+
+    return s != NULL ? s : fallback;
+}
+
+/* PauseScreen.createPauseMenu: a grid of two columns with 4 px padding (left, top, right) centred
+ * horizontally and a quarter of the free height from the top (GridLayout, FrameLayout.alignInRectangle
+ * with 0.5 and 0.25): Back to Game 204 wide 50 px below the grid top, Advancements and Statistics at
+ * 98, a row of four 20 px icon buttons, Options and World Options, Disconnect. Only Back to Game and
+ * Disconnect do something here; the rest is drawn disabled. */
+static int hc_pause_layout(int gw, int gh, HcButton b[HC_PAUSE_BUTTONS])
+{
+    const int grid_w = 212, grid_h = 166;
+    int x0 = (int)((float)(gw - grid_w) * 0.5f), y0 = (int)((float)(gh - grid_h) * 0.25f);
+    int n = 0;
+
+    memset(b, 0, sizeof(HcButton) * HC_PAUSE_BUTTONS);
+#define HC_BTN(ID, X, Y, W, LABEL, ICON, ACTIVE) \
+    do { b[n].id = (ID); b[n].x = (X); b[n].y = (Y); b[n].w = (W); b[n].h = 20; b[n].label = (LABEL); \
+         b[n].icon = (ICON); b[n].active = (ACTIVE); n++; } while (0)
+    HC_BTN(HC_BTN_BACK, x0 + 4, y0 + 50, 204, hc_label("menu.returnToGame", "Back to Game"), NULL, 1);
+    HC_BTN(HC_BTN_ADV, x0 + 4, y0 + 74, 98, hc_label("gui.advancements", "Advancements"), NULL, 0);
+    HC_BTN(HC_BTN_STATS, x0 + 110, y0 + 74, 98, hc_label("gui.stats", "Statistics"), NULL, 0);
+    HC_BTN(HC_BTN_BUG, x0 + 60, y0 + 98, 20, NULL, "gui/sprites/pause_menu/bug", 0);
+    HC_BTN(HC_BTN_FEEDBACK, x0 + 84, y0 + 98, 20, NULL, "gui/sprites/pause_menu/social_interactions", 0);
+    HC_BTN(HC_BTN_FRIENDS, x0 + 108, y0 + 98, 20, NULL, "gui/sprites/friends/friends", 0);
+    HC_BTN(HC_BTN_REPORT, x0 + 132, y0 + 98, 20, NULL, "gui/sprites/pause_menu/player_reporting", 0);
+    HC_BTN(HC_BTN_OPTIONS, x0 + 4, y0 + 122, 98, hc_label("menu.options", "Options..."), NULL, 0);
+    HC_BTN(HC_BTN_WORLD, x0 + 110, y0 + 122, 98, hc_label("options.worldOptions.button", "World Options..."), NULL, 0);
+    HC_BTN(HC_BTN_DISCONNECT, x0 + 4, y0 + 146, 204, hc_label("menu.disconnect", "Disconnect"), NULL, 1);
+#undef HC_BTN
+    return n;
+}
+
+/* The button under the cursor (GUI pixels), 0 for none. */
+static int hc_pause_hit(const HcButton *b, int n, float mx, float my)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+        if (mx >= (float)b[i].x && my >= (float)b[i].y && mx < (float)(b[i].x + b[i].w) &&
+                my < (float)(b[i].y + b[i].h)) return b[i].id;
+    }
+    return 0;
+}
+
+/* GuiGraphicsExtractor.blitSprite of a nine-slice sprite (the scaling of the .mcmeta: a border of
+ * 3 around a 200 x 20 button), edges stretched. */
+static void hc_nine(const char *name, int tw, int th, int border, float x, float y, float w, float h)
+{
+    float sx[4], sy[4], dx[4], dy[4];
+    int i, j;
+
+    sx[0] = 0.0f; sx[1] = (float)border; sx[2] = (float)(tw - border); sx[3] = (float)tw;
+    sy[0] = 0.0f; sy[1] = (float)border; sy[2] = (float)(th - border); sy[3] = (float)th;
+    dx[0] = x; dx[1] = x + (float)border; dx[2] = x + w - (float)border; dx[3] = x + w;
+    dy[0] = y; dy[1] = y + (float)border; dy[2] = y + h - (float)border; dy[3] = y + h;
+    for (j = 0; j < 3; j++) {
+        for (i = 0; i < 3; i++) {
+            hud_blit_sub(name, dx[i], dy[j], dx[i + 1] - dx[i], dy[j + 1] - dy[j], sx[i], sy[j],
+                sx[i + 1] - sx[i], sy[j + 1] - sy[j], 0xFFFFFFFFU);
+        }
+    }
+}
+
+static void hc_button_draw(const HcButton *b, int hovered)
+{
+    const char *sprite = !b->active ? "gui/sprites/widget/button_disabled" :
+        hovered ? "gui/sprites/widget/button_highlighted" : "gui/sprites/widget/button";
+
+    hc_nine(sprite, 200, 20, 3, (float)b->x, (float)b->y, (float)b->w, (float)b->h);
+    if (b->label != NULL) {
+        HcText t;
+
+        HcStyle ls = hc_style_none();
+
+        if (!b->active) ls.color = 0xA0A0A0U;            /* a disabled widget's label */
+        hc_text_plain_set(&t, b->label, ls);
+        hc_draw_text(b->x + (b->w - hc_text_width(&t)) / 2, b->y + (b->h - 8) / 2, &t, 255, 1);
+        hc_text_free(&t);
+    } else if (b->icon != NULL) {
+        hud_blit_sub(b->icon, (float)(b->x + (b->w - 15) / 2), (float)(b->y + (b->h - 15) / 2), 15.0f, 15.0f,
+            0.0f, 0.0f, 15.0f, 15.0f, b->active ? 0xFFFFFFFFU : 0xFF808080U);
+    }
+}
+
+/* PauseScreen.extractBackground and widgets: the in-world menu background (the 16 px tile drawn at
+ * 32 px; the blur of the real client is not done) and the buttons with the title above. */
+static void hc_pause_draw(int gw, int gh, float mx, float my)
+{
+    HcButton b[HC_PAUSE_BUTTONS];
+    HcText title;
+    int n, i, tx, ty, hover;
+
+    for (ty = 0; ty < gh; ty += 32) {
+        for (tx = 0; tx < gw; tx += 32) {
+            hud_blit_sub("gui/inworld_menu_background", (float)tx, (float)ty, 32.0f, 32.0f, 0.0f, 0.0f, 16.0f, 16.0f,
+                0xFFFFFFFFU);
+        }
+    }
+    n = hc_pause_layout(gw, gh, b);
+    hover = hc_pause_hit(b, n, mx, my);
+    for (i = 0; i < n; i++) hc_button_draw(&b[i], b[i].id == hover);
+    hc_text_plain_set(&title, hc_label("menu.game", "Game Menu"), hc_style_none());
+    hc_draw_text(gw / 2 - hc_text_width(&title) / 2, 40, &title, 255, 1);
+    hc_text_free(&title);
+}
+
+/* ---- PlayerTabOverlay ---- */
+
+typedef struct {
+    HcText name;
+    int latency, game_mode;
+    int has_score, score;
+} HcTabEntry;
+
+typedef struct {
+    HcTabEntry *e;
+    int n;
+    int has_objective;
+} HcTabList;
+
+typedef struct { int rows, cols, name_w, score_w, slot_w, xxo, line_w; } HcTabGeom;
+
+static void hc_tab_free(HcTabList *tl)
+{
+    int i;
+
+    for (i = 0; i < tl->n; i++) hc_text_free(&tl->e[i].name);
+    free(tl->e);
+    memset(tl, 0, sizeof(*tl));
+}
+
+static int hc_tab_score_width(const HcTabEntry *e)
+{
+    char buf[16];
+
+    snprintf(buf, sizeof(buf), "%d", e->score);
+    return e->has_score ? hc_plain_width(buf, (int)strlen(buf)) : 0;
+}
+
+/* The numbers of PlayerTabOverlay.extractRenderState: rows (at most 20 per column), columns, the
+ * slot width (limited to the screen width less 50) and the left edge. hdr and ftr are the wrapped
+ * header and footer (they widen the box). */
+static void hc_tab_geom(const HcTabList *tl, int gw, const HcLines *hdr, const HcLines *ftr, HcTabGeom *g)
+{
+    int i, spacer = hud_glyph_advance(' '), score_w = 0, name_w = 0, w;
+
+    memset(g, 0, sizeof(*g));
+    for (i = 0; i < tl->n; i++) {
+        int nw = hc_text_width(&tl->e[i].name), sw = hc_tab_score_width(&tl->e[i]);
+
+        if (nw > name_w) name_w = nw;
+        if (sw > 0 && spacer + sw > score_w) score_w = spacer + sw;
+    }
+    g->rows = tl->n;
+    for (g->cols = 1; g->rows > 20; g->rows = (tl->n + g->cols - 1) / g->cols) g->cols++;
+    g->name_w = name_w;
+    g->score_w = tl->has_objective ? score_w : 0;
+    w = g->cols * (name_w + g->score_w + 13);
+    if (w > gw - 50) w = gw - 50;
+    g->slot_w = w / g->cols;
+    g->xxo = gw / 2 - (g->slot_w * g->cols + (g->cols - 1) * 5) / 2;
+    g->line_w = g->slot_w * g->cols + (g->cols - 1) * 5;
+    for (i = 0; hdr != NULL && i < hdr->n; i++) {
+        int lw = hc_text_width(&hdr->line[i]);
+
+        if (lw > g->line_w) g->line_w = lw;
+    }
+    for (i = 0; ftr != NULL && i < ftr->n; i++) {
+        int lw = hc_text_width(&ftr->line[i]);
+
+        if (lw > g->line_w) g->line_w = lw;
+    }
+}
+
+/* PlayerTabOverlay.extractPingIcon */
+static const char *hc_ping_sprite(int latency)
+{
+    if (latency < 0) return "gui/sprites/icon/ping_unknown";
+    if (latency < 150) return "gui/sprites/icon/ping_5";
+    if (latency < 300) return "gui/sprites/icon/ping_4";
+    if (latency < 600) return "gui/sprites/icon/ping_3";
+    if (latency < 1000) return "gui/sprites/icon/ping_2";
+    return "gui/sprites/icon/ping_1";
+}
+
+static void hc_tab_lines_draw(const HcLines *l, int gw, int *yyo, int line_w)
+{
+    int i;
+
+    hud_fill((float)(gw / 2 - line_w / 2 - 1), (float)(*yyo - 1), (float)(gw / 2 + line_w / 2 + 1),
+        (float)(*yyo + l->n * 9), 0x80000000U);
+    for (i = 0; i < l->n; i++) {
+        hc_draw_text(gw / 2 - hc_text_width(&l->line[i]) / 2, *yyo, &l->line[i], 255, 1);
+        *yyo += 9;
+    }
+}
+
+/* The player list: the header, the rows (a column per 20 players, 5 px apart), the footer, over a
+ * translucent black box at the top centre. The head icons are drawn by the real client only in
+ * online mode and are left out. */
+static void hc_tab_draw(const HcTabList *tl, const HcText *header, const HcText *footer, int gw)
+{
+    HcLines hdr, ftr;
+    HcTabGeom g;
+    int yyo = 10, i, have_h = header != NULL && header->len > 0, have_f = footer != NULL && footer->len > 0;
+
+    memset(&hdr, 0, sizeof(hdr));
+    memset(&ftr, 0, sizeof(ftr));
+    if (have_h) hc_wrap(header, gw - 50, 0, &hdr);
+    if (have_f) hc_wrap(footer, gw - 50, 0, &ftr);
+    hc_tab_geom(tl, gw, have_h ? &hdr : NULL, have_f ? &ftr : NULL, &g);
+    if (have_h) { hc_tab_lines_draw(&hdr, gw, &yyo, g.line_w); yyo++; }
+    hud_fill((float)(gw / 2 - g.line_w / 2 - 1), (float)(yyo - 1), (float)(gw / 2 + g.line_w / 2 + 1),
+        (float)(yyo + g.rows * 9), 0x80000000U);
+    for (i = 0; i < tl->n; i++) {
+        int col = i / g.rows, row = i % g.rows;
+        int xo = g.xxo + col * g.slot_w + col * 5, yo = yyo + row * 9;
+        const HcTabEntry *e = &tl->e[i];
+
+        hud_fill((float)xo, (float)yo, (float)(xo + g.slot_w), (float)(yo + 8), 0x20FFFFFFU);
+        hc_draw_text(xo, yo, &e->name, e->game_mode == MC_GAME_MODE_SPECTATOR ? 0x90 : 255, 1);
+        if (tl->has_objective && e->has_score && e->game_mode != MC_GAME_MODE_SPECTATOR) {
+            char buf[16];
+            HcText st;
+            int left = xo + g.name_w + 1, right = left + g.score_w;
+
+            snprintf(buf, sizeof(buf), "%d", e->score);
+            hc_text_plain_set(&st, buf, hc_style_none());
+            if (st.nsp > 0) st.sp[0].color = 0xFFFF55U;
+            if (right - left > 5) hc_draw_text(right - hc_text_width(&st), yo, &st, 255, 1);
+            hc_text_free(&st);
+        }
+        hud_blit_sub(hc_ping_sprite(e->latency), (float)(xo + g.slot_w - 11), (float)yo, 10.0f, 8.0f, 0.0f, 0.0f,
+            10.0f, 8.0f, 0xFFFFFFFFU);
+    }
+    if (have_f) {
+        yyo += g.rows * 9 + 1;
+        hc_tab_lines_draw(&ftr, gw, &yyo, g.line_w);
+    }
+    hc_lines_free(&hdr);
+    hc_lines_free(&ftr);
+}
+
+#if MC_MEDIUM_AVAILABLE
+/* The rows of the player list from the MEDIUM state: listed players sorted as PlayerTabOverlay
+ * does (MEDIUM), at most 80, with the team prefix and suffix in the name (plain, the colours of
+ * the team are not kept) and the scores of the list objective. */
+static void hc_tab_collect(const McClientState *st, HcTabList *tl)
+{
+    McUuid ids[80];
+    size_t n, i;
+    const char *objective;
+
+    memset(tl, 0, sizeof(*tl));
+    if (st == NULL) return;
+    n = mc_client_state_tab_list(st, ids, 80U);
+    tl->e = calloc(n > 0U ? n : 1U, sizeof(HcTabEntry));
+    if (tl->e == NULL) return;
+    objective = mc_client_state_display_slot(st, 0);
+    tl->has_objective = objective != NULL;
+    for (i = 0; i < n; i++) {
+        McPlayerEntry pe;
+        McScoreInfo si;
+        char name[256];
+        HcStyle style = hc_style_none();
+        HcTabEntry *e = &tl->e[tl->n];
+
+        if (!mc_client_state_player_by_id(st, &ids[i], &pe) || !mc_client_state_tab_name(st, &ids[i], name, sizeof(name))) {
+            continue;
+        }
+        if (pe.game_mode == MC_GAME_MODE_SPECTATOR) { style.set = HC_ITALIC; style.val = HC_ITALIC; }
+        hc_text_plain_set(&e->name, name, style);
+        e->latency = pe.latency;
+        e->game_mode = pe.game_mode;
+        if (objective != NULL && mc_client_state_score(st, pe.name, objective, &si)) {
+            e->has_score = 1;
+            e->score = si.value;
+        }
+        tl->n++;
+    }
+}
+#endif
+
+/* ---- the whole chat layer of a frame ---- */
+
+enum { HC_SCREEN_NONE, HC_SCREEN_CHAT, HC_SCREEN_PAUSE };
+
+typedef struct {
+    int screen;
+    HcChat *chat;
+    const HcEdit *edit;          /* the chat input, with the chat screen */
+    int tick, blink;
+    const HcText *overlay;       /* the action bar */
+    float overlay_left;          /* ticks left, with the partial tick */
+    const HcTabList *tab;        /* the player list while Tab is held */
+    const HcText *tab_header, *tab_footer;
+    float mx, my;                /* the cursor in GUI pixels */
+} HcView;
+
+/* Draws the chat log (or the chat screen), the action bar, the player list and the pause menu in
+ * the order of the vanilla layers. */
+static void hc_draw_all(const HcView *v, int gw, int gh)
+{
+    hc_obf_seed += 0x9E3779B9U;
+    if (v->chat != NULL) {
+        if (v->screen == HC_SCREEN_CHAT && v->edit != NULL) hc_chat_screen_draw(v->chat, v->edit, gw, gh, v->tick, v->blink);
+        else hc_chat_draw(v->chat, gw, gh, v->tick, 0);
+    }
+    if (v->overlay != NULL) hc_overlay_draw(v->overlay, v->overlay_left, gw, gh);
+    if (v->tab != NULL && v->screen == HC_SCREEN_NONE) hc_tab_draw(v->tab, v->tab_header, v->tab_footer, gw);
+    if (v->screen == HC_SCREEN_PAUSE) hc_pause_draw(gw, gh, v->mx, v->my);
+}
+
+/* ===== HUD CHAT END ===== */
+
 /* ---- the frame: hotbar, status bars, container screens ---- */
 
 typedef struct {
@@ -5239,6 +6693,7 @@ typedef struct {
     int hand_item[2];
     HHandsView hand_view;
     const HF3Lines *f3_left, *f3_right;   /* the F3 screen, NULL when off */
+    const HcView *chat;      /* chat log, action bar, player list, chat and pause screens */
 } HudFrame;
 
 typedef struct {
@@ -5576,13 +7031,14 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
         r->screen_active = 1;
         hud_draw_container(f, r, inv, gw, gh);
     }
+    if (f->chat != NULL) hc_draw_all(f->chat, gw, gh);
     if (f->f3_left != NULL && f->f3_right != NULL) hf3_draw(f->f3_left, f->f3_right, gw, 1);
     for (i = 0; i < (int)main->n; i++) {
         main->v[i].x *= (float)r->scale;
         main->v[i].y *= (float)r->scale;
     }
     hud_batch = cross;
-    if (!r->screen_active) {
+    if (!r->screen_active && (f->chat == NULL || f->chat->screen == HC_SCREEN_NONE)) {
         size_t n0 = cross->n;
         int k;
 
@@ -10823,6 +12279,9 @@ static int32_t pr_int(PReader *r)
 #define PKT_SET_ENTITY_DATA 101
 #define ENTITY_TYPE_ITEM 72
 #define PKT_SECTION_BLOCKS_UPDATE 86
+#define HC_PKT_ACTION_BAR 89         /* protocol 777 play, clientbound */
+#define HC_PKT_SYSTEM_CHAT 124
+#define HC_PKT_PLAYERLIST_HEADER 125
 
 #define MIN_SECTION (-4)
 #define MAX_SECTION 20
@@ -10867,6 +12326,10 @@ typedef struct {
     int left_handed;     /* --left-handed: the main arm is the left one */
     const char *use_pose; /* --use eat|drink|bow|block|brush|trident|crossbow: pin the use animation (with --tick) */
     const char *fake_menu; /* dev: --fake-menu chest|furnace|crafting|dispenser|hopper: injects an open_screen */
+    const char *open_screen; /* dev: --open chat|pause|tab: starts with that screen (tab: Tab held) */
+    const char *chat_text;   /* dev: --chat-text TEXT: the text typed in the chat input of --open chat */
+    const char *send[8];     /* dev: --send TEXT (repeatable): sent as chat or command once in the world */
+    int nsend;
 } Options;
 static double recordOffset[2];   /* --record-walk: accumulated camera offset (x, z) */
 
@@ -11039,6 +12502,19 @@ static const char *assets_find(const char *arg)
     id<MTLDepthStencilState> dsLessEqual;
     id<MTLSamplerState> samplerRepeat;
 
+    /* the chat region: log, input, pause menu, player list (HUD CHAT) */
+    HcChat hcChat;
+    HcChatUi hcUi;
+    HcView hcView;
+    HcTabList hcTab;
+    int hcScreen;            /* HC_SCREEN_NONE, _CHAT or _PAUSE */
+    double hcFocusTime;
+    float hcScrollAcc;
+    HcText hcOverlay, hcHeader, hcFooter;
+    long hcOverlayTick;
+    HcText hcSysQ[64];       /* styled system_chat texts waiting for their MEDIUM chat line */
+    int hcSysN, hcSendDone;
+
     MTKView *view;
     NSWindow *window;
 }
@@ -11087,6 +12563,14 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         mouseY = options.has_mouse ? options.mouse_y : -1000.0f;
         lastClickSlot = -2;
         needScan = YES;
+        if (options.open_screen != NULL && strcmp(options.open_screen, "chat") == 0) {
+            hcScreen = HC_SCREEN_CHAT;
+            hc_ui_open(&hcUi, &hcChat, options.chat_text != NULL ? options.chat_text : "");
+        } else if (options.open_screen != NULL && strcmp(options.open_screen, "pause") == 0) {
+            hcScreen = HC_SCREEN_PAUSE;
+        } else if (options.open_screen != NULL && strcmp(options.open_screen, "tab") == 0) {
+            keys[48] = YES;
+        }
         for (const char *h = options.hold; h != NULL && *h != '\0'; h++) {
             switch (*h) {
             case 'w': keys[13] = YES; break;
@@ -11095,6 +12579,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             case 'd': keys[2] = YES; break;
             case 'j': keys[49] = YES; break;
             case 'k': keys[56] = YES; break;
+            case 't': keys[48] = YES; break;   /* the player list */
             case 'c': keys[59] = YES; break;
             case 'l': mouseLeft = YES; captured = YES; break;   /* attack held */
             case 'r': mouseRight = YES; captured = YES; break;  /* use held */
@@ -11446,6 +12931,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
     if (state == MC_STATE_CONFIGURATION && id == 7) em_on_registry(&em_ctx, payload, size);   /* registry_data */
     if (state != MC_STATE_PLAY) return;
+    [self hcPacket:id payload:payload size:size];
     pm_on_packet(&pm, id, payload, size);
     em_on_packet(&em_ctx, id, payload, size);
     sk_on_packet(&skw, id, payload, size);
@@ -12039,9 +13525,9 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
     in.sprint = keys[59] || keys[62];
     in.yaw = yaw;
     in.pitch = pitch;
-    in.use = captured && mouseRight && !guiOpen;
-    in.attack = captured && mouseLeft && !guiOpen;
-    if (guiOpen) {
+    in.use = captured && mouseRight && !guiOpen && hcScreen == HC_SCREEN_NONE;
+    in.attack = captured && mouseLeft && !guiOpen && hcScreen == HC_SCREEN_NONE;
+    if (guiOpen || hcScreen != HC_SCREEN_NONE) {
         in.forward = in.backward = in.left = in.right = in.jump = in.shift = in.sprint = false;
     }
     prevState = curState;
@@ -13212,7 +14698,7 @@ static int item_id_by_name(const char *name)
 
     if (inv == NULL) return;
     mc_inventory_menu(inv, &info);
-    gui = screenRequested || info.menu_type != MC_MENU_INVENTORY;
+    gui = screenRequested || hcScreen != HC_SCREEN_NONE || info.menu_type != MC_MENU_INVENTORY;
     if (gui == guiOpen) return;
     guiOpen = gui;
     if (window == nil) return;
@@ -13242,6 +14728,7 @@ static int item_id_by_name(const char *name)
     f.mx = mouseX; f.my = mouseY;
     f.screen = screenRequested;
     f.show_hud = !opt.no_hud && gotPosition;
+    f.chat = &hcView;
     f.tick = ticks;
     f.inv = inv;
     f.flags = curState.flags;
@@ -13372,6 +14859,7 @@ static int item_id_by_name(const char *name)
         }
     }
     if (pthread_mutex_trylock(&mesher->lock) != 0) { free(f3Left); free(f3Right); return; }
+    [self hcPrepareWidth:w height:h];
     if (!crumbleReady) {
         for (i = 0; i < 10; i++) {
             char name[64];
@@ -13392,8 +14880,235 @@ static int item_id_by_name(const char *name)
     hudCross.n = 0;
     hud_build(mesher, &hudMain, &hudCross, &f, &hudRes);
     pthread_mutex_unlock(&mesher->lock);
+    hc_tab_free(&hcTab);
     free(f3Left);
     free(f3Right);
+}
+
+/* ---- chat, pause menu and player list (the HUD CHAT region) ---- */
+
+/* The clientbound packets that carry text components, taken here to keep their styles
+ * (MEDIUM only keeps the plain text): system_chat (a chat line, or the action bar with
+ * overlay set), action_bar and the player list header and footer. */
+- (void)hcPacket:(int32_t)pid payload:(const unsigned char *)p size:(size_t)n
+{
+    HcText t;
+    size_t used = 0;
+
+    if (pid != HC_PKT_SYSTEM_CHAT && pid != HC_PKT_ACTION_BAR && pid != HC_PKT_PLAYERLIST_HEADER) return;
+    if (mesher == NULL) return;
+    hud_mesher = mesher;
+    if (pid == HC_PKT_PLAYERLIST_HEADER) {
+        hc_text_free(&hcHeader);
+        hc_text_free(&hcFooter);
+        if (hc_component_decode(p, n, &hcHeader, &used) && used < n) {
+            (void)hc_component_decode(p + used, n - used, &hcFooter, NULL);
+        }
+        return;
+    }
+    if (!hc_component_decode(p, n, &t, &used)) return;
+    if (pid == HC_PKT_ACTION_BAR || (used < n && p[used] != 0)) {
+        hc_text_free(&hcOverlay);
+        hcOverlay = t;
+        hcOverlayTick = ticks;
+        return;
+    }
+    if (hcSysN == 64) {
+        hc_text_free(&hcSysQ[0]);
+        memmove(&hcSysQ[0], &hcSysQ[1], 63U * sizeof(HcText));
+        hcSysN--;
+    }
+    hcSysQ[hcSysN++] = t;
+}
+
+/* Takes the chat lines MEDIUM has stored since the last frame, oldest first. A system line
+ * uses the styled text of its packet when there is one. */
+- (void)hcPoll
+{
+    McClientState *st = session != NULL ? mc_session_state(session) : NULL;
+    size_t count, i;
+
+    if (st == NULL) return;
+    count = mc_client_state_chat_count(st);
+    for (;;) {
+        McChatLine best, l;
+        int have = 0;
+        HcText text;
+
+        memset(&best, 0, sizeof(best));
+        for (i = 0; i < count; i++) {
+            if (!mc_client_state_chat_line(st, i, &l) || l.serial < hcChat.serial) continue;
+            if (!have || l.serial < best.serial) { best = l; have = 1; }
+        }
+        if (!have) break;
+        if (best.kind == MC_CHAT_LINE_SYSTEM && hcSysN > 0) {
+            text = hcSysQ[0];
+            memmove(&hcSysQ[0], &hcSysQ[1], (size_t)(hcSysN - 1) * sizeof(HcText));
+            hcSysN--;
+        } else {
+            hc_text_plain_set(&text, best.text, hc_style_none());
+        }
+        hc_chat_add(&hcChat, &text, (int)ticks, hcScreen == HC_SCREEN_CHAT);
+        hc_text_free(&text);
+        hcChat.serial = best.serial + 1U;
+    }
+}
+
+- (void)hcOpenChat:(const char *)initial
+{
+    hcScreen = HC_SCREEN_CHAT;
+    hc_ui_open(&hcUi, &hcChat, initial);
+    hcFocusTime = now_seconds();
+}
+
+/* Closes the chat or pause screen: the mouse is grabbed again as MouseHandler.grabMouse does. */
+- (void)hcClose
+{
+    hcScreen = HC_SCREEN_NONE;
+    hcChat.scroll = 0;
+    hcChat.new_since_scroll = 0;
+    recapture = YES;
+}
+
+- (void)hcSend:(const char *)text
+{
+    char err[256];
+
+    err[0] = '\0';
+    if (session == NULL || !mc_session_send_chat(session, text, err, sizeof(err))) {
+        fprintf(stderr, "render: chat not sent: %s\n", err);
+    }
+}
+
+/* Keys while the chat or pause screen is open (ChatScreen.keyPressed, EditBox typing). */
+- (void)hcKey:(NSEvent *)e
+{
+    NSEventModifierFlags m = e.modifierFlags;
+    BOOL cmd = (m & NSEventModifierFlagCommand) != 0, shift = (m & NSEventModifierFlagShift) != 0;
+    BOOL word = (m & (NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagCommand)) != 0;
+    int key = HC_K_NONE, act;
+    char sendbuf[4 * HC_EDIT_MAX + 4], clip[4 * HC_EDIT_MAX + 4];
+    NSString *chars;
+
+    if (hcScreen == HC_SCREEN_PAUSE) {
+        if (e.keyCode == 53 && !e.isARepeat) [self hcClose];
+        return;
+    }
+    switch (e.keyCode) {
+    case 123: key = HC_K_LEFT; break;
+    case 124: key = HC_K_RIGHT; break;
+    case 125: key = HC_K_DOWN; break;
+    case 126: key = HC_K_UP; break;
+    case 115: key = HC_K_HOME; break;
+    case 119: key = HC_K_END; break;
+    case 51: key = HC_K_BACKSPACE; break;
+    case 117: key = HC_K_DELETE; break;
+    case 36: case 76: key = HC_K_ENTER; break;
+    case 116: key = HC_K_PGUP; break;
+    case 121: key = HC_K_PGDN; break;
+    case 53: key = HC_K_ESC; break;
+    default: break;
+    }
+    chars = e.charactersIgnoringModifiers.lowercaseString;
+    if (key == HC_K_NONE && cmd && chars.length == 1) {
+        unichar c = [chars characterAtIndex:0];
+
+        if (c == 'a') key = HC_K_SELECT_ALL;
+        else if (c == 'c') key = HC_K_COPY;
+        else if (c == 'x') key = HC_K_CUT;
+        else if (c == 'v') {
+            NSString *s = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+
+            if (s != nil) hc_edit_insert(&hcUi.edit, s.UTF8String);
+            return;
+        }
+    }
+    if (key != HC_K_NONE) {
+        act = hc_chat_key(&hcUi, &hcChat, key, shift, word, sendbuf, sizeof(sendbuf), clip, sizeof(clip));
+        if (clip[0] != '\0') {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+
+            [pb clearContents];
+            [pb setString:[NSString stringWithUTF8String:clip] forType:NSPasteboardTypeString];
+        }
+        if (act == HC_ACT_CLOSE) {
+            if (sendbuf[0] != '\0') [self hcSend:sendbuf];
+            [self hcClose];
+        }
+        return;
+    }
+    if (cmd || (m & NSEventModifierFlagControl) != 0) return;
+    chars = e.characters;
+    if (chars.length > 0) {
+        unichar c0 = [chars characterAtIndex:0];
+
+        if (c0 >= 0xF700 && c0 <= 0xF8FF) return;    /* function keys */
+        hc_edit_insert(&hcUi.edit, chars.UTF8String);
+    }
+}
+
+/* A click on the pause menu (the buttons that are active). */
+- (void)hcClick
+{
+    HcButton b[HC_PAUSE_BUTTONS];
+    int n, hit, i;
+
+    if (hcScreen != HC_SCREEN_PAUSE || hudRes.scale <= 0) return;
+    n = hc_pause_layout(hudRes.gw, hudRes.gh, b);
+    hit = hc_pause_hit(b, n, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
+    for (i = 0; i < n; i++) {
+        if (b[i].id != hit || !b[i].active) continue;
+        if (hit == HC_BTN_BACK) [self hcClose];
+        else if (hit == HC_BTN_DISCONNECT) {
+            disconnected = 1;
+            snprintf(disconnectReason, sizeof(disconnectReason), "disconnected from the pause menu");
+        }
+    }
+}
+
+/* The mouse wheel in the chat screen: 7 lines per notch (ChatScreen.mouseScrolled). */
+- (void)hcScroll:(float)dy
+{
+    int steps;
+
+    if (dy > 1.0f) dy = 1.0f;
+    if (dy < -1.0f) dy = -1.0f;
+    hcScrollAcc += dy * 7.0f;
+    steps = (int)hcScrollAcc;
+    if (steps == 0) return;
+    hcScrollAcc -= (float)steps;
+    hc_chat_scroll(&hcChat, steps, hc_lines_per_page(1));
+}
+
+/* Fills the view the HUD draws (under the mesher lock: language and font come from the atlas). */
+- (void)hcPrepareWidth:(NSUInteger)w height:(NSUInteger)h
+{
+    int scale = hud_gui_scale((int)w, (int)h);
+    float part = (float)(accumulator / 0.05);
+
+    hud_mesher = mesher;
+    [self hcPoll];
+    if (part > 1.0f) part = 1.0f;
+    if (part < 0.0f) part = 0.0f;
+    memset(&hcView, 0, sizeof(hcView));
+    hcView.screen = hcScreen;
+    hcView.chat = &hcChat;
+    hcView.edit = &hcUi.edit;
+    hcView.tick = (int)ticks;
+    hcView.blink = window == nil || ((long)((now_seconds() - hcFocusTime) * 1000.0) / 300) % 2 == 0;
+    if (hcOverlay.len > 0) {
+        float left = 60.0f - (float)(ticks - hcOverlayTick) - part;
+
+        if (left > 0.0f) { hcView.overlay = &hcOverlay; hcView.overlay_left = left; }
+    }
+    hcView.mx = mouseX / (float)scale;
+    hcView.my = mouseY / (float)scale;
+    if (keys[48] && !guiOpen && hcScreen == HC_SCREEN_NONE) {
+        hc_tab_collect(mc_session_state(session), &hcTab);
+        hcView.tab = &hcTab;
+        hcView.tab_header = &hcHeader;
+        hcView.tab_footer = &hcFooter;
+    }
 }
 
 - (void)selectHotbar:(int)slot
@@ -13411,7 +15126,8 @@ static int item_id_by_name(const char *name)
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
     int steps, cur;
 
-    if (inv == NULL || guiOpen) return;
+    if (hcScreen == HC_SCREEN_CHAT) { [self hcScroll:dy]; return; }
+    if (inv == NULL || guiOpen || hcScreen != HC_SCREEN_NONE) return;
     scrollAcc += dy;
     steps = (int)scrollAcc;
     if (steps == 0) return;
@@ -13531,6 +15247,10 @@ static int item_id_by_name(const char *name)
     if (opt.fake_menu != NULL && gotPosition && ticks > 60 && !fakeDone) {
         fakeDone = YES;
         [self injectFakeMenu];
+    }
+    if (hcSendDone < opt.nsend && gotPosition && ticks > 30 + 10 * hcSendDone) {
+        [self hcSend:opt.send[hcSendDone]];
+        hcSendDone++;
     }
     if (opt.hotbar >= 1 && opt.hotbar <= 9 && gotPosition && !hotbarApplied) {
         [self selectHotbar:opt.hotbar - 1];
@@ -13948,8 +15668,16 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     HighEngine *en = self.engine;
 
+    if (en->hcScreen != HC_SCREEN_NONE) { [en hcKey:e]; return; }
     if (en->guiOpen) { [en guiKey:e]; return; }
-    if (e.keyCode == 53) { [en releaseMouse]; return; }   /* Esc */
+    if (e.keyCode == 53) {                                /* Esc: the pause menu */
+        if (!e.isARepeat) en->hcScreen = HC_SCREEN_PAUSE;
+        return;
+    }
+    if (!e.isARepeat && (e.keyCode == 17 || [e.characters isEqualToString:@"/"])) {   /* T or / */
+        [en hcOpenChat:e.keyCode == 17 ? "" : "/"];
+        return;
+    }
     if (e.keyCode == 96) {                                /* F5: Options.cameraType.cycle() */
         if (!e.isARepeat) en->pm.perspective = (en->pm.perspective + 1) % 3;
         return;
@@ -14020,6 +15748,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     HighEngine *en = self.engine;
 
     [self track:e];
+    if (en->hcScreen == HC_SCREEN_PAUSE) { [en hcClick]; return; }
+    if (en->hcScreen != HC_SCREEN_NONE) return;
     if (en->guiOpen) { [en guiClick:0 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0]; return; }
     if (!en->captured) { [en captureMouse]; return; }
     en->mouseLeft = YES;
@@ -14029,6 +15759,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 - (void)rightMouseDown:(NSEvent *)e
 {
     [self track:e];
+    if (self.engine->hcScreen != HC_SCREEN_NONE) return;
     if (self.engine->guiOpen) {
         [self.engine guiClick:1 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0];
     } else if (self.engine->captured) {
@@ -14052,8 +15783,9 @@ static void usage(const char *prog)
         "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
         "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
+        "       --open chat|pause|tab [--chat-text TEXT] [--send TEXT]...  (dev: start with a screen, send chat)\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
-        "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
+        "Esc opens the pause menu, T or / the chat, Tab (held) the player list. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
         "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog, prog);
 }
 
@@ -14107,6 +15839,9 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--left-handed") == 0) opt.left_handed = 1;
         else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];
         else if (strcmp(a, "--fake-menu") == 0 && more) opt.fake_menu = argv[++i];
+        else if (strcmp(a, "--open") == 0 && more) opt.open_screen = argv[++i];
+        else if (strcmp(a, "--chat-text") == 0 && more) opt.chat_text = argv[++i];
+        else if (strcmp(a, "--send") == 0 && more && opt.nsend < 8) opt.send[opt.nsend++] = argv[++i];
         else if (strcmp(a, "--wait") == 0 && more) opt.wait = (float)atof(argv[++i]);
         else if (strcmp(a, "--inventory") == 0) opt.inventory = 1;
         else if (strcmp(a, "--hotbar") == 0 && more) opt.hotbar = atoi(argv[++i]);
