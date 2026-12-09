@@ -1436,6 +1436,28 @@ as one copy, other entities are boxes, particles, sound, biome colours (plains
 tints only), day/night, block entities (chests, signs, beds), the equipped
 armor on entities.
 
+**Block audit.** `build/high --connect H:P --audit REPORT.txt` connects, waits for
+the chunks around the player and writes a report with, for every distinct block state
+of the loaded world, whether it resolved a model, how many quads the mesher emits for it
+alone in a cell of air, whether a texture fell back to the missing texture (the vanilla
+magenta and black checkerboard, so a defect is visible and not a hole), whether a
+`#variable` was unresolved, and whether it was skipped on purpose. The same core
+(`hm_audit`, pure C) runs on all 35723 states of the table in `make test-high`, which
+fails on any state with a problem. Animated textures (`.mcmeta`) are drawn as their
+first frame, cropped to the frame size, and listed in the report.
+
+Blocks that vanilla draws with a block entity renderer have no geometry in the chunk
+mesh (the blockstate model is only a particle texture). They are drawn here as a
+stand-in: a cuboid of the particle texture with the outline of the vanilla shape.
+Stand-ins: chests (also trapped, ender, the copper chests and double chests), shulker
+boxes, banners (standing and wall), skulls and heads (standing and wall), the decorated
+pot, the conduit, the copper golem statues, and the end portal and end gateway (black).
+Nothing is drawn on purpose for air, `barrier`, `light`, `structure_void`,
+`moving_piston`, the `bubble_column` block (its water is drawn, the bubbles are
+particles), the wall states with no post and no side (they never occur), and the top
+half of a pitcher crop at its first age. `tools/live/high_museum.py` builds a block
+museum on a local vanilla server to look at all of it with `--screenshot`.
+
 ## Verification
 
 The local verification gates are:

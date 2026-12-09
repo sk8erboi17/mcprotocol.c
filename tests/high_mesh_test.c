@@ -506,6 +506,196 @@ static void test_entity_boxes(void)
     }
 }
 
+/* Bounding box of the quads of a lone state at (0, 64, 0); returns the quad count. */
+static size_t lone_box(int state, double lo[3], double hi[3])
+{
+    HMesh mesh;
+    size_t quads, i;
+
+    memset(&mesh, 0, sizeof(mesh));
+    clear_area(0, 0);
+    put(0, 64, 0, state);
+    quads = mesh_area(0, 0, &mesh);
+    lo[0] = lo[1] = lo[2] = 1e9;
+    hi[0] = hi[1] = hi[2] = -1e9;
+    for (i = 0; i < ntv; i++) {
+        double p[3] = {tv[i].x, tv[i].y - 64.0, tv[i].z};
+        int c;
+
+        for (c = 0; c < 3; c++) {
+            if (p[c] < lo[c]) lo[c] = p[c];
+            if (p[c] > hi[c]) hi[c] = p[c];
+        }
+    }
+    return quads;
+}
+
+static int near(double a, double b) { return fabs(a - b) < 0.002; }
+
+/* Blocks vanilla draws with block entity renderers show their outline in the particle
+ * texture, not nothing. */
+static void test_standins(void)
+{
+    double lo[3], hi[3];
+    size_t q;
+
+    q = lone_box(S("chest", "type=single,facing=north,waterlogged=false"), lo, hi);
+    check(q == 6U, "a chest stand-in is a box");
+    check(near(lo[0], 1.0 / 16) && near(hi[0], 15.0 / 16) && near(lo[1], 0.0) &&
+        near(hi[1], 14.0 / 16) && near(lo[2], 1.0 / 16) && near(hi[2], 15.0 / 16),
+        "the chest stand-in has the chest outline");
+    lone_box(S("chest", "type=left,facing=north,waterlogged=false"), lo, hi);
+    check(near(lo[0], 1.0 / 16) && near(hi[0], 1.0), "the left half of a north chest reaches east");
+    lone_box(S("chest", "type=right,facing=north,waterlogged=false"), lo, hi);
+    check(near(lo[0], 0.0) && near(hi[0], 15.0 / 16), "the right half of a north chest reaches west");
+    q = lone_box(S("red_shulker_box", "facing=up"), lo, hi);
+    check(q == 6U && near(lo[0], 0.0) && near(hi[1], 1.0), "a shulker box is a full cube");
+    q = lone_box(S("white_wall_banner", "facing=north"), lo, hi);
+    check(q == 6U && near(lo[2], 14.0 / 16) && near(hi[2], 1.0) && near(hi[1], 12.0 / 16),
+        "a north wall banner is against the south wall");
+    q = lone_box(S("skeleton_skull", "powered=false,rotation=0"), lo, hi);
+    check(q == 6U && near(hi[1], 8.0 / 16), "a skull is half a block high");
+    q = lone_box(S("end_portal", NULL), lo, hi);
+    check(q == 6U && near(hi[1], 12.0 / 16), "the end portal is a slab of 12/16");
+    check(hm_state_quads(mesher, S("barrier", "waterlogged=false")) == 0, "barrier draws nothing");
+}
+
+/* x of the highest and of the lowest vertex of a lone state (to see which way it leans). */
+static void lean_of(int state, double *top_x, double *top_z, double *bottom_x, double *bottom_z)
+{
+    double lo = 1e9, hi = -1e9, sx0 = 0, sz0 = 0, sx1 = 0, sz1 = 0;
+    int n0 = 0, n1 = 0;
+    size_t i;
+    HMesh mesh;
+
+    memset(&mesh, 0, sizeof(mesh));
+    clear_area(0, 0);
+    put(0, 64, 0, state);
+    mesh_area(0, 0, &mesh);
+    for (i = 0; i < ntv; i++) {
+        if (tv[i].y < lo) lo = tv[i].y;
+        if (tv[i].y > hi) hi = tv[i].y;
+    }
+    for (i = 0; i < ntv; i++) {
+        if (tv[i].y < lo + 0.01) { sx0 += tv[i].x; sz0 += tv[i].z; n0++; }
+        if (tv[i].y > hi - 0.01) { sx1 += tv[i].x; sz1 += tv[i].z; n1++; }
+    }
+    *bottom_x = sx0 / (n0 > 0 ? n0 : 1);
+    *bottom_z = sz0 / (n0 > 0 ? n0 : 1);
+    *top_x = sx1 / (n1 > 0 ? n1 : 1);
+    *top_z = sz1 / (n1 > 0 ? n1 : 1);
+}
+
+/* A wall torch leans away from its wall: the top is further out than the foot. */
+static void test_wall_torch_lean(void)
+{
+    static const struct { const char *facing; int dx, dz; } dirs[4] = {
+        {"east", 1, 0}, {"west", -1, 0}, {"north", 0, -1}, {"south", 0, 1}
+    };
+    int k;
+
+    for (k = 0; k < 4; k++) {
+        char props[32];
+        double tx, tz, bx, bz, out;
+
+        snprintf(props, sizeof(props), "facing=%s", dirs[k].facing);
+        lean_of(S("wall_torch", props), &tx, &tz, &bx, &bz);
+        out = (tx - bx) * dirs[k].dx + (tz - bz) * dirs[k].dz;
+        check(out > 0.05, "a wall torch leans away from its wall");
+    }
+}
+
+/* The audit of a loaded world lists the distinct states it holds, with their counts. */
+static void test_world_states(void)
+{
+    int *list = NULL, n, i, deepslate = S("deepslate", "axis=y"), found = 0;
+    long *counts = NULL;
+
+    check(deepslate > 32767, "deepslate has a state id past 16 bits (the audit's reason to be)");
+    clear_area(0, 0);
+    put(0, 64, 0, deepslate);
+    put(1, 64, 0, deepslate);
+    put(2, 64, 0, S("stone", NULL));
+    n = hm_world_states(world, 0, 0, 0, hb_state_count(blocks), &list, &counts);
+    check(n >= 2, "the world scan finds the states");
+    for (i = 0; i < n; i++) {
+        if (list[i] == deepslate) { found = 1; check(counts[i] >= 2, "two deepslate cells counted"); }
+    }
+    check(found, "the world scan finds a state past 32767");
+    free(list);
+    free(counts);
+    clear_area(0, 0);
+}
+
+/* The variant choice uses java.util.Random seeded with Mth.getSeed. */
+static void test_variant_random(void)
+{
+    JRand r;
+    int i, hits[4] = {0, 0, 0, 0};
+
+    jr_seed(&r, 42);
+    check(jr_next(&r, 32) == -1170105035, "java.util.Random(42).nextInt() == -1170105035");
+    jr_seed(&r, 42);
+    check(jr_next_int(&r, 10) == 0, "java.util.Random(42).nextInt(10) == 0");
+    check(mth_get_seed(0, 0, 0) == 0, "Mth.getSeed(0,0,0) == 0");
+    check(mth_get_seed(1, 0, 0) != mth_get_seed(0, 0, 1), "Mth.getSeed differs per axis");
+    for (i = 0; i < 400; i++) {
+        jr_seed(&r, mth_get_seed(i, 70, i * 3));
+        hits[jr_next_int(&r, 4)]++;
+    }
+    for (i = 0; i < 4; i++) check(hits[i] > 60, "weighted variants are spread");
+}
+
+/* Every block state of the 26.3 table, one alone in a cell of air, meshed. */
+static void test_audit_all(void)
+{
+    int n = hb_state_count(blocks), problems;
+    HAuditRow *rows = hm_audit(mesher, NULL, n);
+    const char *path = getenv("HIGH_AUDIT_REPORT");
+    FILE *f = path != NULL && path[0] != '\0' ? fopen(path, "w") : stdout;
+
+    check(rows != NULL, "audit rows");
+    if (rows == NULL) return;
+    problems = hm_audit_report(mesher, rows, n, f != NULL ? f : stdout, f != NULL && f != stdout);
+    if (f != NULL && f != stdout) fclose(f);
+    check(problems == 0, "no block state with a problem");
+    /* the deliberate lists are closed: anything else without quads is a defect */
+    {
+        int i, standin = 0, hidden = 0, with_quads = 0;
+
+        for (i = 0; i < n; i++) {
+            const char *nm = strip_ns(hb_name(blocks, rows[i].state));
+
+            if (rows[i].flags & HA_STANDIN) {
+                standin++;
+                check(rows[i].quads > 0, "a stand-in has quads");
+                check(strstr(nm, "chest") != NULL || strstr(nm, "banner") != NULL ||
+                    strstr(nm, "shulker_box") != NULL || strstr(nm, "_head") != NULL ||
+                    strstr(nm, "_skull") != NULL || strstr(nm, "golem_statue") != NULL ||
+                    strcmp(nm, "decorated_pot") == 0 || strcmp(nm, "conduit") == 0 ||
+                    strcmp(nm, "end_portal") == 0 || strcmp(nm, "end_gateway") == 0,
+                    "unexpected stand-in block");
+            }
+            if (rows[i].flags & HA_EMPTYMODEL) {
+                check(strcmp(nm, "bubble_column") == 0 || strcmp(nm, "pitcher_crop") == 0,
+                    "unexpected empty model");
+            }
+            if (rows[i].flags & HA_EMPTYMP) {
+                check(strstr(nm, "_wall") != NULL, "unexpected empty multipart");
+            }
+            if (rows[i].flags & HA_HIDDEN) {
+                hidden++;
+                check(rows[i].quads == 0, "hidden blocks emit nothing");
+            }
+            if (rows[i].quads > 0) with_quads++;
+        }
+        check(standin > 700, "stand-ins exist");
+        check(hidden == 50, "hidden technical blocks");
+        check(with_quads > n - 4000, "nearly every state has quads");
+    }
+    free(rows);
+}
+
 int main(void)
 {
     const char *assets = find_assets();
@@ -539,6 +729,11 @@ int main(void)
     test_empty_section();
     test_light_hash();
     test_entity_boxes();
+    test_standins();
+    test_wall_torch_lean();
+    test_world_states();
+    test_variant_random();
+    test_audit_all();
 
     mc_world_destroy(world);
     hm_destroy(mesher);
