@@ -1,0 +1,9 @@
+# Dolphin's Grace (water slowdown 0.96): swim forward, then sprint-swim.
+name dolphins_grace
+ticks 50
+fill -9 54 -9 9 63 41 minecraft:stone
+fill -8 55 -8 8 63 40 minecraft:water
+effect minecraft:dolphins_grace 0 1000
+start 0.5 59 0.5 0 0 0 0 10 0
+input 1 25 0 1 0 0 0 0 10
+input 26 50 0 1 0 1 0 0 10

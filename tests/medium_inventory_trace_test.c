@@ -327,6 +327,8 @@ typedef struct {
     char scenario[TRACE_NAME_SIZE];
     char source[TRACE_NAME_SIZE];
     int32_t min_y, height;
+    bool has_sequence;               /* "#@ prediction-sequence n" in the setup */
+    int32_t sequence;
     Op *ops;
     size_t count, capacity;
 } Trace;
@@ -579,6 +581,23 @@ static bool trace_parse(char *text, Trace *trace, char *message,
         char *next = strchr(line, '\n');
         if (next != NULL) *next++ = '\0';
         line_number++;
+        /* the recorder's setup annotation "#@ prediction-sequence <n>" (the
+         * recording client level's BlockStatePredictionHandler sequence) */
+        static const char sequence_annotation[] = "#@ prediction-sequence ";
+        if (strncmp(line, sequence_annotation, sizeof(sequence_annotation) - 1U)
+            == 0) {
+            char *value = line + sizeof(sequence_annotation) - 1U;
+            char *space = strpbrk(value, " \t\r#");
+            if (space != NULL) *space = '\0';
+            if (phase != PHASE_SETUP || trace->has_sequence
+                || !parse_i32(value, &trace->sequence)) {
+                return parse_error(message, message_size, line_number,
+                    "bad '#@ prediction-sequence <n>' (one, in the setup)");
+            }
+            trace->has_sequence = true;
+            line = next;
+            continue;
+        }
         char *tokens[TRACE_MAX_TOKENS];
         const size_t count = tokenize(line, tokens);
         line = next;
@@ -1180,6 +1199,10 @@ static bool trace_replay(const Trace *trace, char *message,
             mc_error_name(error.code));
         return false;
     }
+    /* the recording client level's sequence: the next use_item carries n + 1 */
+    if (trace->has_sequence) {
+        mc_world_set_prediction_sequence(replay.world, trace->sequence);
+    }
     replay.player = mc_local_player_create(replay.world, &error);
     if (replay.player != NULL) {
         replay.inventory = mc_inventory_create(replay.player, &error);
@@ -1241,6 +1264,7 @@ static const char self_test_trace[] =
     "player 3fe0000000000000 4050000000000000 3fe0000000000000 00000000 00000000\n"
     "gamemode 1\n"
     "abilities 0x0d 3d4ccccd 3dcccccd\n"
+    "#@ prediction-sequence 33\n"
     "block 0 63 0 1\n"
     "cpacket 14 00\n"
     "packet 107 03\n"
@@ -1302,6 +1326,9 @@ static const char *const rejected_traces[] = {
     HEADER "begin\nexplode\nend\n",
     HEADER "begin\nclick 1 0 0\nend\n",
     HEADER "begin\nsend 54 0g\nend\n",
+    HEADER "begin\n#@ prediction-sequence 3\nend\n",
+    HEADER "#@ prediction-sequence x\nbegin\nend\n",
+    HEADER "#@ prediction-sequence 1\n#@ prediction-sequence 2\nbegin\nend\n",
     HEADER "begin\nsend 54 000\nend\n",
     HEADER "begin\nsend 18 00\nend\n",
     HEADER "inv 36 1 64 0000\nbegin\nend\n",
@@ -1379,6 +1406,8 @@ static void self_test(void)
         self_check(strcmp(trace.scenario, "self_test") == 0, "scenario name");
         self_check(strcmp(trace.source, "oracle") == 0, "source");
         self_check(trace.min_y == -64 && trace.height == 384, "world bounds");
+        self_check(trace.has_sequence && trace.sequence == 33,
+            "prediction sequence annotation");
         self_check(trace.ops[1].kind == OP_PLAYER
                 && trace.ops[1].doubles[1] == 64.0
                 && trace.ops[1].floats[0] == 0.0F,

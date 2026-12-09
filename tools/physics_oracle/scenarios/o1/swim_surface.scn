@@ -1,0 +1,9 @@
+# Swim forward at the surface of a 4-deep pool of water sources holding
+# jump (LivingEntity.jumpInLiquid keeps the player up), then let go and sink.
+name swim_surface
+ticks 60
+fill -9 59 -9 9 63 25 minecraft:stone
+fill -8 60 -8 8 63 24 minecraft:water
+start 0.5 62.5 0.5 0 0 0 0 0 0
+input 1 45 0 1 1 0 0 0 0
+input 46 60 0 0 0 0 0 0 0

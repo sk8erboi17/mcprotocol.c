@@ -1,0 +1,10 @@
+# An oak boat stands on the floor (added with add_entity before tick 1 and
+# never ticked): the player collides with its box (Entity.collide entity
+# shapes), steps up onto it (0.5625 < step height 0.6), walks across and off.
+name boat_collision
+ticks 50
+fill -4 63 -4 4 63 12 minecraft:stone
+entity minecraft:oak_boat 0.5 64 3.5 0
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 40 0 1 0 0 0 0 0
+input 41 50 0 0 0 0 0 0 0

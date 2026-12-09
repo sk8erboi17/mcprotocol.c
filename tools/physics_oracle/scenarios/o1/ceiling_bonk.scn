@@ -1,0 +1,9 @@
+# Sprint-jump under a ceiling 2 blocks above the floor: every jump hits the
+# ceiling (0.2 blocks of headroom) and is cut short.
+name ceiling_bonk
+ticks 50
+fill -3 63 -4 3 63 40 minecraft:stone
+fill -3 66 -4 3 66 40 minecraft:stone
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 40 0 1 1 1 0 0 0
+input 41 50 0 0 0 0 0 0 0

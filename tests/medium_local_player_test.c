@@ -1,289 +1,7 @@
 /* MEDIUM local player tests (Task 10): LocalPlayer client layer, packets
- * and McSession. The test includes api.c to reach the static internals;
- * the defines below rename every public symbol of that copy so it links
- * next to the api.c the Makefile adds. Regenerate them when
- * tests/public_symbols.txt changes:
- *   grep -v '^#' tests/public_symbols.txt | awk '{print "#define " $1 " t10_" $1}'
+ * and McSession. The test includes api.c to reach the static internals, so
+ * the Makefile compiles it alone: api.c is not linked a second time.
  */
-#define mc776_play_serverbound_block_dig_decode t10_mc776_play_serverbound_block_dig_decode
-#define mc776_play_serverbound_block_dig_encode t10_mc776_play_serverbound_block_dig_encode
-#define mc776_play_serverbound_use_item_decode t10_mc776_play_serverbound_use_item_decode
-#define mc776_play_serverbound_use_item_encode t10_mc776_play_serverbound_use_item_encode
-#define mc_attribute_iterator_next t10_mc_attribute_iterator_next
-#define mc_backend_name t10_mc_backend_name
-#define mc_block_change_iterator_next t10_mc_block_change_iterator_next
-#define mc_canonical_header_init t10_mc_canonical_header_init
-#define mc_chunk_section_block_state t10_mc_chunk_section_block_state
-#define mc_chunk_section_iterator_init t10_mc_chunk_section_iterator_init
-#define mc_chunk_section_iterator_next t10_mc_chunk_section_iterator_next
-#define mc_client_attack_entity t10_mc_client_attack_entity
-#define mc_client_backend t10_mc_client_backend
-#define mc_client_click_container_button t10_mc_client_click_container_button
-#define mc_client_click_window t10_mc_client_click_window
-#define mc_client_close_window t10_mc_client_close_window
-#define mc_client_connect t10_mc_client_connect
-#define mc_client_connect_profile t10_mc_client_connect_profile
-#define mc_client_create t10_mc_client_create
-#define mc_client_destroy t10_mc_client_destroy
-#define mc_client_dig_block t10_mc_client_dig_block
-#define mc_client_disconnect t10_mc_client_disconnect
-#define mc_client_open t10_mc_client_open
-#define mc_client_place_block t10_mc_client_place_block
-#define mc_client_poll t10_mc_client_poll
-#define mc_client_protocol t10_mc_client_protocol
-#define mc_client_request_respawn t10_mc_client_request_respawn
-#define mc_client_run t10_mc_client_run
-#define mc_client_select_hotbar_slot t10_mc_client_select_hotbar_slot
-#define mc_client_send t10_mc_client_send
-#define mc_client_send_batch t10_mc_client_send_batch
-#define mc_client_send_client_information t10_mc_client_send_client_information
-#define mc_client_send_command t10_mc_client_send_command
-#define mc_client_send_entity_action t10_mc_client_send_entity_action
-#define mc_client_send_named t10_mc_client_send_named
-#define mc_client_send_player_abilities t10_mc_client_send_player_abilities
-#define mc_client_send_player_input t10_mc_client_send_player_input
-#define mc_client_send_player_position t10_mc_client_send_player_position
-#define mc_client_set_automatic_replies t10_mc_client_set_automatic_replies
-#define mc_client_set_backend t10_mc_client_set_backend
-#define mc_client_set_compression t10_mc_client_set_compression
-#define mc_client_set_local_address t10_mc_client_set_local_address
-#define mc_client_set_creative_slot t10_mc_client_set_creative_slot
-#define mc_client_set_creative_slot_damage t10_mc_client_set_creative_slot_damage
-#define mc_client_set_read_timeout t10_mc_client_set_read_timeout
-#define mc_client_set_state t10_mc_client_set_state
-#define mc_client_set_stream_transforms t10_mc_client_set_stream_transforms
-#define mc_client_shutdown_write t10_mc_client_shutdown_write
-#define mc_client_state t10_mc_client_state
-#define mc_client_swing_arm t10_mc_client_swing_arm
-#define mc_client_traffic t10_mc_client_traffic
-#define mc_client_use_item t10_mc_client_use_item
-#define mc_client_wait t10_mc_client_wait
-#define mc_client_wait_closed t10_mc_client_wait_closed
-#define mc_decode_canonical_action t10_mc_decode_canonical_action
-#define mc_decode_canonical_block_change t10_mc_decode_canonical_block_change
-#define mc_decode_canonical_inventory t10_mc_decode_canonical_inventory
-#define mc_decode_canonical_movement t10_mc_decode_canonical_movement
-#define mc_decode_packet t10_mc_decode_packet
-#define mc_entity_id_iterator_next t10_mc_entity_id_iterator_next
-#define mc_entity_metadata_iterator t10_mc_entity_metadata_iterator
-#define mc_entity_metadata_iterator_next t10_mc_entity_metadata_iterator_next
-#define mc_entity_equipment_slot_supported t10_mc_entity_equipment_slot_supported
-#define mc_error_clear t10_mc_error_clear
-#define mc_error_name t10_mc_error_name
-#define mc_inventory_apply_configuration_packet t10_mc_inventory_apply_configuration_packet
-#define mc_inventory_apply_packet t10_mc_inventory_apply_packet
-#define mc_inventory_carried t10_mc_inventory_carried
-#define mc_inventory_click t10_mc_inventory_click
-#define mc_inventory_click_button t10_mc_inventory_click_button
-#define mc_inventory_close t10_mc_inventory_close
-#define mc_inventory_component_hash t10_mc_inventory_component_hash
-#define mc_inventory_create t10_mc_inventory_create
-#define mc_inventory_creative_set_slot t10_mc_inventory_creative_set_slot
-#define mc_inventory_data t10_mc_inventory_data
-#define mc_inventory_destroy t10_mc_inventory_destroy
-#define mc_inventory_drop t10_mc_inventory_drop
-#define mc_inventory_item t10_mc_inventory_item
-#define mc_inventory_menu t10_mc_inventory_menu
-#define mc_inventory_pick_block t10_mc_inventory_pick_block
-#define mc_inventory_pick_entity t10_mc_inventory_pick_entity
-#define mc_inventory_release_use_item t10_mc_inventory_release_use_item
-#define mc_inventory_rename_item t10_mc_inventory_rename_item
-#define mc_inventory_select_hotbar t10_mc_inventory_select_hotbar
-#define mc_inventory_select_trade t10_mc_inventory_select_trade
-#define mc_inventory_selected_slot t10_mc_inventory_selected_slot
-#define mc_inventory_set_beacon t10_mc_inventory_set_beacon
-#define mc_inventory_set_slot_state t10_mc_inventory_set_slot_state
-#define mc_inventory_slot t10_mc_inventory_slot
-#define mc_inventory_swap_offhand t10_mc_inventory_swap_offhand
-#define mc_inventory_tick t10_mc_inventory_tick
-#define mc_inventory_use_item t10_mc_inventory_use_item
-#define mc_item_component_iterator_next t10_mc_item_component_iterator_next
-#define mc_item_components_iterator t10_mc_item_components_iterator
-#define mc_item_iterator_next t10_mc_item_iterator_next
-#define mc_item_stack_clear t10_mc_item_stack_clear
-#define mc_item_stack_copy t10_mc_item_stack_copy
-#define mc_item_stack_init t10_mc_item_stack_init
-#define mc_item_stack_is_empty t10_mc_item_stack_is_empty
-#define mc_item_stack_matches t10_mc_item_stack_matches
-#define mc_item_stack_max_stack_size t10_mc_item_stack_max_stack_size
-#define mc_item_stack_read t10_mc_item_stack_read
-#define mc_item_stack_same_item_same_components t10_mc_item_stack_same_item_same_components
-#define mc_item_stack_set t10_mc_item_stack_set
-#define mc_item_stack_write t10_mc_item_stack_write
-#define mc_local_player_add_effect t10_mc_local_player_add_effect
-#define mc_local_player_apply_packet t10_mc_local_player_apply_packet
-#define mc_local_player_create t10_mc_local_player_create
-#define mc_local_player_destroy t10_mc_local_player_destroy
-#define mc_local_player_reset t10_mc_local_player_reset
-#define mc_local_player_set_abilities t10_mc_local_player_set_abilities
-#define mc_local_player_set_attribute_base t10_mc_local_player_set_attribute_base
-#define mc_local_player_set_game_mode t10_mc_local_player_set_game_mode
-#define mc_local_player_set_option t10_mc_local_player_set_option
-#define mc_local_player_state t10_mc_local_player_state
-#define mc_local_player_tick t10_mc_local_player_tick
-#define mc_local_player_tick_move t10_mc_local_player_tick_move
-#define mc_multi_block_change_iterator t10_mc_multi_block_change_iterator
-#define mc_offline_uuid t10_mc_offline_uuid
-#define mc_packet_arm_animation t10_mc_packet_arm_animation
-#define mc_packet_at t10_mc_packet_at
-#define mc_packet_attack_entity t10_mc_packet_attack_entity
-#define mc_packet_block_dig t10_mc_packet_block_dig
-#define mc_packet_block_place t10_mc_packet_block_place
-#define mc_packet_bool t10_mc_packet_bool
-#define mc_packet_buffer_i32 t10_mc_packet_buffer_i32
-#define mc_packet_buffer_varint t10_mc_packet_buffer_varint
-#define mc_packet_bytes t10_mc_packet_bytes
-#define mc_packet_client_information t10_mc_packet_client_information
-#define mc_packet_close_window t10_mc_packet_close_window
-#define mc_packet_command t10_mc_packet_command
-#define mc_packet_container_button t10_mc_packet_container_button
-#define mc_packet_count t10_mc_packet_count
-#define mc_packet_decoded_size t10_mc_packet_decoded_size
-#define mc_packet_double t10_mc_packet_double
-#define mc_packet_empty_window_click t10_mc_packet_empty_window_click
-#define mc_packet_entity_action t10_mc_packet_entity_action
-#define mc_packet_family t10_mc_packet_family
-#define mc_packet_family_name t10_mc_packet_family_name
-#define mc_packet_float t10_mc_packet_float
-#define mc_packet_held_item_slot t10_mc_packet_held_item_slot
-#define mc_packet_i16 t10_mc_packet_i16
-#define mc_packet_i32 t10_mc_packet_i32
-#define mc_packet_i64 t10_mc_packet_i64
-#define mc_packet_i8 t10_mc_packet_i8
-#define mc_packet_id t10_mc_packet_id
-#define mc_packet_init t10_mc_packet_init
-#define mc_packet_name t10_mc_packet_name
-#define mc_packet_nbt t10_mc_packet_nbt
-#define mc_packet_plain_item t10_mc_packet_plain_item
-#define mc_packet_player_abilities t10_mc_packet_player_abilities
-#define mc_packet_player_input t10_mc_packet_player_input
-#define mc_packet_player_position t10_mc_packet_player_position
-#define mc_packet_position t10_mc_packet_position
-#define mc_packet_respawn_request t10_mc_packet_respawn_request
-#define mc_packet_set_creative_slot t10_mc_packet_set_creative_slot
-#define mc_packet_set_creative_slot_damage t10_mc_packet_set_creative_slot_damage
-#define mc_packet_string t10_mc_packet_string
-#define mc_packet_string_n t10_mc_packet_string_n
-#define mc_packet_u16 t10_mc_packet_u16
-#define mc_packet_u32 t10_mc_packet_u32
-#define mc_packet_u64 t10_mc_packet_u64
-#define mc_packet_u8 t10_mc_packet_u8
-#define mc_packet_untrusted_component_item t10_mc_packet_untrusted_component_item
-#define mc_packet_use_item t10_mc_packet_use_item
-#define mc_packet_uuid t10_mc_packet_uuid
-#define mc_packet_varint t10_mc_packet_varint
-#define mc_packet_varlong t10_mc_packet_varlong
-#define mc_packet_window_click t10_mc_packet_window_click
-#define mc_protocol_by_name t10_mc_protocol_by_name
-#define mc_protocol_features t10_mc_protocol_features
-#define mc_protocol_name t10_mc_protocol_name
-#define mc_protocol_supported t10_mc_protocol_supported
-#define mc_reader_block_change t10_mc_reader_block_change
-#define mc_reader_clientbound_block_event t10_mc_reader_clientbound_block_event
-#define mc_reader_bool t10_mc_reader_bool
-#define mc_reader_buffer_i32 t10_mc_reader_buffer_i32
-#define mc_reader_buffer_varint t10_mc_reader_buffer_varint
-#define mc_reader_bytes t10_mc_reader_bytes
-#define mc_reader_clientbound_entity_spawn t10_mc_reader_clientbound_entity_spawn
-#define mc_reader_clientbound_object_spawn t10_mc_reader_clientbound_object_spawn
-#define mc_reader_clientbound_world_particles t10_mc_reader_clientbound_world_particles
-#define mc_reader_clientbound_entity_status t10_mc_reader_clientbound_entity_status
-#define mc_reader_clientbound_entity_look t10_mc_reader_clientbound_entity_look
-#define mc_reader_clientbound_entity_move t10_mc_reader_clientbound_entity_move
-#define mc_reader_clientbound_entity_move_look t10_mc_reader_clientbound_entity_move_look
-#define mc_reader_clientbound_join_game t10_mc_reader_clientbound_join_game
-#define mc_reader_clientbound_living_entity_spawn t10_mc_reader_clientbound_living_entity_spawn
-#define mc_reader_clientbound_player_info t10_mc_reader_clientbound_player_info
-#define mc_reader_clientbound_player_remove t10_mc_reader_clientbound_player_remove
-#define mc_reader_clientbound_player_position t10_mc_reader_clientbound_player_position
-#define mc_reader_clientbound_remove_entities t10_mc_reader_clientbound_remove_entities
-#define mc_reader_clientbound_respawn t10_mc_reader_clientbound_respawn
-#define mc_reader_clientbound_system_chat t10_mc_reader_clientbound_system_chat
-#define mc_reader_clientbound_time_update t10_mc_reader_clientbound_time_update
-#define mc_reader_container_content t10_mc_reader_container_content
-#define mc_reader_container_data t10_mc_reader_container_data
-#define mc_reader_container_open t10_mc_reader_container_open
-#define mc_reader_double t10_mc_reader_double
-#define mc_reader_entity_equipment t10_mc_reader_entity_equipment
-#define mc_reader_entity_hand_use_metadata t10_mc_reader_entity_hand_use_metadata
-#define mc_reader_finish t10_mc_reader_finish
-#define mc_reader_float t10_mc_reader_float
-#define mc_reader_i16 t10_mc_reader_i16
-#define mc_reader_i32 t10_mc_reader_i32
-#define mc_reader_i64 t10_mc_reader_i64
-#define mc_reader_i8 t10_mc_reader_i8
-#define mc_reader_init t10_mc_reader_init
-#define mc_reader_init_mode t10_mc_reader_init_mode
-#define mc_reader_inventory_slot_update t10_mc_reader_inventory_slot_update
-#define mc_reader_item_stack t10_mc_reader_item_stack
-#define mc_reader_nbt t10_mc_reader_nbt
-#define mc_reader_nbt_name t10_mc_reader_nbt_name
-#define mc_reader_nbt_value t10_mc_reader_nbt_value
-#define mc_reader_plain_item t10_mc_reader_plain_item
-#define mc_reader_position t10_mc_reader_position
-#define mc_reader_remaining t10_mc_reader_remaining
-#define mc_reader_scoreboard_display t10_mc_reader_scoreboard_display
-#define mc_reader_scoreboard_objective t10_mc_reader_scoreboard_objective
-#define mc_reader_scoreboard_reset t10_mc_reader_scoreboard_reset
-#define mc_reader_scoreboard_score t10_mc_reader_scoreboard_score
-#define mc_reader_skip t10_mc_reader_skip
-#define mc_reader_string t10_mc_reader_string
-#define mc_reader_string_bounded t10_mc_reader_string_bounded
-#define mc_reader_u16 t10_mc_reader_u16
-#define mc_reader_u32 t10_mc_reader_u32
-#define mc_reader_u64 t10_mc_reader_u64
-#define mc_reader_u8 t10_mc_reader_u8
-#define mc_reader_uuid t10_mc_reader_uuid
-#define mc_player_info_iterator t10_mc_player_info_iterator
-#define mc_player_info_iterator_next t10_mc_player_info_iterator_next
-#define mc_player_remove_iterator t10_mc_player_remove_iterator
-#define mc_session_client t10_mc_session_client
-#define mc_session_connect t10_mc_session_connect
-#define mc_session_create t10_mc_session_create
-#define mc_session_destroy t10_mc_session_destroy
-#define mc_session_inventory t10_mc_session_inventory
-#define mc_session_player t10_mc_session_player
-#define mc_session_poll t10_mc_session_poll
-#define mc_session_tick t10_mc_session_tick
-#define mc_session_world t10_mc_session_world
-#define mc_uuid_iterator_next t10_mc_uuid_iterator_next
-#define mc_reader_varint t10_mc_reader_varint
-#define mc_reader_varlong t10_mc_reader_varlong
-#define mc_remove_entities_iterator t10_mc_remove_entities_iterator
-#define mc_replay_reader_finish t10_mc_replay_reader_finish
-#define mc_replay_reader_init t10_mc_replay_reader_init
-#define mc_replay_reader_next t10_mc_replay_reader_next
-#define mc_server_accept t10_mc_server_accept
-#define mc_server_create t10_mc_server_create
-#define mc_server_destroy t10_mc_server_destroy
-#define mc_server_port t10_mc_server_port
-#define mc_status_ping t10_mc_status_ping
-#define mc_status_ping_nonce t10_mc_status_ping_nonce
-#define mc_stream_decoder_buffered_size t10_mc_stream_decoder_buffered_size
-#define mc_stream_decoder_config_init t10_mc_stream_decoder_config_init
-#define mc_stream_decoder_create t10_mc_stream_decoder_create
-#define mc_stream_decoder_destroy t10_mc_stream_decoder_destroy
-#define mc_stream_decoder_feed t10_mc_stream_decoder_feed
-#define mc_stream_decoder_finish t10_mc_stream_decoder_finish
-#define mc_stream_decoder_reset t10_mc_stream_decoder_reset
-#define mc_stream_decoder_retained_size t10_mc_stream_decoder_retained_size
-#define mc_stream_decoder_set_compression t10_mc_stream_decoder_set_compression
-#define mc_supported_protocols t10_mc_supported_protocols
-#define mc_time_update_iterator t10_mc_time_update_iterator
-#define mc_time_update_iterator_next t10_mc_time_update_iterator_next
-#define mc_update_attributes_iterator t10_mc_update_attributes_iterator
-#define mc_uuid_format t10_mc_uuid_format
-#define mc_uuid_parse t10_mc_uuid_parse
-#define mc_window_items_iterator t10_mc_window_items_iterator
-#define mc_world_apply_packet t10_mc_world_apply_packet
-#define mc_world_create t10_mc_world_create
-#define mc_world_destroy t10_mc_world_destroy
-#define mc_world_get_block t10_mc_world_get_block
-#define mc_world_light t10_mc_world_light
-#define mc_world_light_update t10_mc_world_light_update
-#define mc_world_set_block t10_mc_world_set_block
-#define mc_world_set_border t10_mc_world_set_border
-#define mc_world_set_sky_light t10_mc_world_set_sky_light
 #include "../api.c"
 
 #include <sys/wait.h>
@@ -292,7 +10,8 @@
  * classes (LocalPlayer, PositionMoveRotation, LpVec3, the serverbound packet
  * STREAM_CODECs) on the client classpath; see the Task 10 report. Checks
  * that need another slot's implementation are gated on a probe of that slot
- * and print SKIP while it is still a stub. */
+ * and print SKIP while it is still a stub.
+ * MC_LOCAL_PLAYER_REQUIRE_PHYSICS=1 turns every SKIP into a failure. */
 
 #define CHECK(cond) \
     do { \
@@ -303,9 +22,15 @@
     } while (0)
 
 static int t10_skipped;
+static bool t10_require_physics;
 
 static void t10_skip(const char *what)
 {
+    if (t10_require_physics) {
+        fprintf(stderr, "FAIL %s: needs another slot, which is a stub "
+            "(MC_LOCAL_PLAYER_REQUIRE_PHYSICS=1)\n", what);
+        exit(1);
+    }
     printf("SKIP %s (needs another slot)\n", what);
     t10_skipped++;
 }
@@ -488,7 +213,6 @@ static McLocalPlayer *t10_player(McWorld *world)
 
 static void t10_player_free(McLocalPlayer *player)
 {
-    mc777_lp_side_purge(player);
     mc_local_player_destroy(player);
 }
 
@@ -1127,6 +851,230 @@ static void t10_test_fireworks(bool world_live)
     puts("ok fireworks");
 }
 
+/* runs one client tick with the given use key state */
+static bool t10_tick_use_error(McLocalPlayer *player, T10Capture *capture,
+    bool use, McError *error)
+{
+    McPlayerInput input;
+    memset(&input, 0, sizeof(input));
+    input.yaw = player->entity.y_rot;
+    input.pitch = player->entity.x_rot;
+    input.use = use;
+    capture->count = 0U;
+    mc_error_clear(error);
+    return mc_local_player_tick(player, &input, t10_capture, capture, error);
+}
+
+static bool t10_tick_use(McLocalPlayer *player, T10Capture *capture, bool use)
+{
+    McError error;
+    return t10_tick_use_error(player, capture, use, &error);
+}
+
+static bool t10_apply_hex(McLocalPlayer *player, int32_t id, const char *hex)
+{
+    T10Bytes body = {{0}, 0U};
+    t10_put_hex(&body, hex);
+    McError error;
+    return t10_apply(player, id, &body, &error);
+}
+
+/* one clientbound packet to the player, then to its inventory (McSession order) */
+static bool t10_apply_both(McLocalPlayer *player, McInventory *inventory,
+    int32_t id, const char *hex)
+{
+    T10Bytes body = {{0}, 0U};
+    t10_put_hex(&body, hex);
+    McError error;
+    if (!t10_apply(player, id, &body, &error)) return false;
+    mc_error_clear(&error);
+    return mc_inventory_apply_packet(inventory, id, body.bytes, body.size,
+        &error);
+}
+
+/* registry_data of minecraft:enchantment with aqua_affinity, riptide, sharpness */
+static void t10_enchantment_registry(T10Bytes *registry)
+{
+    registry->size = 0U;
+    t10_put_string(registry, "minecraft:enchantment");
+    t10_put_varint(registry, 3);
+    t10_put_string(registry, "minecraft:aqua_affinity");
+    t10_put_u8(registry, 0U);
+    t10_put_string(registry, "minecraft:riptide");
+    t10_put_u8(registry, 1U);
+    t10_put_hex(registry, "0a010001610000");        /* {a: 0b} */
+    t10_put_string(registry, "minecraft:sharpness");
+    t10_put_u8(registry, 0U);
+}
+
+/* The hands are the attached McInventory's: the player ignores inventory
+ * packets, the inventory keeps living.equipment in step, and the use key of
+ * mc_local_player_tick runs MultiPlayerGameMode.useItem/releaseUsingItem
+ * through it (payloads encoded with the 26.3 codecs) */
+static void t10_test_inventory_and_use(void)
+{
+    McWorld *world = t10_world(true);
+    McLocalPlayer *player = t10_player(world);
+    T10Capture capture;
+    memset(&capture, 0, sizeof(capture));
+    McError error;
+    t10_place(player, 0.5, 64.0, 0.5, 0.0F, 0.0F, true, false);
+    player->entity.no_gravity = true;
+    player->entity.id = 7;
+
+    /* without an inventory: inventory packets are not the player's, the
+     * hands are empty and a press only sets rightClickDelay */
+    CHECK(t10_apply_hex(player, 110, "2801a60b0000"));
+    CHECK(player->living.equipment[MC777_SLOT_OFFHAND].item_id == 0);
+    CHECK(t10_tick_use(player, &capture, true));
+    CHECK(t10_count_id(&capture, 67) == 0U && t10_count_id(&capture, 54) == 0U);
+    CHECK(player->local.right_click_delay == 4 && !player->local.started_using_item);
+    for (int i = 0; i < 4; i++) CHECK(t10_tick_use(player, &capture, false));
+    CHECK(player->local.right_click_delay == 0);
+
+    mc_error_clear(&error);
+    McInventory *inventory = mc_inventory_create(player, &error);
+    CHECK(inventory != NULL && player->inventory == inventory);
+    mc_error_clear(&error);
+    CHECK(mc_inventory_create(player, &error) == NULL
+        && error.code == MC_ERROR_INVALID_STATE);
+
+    /* set_player_inventory(40, shield): the offhand */
+    CHECK(t10_apply_both(player, inventory, 110, "2801a60b0000"));
+    const Mc777ItemStack *offhand = &player->living.equipment[MC777_SLOT_OFFHAND];
+    CHECK(offhand->item_id == 1446 && offhand->count == 1 && offhand->blocks_attacks
+        && offhand->max_damage == 336 && offhand->equippable_slot == MC777_SLOT_OFFHAND);
+
+    /* container_set_slot(0, 0, 36, trident with riptide 3): hotbar 0; without
+     * registry data the enchantment ids are the vanilla pack's (riptide 32) */
+    CHECK(t10_apply_both(player, inventory, 20, "0000002401cb0b01000d012003"));
+    CHECK(mc_inventory_item(inventory, 0)->item_id == 1483
+        && player->living.equipment[MC777_SLOT_MAINHAND].item_id == 1483
+        && player->living.equipment[MC777_SLOT_MAINHAND].spin_attack_strength == 3.0F);
+    /* a bad item fails the packet (the inventory's decode) */
+    CHECK(!t10_apply_both(player, inventory, 20, "00000024019f8d060000"));
+    CHECK(!t10_apply_both(player, inventory, 20, "0000002401a60b000000"));
+    CHECK(player->living.equipment[MC777_SLOT_MAINHAND].item_id == 1483);
+    /* container_set_slot(0, 0, 6, elytra with damage 431): chest */
+    CHECK(t10_apply_both(player, inventory, 20, "0000000601ce07010003af03"));
+    CHECK(player->living.equipment[MC777_SLOT_CHEST].glider
+        && player->living.equipment[MC777_SLOT_CHEST].damage == 431);
+
+    /* set_held_slot: 9 is not a hotbar slot, 3 is (an empty hand) */
+    CHECK(t10_apply_both(player, inventory, 107, "09"));
+    CHECK(mc_inventory_selected_slot(inventory) == 0);
+    CHECK(t10_apply_both(player, inventory, 107, "03"));
+    CHECK(mc_inventory_selected_slot(inventory) == 3
+        && player->living.equipment[MC777_SLOT_MAINHAND].item_id == 0);
+
+    /* a press: ensureHasSentCarriedItem, then the empty main hand passes and
+     * the shield in the offhand starts (use_item OFF_HAND, sequence 1) */
+    CHECK(t10_tick_use(player, &capture, true));
+    CHECK(capture.count >= 3U);
+    CHECK(t10_packet_hex(&capture.packets[0], 54, "0003"));
+    CHECK(t10_packet_hex(&capture.packets[1], 67, "01010000000000000000"));
+    CHECK(capture.packets[capture.count - 1U].id == 13);
+    CHECK(player->local.started_using_item && player->local.using_item_hand == 1
+        && player->living.use_item.item_id == 1446
+        && player->living.use_item_remaining == 71999
+        && player->local.right_click_delay == 4 && world->prediction_sequence == 1);
+
+    /* held: nothing new while the shield is in use */
+    CHECK(t10_tick_use(player, &capture, true));
+    CHECK(t10_count_id(&capture, 67) == 0U && t10_count_id(&capture, 54) == 0U);
+    CHECK(player->living.use_item_remaining == 71998);
+
+    /* released: RELEASE_USE_ITEM, then LivingEntity.releaseUsingItem */
+    CHECK(t10_tick_use(player, &capture, false));
+    CHECK(t10_packet_hex(&capture.packets[0], 41, "0600000000000000000000"));
+    CHECK(!player->local.started_using_item && player->living.use_item.item_id == 0);
+
+    /* the server's living flags start the use of its hand (getUseDuration) */
+    CHECK(t10_apply_hex(player, 101, "07080003ff"));
+    CHECK(player->local.started_using_item && player->local.using_item_hand == 1
+        && player->living.use_item_remaining == 72000);
+    CHECK(t10_apply_hex(player, 101, "07080000ff"));
+    CHECK(!player->local.started_using_item && player->living.use_item.item_id == 0);
+
+    /* a riptide trident out of water needs isInRain: refused before any
+     * use_item, the rest of the tick runs */
+    CHECK(t10_apply_both(player, inventory, 107, "00"));
+    CHECK(t10_tick_use(player, &capture, false));
+    CHECK(t10_packet_hex(&capture.packets[0], 54, "0000"));
+    for (int i = 0; i < 3; i++) CHECK(t10_tick_use(player, &capture, false));
+    CHECK(player->local.right_click_delay == 0);
+    CHECK(!t10_tick_use_error(player, &capture, true, &error)
+        && error.code == MC_ERROR_INVALID_STATE);
+    CHECK(t10_count_id(&capture, 67) == 0U && capture.count >= 1U
+        && capture.packets[capture.count - 1U].id == 13);
+    CHECK(!player->local.started_using_item && world->prediction_sequence == 1);
+    /* in water TridentItem.use starts the trident (main hand, sequence 2) */
+    player->entity.was_touching_water = true;
+    CHECK(t10_tick_use(player, &capture, true));
+    CHECK(t10_packet_hex(&capture.packets[0], 67, "00020000000000000000"));
+    CHECK(t10_count_id(&capture, 67) == 1U);
+    CHECK(player->local.started_using_item && player->local.using_item_hand == 0
+        && player->living.use_item.item_id == 1483);
+    /* released after a tick: timeHeld < 10, a plain release */
+    CHECK(t10_tick_use(player, &capture, false));
+    CHECK(t10_packet_hex(&capture.packets[0], 41, "0600000000000000000000"));
+    CHECK(!player->local.started_using_item);
+
+    /* a registry where riptide has another id: enchantment 1 is riptide,
+     * 2 is not */
+    T10Bytes registry = {{0}, 0U};
+    t10_enchantment_registry(&registry);
+    mc_error_clear(&error);
+    CHECK(mc_inventory_apply_configuration_packet(inventory, 7, registry.bytes,
+        registry.size, &error));
+    CHECK(t10_apply_both(player, inventory, 20, "0000002401cb0b01000d010203"));
+    CHECK(player->living.equipment[MC777_SLOT_MAINHAND].spin_attack_strength == 0.0F);
+    CHECK(t10_apply_both(player, inventory, 20, "0000002401cb0b01000d010103"));
+    CHECK(player->living.equipment[MC777_SLOT_MAINHAND].spin_attack_strength == 3.0F);
+
+    mc_inventory_destroy(inventory);
+    CHECK(player->inventory == NULL);
+    t10_player_free(player);
+    t10_world_free(world);
+
+    /* the session's inventory reads the registry data; the dimension table
+     * keeps DimensionType.hasSkyLight */
+    char text[256] = {0};
+    McSession *session = mc_session_create(text, sizeof(text));
+    CHECK(session != NULL);
+    McInventory *session_inventory = mc_session_inventory(session);
+    CHECK(session_inventory != NULL
+        && mc_session_player(session)->inventory == session_inventory);
+    mc777_session_handle_packet(session, MC_STATE_CONFIGURATION, 7,
+        registry.bytes, registry.size);
+    const char *key = mc777_inv_registry_key(session_inventory,
+        "minecraft:enchantment", 1);
+    CHECK(key != NULL && strcmp(key, "minecraft:riptide") == 0);
+    T10Bytes dimensions = {{0}, 0U};
+    t10_put_string(&dimensions, "minecraft:dimension_type");
+    t10_put_varint(&dimensions, 3);
+    t10_put_string(&dimensions, "minecraft:overworld");
+    t10_put_u8(&dimensions, 0U);
+    t10_put_string(&dimensions, "minecraft:the_nether");
+    t10_put_u8(&dimensions, 0U);
+    t10_put_string(&dimensions, "custom:dark");
+    t10_put_u8(&dimensions, 1U);
+    /* {min_y: 0, height: 128, has_skylight: 0b} */
+    t10_put_hex(&dimensions, "0a0300056d696e5f79000000000300066865696768740000008001000c6861735f736b796c6967687400" "00");
+    mc777_session_handle_packet(session, MC_STATE_CONFIGURATION, 7,
+        dimensions.bytes, dimensions.size);
+    int32_t min_y = 0, height = 0;
+    bool fast_lava = false, sky = false;
+    mc777_session_dimension_bounds(session, 0, &min_y, &height, &fast_lava, &sky);
+    CHECK(min_y == -64 && height == 384 && sky);
+    mc777_session_dimension_bounds(session, 1, &min_y, &height, &fast_lava, &sky);
+    CHECK(min_y == 0 && height == 256 && fast_lava && !sky);
+    mc777_session_dimension_bounds(session, 2, &min_y, &height, &fast_lava, &sky);
+    CHECK(min_y == 0 && height == 128 && !fast_lava && !sky);
+    mc_session_destroy(session);
+    puts("ok inventory and use");
+}
+
 /* Options defaults, set_option and ToggleKeyMapping */
 static void t10_test_options(void)
 {
@@ -1153,8 +1101,8 @@ static void t10_test_options(void)
         input.shift = sequence[i];
         input.sprint = sequence[i];
         mc777_lp_update_keyboard(player, &input);
-        CHECK(mc777_lp_keyboard.shift == toggled[i]);
-        CHECK(mc777_lp_keyboard.sprint == sequence[i]);
+        CHECK(player->client.keyboard.shift == toggled[i]);
+        CHECK(player->client.keyboard.sprint == sequence[i]);
     }
     /* options and toggle state survive a reset */
     McPlayerState state;
@@ -1468,6 +1416,42 @@ static int t10_run_server(McServer *server, int fd)
     return ok && written == (ssize_t)sizeof(log) ? 0 : 1;
 }
 
+typedef struct {                     /* mc_session_set_callbacks observer */
+    McSession *session;
+    int32_t play_ids[16];
+    size_t play_count;
+    int states;
+    bool reached_play;
+    bool position_applied;           /* player state already moved at 73 */
+} T10SessionObserver;
+
+static void t10_session_observe_packet(void *userdata, McState state,
+    int32_t packet_id, const unsigned char *payload, size_t size)
+{
+    T10SessionObserver *observer = userdata;
+    (void)payload;
+    (void)size;
+    if (state != MC_STATE_PLAY) return;
+    if (observer->play_count < 16U) {
+        observer->play_ids[observer->play_count++] = packet_id;
+    }
+    if (packet_id == 73) {
+        McPlayerState current;
+        mc_local_player_state(mc_session_player(observer->session), &current);
+        observer->position_applied = current.x == 0.5 && current.y == 10.0
+            && current.z == -4.0;
+    }
+}
+
+static void t10_session_observe_state(void *userdata, McState previous,
+    McState current)
+{
+    T10SessionObserver *observer = userdata;
+    (void)previous;
+    observer->states++;
+    if (current == MC_STATE_PLAY) observer->reached_play = true;
+}
+
 static void t10_test_session(bool move_live)
 {
     char error[256] = {0};
@@ -1492,6 +1476,14 @@ static void t10_test_session(bool move_live)
     CHECK(mc_session_client(session) != NULL && mc_session_world(session) != NULL);
     McLocalPlayer *player = mc_session_player(session);
     CHECK(player != NULL);
+    T10SessionObserver observer;
+    memset(&observer, 0, sizeof(observer));
+    observer.session = session;
+    McCallbacks observe;
+    memset(&observe, 0, sizeof(observe));
+    observe.on_packet = t10_session_observe_packet;
+    observe.on_state = t10_session_observe_state;
+    mc_session_set_callbacks(session, &observe, &observer);
     McPlayerInput input;
     memset(&input, 0, sizeof(input));
     CHECK(mc_session_tick(session, &input, error, sizeof(error)) == -1);
@@ -1522,6 +1514,13 @@ static void t10_test_session(bool move_live)
     t10_put_float(&rot, player->entity.x_rot);
     t10_put_u8(&rot, 0U);
     CHECK(mc_session_poll(session, 5000U, error, sizeof(error)) == 1); /* game_event */
+    /* the application callbacks saw the PLAY packets in order, after the
+     * session applied them, and the state changes up to PLAY */
+    CHECK(observer.reached_play && observer.states >= 3);
+    CHECK(observer.play_count == 4U && observer.play_ids[0] == 50
+        && observer.play_ids[1] == 73 && observer.play_ids[2] == 74
+        && observer.play_ids[3] == 39);
+    if (move_live) CHECK(observer.position_applied);
     for (int i = 0; i < 3; i++) {
         input.yaw = player->entity.y_rot;
         input.pitch = player->entity.x_rot;
@@ -1565,6 +1564,8 @@ static void t10_test_session(bool move_live)
 
 int main(void)
 {
+    const char *require = getenv("MC_LOCAL_PLAYER_REQUIRE_PHYSICS");
+    t10_require_physics = require != NULL && strcmp(require, "1") == 0;
     const bool math_live = t10_math_live();
     const bool move_live = t10_move_live();
     const bool world_live = t10_world_live();
@@ -1577,6 +1578,9 @@ int main(void)
     printf("slots: math %s, move %s, world %s, travel %s\n",
         math_live ? "live" : "stub", move_live ? "live" : "stub",
         world_live ? "live" : "stub", travel_live ? "live" : "stub");
+    if (!(math_live && move_live && world_live && travel_live)) {
+        t10_skip("slot probes");
+    }
 
     t10_test_send_position();
     t10_test_send_changes();
@@ -1585,6 +1589,7 @@ int main(void)
     t10_test_velocity(move_live, world_live);
     t10_test_unloaded_chunk(travel_live, world_live);
     t10_test_fireworks(world_live);
+    t10_test_inventory_and_use();
     t10_test_options();
     t10_test_input_math(math_live);
     t10_test_entity_packets();

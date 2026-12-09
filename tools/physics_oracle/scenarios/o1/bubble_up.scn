@@ -1,0 +1,13 @@
+# A 1x1 upward bubble column (soul sand below, drag=false) in a glass
+# shaft: the player is lifted through it and thrown out at the top, lands
+# on the rim and walks off.
+name bubble_up
+ticks 60
+fill -1 58 -1 1 64 1 minecraft:glass
+block 0 58 0 minecraft:soul_sand
+fill 0 59 0 0 64 0 minecraft:bubble_column[drag=false]
+fill -3 64 -3 3 64 3 minecraft:glass
+block 0 64 0 minecraft:bubble_column[drag=false]
+start 0.5 59 0.5 0 0 0 0 0 0
+input 1 50 0 0 0 0 0 0 0
+input 51 60 0 0.5 0 0 0 0 0

@@ -118,3 +118,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: make test
+
+  medium-gcc-gnu-mode:
+    # MEDIUM must not contract a*b+c into FMA. GCC's GNU dialects default to
+    # -ffp-contract=fast and arm64 always has FMA, so this is where the
+    # documented -ffp-contract=off requirement is checked against the
+    # bit-exact O1/O2 trace replay.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: MEDIUM traces with gcc -std=gnu11 -ffp-contract=off
+        run: >-
+          gcc -O3 -std=gnu11 -ffp-contract=off -Wall -UNDEBUG -I.
+          tests/medium_trace_test.c api.c -lz -o /tmp/medium-trace-gnu11
+          && /tmp/medium-trace-gnu11

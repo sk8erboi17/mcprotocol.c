@@ -3198,7 +3198,7 @@ static void lt_packet_checks(void)
     mc777_light_engine_destroy(tall);
 }
 
-/* the per-world registry and the world-level entry points (WORLD is a stub on this branch) */
+/* the world's engine (McWorld.light) and the world-level entry points, on a bare McWorld */
 static void lt_registry_checks(void)
 {
     McWorld world;
@@ -3232,13 +3232,16 @@ static void lt_registry_checks(void)
     check(mc777_light_set_sky(&world, true, &error) && mc777_light_world(&world)->has_sky
             && mc777_light_world(&world)->columns.size == 1U, "set_sky keeps the column records");
     McWorld other;
-    memcpy(&other, &world, sizeof(other));
+    memset(&other, 0, sizeof(other));
+    other.min_y = world.min_y;
+    other.height = world.height;
+    other.columns_loaded_by_default = world.columns_loaded_by_default;
     check(mc777_light_world_init(&other, false, &error) && mc777_light_world(&other) != NULL
             && mc777_light_world(&other) != mc777_light_world(&world), "one engine per world");
     mc777_light_world_free(&world);
     check(mc777_light_world(&world) == NULL && mc777_light_world(&other) != NULL, "world free");
     mc777_light_world_free(&other);
-    check(mc777_light_world(&other) == NULL, "registry empty");
+    check(mc777_light_world(&other) == NULL, "second world free");
     check(!mc777_light_world_init(NULL, true, &error), "NULL world rejected");
 }
 

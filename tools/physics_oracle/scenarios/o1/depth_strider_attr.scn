@@ -1,0 +1,10 @@
+# Walk on the bottom of 2-deep water with water_movement_efficiency 1.0
+# (what Depth Strider III gives): ground speed and friction under water.
+name depth_strider_attr
+ticks 50
+fill -5 63 -5 5 65 21 minecraft:stone
+fill -4 64 -4 4 65 20 minecraft:water
+attribute minecraft:water_movement_efficiency 1.0
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 35 0 1 0 0 0 0 0
+input 36 50 0 0 0 0 0 0 0

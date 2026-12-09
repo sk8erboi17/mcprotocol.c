@@ -915,7 +915,7 @@ static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] =
     {"minecraft:writable_book", MC777_GM_USE_UNMODELLED},
     {"minecraft:written_book", MC777_GM_USE_UNMODELLED},
     {"minecraft:map", MC777_GM_USE_UNMODELLED},
-    {"minecraft:firework_rocket", MC777_GM_USE_UNMODELLED},
+    {"minecraft:firework_rocket", MC777_GM_USE_FIREWORK},
     {"minecraft:splash_potion", MC777_GM_USE_THROWABLE},
     {"minecraft:lingering_potion", MC777_GM_USE_THROWABLE},
     {"minecraft:knowledge_book", MC777_GM_USE_UNMODELLED},
@@ -1521,11 +1521,10 @@ static void test_session_wiring(void)
     McError error;
     mc_error_clear(&error);
     f.inventory->carried_index = 4;
-    f.inventory->prediction_sequence = 9;
     (void)mc777_inv_session_route(f.inventory, MC_STATE_PLAY, MC777_INV_CB_LOGIN,
         NULL, 0U, &error);
-    check(f.inventory->carried_index == 0 && f.inventory->prediction_sequence == 0,
-        "login: new MultiPlayerGameMode and prediction handler");
+    check(f.inventory->carried_index == 0,
+        "login: new MultiPlayerGameMode (the prediction handler is the world's)");
     mc_error_clear(&error);
     check(mc777_inv_session_route(f.inventory, MC_STATE_CONFIGURATION, 3, NULL,
         0U, &error), "configuration packets the inventory does not read");
@@ -1551,6 +1550,73 @@ static void test_session_wiring(void)
     check_sent(0U, MC777_INV_SB_SET_CARRIED_ITEM, "0004",
         "session tick: set_carried_item 4");
     fixture_close(&f);
+}
+
+/* FireworkRocketItem.use and the use key inside mc_local_player_tick */
+static void test_firework_and_tick_keys(Fixture *f)
+{
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    /* the prediction sequence and the tick need a real player and world */
+    if (f->fake_player) {
+        skip("firework and tick keys", "no MEDIUM player");
+        return;
+    }
+    const int32_t rocket = mc777_item_by_key("minecraft:firework_rocket");
+    put(inventory, 0, rocket, 3);
+    f->player->world->prediction_sequence = 6;
+    /* not fall flying: PASS, the use_item still goes out (sequence 7) */
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && sent[0].id == MC777_INV_SB_USE_ITEM
+        && sent[0].size > 1U && sent[0].data[1] == 7U
+        && mc_inventory_item(inventory, 0)->count == 3,
+        "firework on the ground: PASS with use_item");
+    check(player->local.right_click_delay == 4, "startUseItem: rightClickDelay 4");
+    /* fall flying: SUCCESS, the rocket and the consume are the server's */
+    mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING, true);
+    sent_count = 0U;
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && sent[0].data[1] == 8U
+        && mc_inventory_item(inventory, 0)->count == 3
+        && !player->local.started_using_item,
+        "firework while fall flying: SUCCESS, the stack stays");
+    mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING, false);
+    check(mc777_gm_use_duration(inventory, MC777_HAND_MAIN) == 0,
+        "FireworkRocketItem keeps Item.getUseDuration");
+    put(inventory, 0, ITEM_SHIELD, 1);
+    check(mc777_gm_use_duration(inventory, MC777_HAND_MAIN) == MC777_GM_USE_DURATION_HELD,
+        "blocks_attacks: 72000");
+    put(inventory, 0, mc777_item_by_key("minecraft:spyglass"), 1);
+    check(mc777_gm_use_duration(inventory, MC777_HAND_MAIN) == MC777_GM_USE_DURATION_SPYGLASS,
+        "SpyglassItem.getUseDuration");
+    put(inventory, 0, mc777_item_by_key("minecraft:brush"), 1);
+    check(mc777_gm_use_duration(inventory, MC777_HAND_MAIN) == MC777_GM_USE_DURATION_BRUSH,
+        "BrushItem.getUseDuration");
+    /* the use key of mc_local_player_tick: the same path, the tick's sink */
+    put(inventory, 0, ITEM_SHIELD, 1);
+    player->local.right_click_delay = 0;
+    McPlayerInput input;
+    memset(&input, 0, sizeof(input));
+    input.yaw = player->entity.y_rot;
+    input.pitch = player->entity.x_rot;
+    input.use = true;
+    sent_count = 0U;
+    check(mc_local_player_tick(player, &input, capture, NULL, &error)
+        && player->local.started_using_item
+        && player->local.using_item_hand == MC777_HAND_MAIN,
+        "tick use key starts the shield");
+    bool used = false;
+    for (size_t i = 0U; i < sent_count && i < sizeof(sent) / sizeof(sent[0]); i++) {
+        if (sent[i].id == MC777_INV_SB_USE_ITEM) used = sent[i].data[1] == 9U;
+    }
+    check(used, "tick use key: use_item with the world's next sequence");
+    input.use = false;
+    sent_count = 0U;
+    check(mc_local_player_tick(player, &input, capture, NULL, &error)
+        && !player->local.started_using_item && sent_count >= 1U
+        && sent[0].id == MC777_INV_SB_PLAYER_ACTION, "tick releases the shield");
 }
 
 typedef void (*BehaviourTest)(Fixture *fixture);
@@ -1581,6 +1647,7 @@ int main(void)
     run_behaviour("swap offhand and drop", test_swap_and_drop);
     run_behaviour("use and release (hand order)", test_use_hands);
     run_behaviour("thrown items", test_use_throwables);
+    run_behaviour("firework and tick keys", test_firework_and_tick_keys);
     run_behaviour("container click", test_click);
     run_behaviour("creative slots", test_creative);
     run_behaviour("pick, close and screen actions", test_pick_close_screens);

@@ -263,6 +263,55 @@ schermo; 26.3 ha 35723 block state.
 - Come coordinare le risposte automatiche del LOW (teleport, chunk batch)
   con il MEDIUM.
 
+## Stato (2026-12-08, fine della fisica)
+
+Fasi 0-4 fatte, tutte in `api.c`/`api.h`. Copertura del catalogo del piano
+(`docs/superpowers/plans/2026-12-08-medium-physics.md`):
+
+| Verifica | Scenari | Esito |
+| --- | --- | --- |
+| O1 (`make test-medium-traces`, codice `Player` di Mojang senza schermo) | 45 tracce: tutto il catalogo O1 | 45/45 identiche al bit, ogni tick |
+| O2 (`make test-medium-traces`, client 26.3 vero via mod Fabric) | 16 tracce: tutto il catalogo O2 | 16/16 identiche al bit: stato e byte dei pacchetti inviati |
+| Live (`make live-physics`, server vanilla 26.3 locale, porta 25567) | 60 dei 61 scenari: tutti tranne `void_fall` | 60/60 PASS: 0 correzioni non chieste, 0 avvisi nel log. I 16 O2 sono uguali alla registrazione a ogni tick, stato finale compreso (`move_towards_closest_space` al secondo tentativo, vedi sotto) |
+
+Il controllo live verifica tre cose:
+
+- nessun `player_position` dal server oltre ai teleport chiesti dallo
+  scenario;
+- nessuna riga "moved wrongly", "moved too quickly" o di kick nel log;
+- per gli O2, lo stato di ogni tick uguale a quello registrato.
+
+Gli scenari O1 non hanno lo strato `LocalPlayer`, quindi dal vivo
+controllano solo il verdetto del server.
+
+Non fatto o fatto diversamente:
+
+- **`void_fall` non gira dal vivo.** Il server vanilla uccide il player 64
+  blocchi sotto `min_y` e lo fa rinascere. Lo copre solo la traccia O1.
+- **`knockback_velocity` dal vivo usa una wind charge.** Il server manda la
+  spinta con un pacchetto `explosion`. Nella traccia O1 la velocità è invece
+  impostata direttamente.
+- **`elytra_glide` ed `elytra_dive` dal vivo partono da un salto in aria.**
+  La traccia O1 parte già in planata, cosa che un client non può fare. Dal
+  vivo il player cade per un tick, poi preme salto in aria: il client manda
+  `START_FALL_FLYING`.
+- **Tempi decisi dal server.** Il tick su cui il server consegna i propri
+  pacchetti (fine di una planata, risposta a un uso, blocco di un comando
+  da console) dipende dalla fase tra il suo orologio e quello del client.
+  Quando i tick non coincidono con la registrazione, il bot ripete lo
+  scenario, fino a 5 volte. A ogni tentativo sposta il proprio orologio di
+  10 ms e anticipa o ritarda i comandi da console. Per `elytra_firework`
+  fissa il `LifeTime` del razzo, che sul server è casuale, al valore
+  registrato. Una differenza di stato con gli stessi pacchetti del server
+  sui tick precedenti resta un errore.
+- **Il server remoto `45.138.200.200:25566` non è stato usato.** Vale la
+  decisione 2: conferma finale quando tornerà l'accesso SSH.
+- **API aggiunta rispetto al piano: `mc_session_set_callbacks`.** Con essa
+  l'applicazione vede ogni pacchetto dopo che la sessione lo ha applicato.
+  Serve al bot live per contare le correzioni e leggere i kick.
+- **Fuori ambito, come deciso:** veicoli, pistoni in movimento, coperchio
+  delle shulker box, livello HIGH.
+
 ## Sotto-progetto 2 (dopo la fase 2): casse e GUI
 
 Da progettare a parte. Già noto: dalla 1.21.5 il click in un container manda

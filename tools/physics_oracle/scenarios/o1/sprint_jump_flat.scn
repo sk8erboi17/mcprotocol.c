@@ -1,0 +1,9 @@
+# Sprint, then sprint-jump with jump held (it re-jumps on landing once the
+# 10-tick jump delay is over), then release everything.
+name sprint_jump_flat
+ticks 60
+fill -4 63 -4 4 63 64 minecraft:stone
+start 0.5 64 0.5 0 -0.0784000015258789 0 0 0 1
+input 1 5 0 1 0 1 0 0 0
+input 6 45 0 1 1 1 0 0 0
+input 46 60 0 0 0 0 0 0 0

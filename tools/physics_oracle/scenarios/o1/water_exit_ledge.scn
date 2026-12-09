@@ -1,0 +1,11 @@
+# Swim at the surface towards the pool rim (top at y = 64, just above the
+# water surface) holding forward and jump: the horizontal collision plus
+# free space above gives the 0.3 upward boost (LivingEntity.travelInFluid)
+# and the player climbs out onto the rim and walks on.
+name water_exit_ledge
+ticks 60
+fill -9 59 -9 9 63 10 minecraft:stone
+fill -8 60 -8 8 63 2 minecraft:water
+start 0.5 63 -1.5 0 0 0 0 0 0
+input 1 50 0 1 1 0 0 0 0
+input 51 60 0 0 0 0 0 0 0

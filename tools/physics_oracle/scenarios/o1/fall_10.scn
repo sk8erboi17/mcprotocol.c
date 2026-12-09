@@ -1,0 +1,8 @@
+# Fall 10 blocks onto stone (fall distance builds up, then resets on
+# landing), then walk away.
+name fall_10
+ticks 45
+fill -4 63 -4 4 63 8 minecraft:stone
+start 0.5 74 0.5 0 0 0 0 0 0
+input 1 35 0 0 0 0 0 0 0
+input 36 45 0 1 0 0 0 0 0

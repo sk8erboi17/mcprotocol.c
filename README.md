@@ -7,8 +7,13 @@ protocol tools and raw servers.
 wire codecs. The application decides which packets to send and what their
 contents mean.
 
-It is not Mineflayer: gameplay behaviours such as pathfinding, movement,
-crafting and combat belong to the application.
+The API has levels. The LOW level, which is everything up to the
+[MEDIUM level](#medium-level-the-263-local-player) section of this README,
+is protocol only and covers every supported release. The MEDIUM level is for
+Minecraft 26.3 (protocol 777) only. It simulates the vanilla client's own
+player, with the same physics as the real 26.3 client, bit for bit. A HIGH
+level (pathfinding and other behaviours) is reserved and not written yet.
+Crafting, combat and other gameplay stay with the application.
 
 ## Features
 
@@ -185,6 +190,7 @@ Available symmetric field codecs are:
 | `uuid` | 16 network bytes | player IDs, profiles and resource packs |
 | `position` | Release-aware packed block position | block use, digging and block updates |
 | `block_change` | Complete release-aware block-change body | authoritative block-state observations from 1.7 through current |
+| `map_chunk_bulk` | 1.7/1.8 bulk column metadata, explicit sky-light flag and exactly sized column data (borrowed for 1.8, validated zlib for 1.7) | iterating legacy bulk columns through the chunk section iterator |
 | `clientbound_block_event` | Signed legacy or packed block position, two unsigned event bytes and release BLOCK registry ID | observing chest/shulker lid events across all supported releases |
 | `clientbound_player_position` | Release-aware correction body with normalized 1.7 feet Y, teleport/dismount boundaries and modern velocity deltas | observing authoritative movement and teleport responses |
 | `clientbound_respawn` | Release-aware dimension identity, world, spawn info, last-death location, portal/sea-level and keep-data fields | observing authoritative respawn and dimension-change projections |
@@ -244,14 +250,19 @@ packets. Family-based codecs cover the declared cross-version Tier A/Tier B
 surface without adding another production source file.
 
 Protocol 777 (26.3) has no minecraft-data schema yet. Its packet tables and
-hand-written codec branches follow the cited ViaVersion 5.12.0/PacketEvents
-2.14.0 delta in `schema/derived/26.3-wire-delta.md`; its Slot validator is
-compiled by the same `ComponentValidatorCompiler` from
+hand-written codec branches follow the cited delta in
+`schema/derived/26.3-wire-delta.md`, first derived from ViaVersion
+5.12.0/PacketEvents 2.14.0 and re-verified against ViaVersion
+5.12.3/PacketEvents 2.15.0 (its §H lists every relevant change). Its Slot
+validator is compiled by the same `ComponentValidatorCompiler` from
 `schema/derived/777-protocol.json` and lives just after the generated region,
 so the 776 manifest hashes stay meaningful. The same evidence corrected the
-776 particle IDs (26.2 inserted seven particles). Both 776 and 777 fully
-validate `sulfur_cube_content`, including its nested ItemStackTemplate patch;
-there is no opaque item-component tail.
+776 particle IDs (26.2 inserted seven particles). The re-verification also made
+two 777-only corrections: chunk sections accept the 16-bit direct block-state
+palette (26.3 has 35723 block states; 26.2 stays at 15 bits), and the
+`consumable` animation accepts the 12-value 1.21.11+ list (5 `trident`,
+11 `spear`). Both 776 and 777 fully validate `sulfur_cube_content`, including
+its nested ItemStackTemplate patch; there is no opaque item-component tail.
 
 With `minecraft-data` checked out next to this repository:
 
@@ -488,6 +499,37 @@ all 52 supported protocols. Inventory items, metadata, chunk sections and
 large lists are borrowed views or iterators; normal packet decode does not
 allocate.
 
+Chunk sections are read after the `map_chunk` envelope decode, for every
+supported protocol. From 1.9, `mc_chunk_section_iterator_init` walks palette
+sections for a caller-supplied section count. 1.7 and 1.8 columns use
+`mc_chunk_section_iterator_init_legacy`. Vanilla groups their fixed arrays by
+kind across the sections of the primary bitmask. For 1.8 that is all
+little-endian u16 block arrays, then all block light, then all sky light,
+then biomes. For 1.7 the order is block IDs, metadata, block light, sky
+light, the add arrays of add-mask sections, then biomes. The data must have
+exactly that size.
+
+1.8 views borrow the packet. A 1.7 column is inflated into caller-owned
+scratch whose size `mc_chunk_legacy_scratch_size` reports before anything is
+inflated, at most `MC_MAX_LEGACY_CHUNK_DATA_SIZE` (196,864 bytes). Neither
+release sends a sky-light flag in `map_chunk`. Pass the dimension's layout,
+or `MC_CHUNK_SKY_LIGHT_AUTO` to infer it from the exact data size; the
+inference is unambiguous.
+
+`mc_chunk_section_block_state` returns the release's global state ID for
+palette sections and `(block_id << 4) | metadata` for legacy sections, the
+same normalization `mc_reader_block_change` uses. 1.7 block IDs include the
+add nibble. `map_chunk_bulk` (1.7/1.8 only) is decoded by
+`mc_reader_map_chunk_bulk`. `mc_chunk_bulk_iterator_*` then yields each
+column with a ready section iterator; 1.7 bulk data is inflated into
+caller-owned scratch of at least `data_size` bytes, a size the reader computes
+from the column metadata.
+
+Through 1.13.2 the palette iterator still assumes the overworld layout, with
+a sky-light array in every section. `make coverage-matrix` checks all of this
+per protocol: it decodes a chunk (and, through 1.8, a bulk packet) and reads
+back a known block state.
+
 `McCanonicalHeader` retains protocol, direction, packet ID, family and the
 complete raw payload. Family-specific canonical decoders normalize movement,
 actions, inventory and block changes while preserving presence bits, raw flags
@@ -593,6 +635,7 @@ mc_error_name                  stable structured decode error identifier
 mc_packet_family/decode_packet exact typed dispatch without allocation
 mc_decode_canonical_*          family-specific cross-version projections
 mc_reader_item_stack and bounded borrowed inventory/chunk iterators
+mc_chunk_section_*/bulk_*      palette and 1.7/1.8 chunk sections and bulk columns
 mc_replay_reader_*             deterministic bounded binary-trace replay
 mc_stream_decoder_*            pure incremental framing and decompression
 mc_uuid_* / mc_offline_uuid    UUID conversion and offline player UUIDs
@@ -638,6 +681,283 @@ failure is returned to the caller. Automatic mode retains safe fallbacks. The
 active backend is available through `mc_client_backend` and
 `mc_backend_name`.
 
+## MEDIUM level: the 26.3 local player
+
+`api.h` has three sections, each under its own banner. `LOW LEVEL` is
+everything described above. `MEDIUM LEVEL` is for protocol 777
+(Minecraft 26.3) only. `HIGH LEVEL` is reserved. MEDIUM is built on LOW and
+adds these objects:
+
+- `McWorld` is the client's copy of the level. It holds the 26.3 chunk
+  sections (palette and packed bits, as in vanilla), block changes, the
+  world border, the block-state prediction sequence, and the entities the
+  player can collide with (boats, shulkers).
+- `McLocalPlayer` is a C port of Mojang's `LocalPlayer`, `Player`,
+  `LivingEntity` and `Entity` movement code. It covers:
+  - collision with `VoxelShape`s, stepping up, stopping at edges while
+    sneaking;
+  - friction and block effects: ice, soul sand, honey, slime, cobweb,
+    sweet berries, powder snow, beds, scaffolding, ladders and vines;
+  - water and lava (flow, swimming, bubble columns, waterlogged blocks);
+  - effects and attributes;
+  - creative and spectator flight, elytra and firework rockets, riptide,
+    and the slowdown while an item is in use.
+
+  Above that it ports the client layer: keyboard input; the sprint, sneak
+  and auto-jump rules; `moveTowardsClosestSpace`; the client options
+  (`autoJump`, `toggleCrouch`, `toggleSprint`, `sprintWindow`, with the
+  vanilla defaults); and every serverbound packet vanilla sends in a tick
+  (`player_input`, `player_command`, `move_player_*`, `use_item`,
+  `client_tick_end`, ...).
+- `McInventory` is the player's `Inventory` with armor and offhand, the
+  `InventoryMenu` and every server menu (container logic, not screens),
+  the carried stack, `ItemCooldowns` and `MultiPlayerGameMode`: clicks,
+  screen buttons and the hand keys, with the vanilla `container_click`
+  bytes. A player has at most one; its hands and armor are what the
+  physics reads, and a player without one has empty hands.
+- Each `McWorld` also keeps the client light engine (`LevelLightEngine`):
+  block changes, chunk and light packets relight it, and `mc_world_light`
+  reads block and sky light.
+- `McSession` is an `McClient` on protocol 777. It feeds every packet to
+  its world, player and inventory, answers teleports and sends what they
+  produce.
+
+### What it guarantees
+
+Give MEDIUM the same world, the same start state and the same input for each
+tick as the vanilla 26.3 client. It then computes the same values, bit for
+bit: position and motion (`double`), rotation (`float`), fall distance, pose
+and the movement flags. It also sends the same serverbound packets, with the
+same bytes, in the same order. Two kinds of reference traces, committed
+under `tests/fixtures/physics/`, show this:
+
+- **O1, 45 traces.** Mojang's own 26.3 `Player` code produced them, run
+  headless by `tools/physics_oracle`.
+- **O2, 16 traces.** The unmodified 26.3 client recorded them, through a
+  small Fabric mod in `tools/physics_recorder`.
+
+`make test-medium-traces` replays all 61 traces and compares every field
+and every packet of every tick exactly. It needs no Java. `make
+live-physics` plays the same scenarios against a real vanilla 26.3 server
+and checks three things: the server never corrects the player, it never
+logs "moved wrongly" or "moved too quickly", and where an O2 trace exists,
+the live states equal the recorded ones.
+
+The live comparison with O2 holds while the server's own packets reach the
+bot on the same client ticks as they reached the recording client. Some of
+those packets land on a tick that depends on how the server's 50 ms clock
+lines up with the client's. Examples are the end of a glide, the server's
+answer to an item use, and the block placed by a console command. When
+those ticks differ and the states part, the bot plays the scenario again,
+up to five times. Before each new attempt it shifts its tick clock against
+the server's and moves each console command so that the command's first
+packet can arrive on the recorded tick. A firework rocket's flight time is
+random on the server, so the bot sets the rocket's `LifeTime` to the
+recorded one.
+
+Not covered: other protocol versions (they stay LOW only), riding vehicles,
+moving pistons, shulker box lids, and simulating other entities beyond the
+collision the player needs.
+
+### Using a session
+
+The application drives the clock, 20 ticks per second, as the vanilla
+client does. The library creates no thread. Each tick has two steps. First,
+poll until the 50 ms boundary: arriving packets update the world and the
+player. Then call `mc_session_tick` once with the keys held during that
+tick and the camera rotation.
+
+```c
+#define _POSIX_C_SOURCE 200809L
+#include "api.h"
+
+#include <stdio.h>
+#include <time.h>
+
+static long long now_ms(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int main(void)
+{
+    char error[256] = "";
+    McSession *session = mc_session_create(error, sizeof(error));
+    if (session == NULL
+        || mc_session_connect(session, "127.0.0.1", 25565, "CClient",
+            error, sizeof(error)) != 0) {
+        fprintf(stderr, "%s\n", error);
+        mc_session_destroy(session);
+        return 1;
+    }
+    long long next = now_ms();
+    for (int tick = 0; tick < 200; tick++) {
+        /* Minecraft.runTick: handle the packets that arrived, then tick. */
+        next += 50;
+        for (long long now = now_ms(); now < next; now = now_ms()) {
+            if (mc_session_poll(session, (uint32_t)(next - now), error,
+                    sizeof(error)) < 0) {
+                goto done;
+            }
+        }
+        McPlayerState state;
+        mc_local_player_state(mc_session_player(session), &state);
+        McPlayerInput input = {0};
+        input.forward = tick >= 40;        /* walk after two seconds */
+        input.sprint = tick >= 60;         /* then sprint */
+        input.yaw = state.yaw;             /* keep the camera still */
+        input.pitch = state.pitch;
+        if (mc_session_tick(session, &input, error, sizeof(error)) != 0) {
+            break;
+        }
+    }
+done:
+    mc_session_destroy(session);
+    return 0;
+}
+```
+
+The example reads the rotation after polling, so the rotation of a server
+teleport is kept. `mc_session_set_callbacks` lets the application see every
+received packet (chat, entities, kicks) right after the session has applied
+it. `mc_session_client` returns the underlying `McClient` for anything
+else, such as `mc_client_send_client_information` to ask for a larger view
+distance than LOW's default of 2 chunks.
+
+### Simulating without a server
+
+`McWorld` and `McLocalPlayer` also work without a network. This is how the
+trace tests run.
+
+```c
+McError error;
+McWorld *world = mc_world_create(-64, 384, &error);       /* overworld */
+McLocalPlayer *player = mc_local_player_create(world, &error);
+mc_world_set_block(world, 0, -61, 0, 1, &error);          /* 1 = minecraft:stone */
+McPlayerState start = {.x = 0.5, .y = -60.0, .z = 0.5,
+    .motion_y = -0.0784000015258789,                      /* standing still */
+    .flags = MC_PLAYER_FLAG_ON_GROUND};
+mc_local_player_reset(player, &start);
+McPlayerInput input = {.forward = true};
+mc_local_player_tick(player, &input, on_serverbound_packet, NULL, &error);
+mc_local_player_state(player, &start);
+```
+
+`mc_local_player_tick` runs one client tick, with input applied as in
+`LocalPlayer`. `mc_local_player_tick_move` runs one `Player.tick` from
+Player-level input (`xxa`, `zza`, jumping, sprinting), the level that O1
+checks. Packets update the player and its world:
+`mc_local_player_apply_packet` and `mc_world_apply_packet` take protocol 777
+PLAY payloads; the inventory packets go to `mc_inventory_apply_packet` of
+the player's `McInventory` (`mc_inventory_create`). The setters cover game
+mode, abilities, attributes, effects and client options. The inventory and
+light have their own traces under `tests/fixtures/inventory/` and
+`tests/fixtures/light/` (`make test-medium-inventory-traces`).
+
+```text
+mc_medium_build_error               NULL, or why this build cannot run MEDIUM
+mc_world_create/destroy             standalone world (every column loaded, air)
+mc_world_set_block/get_block        26.3 block state ids (0 <= id < 35723)
+mc_world_apply_packet               chunks, block changes, border, entities
+mc_world_set_border                 world border centre and size
+mc_world_set_prediction_sequence    sequence the next use_item carries
+mc_local_player_create/destroy      player in a world (the world outlives it)
+mc_local_player_reset               place the player, clear transient state
+mc_local_player_apply_packet        player packets; world packets forwarded
+mc_local_player_set_*               attribute base, abilities, game mode, option
+mc_local_player_add_effect          minecraft:speed, minecraft:jump_boost, ...
+mc_local_player_tick                one LocalPlayer client tick, packets out
+mc_local_player_tick_move           one Player.tick from Player-level input
+mc_local_player_state               McPlayerState snapshot
+mc_inventory_create/destroy         the player's inventory (one per player)
+mc_inventory_apply_packet           container, slot, cursor, cooldown packets
+mc_inventory_click/close/...        clicks, screen actions, hand keys
+mc_world_light/light_update         client light of the world
+mc_session_create/destroy           McClient + McWorld + McLocalPlayer + McInventory
+mc_session_connect/poll/tick        connect, feed packets, run one tick
+mc_session_set_callbacks            observe every packet after MEDIUM
+mc_session_client/world/player      the owned objects
+mc_session_inventory                the session player's inventory
+```
+
+### Floating-point build requirements
+
+Java rounds every `float` and `double` operation on its own and never fuses
+operations. MEDIUM matches it only when C does the same:
+
+- **No excess precision.** `FLT_EVAL_METHOD` must be `0`. This holds on
+  x86-64 (SSE2) and arm64. On 32-bit x87 builds `MC_MEDIUM_AVAILABLE` is
+  `0`: the MEDIUM declarations disappear and LOW still builds.
+  `MC_REQUIRE_MEDIUM` turns that case into a build error.
+  `MC_DISABLE_MEDIUM` leaves MEDIUM out on purpose.
+- **No fast-math.** Do not use `-ffast-math`, `-Ofast` or
+  `-ffinite-math-only`. With them MEDIUM is compiled out, and `api.c`
+  stops with `#error` if it is forced on.
+- **No contraction into FMA.** Compile `api.c` with `-ffp-contract=off`.
+  `api.c` sets `#pragma STDC FP_CONTRACT OFF` and `#pragma clang fp
+  contract(off)` for clang, and `#pragma GCC optimize ("fp-contract=off")`
+  for GCC in GNU mode, but the pragmas do not cover every flag: clang
+  ignores them under `-ffp-contract=fast`, where 6 of the 61 traces differ
+  in the last bit on arm64. For GCC, ISO modes (`-std=c11`, which the
+  Makefile uses) imply `-ffp-contract=off` unless a flag says otherwise;
+  GNU modes (`-std=gnu11`, or no `-std` at all) default to
+  `-ffp-contract=fast`.
+
+  Because a flag can defeat the pragmas, MEDIUM also checks at run time.
+  `mc_world_create`, `mc_local_player_create` and `mc_session_create` first
+  run a small probe: products that are exact when fused but round to 1 on
+  their own. If the build fuses them, the constructor fails with
+  `MC_ERROR_FP_CONTRACTION` (`mc_session_create` writes the reason into its
+  error buffer), so a contracting build cannot run MEDIUM unnoticed.
+  `mc_medium_build_error()` runs the same probe and returns the reason, or
+  `NULL`. A target without fused multiply-add instructions (x86-64 without
+  `-mfma`) cannot contract, so there `-ffp-contract=fast` is harmless. `make
+  test-medium-fp-contract` builds once as usual (MEDIUM must run) and once
+  with `-ffp-contract=fast` (MEDIUM must refuse where the target has FMA).
+  With any other compiler, make sure it does not contract, then confirm with
+  `make test-medium-traces`.
+
+MEDIUM calls no libm function: `api.c` and `api.h` with `-lz` stay the
+whole build. `Mth.sin` and `Mth.cos` use Mojang's 65,536-entry table.
+
+`java.lang.Math.sin` and `Math.cos` are not exactly specified, and the
+client's JVM (HotSpot) runs them through a platform stub. MEDIUM reproduces
+the **HotSpot aarch64 stub**, the one macOS and Linux arm64 clients run: it
+matched the 26.3 launcher's runtime (OpenJDK 25.0.1, macOS arm64) bit for
+bit on 11 million arguments. The x86-64 HotSpot stub is a different
+algorithm and can differ in the last bit. Vanilla uses `Math.cos` for the
+elytra lift, and fills Mojang's `Mth` sine table and the cosine table of
+`Mth.atan2` with `Math.sin` and `Math.cos` when the class loads. So MEDIUM
+is proven bit-exact against arm64 clients; with an x86-64 client a value
+that goes through `Math.sin` or `Math.cos` can differ in the last bit.
+`Math.asin`, `Math.acos`, `Math.atan` and `Math.atan2` have no HotSpot stub
+and follow fdlibm (`StrictMath`) on every platform. The `Math` code in
+`api.c` is derived from fdlibm and keeps its permission notice.
+
+### Regenerating data and traces
+
+Nothing from Minecraft is committed, neither jars nor decompiled code. The
+tools read a reference tree next to the checkout,
+`../mcprotocol-ref/26.3/`. It holds `client.jar`, `server.jar` and
+`classpath.txt` (the client jar and its libraries). The tools need Java 25.
+
+| What | How | Check without Java |
+| --- | --- | --- |
+| Block physics table (`schema/derived/777-block-physics.json` and the `GENERATED-777` region of `api.c`) | `tools/physics_extractor/run.sh` | `make generate-check` |
+| O1 traces (`tests/fixtures/physics/o1/`) | `tools/physics_oracle/run.sh [names]`; `--check` runs everything twice and compares with the committed files | `make test-medium-traces` |
+| O2 traces (`tests/fixtures/physics/o2/`) | `python3 tools/physics_recorder/recorder.py fetch`, then `build`, then `record [names]`. This needs a desktop session, because the real client opens a window. | `make test-medium-traces` |
+| Live check | `make live-physics`, or `make live-physics LIVE_ARGS="--only ice,sprint_key"` | — |
+
+`make live-physics` builds `tools/live/physics_live.c`, a bot on
+`McSession`. It starts a fresh local vanilla 26.3 server with
+`tools/live/local_server.py` (port 25567, offline, flat world), runs every
+O2 scenario at the coordinates where it was recorded and every O1 scenario
+on its own arena, then stops the server. Running the vanilla server means
+accepting the Minecraft EULA; `local_server.py` writes `eula=true` into its
+own work directory.
+
 ## Verification
 
 The local verification gates are:
@@ -652,7 +972,17 @@ make fuzz-smoke
 make coverage
 make benchmark-codec
 make check
+make live-physics      # MEDIUM on a local vanilla 26.3 server; not in `make test`
 ```
+
+`make test` includes three groups of MEDIUM checks. `test-medium` runs the
+per-area unit tests: math, world, block data, movement, fluids and the local
+player. Every MEDIUM slot is implemented, so `test-medium` sets the
+`MC_*_REQUIRE_PHYSICS` switches and a test that finds a slot still a stub
+fails instead of skipping. `test-medium-traces` replays the 61 O1/O2
+physics traces bit for bit. `test-medium-fp-contract` checks that a build
+that contracts into FMA is refused. `make test-sanitize` runs the MEDIUM
+unit tests and the trace replay too, under ASan and UBSan.
 
 The amalgamation test copies only `api.c` and `api.h` to an isolated temporary
 directory and compiles a consumer with zlib. The export test compares every
@@ -668,7 +998,8 @@ fixtures. `make test-differential` independently decodes and re-encodes that
 same corpus with `node-minecraft-protocol`; Node.js is tooling-only and is not
 part of `make test` or the library. Eight libFuzzer targets compile as exactly
 `target.c + api.c`, and the coverage target emits both LLVM source coverage and
-a 51-protocol family matrix.
+a 52-protocol family matrix whose chunk columns are executed round-trip
+probes.
 
 The public API has been exercised against Perry using all 51 supported
 revisions for session/login, movement correction, inventory translation and

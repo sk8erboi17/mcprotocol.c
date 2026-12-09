@@ -32,6 +32,18 @@ FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
 	medium_fluid medium_local_player medium_blockdata
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
+# These tests `#include "api.c"` to reach its static internals. Each one is a
+# single translation unit: linking api.c again would define every public
+# symbol twice.
+MEDIUM_INTERNAL_TESTS = medium_math medium_world medium_move \
+	medium_fluid medium_local_player medium_blockdata
+MEDIUM_INTERNAL_BINARIES = \
+	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INTERNAL_TESTS)))
+MEDIUM_LINKED_BINARIES = \
+	$(filter-out $(MEDIUM_INTERNAL_BINARIES),$(MEDIUM_TEST_BINARIES)) \
+	tests/medium_trace_test tests/medium_fp_contract_test
+# The inventory unit tests include api.c too (single translation units); the
+# two trace runners use only api.h and link api.c.
 MEDIUM_INVENTORY_TESTS = medium_itemdata medium_hash medium_inventory \
 	medium_menus medium_menus_b medium_gamemode medium_light
 MEDIUM_INVENTORY_TEST_BINARIES = \
@@ -44,7 +56,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
-	test-medium test-medium-traces \
+	test-medium test-medium-traces test-medium-fp-contract live-physics \
 	test-medium-inventory test-medium-inventory-traces \
 	fuzz-build fuzz-smoke check
 
@@ -115,7 +127,7 @@ generate-check:
 		printf '%s\n' "minecraft-data unavailable: embedded-region integrity checked; full regeneration skipped"; \
 	fi
 
-test: test-unit test-codec test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-stream test-generated test-schema
+test: test-unit test-codec test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-stream test-generated test-schema test-medium test-medium-traces test-medium-fp-contract test-medium-inventory test-medium-inventory-traces
 
 test-unit: tests/api_test
 	./tests/api_test
@@ -163,22 +175,61 @@ test-generated: tests/generated_test
 test-schema:
 	$(PYTHON) tests/schema_compiler_test.py
 
-# MEDIUM (protocol 777 physics). Not yet part of `test`: Task 11 adds both
-# targets there once the slots are integrated.
+# MEDIUM (protocol 777 physics): per-area unit tests and the O1/O2 trace
+# replay. Both are part of `test`. Every slot is implemented, so a probe
+# that finds a stub fails instead of printing SKIP.
+MEDIUM_REQUIRE_PHYSICS = MC_WORLD_REQUIRE_PHYSICS=1 MC_MOVE_REQUIRE_PHYSICS=1 \
+	MC_TRAVEL_REQUIRE_PHYSICS=1 MC_FLUID_REQUIRE_PHYSICS=1 \
+	MC_LOCAL_PLAYER_REQUIRE_PHYSICS=1
+
 test-medium: $(MEDIUM_TEST_BINARIES)
-	@for test in $(MEDIUM_TEST_BINARIES); do ./$$test || exit 1; done
+	@for test in $(MEDIUM_TEST_BINARIES); do \
+		$(MEDIUM_REQUIRE_PHYSICS) ./$$test || exit 1; \
+	done
 
 test-medium-traces: tests/medium_trace_test
 	./tests/medium_trace_test
 
-# MEDIUM inventory, containers, offhand and light. Not yet part of `test`:
-# INV-INT adds both targets there once the slots are integrated.
+# MEDIUM inventory, containers, offhand and light: the per-slot unit tests
+# and the mcinv/mclight trace replay.
 test-medium-inventory: $(MEDIUM_INVENTORY_TEST_BINARIES)
 	@for test in $(MEDIUM_INVENTORY_TEST_BINARIES); do ./$$test || exit 1; done
 
 test-medium-inventory-traces: $(MEDIUM_INVENTORY_TRACE_BINARIES)
 	./tests/medium_inventory_trace_test
 	./tests/medium_light_trace_test
+
+# The contraction guard: built as usual, MEDIUM runs; built with
+# -ffp-contract=fast (clang then ignores the pragmas in api.c), every MEDIUM
+# constructor must refuse with MC_ERROR_FP_CONTRACTION on targets that have
+# fused multiply-add instructions. The second build forces -O2: at -O0
+# nothing is fused, so there is nothing to refuse.
+test-medium-fp-contract: tests/medium_fp_contract_test \
+		tests/medium_fp_contract_fast_test
+	./tests/medium_fp_contract_test
+	./tests/medium_fp_contract_fast_test
+
+tests/medium_fp_contract_fast_test: tests/medium_fp_contract_test.c api.c api.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -O2 -std=c11 $(WARNINGS) -UNDEBUG \
+		-ffp-contract=fast -DMC_TEST_FP_CONTRACT_FAST \
+		-I. $< api.c -lz -o $@
+
+# Live MEDIUM check: a bot on McSession plays the physics scenarios on a
+# fresh local vanilla 26.3 server (tools/live/local_server.py: Java 25 and
+# ../mcprotocol-ref/26.3/server.jar). Needs no network beyond loopback but
+# takes minutes, so it is not part of `test`. LIVE_ARGS="--only a,b" runs a
+# subset.
+LIVE_ARGS ?=
+
+build/physics_live: tools/live/physics_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/physics_live.c api.c -lz -lm -o $@
+
+live-physics: build/physics_live
+	$(PYTHON) tools/live/local_server.py start --fresh
+	@./build/physics_live $(LIVE_ARGS); status=$$?; \
+		$(PYTHON) tools/live/local_server.py stop; exit $$status
 
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py
@@ -258,14 +309,13 @@ tests/connect_profile_test: tests/connect_profile_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/connect_profile_test.c api.c -lz -o $@
 
-$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
-	$(MEDIUM_INVENTORY_TRACE_BINARIES): tests/%: tests/%.c api.c api.h
+$(MEDIUM_LINKED_BINARIES) $(MEDIUM_INVENTORY_TRACE_BINARIES): \
+		tests/%: tests/%.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. $< api.c -lz -o $@
 
-# The inventory unit tests include api.c (to reach the static internals)
-# and are not linked with a second copy, so they need no shadow defines.
-$(MEDIUM_INVENTORY_TEST_BINARIES): tests/%: tests/%.c api.c api.h
+$(MEDIUM_INTERNAL_BINARIES) $(MEDIUM_INVENTORY_TEST_BINARIES): \
+		tests/%: tests/%.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. $< -lz -o $@
 
@@ -279,5 +329,6 @@ clean:
 		tests/scoreboard_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \
 		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
+		tests/medium_fp_contract_test tests/medium_fp_contract_fast_test \
 		$(MEDIUM_INVENTORY_TEST_BINARIES) $(MEDIUM_INVENTORY_TRACE_BINARIES)
 	rm -rf build

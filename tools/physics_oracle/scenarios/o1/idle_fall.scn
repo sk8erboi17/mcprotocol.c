@@ -1,0 +1,7 @@
+# A player released 2.5 blocks above a stone floor falls and comes to rest
+# on the block top (y = 64), then stands still.
+name idle_fall
+ticks 40
+fill -3 63 -3 3 63 3 minecraft:stone
+start 0.5 66.5 0.5 0 0 0 0 0 0
+input 1 40 0 0 0 0 0 0 0

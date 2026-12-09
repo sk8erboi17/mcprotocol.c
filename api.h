@@ -32,6 +32,11 @@ extern "C" {
 #define MC_MAX_CHUNK_SECTIONS 1024U
 #define MC_MAX_CHUNK_BLOCK_ENTITIES 65536U
 #define MC_MAX_CHUNK_LIGHT_ARRAYS 1024U
+/* Largest 1.7/1.8 (protocols 4, 5 and 47) column payload: 16 sections of
+ * 12288 bytes (block data, light and, for 1.7, add arrays) plus 256 biomes. */
+#define MC_MAX_LEGACY_CHUNK_DATA_SIZE 196864U
+/* Generous bound on map_chunk_bulk columns; Vanilla sends only a handful. */
+#define MC_MAX_CHUNK_BULK_COLUMNS 1024U
 #define MC_ERROR_OFFSET_UNKNOWN SIZE_MAX
 
 /* mcprotocol.c deliberately exposes the protocol rather than a game bot. The
@@ -117,7 +122,11 @@ typedef enum {
     MC_ERROR_OUT_OF_MEMORY,
     MC_ERROR_IO,
     MC_ERROR_TIMEOUT,
-    MC_ERROR_INTERNAL
+    MC_ERROR_INTERNAL,
+    /* MEDIUM only: this build of api.c fuses floating-point a * b + c into
+     * a multiply-add, so MEDIUM cannot compute as Java does (see
+     * mc_medium_build_error). */
+    MC_ERROR_FP_CONTRACTION
 } McErrorCode;
 
 typedef struct {
@@ -1438,10 +1447,35 @@ typedef struct {
     McBytes light_data;
     McChunkHeightmapFormat heightmap_format;
     bool ground_up;
+    /* For 1.7 (protocols 4 and 5) this historically reports
+     * add_section_mask != 0; use add_section_mask for the mask itself. */
     bool ignore_old_data;
     bool trust_edges;
     bool has_trust_edges;
+    /* 1.7 (protocols 4 and 5) add bitmask: sections whose high block-ID
+     * nibble array follows the light arrays. Zero for every other protocol. */
+    uint16_t add_section_mask;
 } McChunkEnvelope;
+
+/* Section storage layout reported by McChunkSectionView.format. */
+typedef enum {
+    /* 1.9+ palette container (block_bits_per_entry, palettes, long data). */
+    MC_CHUNK_SECTION_PALETTE = 0,
+    /* 1.8 (protocol 47): 4096 little-endian u16 values, (id << 4) | meta. */
+    MC_CHUNK_SECTION_LEGACY_U16,
+    /* 1.7 (protocols 4 and 5): 4096 low block-ID bytes, 2048 metadata
+     * nibbles and, for add-mask sections, 2048 high block-ID nibbles. */
+    MC_CHUNK_SECTION_LEGACY_NIBBLE
+} McChunkSectionFormat;
+
+/* Neither 1.7 nor 1.8 map_chunk carries a sky-light flag: Vanilla clients use
+ * the current dimension (overworld only). AUTO infers it from the exact data
+ * size, which is unambiguous whenever at least one section is present. */
+typedef enum {
+    MC_CHUNK_SKY_LIGHT_AUTO = 0,
+    MC_CHUNK_SKY_LIGHT_ABSENT,
+    MC_CHUNK_SKY_LIGHT_PRESENT
+} McChunkSkyLight;
 
 typedef struct {
     uint16_t non_air_block_count;
@@ -1469,13 +1503,71 @@ typedef struct {
     bool has_sky_light;
     /* False for the continuous pre-1.16 bit stream, true for padded values. */
     bool block_storage_padded;
+    /* Legacy (1.7/1.8) sections are fixed arrays, not palettes: the palette
+     * and long-array fields above stay zero, and encoded is empty because the
+     * arrays of one legacy section are not contiguous on the wire. section_y
+     * is the section's bit in the primary bitmask (blocks y = 16 * section_y
+     * + local y) and is meaningful only for legacy formats. block_light and
+     * sky_light keep their meaning: borrowed 2048-byte nibble arrays. */
+    McChunkSectionFormat format;
+    uint32_t section_y;
+    /* 47: 8192 bytes of little-endian u16. 4/5: 4096 low block-ID bytes. */
+    McBytes legacy_blocks;
+    /* 4/5 only: 2048 bytes of metadata nibbles. */
+    McBytes legacy_metadata;
+    /* 4/5 add-mask sections only: 2048 bytes of high block-ID nibbles. */
+    McBytes legacy_add;
+    bool has_legacy_add;
 } McChunkSectionView;
 
 typedef struct {
     McReader reader;
     int protocol;
     uint32_t remaining;
+    /* Legacy (1.7/1.8) iteration state, zero for palette iteration. */
+    McBytes legacy_data;
+    uint32_t legacy_section_mask;
+    uint32_t legacy_add_mask;
+    uint32_t legacy_section_count;
+    uint32_t legacy_next_section;
+    bool legacy;
+    bool legacy_sky_light;
 } McChunkSectionIterator;
+
+/* map_chunk_bulk exists only in 1.7 (protocols 4 and 5) and 1.8 (47). Every
+ * column is ground-up and the packet carries an explicit sky-light flag. */
+typedef struct {
+    uint32_t column_count;
+    bool sky_light;
+    /* Borrowed per-column metadata: x:i32, z:i32, primary mask:u16 and, for
+     * 1.7, add mask:u16 (10 or 12 bytes per column). */
+    McBytes columns;
+    /* 1.8: borrowed concatenated column data. 1.7: the zlib stream. */
+    McBytes chunk_data;
+    /* Exact concatenated column-data size implied by the metadata. For 1.7
+     * it is also the caller-owned scratch size mc_chunk_bulk_iterator_init
+     * needs, and the reader rejects values above
+     * MC_DEFAULT_MAX_DECOMPRESSED_SIZE. */
+    size_t data_size;
+} McChunkBulkPacket;
+
+typedef struct {
+    int32_t chunk_x;
+    int32_t chunk_z;
+    uint16_t section_mask;
+    uint16_t add_section_mask;
+    /* This column's (inflated, for 1.7) data, ending with 256 biome bytes. */
+    McBytes data;
+} McChunkBulkColumn;
+
+typedef struct {
+    McReader columns;
+    McBytes data;
+    size_t data_offset;
+    int protocol;
+    uint32_t remaining;
+    bool sky_light;
+} McChunkBulkIterator;
 
 
 /* ============================================================
@@ -1688,14 +1780,58 @@ bool mc_replay_reader_next(McReplayReader *reader, McReplayRecord *record);
 bool mc_replay_reader_finish(McReplayReader *reader);
 /* Palette-based (1.9+) section views are initialized with the section count
  * supplied by the caller/profile. Legacy biome tails remain available through
- * the iterator reader after the requested sections. No 4096-entry array is
- * materialized. */
+ * the iterator reader after the requested sections. Through 1.13.2 every
+ * section is read with its sky-light array (overworld layout). No 4096-entry
+ * array is materialized. Protocols 4, 5 and 47 are rejected here; use
+ * mc_chunk_section_iterator_init_legacy for them. */
 bool mc_chunk_section_iterator_init(const McChunkEnvelope *chunk, int protocol,
     uint32_t section_count, McChunkSectionIterator *iterator);
+/* Bytes of caller-owned scratch mc_chunk_section_iterator_init_legacy needs:
+ * 0 for 1.8 (protocol 47), whose sections borrow chunk_data directly, and for
+ * 1.7 (protocols 4 and 5) the exact inflated size implied by section_mask,
+ * add_section_mask, ground_up and sky_light (the larger, sky-light size for
+ * AUTO). Never exceeds MC_MAX_LEGACY_CHUNK_DATA_SIZE. Fails for masks wider
+ * than 16 bits, a 1.7 add bit outside the primary mask, a non-zero 1.8 add
+ * mask or any other protocol. */
+bool mc_chunk_legacy_scratch_size(const McChunkEnvelope *chunk, int protocol,
+    McChunkSkyLight sky_light, size_t *size);
+/* Iterates the sections of a decoded 1.7/1.8 map_chunk envelope in primary
+ * bitmask order. Vanilla groups the arrays by kind across all sent sections:
+ * 1.8: all u16 block arrays, all block light, all sky light, then biomes;
+ * 1.7 (after inflating): all block-ID arrays, all metadata, all block light,
+ * all sky light, the add arrays of add-mask sections, then biomes. The data
+ * must have exactly that size: truncated, oversized or trailing data fails.
+ * 1.7 inflates into scratch (see mc_chunk_legacy_scratch_size); views borrow
+ * scratch, so keep it alive and unchanged while using them. 1.8 views borrow
+ * chunk_data and ignore scratch. iterator->reader is positioned at the
+ * 256-byte biome tail (empty without ground-up). The error is optional. */
+bool mc_chunk_section_iterator_init_legacy(const McChunkEnvelope *chunk,
+    int protocol, McChunkSkyLight sky_light, void *scratch,
+    size_t scratch_size, McChunkSectionIterator *iterator, McError *error);
 bool mc_chunk_section_iterator_next(McChunkSectionIterator *iterator,
     McChunkSectionView *section);
+/* block_index is (y << 8) | (z << 4) | x within the section. Palette sections
+ * return the release's global state ID. Legacy sections return the 1.8 wire
+ * normalization (block_id << 4) | metadata, the same value
+ * mc_reader_block_change returns; 1.7 block IDs include the add nibble. */
 bool mc_chunk_section_block_state(const McChunkSectionView *section,
     uint32_t block_index, int32_t *state_id);
+/* Decodes a complete 1.7/1.8 map_chunk_bulk body without its packet ID. The
+ * column count is bounded by MC_MAX_CHUNK_BULK_COLUMNS, 1.7 add masks must be
+ * subsets of their primary masks, 1.8 data must match the metadata exactly
+ * and the 1.7 zlib stream must inflate to exactly data_size bytes (validated
+ * through a bounded stack window). Callers may require mc_reader_finish. */
+bool mc_reader_map_chunk_bulk(McReader *reader, int protocol,
+    McChunkBulkPacket *value);
+/* 1.7 inflates into caller-owned scratch of at least packet->data_size bytes;
+ * 1.8 borrows packet->chunk_data and ignores scratch. The error is optional. */
+bool mc_chunk_bulk_iterator_init(const McChunkBulkPacket *packet,
+    int protocol, void *scratch, size_t scratch_size,
+    McChunkBulkIterator *iterator, McError *error);
+/* Yields one column. When sections is non-NULL it is initialized exactly as
+ * mc_chunk_section_iterator_init_legacy would for that ground-up column. */
+bool mc_chunk_bulk_iterator_next(McChunkBulkIterator *iterator,
+    McChunkBulkColumn *column, McChunkSectionIterator *sections);
 
 void mc_packet_init(McPacket *packet, void *storage, size_t capacity);
 bool mc_packet_bytes(McPacket *packet, const void *data, size_t size);
@@ -2526,8 +2662,14 @@ void mc_client_traffic(const McClient *client, McTraffic *traffic);
  * -ffast-math) MC_MEDIUM_AVAILABLE is 0, the declarations below are absent
  * and the LOW level builds unchanged. Define MC_DISABLE_MEDIUM to leave
  * MEDIUM out on purpose, or MC_REQUIRE_MEDIUM to make its absence a build
- * error. With GCC compile api.c in ISO mode (-std=c11, as the Makefile does)
- * or with -ffp-contract=off; clang is covered by pragmas inside api.c.
+ * error.
+ *
+ * Contraction of a * b + c into a fused multiply-add cannot be seen by the
+ * preprocessor. api.c turns it off with pragmas, but clang ignores them
+ * under -ffp-contract=fast, and GCC contracts under -ffp-contract=fast or
+ * in GNU modes. So every MEDIUM constructor first runs a runtime probe
+ * (mc_medium_build_error) and refuses with MC_ERROR_FP_CONTRACTION when the
+ * build contracts. Compile api.c with -ffp-contract=off to be safe.
  * ============================================================ */
 
 #if !defined(MC_DISABLE_MEDIUM) && defined(FLT_EVAL_METHOD) \
@@ -2553,10 +2695,15 @@ typedef struct McSession McSession;
 /* Keys held during one client tick (LocalPlayer level, KeyboardInput):
  * forward/backward/left/right are the movement keys, jump the jump key,
  * shift the sneak key and sprint the sprint key. yaw and pitch are the
- * rotation the camera applies before the tick, in degrees. */
+ * rotation the camera applies before the tick, in degrees. use is the use
+ * key (right mouse button): pressing it is a click, holding it repeats the
+ * use every 4 ticks and keeps an item in use (shield, trident) until it is
+ * released. The use key acts on the held item as if no block or entity were
+ * targeted. */
 typedef struct {
     bool forward, backward, left, right, jump, shift, sprint;
     float yaw, pitch;
+    bool use;
 } McPlayerInput;
 
 /* Direct Player-level input (the O1 oracle level): the values LivingEntity
@@ -2617,6 +2764,14 @@ typedef struct {
 typedef void (*McPacketOutFn)(void *userdata, int32_t packet_id,
     const unsigned char *payload, size_t size);
 
+/* Floating-point build check. Returns NULL when this build of api.c
+ * computes MEDIUM bit for bit as Java does; otherwise a static message
+ * naming the cause (a compiler that contracts a * b + c into a fused
+ * multiply-add). mc_world_create, mc_local_player_create and
+ * mc_session_create run the same check and fail with
+ * MC_ERROR_FP_CONTRACTION (mc_session_create: with this message). */
+const char *mc_medium_build_error(void);
+
 /* World. Block state ids are 26.3 ids (0 <= id < 35723). A world from
  * mc_world_create is a standalone arena: every column starts loaded and
  * filled with air. The world of an McSession starts with every column
@@ -2636,6 +2791,12 @@ bool mc_world_apply_packet(McWorld *world, int32_t packet_id,
     const unsigned char *payload, size_t size, McError *error);
 void mc_world_set_border(McWorld *world, double center_x, double center_z,
     double size);
+/* The level's block-state prediction sequence: every use_item and
+ * use_item_on a player in this world sends carries the next value. A new
+ * world starts at 0, as a new client level does (an McSession's world
+ * restarts at each login and dimension change); set it when the simulation
+ * takes over a connection whose level already used some. */
+void mc_world_set_prediction_sequence(McWorld *world, int32_t sequence);
 
 /* Local player. The world must outlive the player. reset places the player
  * at the given state and clears transient movement state; attributes,
@@ -2644,7 +2805,15 @@ void mc_world_set_border(McWorld *world, double center_x, double center_z,
  * world packets are forwarded to its world, unrelated ids are ignored.
  * tick runs one LocalPlayer client tick (Minecraft.tick order) and passes
  * every serverbound packet to out; tick_move runs one Player.tick with
- * the given Player-level input and sends nothing. set_attribute_base and
+ * the given Player-level input and sends nothing. The player's hands,
+ * armor, selected slot, item cooldowns and MultiPlayerGameMode are those of
+ * the McInventory created for it (mc_inventory_create), which reads the
+ * inventory packets; apply_packet ignores them. tick runs
+ * MultiPlayerGameMode.tick and the use key through that inventory, with
+ * the same paths and refusals as mc_inventory_use_item and
+ * mc_inventory_release_use_item: a refused use does nothing, the rest of
+ * the tick still runs and tick then fails with MC_ERROR_INVALID_STATE.
+ * Without an inventory the hands are empty. set_attribute_base and
  * add_effect take namespaced ids ("minecraft:gravity", "minecraft:speed")
  * and return false for ids MEDIUM does not model. set_option takes a client
  * option name as in options.txt (autoJump, toggleCrouch, toggleSprint,
@@ -2670,10 +2839,11 @@ bool mc_local_player_tick_move(McLocalPlayer *player,
 void mc_local_player_state(const McLocalPlayer *player, McPlayerState *state);
 
 /* Session: an McClient on protocol 777 that feeds every PLAY packet to its
- * world and local player and sends what the player produces. Return values
- * follow the LOW client: connect returns 0 or -1, poll returns 1 after one
- * packet, 0 on timeout and -1 on error, tick returns 0 or -1. The client,
- * world and player stay owned by the session. */
+ * world, local player and inventory (mc_session_inventory) and sends what
+ * they produce. Return values follow the LOW client: connect returns 0 or
+ * -1, poll returns 1 after one packet, 0 on timeout and -1 on error, tick
+ * returns 0 or -1. The client, world, player and inventory stay owned by
+ * the session. */
 McSession *mc_session_create(char *error, size_t error_size);
 int mc_session_connect(McSession *session, const char *host, uint16_t port,
     const char *username, char *error, size_t error_size);
@@ -2684,6 +2854,16 @@ int mc_session_tick(McSession *session, const McPlayerInput *input,
 McClient *mc_session_client(McSession *session);
 McWorld *mc_session_world(McSession *session);
 McLocalPlayer *mc_session_player(McSession *session);
+/* Application callbacks for the session client. on_packet sees every
+ * received packet, in every state, right after the session applied it to
+ * its world, player and inventory (so mc_local_player_state already
+ * reflects it);
+ * on_state sees each connection state change. The payload is valid only
+ * during the call. The callbacks may read the world and the player
+ * (mc_local_player_state, mc_world_get_block) but must not poll, tick,
+ * send through or destroy the session. NULL removes them. */
+void mc_session_set_callbacks(McSession *session, const McCallbacks *callbacks,
+    void *userdata);
 void mc_session_destroy(McSession *session);
 
 /* ------------------------------------------------------------
@@ -2814,11 +2994,14 @@ typedef struct {
 typedef struct McInventory McInventory;
 
 /* Inventory of one local player: Inventory, InventoryMenu, the open menu,
- * the carried stack and the MultiPlayerGameMode state the hand keys use.
- * The player (and its world) must outlive the inventory; the inventory
- * reads the player's game mode, abilities and rotation, and keeps the
- * player's hand and armor items, which the physics reads, in step with its
- * slots.
+ * the carried stack, ItemCooldowns and the MultiPlayerGameMode state the
+ * hand keys use. A player has at most one inventory (a second create fails
+ * with MC_ERROR_INVALID_STATE until the first is destroyed). The player
+ * (and its world) must outlive the inventory; the inventory reads the
+ * player's game mode, abilities and rotation, and keeps the player's hand
+ * and armor items, which the physics reads, in step with its slots. The
+ * use_item sequence numbers are the world's
+ * (mc_world_set_prediction_sequence).
  *
  * apply_packet consumes protocol 777 PLAY clientbound packets (container
  * contents, slots, data, open/close, cursor, held slot, player inventory,
@@ -2868,8 +3051,9 @@ bool mc_inventory_data(const McInventory *inventory, int32_t index,
  * close; id 0 when only the player inventory screen is open).
  * select_trade, rename_item, set_beacon and set_slot_state are the merchant,
  * anvil, beacon and crafter screen actions. tick is MultiPlayerGameMode.tick
- * (set_carried_item when the selected slot changed); call it once at the
- * start of each client tick, before the hand keys and before
+ * (set_carried_item when the selected slot changed), which
+ * mc_local_player_tick also runs at the start of its tick; call it once at
+ * the start of each client tick only when the player is not ticked with
  * mc_local_player_tick.
  *
  * Hand keys (Minecraft.handleKeybinds, no menu but the InventoryMenu open):
@@ -2881,7 +3065,10 @@ bool mc_inventory_data(const McInventory *inventory, int32_t index,
  * an item is in use, pick_block and pick_entity the pick key (no local
  * prediction). creative_set_slot is
  * MultiPlayerGameMode.handleCreativeModeItemAdd (slot -1 is
- * handleCreativeModeItemDrop) and needs infinite materials. */
+ * handleCreativeModeItemDrop): it needs creative mode and no container menu
+ * open, sets the InventoryMenu slot locally first, as the creative screens
+ * do, and sends set_creative_mode_slot only with infinite materials and the
+ * item's features enabled. */
 bool mc_inventory_click(McInventory *inventory, int32_t container_id,
     int32_t slot, int32_t button, int32_t input, McPacketOutFn out,
     void *userdata, McError *error);
@@ -2945,7 +3132,11 @@ bool mc_world_light_update(McWorld *world, McError *error);
 bool mc_world_set_sky_light(McWorld *world, bool has_sky_light,
     McError *error);
 
-/* The inventory of the session's local player (owned by the session). */
+/* The inventory of the session's local player (owned by the session). The
+ * session feeds it every CONFIGURATION and PLAY packet and its sends go
+ * through the session client (pass out == NULL to its actions);
+ * mc_session_tick runs its MultiPlayerGameMode.tick and the use key, then
+ * the light part of ClientLevel.update. */
 McInventory *mc_session_inventory(McSession *session);
 
 #endif /* MC_MEDIUM_AVAILABLE */

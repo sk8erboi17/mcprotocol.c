@@ -8,8 +8,8 @@ the origin and translated here. Yaw 0 faces +Z (south), 90 faces -X.
 Scripts are lists of ticks; each tick holds keys (W S A D = movement,
 J = jump, C = sneak, R = sprint, U = use) and the camera yaw/pitch applied
 before the tick. The first seven keys are the trace "keys" field (FBLRJSP);
-use is recorded as a "#@ use" annotation because McPlayerInput has no use
-key.
+use is recorded as a "#@ use" annotation (McPlayerInput.use in the C replay)
+because the v1 keys field has seven keys.
 """
 
 from __future__ import annotations
