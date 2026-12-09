@@ -2853,6 +2853,8 @@ static void hf3_draw(HUiBuf *b, const HFont *f, const HF3Lines *left, const HF3L
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 
 /* ---- shaders (compiled at run time) ---- */
 
@@ -2945,6 +2947,29 @@ static const char *const kShaderSource =
     fragment float4 fs_overlay() {
         return float4(1.0, 1.0, 1.0, 0.8);
     }
+
+    struct HudIn {
+        float2 pos [[attribute(0)]];
+        float2 uv [[attribute(1)]];
+        float4 color [[attribute(2)]];
+    };
+    struct HudOut {
+        float4 position [[position]];
+        float2 uv;
+        float4 color;
+    };
+    vertex HudOut vs_hud(HudIn in [[stage_in]], constant float2 &scale [[buffer(1)]]) {
+        HudOut o;
+        o.position = float4(in.pos.x * scale.x - 1.0, 1.0 - in.pos.y * scale.y, 0.0, 1.0);
+        o.uv = in.uv;
+        o.color = in.color;
+        return o;
+    }
+    fragment float4 fs_hud(HudOut in [[stage_in]], texture2d<float> font [[texture(0)]],
+                           sampler smp [[sampler(0)]]) {
+        float4 c = font.sample(smp, in.uv);
+        return float4(in.color.rgb * c.rgb, in.color.a * c.a);
+    }
     );
 
 typedef struct {
@@ -2961,6 +2986,7 @@ typedef struct {
 #define FRAMES_IN_FLIGHT 3
 #define MAX_QUADS_PER_DRAW 65536U
 #define DYN_BUFFER_SIZE (512U * 1024U)
+#define HUD_BUFFER_SIZE (1024U * 1024U)
 
 /* ---- small math ---- */
 
@@ -3142,6 +3168,7 @@ typedef struct {
     const char *screenshot;
     int frames;
     int stats;
+    int f3;              /* start with the F3 debug screen on */
     int distance;
     int width, height;
     int has_yaw, has_pitch;
@@ -3202,7 +3229,7 @@ static const char *assets_find(const char *arg)
 
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay;
+    id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay, psHud;
     id<MTLDepthStencilState> dsWrite, dsNoWrite, dsNone;
     id<MTLSamplerState> sampler;
     id<MTLBuffer> indexBuffer;
@@ -3254,6 +3281,18 @@ static const char *assets_find(const char *arg)
     int statSections, statDrawn, statDraws;
     long statFrames;
 
+    /* the F3 debug screen */
+    HFont hudFont;
+    BOOL hudFontOK, showDebug;
+    id<MTLTexture> fontTexture;
+    id<MTLBuffer> hudRing[FRAMES_IN_FLIGHT];
+    HUiBuf hudBuf;
+    char cpuBrand[128];
+    double physicalMB, residentMB, residentTime;
+    double fpsWindowStart, emaCpu, emaGpu;
+    int fpsFrames, fpsShown;
+    int statEntitiesDrawn;
+
     MTKView *view;
     NSWindow *window;
 }
@@ -3286,6 +3325,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         resultLock = [[NSLock alloc] init];
         statsLock = [[NSLock alloc] init];
         atomic_init(&inflight, 0);
+        showDebug = options.f3 != 0;
         yaw = options.has_yaw ? options.yaw : 0.0f;
         pitch = options.has_pitch ? options.pitch : 0.0f;
         lastChunkX = lastChunkZ = 1 << 30;
@@ -3422,7 +3462,24 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                            vertexDesc:nil depth:YES];
     psOverlay = [self pipelineWithLibrary:lib vertex:@"vs_overlay" fragment:@"fs_overlay" pass:-1
                                     blend:YES vertexDesc:nil depth:YES];
-    if (psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
+    {
+        MTLVertexDescriptor *hd = [[MTLVertexDescriptor alloc] init];
+
+        hd.attributes[0].format = MTLVertexFormatFloat2;
+        hd.attributes[0].offset = offsetof(HUiVertex, x);
+        hd.attributes[0].bufferIndex = 0;
+        hd.attributes[1].format = MTLVertexFormatFloat2;
+        hd.attributes[1].offset = offsetof(HUiVertex, u);
+        hd.attributes[1].bufferIndex = 0;
+        hd.attributes[2].format = MTLVertexFormatUChar4Normalized;
+        hd.attributes[2].offset = offsetof(HUiVertex, r);
+        hd.attributes[2].bufferIndex = 0;
+        hd.layouts[0].stride = sizeof(HUiVertex);
+        hd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        psHud = [self pipelineWithLibrary:lib vertex:@"vs_hud" fragment:@"fs_hud" pass:-1
+                                    blend:YES vertexDesc:hd depth:YES];
+    }
+    if (psHud == nil || psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
             psOverlay == nil) {
         return NO;
     }
@@ -3471,6 +3528,37 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead;
     atlasTexture = [device newTextureWithDescriptor:td];
+    /* the HUD font (the vanilla ASCII page) and what the F3 screen reports about the machine */
+    if (hfont_load(&hudFont, assetsDir) == 0) {
+        MTLTextureDescriptor *fd = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:(NSUInteger)hudFont.texW height:(NSUInteger)hudFont.texH mipmapped:NO];
+        int i;
+
+        fd.usage = MTLTextureUsageShaderRead;
+        fontTexture = [device newTextureWithDescriptor:fd];
+        [fontTexture replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)hudFont.texW,
+            (NSUInteger)hudFont.texH) mipmapLevel:0 withBytes:hudFont.rgba
+            bytesPerRow:(NSUInteger)hudFont.texW * 4U];
+        for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            hudRing[i] = [device newBufferWithLength:HUD_BUFFER_SIZE
+                                             options:MTLResourceStorageModeShared];
+        }
+        hudFontOK = YES;
+    } else {
+        fprintf(stderr, "render: font not found under %s/minecraft/font: no F3 screen\n", assetsDir);
+    }
+    {
+        size_t len = sizeof(cpuBrand);
+        uint64_t mem = 0;
+        size_t memLen = sizeof(mem);
+
+        if (sysctlbyname("machdep.cpu.brand_string", cpuBrand, &len, NULL, 0) != 0) cpuBrand[0] = '\0';
+        cpuBrand[sizeof(cpuBrand) - 1U] = '\0';
+        if (sysctlbyname("hw.memsize", &mem, &memLen, NULL, 0) == 0) {
+            physicalMB = (double)mem / 1048576.0;
+        }
+    }
     inflightSemaphore = dispatch_semaphore_create(FRAMES_IN_FLIGHT);
     workQueue = dispatch_queue_create("high.mesh", DISPATCH_QUEUE_SERIAL);
     statsStart = now_seconds();
@@ -3944,7 +4032,8 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     id<MTLRenderCommandEncoder> enc;
     VisibleSection *vis;
     size_t nvis = 0, vertices = 0;
-    int draws = 0, i;
+    int draws = 0, i, entsDrawn = 0;
+    double feetY;
     HVertexBuf dyn;
     int camOrigin[3];
 
@@ -3954,6 +4043,7 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     ex = a.x + (b.x - a.x) * partial;
     ey = a.y + (b.y - a.y) * partial;
     ez = a.z + (b.z - a.z) * partial;
+    feetY = ey;
     if ((b.flags & MC_PLAYER_FLAG_CROUCHING) != 0U) eye = 1.27;
     if ((b.flags & MC_PLAYER_FLAG_SWIMMING) != 0U) eye = 0.4;
     ey += eye;
@@ -4035,6 +4125,7 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
             entity_color(es.type_id, &r, &g, &bl);
             hm_emit_box(mesher, &tmp, es.min_x, es.min_y, es.min_z, es.max_x, es.max_y,
                 es.max_z, r, g, bl, 255);
+            entsDrawn++;
         }
         mc_error_clear(&err);
         if (gotPosition && mc_local_player_pick(mc_session_player(session), &target, &err) &&
@@ -4162,14 +4253,110 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
         [enc setVertexBytes:p length:sizeof(p) atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
     }
-    [enc endEncoding];
-    if (drawable != nil) [cb presentDrawable:drawable];
     [statsLock lock];
     statVertices = vertices;
     statSections = (int)sections.count;
     statDrawn = (int)nvis;
     statDraws = draws;
+    statEntitiesDrawn = entsDrawn;
     [statsLock unlock];
+    if (showDebug && hudFontOK) {
+        [self drawDebugScreen:enc width:w height:h slot:slot x:ex y:feetY z:ez];
+    }
+    [enc endEncoding];
+    if (drawable != nil) [cb presentDrawable:drawable];
+}
+
+/* The F3 screen: the lines of hf3_left/hf3_right as quads in GUI pixels, drawn
+ * orthographic and alpha blended after the 3D scene. */
+- (void)drawDebugScreen:(id<MTLRenderCommandEncoder>)enc width:(NSUInteger)w height:(NSUInteger)h
+    slot:(NSUInteger)slot x:(double)fx y:(double)fy z:(double)fz
+{
+    HF3Info in;
+    HF3Lines left, right;
+    McWorld *world = mc_session_world(session);
+    McBlockTarget bt;
+    McEntityTarget et;
+    McError err;
+    int gui = hui_gui_scale((int)w, (int)h);
+    int bx = (int)floor(fx), by = (int)floor(fy), bz = (int)floor(fz);
+    int32_t sky = 0, blk = 0;
+    double now = now_seconds();
+    size_t count, maxVertices = HUD_BUFFER_SIZE / sizeof(HUiVertex);
+    float scale[2];
+
+    if (now - residentTime > 1.0 || residentMB == 0.0) {
+        mach_task_basic_info_data_t info;
+        mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+
+        residentTime = now;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &n) == KERN_SUCCESS) {
+            residentMB = (double)info.resident_size / 1048576.0;
+        }
+    }
+    memset(&in, 0, sizeof(in));
+    in.fps = fpsShown;
+    [statsLock lock];
+    in.sectionsDrawn = statDrawn;
+    in.sectionsMeshed = statSections;
+    in.entitiesDrawn = statEntitiesDrawn;
+    in.vertices = statVertices;
+    in.draws = statDraws;
+    in.haveFrameTimes = emaCpu > 0.0 && emaGpu > 0.0;
+    in.cpuMs = emaCpu;
+    in.gpuMs = emaGpu;
+    [statsLock unlock];
+    in.entitiesTotal = entityCount;
+    in.x = fx; in.y = fy; in.z = fz;
+    in.yaw = yaw; in.pitch = pitch;
+    if (gotPosition && mc_world_light(world, bx, by, bz, &sky, &blk)) {
+        in.haveLight = true;
+        in.sky = (int)sky;
+        in.block = (int)blk;
+    }
+    in.blocks = blocks;
+    mc_error_clear(&err);
+    if (gotPosition && mc_local_player_pick(mc_session_player(session), &bt, &err) && bt.hit) {
+        int state = mc_world_get_block(world, bt.x, bt.y, bt.z);
+
+        if (state >= 0) {
+            in.haveBlock = true;
+            in.blockX = bt.x; in.blockY = bt.y; in.blockZ = bt.z;
+            in.blockState = state;
+        }
+    }
+    mc_error_clear(&err);
+    if (gotPosition && mc_local_player_pick_entity(mc_session_player(session), &et, &err) && et.hit) {
+        in.haveEntity = true;
+        in.entityId = et.entity_id;
+        in.entityType = et.type_id;
+    }
+    in.gpu = device.name.UTF8String;
+    in.cpu = cpuBrand;
+    in.displayW = (int)w;
+    in.displayH = (int)h;
+    in.guiScale = gui;
+    in.residentMB = residentMB;
+    in.physicalMB = physicalMB;
+    in.queued = atomic_load(&inflight) + (ncands - candCursor);
+    hf3_left(&left, &in);
+    hf3_right(&right, &in);
+    hudBuf.count = 0;
+    hf3_draw(&hudBuf, &hudFont, &left, &right, (int)w / gui, true);
+    count = hudBuf.count < maxVertices ? hudBuf.count : maxVertices;
+    count -= count % 4U;
+    if (count == 0U) return;
+    memcpy(hudRing[slot].contents, hudBuf.v, count * sizeof(HUiVertex));
+    scale[0] = 2.0f * (float)gui / (float)w;
+    scale[1] = 2.0f * (float)gui / (float)h;
+    [enc setRenderPipelineState:psHud];
+    [enc setDepthStencilState:dsNone];
+    [enc setVertexBuffer:hudRing[slot] offset:0 atIndex:0];
+    [enc setVertexBytes:scale length:sizeof(scale) atIndex:1];
+    [enc setFragmentTexture:fontTexture atIndex:0];
+    [enc setFragmentSamplerState:sampler atIndex:0];
+    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(count / 4U) * 6U
+        indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
 }
 
 /* One frame: game step, section scheduling, GPU work. Returns the encoded
@@ -4184,6 +4371,12 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     dispatch_semaphore_wait(inflightSemaphore, DISPATCH_TIME_FOREVER);
     cpu0 = now_seconds();
     lastFrameTime = cpu0;
+    fpsFrames++;
+    if (cpu0 - fpsWindowStart >= 0.5) {
+        if (fpsWindowStart > 0.0) fpsShown = (int)((double)fpsFrames / (cpu0 - fpsWindowStart) + 0.5);
+        fpsWindowStart = cpu0;
+        fpsFrames = 0;
+    }
     frameSlot = (frameSlot + 1) % FRAMES_IN_FLIGHT;
     [self pumpGame];
     for (int k = 0; k < nrefresh; k++) {
@@ -4223,12 +4416,18 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
 
             [self->statsLock lock];
             samples_add(&self->gpuSamples, gpu);
+            self->emaGpu = self->emaGpu > 0.0 ? self->emaGpu * 0.9 + gpu * 0.1 : gpu;
             [self->statsLock unlock];
             dispatch_semaphore_signal(sem);
         }];
     }
     [statsLock lock];
-    samples_add(&cpuSamples, (now_seconds() - cpu0) * 1000.0);
+    {
+        double cpu = (now_seconds() - cpu0) * 1000.0;
+
+        samples_add(&cpuSamples, cpu);
+        emaCpu = emaCpu > 0.0 ? emaCpu * 0.9 + cpu * 0.1 : cpu;
+    }
     statFrames++;
     [statsLock unlock];
     if (opt.stats && opt.screenshot != NULL && now_seconds() - statsStart >= 1.0) [self printStats];
@@ -4473,6 +4672,9 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     }
     [sections removeAllObjects];
     hm_mesh_free(&workMesh);
+    hfont_free(&hudFont);
+    free(hudBuf.v);
+    hudBuf.v = NULL;
     free(cands);
     cands = NULL;
     if (mesher != NULL) { hm_destroy(mesher); mesher = NULL; }
@@ -4501,6 +4703,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     HighEngine *en = self.engine;
 
     if (e.keyCode == 53) { [en releaseMouse]; return; }   /* Esc */
+    if (e.keyCode == 99) {                                /* F3: the debug screen, also with the mouse free */
+        if (!e.isARepeat) en->showDebug = !en->showDebug;
+        return;
+    }
     if (e.keyCode < 256) en->keys[e.keyCode] = YES;
 }
 
@@ -4562,6 +4768,7 @@ static void usage(const char *prog)
         "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkc]  (dev: keys held for the run)\n"
+        "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
         "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
         "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog);
@@ -4601,6 +4808,7 @@ int main(int argc, char **argv)
             if (sscanf(argv[++i], "%dx%d", &opt.width, &opt.height) != 2) { usage(argv[0]); return 2; }
         } else if (strcmp(a, "--hold") == 0 && more) opt.hold = argv[++i];
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
+        else if (strcmp(a, "--f3") == 0 || strcmp(a, "--debug") == 0) opt.f3 = 1;
         else { usage(argv[0]); return 2; }
     }
     if (opt.host == NULL || opt.host[0] == '\0' || opt.port <= 0 || opt.port > 65535) {
