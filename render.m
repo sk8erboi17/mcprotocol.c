@@ -8905,8 +8905,15 @@ static void em_on_registry(EmCtx *cx, const unsigned char *payload, size_t size)
             strcmp(key + 10, "cat_variant") != 0 && strcmp(key + 10, "wolf_variant") != 0 && strcmp(key + 10, "frog_variant") != 0) {
         return;
     }
-    if (cx->nreg >= EM_REG_MAX || !pm_read_varint(&p, end, &count) || count < 0) return;
-    r = &cx->reg[cx->nreg];
+    if (!pm_read_varint(&p, end, &count) || count < 0) return;
+    {
+        int ri;
+
+        for (ri = 0; ri < cx->nreg && strcmp(cx->reg[ri].key, key + 10) != 0; ri++) {}
+        if (ri == EM_REG_MAX) return;
+        if (ri == cx->nreg) cx->nreg++;
+        r = &cx->reg[ri];
+    }
     memset(r, 0, sizeof(*r));
     snprintf(r->key, sizeof(r->key), "%s", key + 10);
     for (i = 0; i < count; i++) {
@@ -8917,9 +8924,14 @@ static void em_on_registry(EmCtx *cx, const unsigned char *payload, size_t size)
         nm = strncmp(id, "minecraft:", 10) == 0 ? id + 10 : id;
         if (i < EM_REG_ENTRIES) snprintf(r->name[i], sizeof(r->name[i]), "%s", nm);
         r->n = i + 1 < EM_REG_ENTRIES ? i + 1 : EM_REG_ENTRIES;
-        if (*p++ != 0 && !em_nbt_skip(&p, end, p < end ? *p++ : 0, 0)) break;
+        if (*p++ != 0) {
+            int nt;
+
+            if (p >= end) break;
+            nt = *p++;
+            if (!em_nbt_skip(&p, end, nt, 0)) break;
+        }
     }
-    cx->nreg++;
 }
 
 /* the play packets that carry what the models need: add_entity (type, head yaw), remove_entities, rotate_head,
@@ -8960,6 +8972,7 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
         slot->a.yHeadRot = pm_angle(p[2]);
         slot->a.yRot = pm_angle(p[1]);
         slot->swellDir = -1;
+        slot->variant = -1;   /* the accessor default is TEMPERATE; it is only sent when it differs */
         slot->villagerType = 2;
         slot->walkScale = 1.0f;
         break;
@@ -10289,8 +10302,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     PReader r = {payload, size, 0};
     int sy;
 
+    if (state == MC_STATE_CONFIGURATION && id == 7) em_on_registry(&em_ctx, payload, size);   /* registry_data */
     if (state != MC_STATE_PLAY) return;
     pm_on_packet(&pm, id, payload, size);
+    em_on_packet(&em_ctx, id, payload, size);
     switch (id) {
     case PKT_LOGIN: {
         joined = 1; lastHealth = 20.0f; deadTicks = 0; pickupCount = 0;
@@ -10535,6 +10550,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
         pm_tick(&pm, mesher, mc_session_world(session), mc_session_player(session), &curState, gotPosition,
             opt.name, heldItem != NULL && heldItem->count > 0 ? heldItem->item_id : 0);
+        em_tick(&em_ctx, mc_session_world(session));
     }
     /* A dead player gets no more chunks from the server until it requests a respawn; there is
      * no death screen yet, so ask after 1.5 s like the vanilla Respawn button would. */
@@ -11082,6 +11098,11 @@ static int cmp_far_first(const void *a, const void *b)
                     fabs(es.z - ez) > 60.0 || fabs(es.y - ey) > 60.0) {
                 continue;
             }
+            if (em_has_model(es.type_id)) {
+                EmEnt *me = em_find(&em_ctx, entityIds[i]);
+
+                if (me != NULL && me->a.init) continue;   /* drawn as a model below */
+            }
             if (es.type_id == PM_PLAYER_TYPE) {
                 PmEnt *pe = pm_find(&pm, entityIds[i]);
 
@@ -11205,6 +11226,21 @@ static int cmp_far_first(const void *a, const void *b)
                     &psky, &pblk);
                 pm_emit_player(&tmp, &pm, pe, (float)partial, pos, 0, 0.0f, 0.0f, pe->pose == MC_POSE_SWIMMING, (int)psky,
                     (int)pblk);
+                entsDrawn++;
+            }
+            for (k = 0; k < em_ctx.n; k++) {
+                const EmEnt *me = &em_ctx.ent[k];
+                double pos[3];
+
+                if (!me->used || !me->a.init || tmp.count + 3000U > capVerts) continue;
+                pos[0] = pm_lerpd(partial, me->a.xo, me->a.x);
+                pos[1] = pm_lerpd(partial, me->a.yo, me->a.y);
+                pos[2] = pm_lerpd(partial, me->a.zo, me->a.z);
+                if (fabs(pos[0] - ex) > 60.0 || fabs(pos[1] - ey) > 60.0 || fabs(pos[2] - ez) > 60.0) continue;
+                psky = 15; pblk = 0;
+                mc_world_light(world, (int32_t)floor(pos[0]), (int32_t)floor(pos[1] + me->eye), (int32_t)floor(pos[2]),
+                    &psky, &pblk);
+                em_emit_entity(&tmp, &em_ctx, &em_sprites, mesher, me, (float)partial, pos, (int)psky, (int)pblk);
                 entsDrawn++;
             }
             if (pm.hasLocal && pm.perspective != 0 && gotPosition && pm.local.a.init && pm.local.hasSprite &&
