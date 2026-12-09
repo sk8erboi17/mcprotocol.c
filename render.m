@@ -7426,6 +7426,10 @@ static int cmp_far_first(const void *a, const void *b)
 
         [enc setRenderPipelineState:pass_i == 0 ? psSolid : psCutout];
         [enc setDepthStencilState:dsWrite];
+        /* the terrain pipelines cull back faces as the vanilla ones do (RenderPipelines default):
+         * a zero-thickness model such as leaf_litter has an up and a down face on one plane */
+        [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+        [enc setCullMode:MTLCullModeBack];
         for (k = nvis; k-- > 0;) {
             SectionGPU *s = vis[k].s;
             float org[4];
@@ -7445,6 +7449,8 @@ static int cmp_far_first(const void *a, const void *b)
         if (pass_i == 1 && itemQuads > 0U) {
             float org[4];
 
+            [enc setCullMode:MTLCullModeNone];
+
             org[0] = (float)((double)camOrigin[0] - ex);
             org[1] = (float)((double)camOrigin[1] - ey);
             org[2] = (float)((double)camOrigin[2] - ez);
@@ -7457,6 +7463,8 @@ static int cmp_far_first(const void *a, const void *b)
         }
         if (pass_i == 0 && dyn.count > 0U) {
             float org[4];
+
+            [enc setCullMode:MTLCullModeNone];
 
             org[0] = (float)((double)camOrigin[0] - ex);
             org[1] = (float)((double)camOrigin[1] - ey);
