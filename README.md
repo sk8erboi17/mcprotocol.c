@@ -1362,7 +1362,7 @@ Fn). Dev flags:
 `--stats` (one line per second: fps, CPU and GPU ms, mesh ms per section),
 `--screenshot out.png --frames N` (offscreen, no window; with `--stats` it prints
 a summary of the N measured frames), `--f3` (or `--debug`: start with the debug
-screen on, so a `--screenshot` shows it), `--distance CHUNKS`, `--yaw`, `--pitch`.
+screen on, so a `--screenshot` shows it), `--distance CHUNKS`, `--yaw`, `--pitch`, `--perspective 0|1|2`.
 
 The F3 screen is a 2D pass after the 3D scene (orthographic, alpha blended) in
 the real vanilla font: `minecraft/font/include/default.json` names the ASCII
@@ -1419,7 +1419,7 @@ Dev flags: `--size WxH`, `--fov DEG`, `--hotbar N`, `--inventory`,
 `--tick N --partial F` (pin the hand animation: the swing at tick N, or with
 `--use eat|drink|bow|block|brush|trident|crossbow` that use animation with N
 ticks used), `--skin`, `--left-handed`, `--wait S`. `make test-high` runs the
-mesher, text (F3: glyph metrics from the real `ascii.png`, text-to-quads, F3 lines) and HUD unit tests (`tests/high_mesh_test.c`, `tests/high_text_test.c`, `tests/high_hud_test.c`
+mesher, text (F3: glyph metrics from the real `ascii.png`, text-to-quads, F3 lines), HUD and player model unit tests (`tests/high_mesh_test.c`, `tests/high_text_test.c`, `tests/high_hud_test.c`, `tests/high_model_test.c`
 include `render.m` with `RENDER_NO_METAL`, so they need no GPU; the HUD tests
 need the assets for the model checks).
 
@@ -1432,7 +1432,7 @@ into cells), the hand uses a painter order instead of a depth buffer, the
 use-item state is driven from an item table (food needs hunger, bows need no
 arrows) because MEDIUM does not expose it, durability bars, the
 `gui_light: front` shading of flat items in hand, stacks of dropped items drawn
-as one copy, other entities are boxes, particles, sound, biome colours (plains
+as one copy, entities other than players and dropped items are boxes, particles, sound, biome colours (plains
 tints only), day/night, block entities (chests, signs, beds), the equipped
 armor on entities.
 
@@ -1457,6 +1457,49 @@ Nothing is drawn on purpose for air, `barrier`, `light`, `structure_void`,
 particles), the wall states with no post and no side (they never occur), and the top
 half of a pitcher crop at its first age. `tools/live/high_museum.py` builds a block
 museum on a local vanilla server to look at all of it with `--screenshot`.
+
+### F5 camera and the player model
+
+F5 cycles the camera like vanilla `CameraType`: first person, third person back,
+third person front. The third-person camera sits 4 blocks behind (or in front of,
+view flipped) the eye along the look vector and is pulled in by the eight 0.1
+corner clips of `Camera.getMaxZoom` (`mc_local_player_clip_visual`, Block.VISUAL:
+glass, panes and bars are see-through, snow layers and fences use their visual
+shape). The eye height eases like `Camera.eyeHeight`, and the position is
+interpolated with the partial tick. The crosshair stays, mouse look is unchanged,
+and the local player's own body is drawn in third person (never in first person).
+The first-person hands are drawn only in first person; the HUD, the F3 screen
+and the crosshair work in all three views.
+`--perspective 0|1|2` picks the starting camera, also for `--screenshot`.
+
+Every tracked player (and the local one in third person) is drawn with the real
+`PlayerModel` layout: head, hat, body, jacket, arms, sleeves, legs and pants as
+cuboids with the vanilla UV mapping, wide or slim, from
+`textures/entity/player/{wide,slim}/*.png` in the assets (the skins live in the
+block atlas). Offline players get `DefaultPlayerSkin` from the UUID hash; there is
+no skin server lookup, so every player wears one of the 18 default skins, and the
+skin parts mask (`set_entity_data`) decides which overlay layers show. The
+animation is ported from the real classes and runs at 20 Hz with the partial
+tick: `HumanoidModel.setupAnim` (walk swing, sneak, riding, swimming, crawling,
+fall flying head, item/bow/crossbow/block/spyglass/horn/brush arm poses, attack
+swing, arm sway), `WalkAnimationState`, `LivingEntity` body and head turn,
+`SwingState` (swing_animation), swim amount, the `LivingEntityRenderer` and
+`AvatarRenderer` transforms and the entity light. A held item shows as the item
+arm pose only; the item itself is not drawn on a player model.
+
+`tools/model_oracle` runs the real 26.3 classes (numbers only, nothing of Mojang's
+code is copied) and writes `tests/fixtures/model/model.trace`: the model parts and
+cuboid polygons, seven animation scenarios (walk, sprint with turns, backpedal,
+swing, head turn, swim, sneak) at three partial ticks, 1500 random
+`AvatarRenderState` poses, 344 third-person camera cases against a block scene
+and the default skin of 65 UUIDs. `tests/high_model_test.c` compares the C port to
+it (animation exact to the last float bit, camera to 1e-6);
+`sh tools/model_oracle/run.sh --check` verifies the fixture is current.
+
+Not ported: capes and elytra, armor and held item rendering, the item
+animations of spears and tridents beyond the arm pose, other entity models, name
+tags, the hurt tint, the sleeping pose (the player is hidden while in bed),
+frozen shaking, and the mount seat offsets.
 
 ## Verification
 

@@ -2353,6 +2353,7 @@ static void hv_set(const HVertexBuf *b, HVertex *v, double x, double y, double z
     v->blk = to_byte(blk);
 }
 
+
 static int cell_opaque(HMesher *m, const Cache *c, int idx)
 {
     int st = c->st[idx];
@@ -5649,6 +5650,1293 @@ static void hud_emit_item_entity(HVertexBuf *buf, const HItemMesh *mesh, double 
 
 /* ===== HUD END ===== */
 
+/* ===== PLAYER MODEL BEGIN ===== */
+/* F5 camera and the player model of 26.3 (PlayerModel / HumanoidModel, the
+ * LivingEntityRenderer state and the third-person Camera), ported from the
+ * real classes. Everything between the PLAYER MODEL markers is pure C: the
+ * Objective-C part only calls pm_* from a few hooks (key F5, camera set-up,
+ * the entity draw loop and the packet callback). tests/high_model_test.c checks
+ * the animation, geometry and camera numbers against tools/model_oracle. */
+
+#define PM_PLAYER_TYPE 159          /* BuiltInRegistries.ENTITY_TYPE id of minecraft:player */
+#define PM_MAX_PLAYERS 256
+
+static const float PM_PI = 3.14159265358979323846f;
+static const float PM_DEG = (float)(3.14159265358979323846 / 180.0);
+
+/* ---- Mth (floats exactly as Java does them) ---- */
+
+static float pm_sin_tab[65536];
+static int pm_tab_ready;
+
+static void pm_init_tables(void)
+{
+    int i;
+
+    if (pm_tab_ready) return;
+    for (i = 0; i < 65536; i++) pm_sin_tab[i] = (float)sin((double)i / 10430.378350470453);
+    pm_tab_ready = 1;
+}
+
+static float pm_sin(double x)
+{
+    pm_init_tables();
+    return pm_sin_tab[(int)((long long)(x * 10430.378350470453) & 65535LL)];
+}
+
+static float pm_cos(double x)
+{
+    pm_init_tables();
+    return pm_sin_tab[(int)((long long)(x * 10430.378350470453 + 16384.0) & 65535LL)];
+}
+
+static float pm_sqrtf(float x) { return (float)sqrt((double)x); }
+static float pm_lerp(float a, float p0, float p1) { return p0 + a * (p1 - p0); }
+static double pm_lerpd(double a, double p0, double p1) { return p0 + a * (p1 - p0); }
+static float pm_clamp(float v, float lo, float hi) { return v < lo ? lo : (v < hi ? v : hi); }
+static int pm_sign(float x) { return x == 0.0f ? 0 : (x > 0.0f ? 1 : -1); }
+
+static float pm_wrap_degrees(float angle)
+{
+    float n = fmodf(angle, 360.0f);
+
+    if (n >= 180.0f) n -= 360.0f;
+    if (n < -180.0f) n += 360.0f;
+    return n;
+}
+
+static double pm_wrap_degrees_d(double angle)
+{
+    double n = fmod(angle, 360.0);
+
+    if (n >= 180.0) n -= 360.0;
+    if (n < -180.0) n += 360.0;
+    return n;
+}
+
+static double pm_rot_lerp_d(double a, double from, double to) { return from + a * pm_wrap_degrees_d(to - from); }
+
+static float pm_rot_lerp(float a, float from, float to) { return from + a * pm_wrap_degrees(to - from); }
+
+static float pm_rot_lerp_rad(float a, float from, float to)
+{
+    float diff = to - from;
+
+    while (diff < -PM_PI) diff += (float)(3.14159265358979323846 * 2);
+    while (diff >= PM_PI) diff -= (float)(3.14159265358979323846 * 2);
+    return from + a * diff;
+}
+
+static float pm_ease_out_quart(float x)
+{
+    float t = 1.0f - x;
+
+    return 1.0f - (t * t) * (t * t);
+}
+
+/* ---- the pose of the seven animated parts ---- */
+
+enum { PM_HEAD, PM_BODY, PM_RARM, PM_LARM, PM_RLEG, PM_LLEG, PM_NPARTS };
+
+typedef struct {
+    float x, y, z, rx, ry, rz;
+} PmPart;
+
+typedef struct {
+    PmPart p[PM_NPARTS];
+} PmPose;
+
+/* HumanoidModel.ArmPose ordinals */
+enum { PM_ARM_EMPTY, PM_ARM_ITEM, PM_ARM_BLOCK, PM_ARM_BOW, PM_ARM_TRIDENT, PM_ARM_CROSSBOW_CHARGE,
+    PM_ARM_CROSSBOW_HOLD, PM_ARM_SPYGLASS, PM_ARM_TOOT_HORN, PM_ARM_BRUSH, PM_ARM_SPEAR };
+
+/* The AvatarRenderState fields HumanoidModel.setupAnim reads. */
+typedef struct {
+    float swimAmount, xRot, yRot;
+    int isFallFlying;
+    float walkPos, walkSpeed, speedValue;
+    int isPassenger, isUsingItem;
+    int useHand;               /* 0 main, 1 off */
+    int mainArm;               /* 0 right, 1 left */
+    int rightPose, leftPose;
+    float maxCharge, ticksUsing;
+    int isCrouching;
+    float ageInTicks;
+    float swingAnimation;
+    int swingHand;             /* -1 no current swing, 0 main, 1 off */
+    int swingType;             /* SwingAnimationType: 0 none, 1 whack, 2 stab */
+    float ageScale;
+} PmState;
+
+static void pm_pose_reset(PmPose *po)
+{
+    memset(po, 0, sizeof(*po));
+    po->p[PM_RARM].x = -5.0f; po->p[PM_RARM].y = 2.0f;
+    po->p[PM_LARM].x = 5.0f;  po->p[PM_LARM].y = 2.0f;
+    po->p[PM_RLEG].x = -1.9f; po->p[PM_RLEG].y = 12.0f;
+    po->p[PM_LLEG].x = 1.9f;  po->p[PM_LLEG].y = 12.0f;
+}
+
+static int pm_two_handed(int pose)
+{
+    return pose == PM_ARM_BOW || pose == PM_ARM_CROSSBOW_CHARGE || pose == PM_ARM_CROSSBOW_HOLD;
+}
+
+static int pm_affects_offhand(int pose)
+{
+    return pm_two_handed(pose) || pose == PM_ARM_TRIDENT;
+}
+
+static float pm_quadratic_arm(float x) { return -65.0f * x + x * x; }
+
+static void pm_pose_blocking_arm(PmPose *po, PmPart *arm, int right)
+{
+    arm->rx = arm->rx * 0.5f - 0.9424779f
+        + pm_clamp(po->p[PM_HEAD].rx, (float)(-3.14159265358979323846 * 4.0 / 9.0), 0.43633232f);
+    arm->ry = (right ? -30.0f : 30.0f) * PM_DEG
+        + pm_clamp(po->p[PM_HEAD].ry, (float)(-3.14159265358979323846 / 6), (float)(3.14159265358979323846 / 6));
+}
+
+static void pm_pose_arm(const PmState *st, PmPose *po, int right)
+{
+    PmPart *arm = &po->p[right ? PM_RARM : PM_LARM];
+    PmPart *rarm = &po->p[PM_RARM], *larm = &po->p[PM_LARM];
+    const PmPart *head = &po->p[PM_HEAD];
+    int pose = right ? st->rightPose : st->leftPose;
+
+    switch (pose) {
+    case PM_ARM_EMPTY:
+        arm->ry = 0.0f;
+        break;
+    case PM_ARM_ITEM:
+        arm->rx = arm->rx * 0.5f - (float)(3.14159265358979323846 / 10);
+        arm->ry = 0.0f;
+        break;
+    case PM_ARM_BLOCK:
+        pm_pose_blocking_arm(po, arm, right);
+        break;
+    case PM_ARM_BOW:
+        if (right) {
+            rarm->ry = -0.1f + head->ry;
+            larm->ry = 0.1f + head->ry + 0.4f;
+        } else {
+            rarm->ry = -0.1f + head->ry - 0.4f;
+            larm->ry = 0.1f + head->ry;
+        }
+        rarm->rx = (float)(-3.14159265358979323846 / 2) + head->rx;
+        larm->rx = (float)(-3.14159265358979323846 / 2) + head->rx;
+        break;
+    case PM_ARM_TRIDENT:
+        arm->rx = arm->rx * 0.5f - PM_PI;
+        arm->ry = 0.0f;
+        break;
+    case PM_ARM_CROSSBOW_CHARGE: {
+        PmPart *holding = right ? rarm : larm;
+        PmPart *pulling = right ? larm : rarm;
+        float useTicks = pm_clamp(st->ticksUsing, 0.0f, st->maxCharge);
+        float alpha = useTicks / st->maxCharge;
+
+        holding->ry = right ? -0.8f : 0.8f;
+        holding->rx = -0.97079635f;
+        pulling->rx = holding->rx;
+        pulling->ry = pm_lerp(alpha, 0.4f, 0.85f) * (right ? 1 : -1);
+        pulling->rx = pm_lerp(alpha, pulling->rx, (float)(-3.14159265358979323846 / 2));
+        break;
+    }
+    case PM_ARM_CROSSBOW_HOLD: {
+        PmPart *holding = right ? rarm : larm;
+        PmPart *shooting = right ? larm : rarm;
+
+        holding->ry = (right ? -0.3f : 0.3f) + head->ry;
+        shooting->ry = (right ? 0.6f : -0.6f) + head->ry;
+        holding->rx = (float)(-3.14159265358979323846 / 2) + head->rx + 0.1f;
+        shooting->rx = -1.5f + head->rx;
+        break;
+    }
+    case PM_ARM_SPYGLASS:
+        arm->rx = pm_clamp(head->rx - 1.9198622f - (st->isCrouching ? (float)(3.14159265358979323846 / 12) : 0.0f),
+            -2.4f, 3.3f);
+        arm->ry = right ? head->ry - (float)(3.14159265358979323846 / 12) : head->ry + (float)(3.14159265358979323846 / 12);
+        break;
+    case PM_ARM_TOOT_HORN:
+        arm->rx = pm_clamp(head->rx, -1.2f, 1.2f) - 1.4835298f;
+        arm->ry = right ? head->ry - (float)(3.14159265358979323846 / 6) : head->ry + (float)(3.14159265358979323846 / 6);
+        break;
+    case PM_ARM_BRUSH:
+        arm->rx = arm->rx * 0.5f - (float)(3.14159265358979323846 / 5);
+        arm->ry = 0.0f;
+        break;
+    default:
+        break;   /* SPEAR: SpearAnimations are not ported */
+    }
+}
+
+static void pm_attack_animation(const PmState *st, PmPose *po)
+{
+    PmPart *head = &po->p[PM_HEAD], *body = &po->p[PM_BODY], *rarm = &po->p[PM_RARM], *larm = &po->p[PM_LARM];
+    int swingArm;
+    float ageScale;
+
+    if (st->swingAnimation <= 0.0f || st->swingHand < 0) return;
+    swingArm = st->swingHand == 0 ? st->mainArm : 1 - st->mainArm;   /* InteractionHand.asArm */
+    body->ry = pm_sin((double)(pm_sqrtf(st->swingAnimation) * (float)(3.14159265358979323846 * 2))) * 0.2f;
+    if (swingArm == 1) body->ry *= -1.0f;
+    ageScale = st->ageScale;
+    rarm->z = pm_sin((double)body->ry) * 5.0f * ageScale;
+    rarm->x = -pm_cos((double)body->ry) * 5.0f * ageScale;
+    larm->z = -pm_sin((double)body->ry) * 5.0f * ageScale;
+    larm->x = pm_cos((double)body->ry) * 5.0f * ageScale;
+    rarm->ry = rarm->ry + body->ry;
+    larm->ry = larm->ry + body->ry;
+    larm->rx = larm->rx + body->ry;
+    if (st->swingType == 1) {
+        float aa = pm_sin((double)(pm_ease_out_quart(st->swingAnimation) * PM_PI));
+        float bb = pm_sin((double)(st->swingAnimation * PM_PI)) * -(head->rx - 0.7f) * 0.75f;
+        PmPart *attack = swingArm == 1 ? larm : rarm;
+
+        attack->rx -= aa * 1.2f + bb;
+        attack->ry = attack->ry + body->ry * 2.0f;
+        attack->rz = attack->rz + pm_sin((double)(st->swingAnimation * PM_PI)) * -0.4f;
+    }
+}
+
+static void pm_swim_animation(const PmState *st, PmPose *po, float animationPos, float swimAmount)
+{
+    PmPart *head = &po->p[PM_HEAD], *rarm = &po->p[PM_RARM], *larm = &po->p[PM_LARM];
+    float swimPos, rightAmt, leftAmt;
+    int swingArm = st->swingHand < 0 ? -1 : (st->swingHand == 0 ? st->mainArm : 1 - st->mainArm);
+
+    if (!st->isFallFlying) head->rx = pm_rot_lerp_rad(swimAmount, head->rx, (float)(-3.14159265358979323846 / 4));
+    swimPos = fmodf(animationPos, 26.0f);
+    rightAmt = st->rightPose != PM_ARM_SPEAR && swingArm != 0 ? swimAmount : 0.0f;
+    leftAmt = st->leftPose != PM_ARM_SPEAR && swingArm != 1 ? swimAmount : 0.0f;
+    if (!st->isUsingItem) {
+        if (swimPos < 14.0f) {
+            larm->rx = pm_rot_lerp_rad(leftAmt, larm->rx, 0.0f);
+            rarm->rx = pm_lerp(rightAmt, rarm->rx, 0.0f);
+            larm->ry = pm_rot_lerp_rad(leftAmt, larm->ry, PM_PI);
+            rarm->ry = pm_lerp(rightAmt, rarm->ry, PM_PI);
+            larm->rz = pm_rot_lerp_rad(leftAmt, larm->rz,
+                PM_PI + 1.8707964f * pm_quadratic_arm(swimPos) / pm_quadratic_arm(14.0f));
+            rarm->rz = pm_lerp(rightAmt, rarm->rz,
+                PM_PI - 1.8707964f * pm_quadratic_arm(swimPos) / pm_quadratic_arm(14.0f));
+        } else if (swimPos >= 14.0f && swimPos < 22.0f) {
+            float in = (swimPos - 14.0f) / 8.0f;
+
+            larm->rx = pm_rot_lerp_rad(leftAmt, larm->rx, (float)(3.14159265358979323846 / 2) * in);
+            rarm->rx = pm_lerp(rightAmt, rarm->rx, (float)(3.14159265358979323846 / 2) * in);
+            larm->ry = pm_rot_lerp_rad(leftAmt, larm->ry, PM_PI);
+            rarm->ry = pm_lerp(rightAmt, rarm->ry, PM_PI);
+            larm->rz = pm_rot_lerp_rad(leftAmt, larm->rz, 5.012389f - 1.8707964f * in);
+            rarm->rz = pm_lerp(rightAmt, rarm->rz, 1.2707963f + 1.8707964f * in);
+        } else if (swimPos >= 22.0f && swimPos < 26.0f) {
+            float in = (swimPos - 22.0f) / 4.0f;
+
+            larm->rx = pm_rot_lerp_rad(leftAmt, larm->rx,
+                (float)(3.14159265358979323846 / 2) - (float)(3.14159265358979323846 / 2) * in);
+            rarm->rx = pm_lerp(rightAmt, rarm->rx,
+                (float)(3.14159265358979323846 / 2) - (float)(3.14159265358979323846 / 2) * in);
+            larm->ry = pm_rot_lerp_rad(leftAmt, larm->ry, PM_PI);
+            rarm->ry = pm_lerp(rightAmt, rarm->ry, PM_PI);
+            larm->rz = pm_rot_lerp_rad(leftAmt, larm->rz, PM_PI);
+            rarm->rz = pm_lerp(rightAmt, rarm->rz, PM_PI);
+        }
+    }
+    po->p[PM_LLEG].rx = pm_lerp(swimAmount, po->p[PM_LLEG].rx,
+        0.3f * pm_cos((double)(animationPos * 0.33333334f + PM_PI)));
+    po->p[PM_RLEG].rx = pm_lerp(swimAmount, po->p[PM_RLEG].rx, 0.3f * pm_cos((double)(animationPos * 0.33333334f)));
+}
+
+/* HumanoidModel.setupAnim (after Model.setupAnim's resetPose). */
+static void pm_setup_anim(const PmState *st, PmPose *po)
+{
+    PmPart *head = &po->p[PM_HEAD], *body = &po->p[PM_BODY];
+    PmPart *rarm = &po->p[PM_RARM], *larm = &po->p[PM_LARM], *rleg = &po->p[PM_RLEG], *lleg = &po->p[PM_LLEG];
+    float swimAmount = st->swimAmount, pos = st->walkPos, spd = st->walkSpeed;
+    int prioritizeArm;
+
+    pm_pose_reset(po);
+    head->rx = st->xRot * PM_DEG;
+    head->ry = st->yRot * PM_DEG;
+    if (st->isFallFlying) head->rx = (float)(-3.14159265358979323846 / 4);
+    rarm->rx = pm_cos((double)(pos * 0.6662f + PM_PI)) * 2.0f * spd * 0.5f / st->speedValue;
+    larm->rx = pm_cos((double)(pos * 0.6662f)) * 2.0f * spd * 0.5f / st->speedValue;
+    rleg->rx = pm_cos((double)(pos * 0.6662f)) * 1.4f * spd / st->speedValue;
+    lleg->rx = pm_cos((double)(pos * 0.6662f + PM_PI)) * 1.4f * spd / st->speedValue;
+    rleg->ry = 0.005f;
+    lleg->ry = -0.005f;
+    rleg->rz = 0.005f;
+    lleg->rz = -0.005f;
+    if (st->isPassenger) {
+        rarm->rx += (float)(-3.14159265358979323846 / 5);
+        larm->rx += (float)(-3.14159265358979323846 / 5);
+        rleg->rx = -1.4137167f;
+        rleg->ry = (float)(3.14159265358979323846 / 10);
+        rleg->rz = 0.07853982f;
+        lleg->rx = -1.4137167f;
+        lleg->ry = (float)(-3.14159265358979323846 / 10);
+        lleg->rz = -0.07853982f;
+    }
+    if (st->isUsingItem) {
+        prioritizeArm = st->useHand == 0 ? st->mainArm : 1 - st->mainArm;
+    } else {
+        int offArm = 1 - st->mainArm;
+        int offPose = offArm == 0 ? st->rightPose : st->leftPose;
+
+        prioritizeArm = pm_two_handed(offPose) ? st->mainArm : offArm;
+    }
+    if (prioritizeArm == 0) {
+        pm_pose_arm(st, po, 1);
+        if (!pm_affects_offhand(st->rightPose)) pm_pose_arm(st, po, 0);
+    } else {
+        pm_pose_arm(st, po, 0);
+        if (!pm_affects_offhand(st->leftPose)) pm_pose_arm(st, po, 1);
+    }
+    pm_attack_animation(st, po);
+    if (st->isCrouching) {
+        body->rx = 0.5f;
+        rarm->rx += 0.4f;
+        larm->rx += 0.4f;
+        rleg->z += 4.0f;
+        lleg->z += 4.0f;
+        head->y += 4.2f;
+        body->y += 3.2f;
+        larm->y += 3.2f;
+        rarm->y += 3.2f;
+    }
+    if (st->rightPose != PM_ARM_SPYGLASS) {
+        rarm->rz = rarm->rz + 1.0f * (pm_cos((double)(st->ageInTicks * 0.09f)) * 0.05f + 0.05f);
+        rarm->rx = rarm->rx + 1.0f * (pm_sin((double)(st->ageInTicks * 0.067f)) * 0.05f);
+    }
+    if (st->leftPose != PM_ARM_SPYGLASS) {
+        larm->rz = larm->rz + -1.0f * (pm_cos((double)(st->ageInTicks * 0.09f)) * 0.05f + 0.05f);
+        larm->rx = larm->rx + -1.0f * (pm_sin((double)(st->ageInTicks * 0.067f)) * 0.05f);
+    }
+    if (swimAmount > 0.0f) pm_swim_animation(st, po, pos, swimAmount);
+}
+
+/* ---- cuboid geometry (ModelPart.Cube / Polygon, CubeListBuilder.addBox) ---- */
+
+typedef struct {
+    float x, y, z, u, v;
+} PmVert;
+
+typedef struct {
+    PmVert v[4];
+    float n[3];
+} PmPoly;
+
+typedef struct {
+    int part;            /* PM_HEAD..PM_LLEG: the part whose pose it follows */
+    int overlay;         /* 0 base layer, else the skin-part bit (1 << n) that shows it */
+    PmPoly poly[6];
+} PmCube;
+
+#define PM_NCUBES 12
+
+/* ModelPart.Cube: the polygons DOWN, UP, WEST, NORTH, EAST, SOUTH. */
+static void pm_build_cube(PmCube *c, int tx, int ty, float minX, float minY, float minZ, float w, float h,
+    float d, float grow)
+{
+    float maxX = minX + w, maxY = minY + h, maxZ = minZ + d;
+    float u0 = (float)tx, u1 = (float)tx + d, u2 = (float)tx + d + w, u22 = (float)tx + d + w + w;
+    float u3 = (float)tx + d + w + d, u4 = (float)tx + d + w + d + w;
+    float v0 = (float)ty, v1 = (float)ty + d, v2 = (float)ty + d + h;
+    /* corner vertices t0..t3 (z = min), l0..l3 (z = max) with their texture corner */
+    float cx[2], cy[2], cz[2];
+    /* [corner][xyz] */
+    float t[4][3], l[4][3];
+    int i;
+    /* polygon face definitions: corner index lists into the 8 corners */
+    const float *fv[6][4];
+    const float uv[6][4] = {   /* u0 v0 u1 v1 of each face */
+        {u1, v0, u2, v1}, {u2, v1, u22, v0}, {u0, v1, u1, v2}, {u1, v1, u2, v2}, {u2, v1, u3, v2}, {u3, v1, u4, v2}};
+    const float normals[6][3] = {{0, -1, 0}, {0, 1, 0}, {-1, 0, 0}, {0, 0, -1}, {1, 0, 0}, {0, 0, 1}};
+
+    minX -= grow; minY -= grow; minZ -= grow;
+    maxX += grow; maxY += grow; maxZ += grow;
+    cx[0] = minX; cx[1] = maxX; cy[0] = minY; cy[1] = maxY; cz[0] = minZ; cz[1] = maxZ;
+    /* t0 (minX,minY,minZ) t1 (maxX,minY,minZ) t2 (maxX,maxY,minZ) t3 (minX,maxY,minZ), l likewise at maxZ */
+    t[0][0] = minX; t[0][1] = minY; t[0][2] = minZ;
+    t[1][0] = maxX; t[1][1] = minY; t[1][2] = minZ;
+    t[2][0] = maxX; t[2][1] = maxY; t[2][2] = minZ;
+    t[3][0] = minX; t[3][1] = maxY; t[3][2] = minZ;
+    l[0][0] = minX; l[0][1] = minY; l[0][2] = maxZ;
+    l[1][0] = maxX; l[1][1] = minY; l[1][2] = maxZ;
+    l[2][0] = maxX; l[2][1] = maxY; l[2][2] = maxZ;
+    l[3][0] = minX; l[3][1] = maxY; l[3][2] = maxZ;
+    (void)cx; (void)cy; (void)cz;
+    fv[0][0] = l[1]; fv[0][1] = l[0]; fv[0][2] = t[0]; fv[0][3] = t[1];   /* DOWN */
+    fv[1][0] = t[2]; fv[1][1] = t[3]; fv[1][2] = l[3]; fv[1][3] = l[2];   /* UP */
+    fv[2][0] = t[0]; fv[2][1] = l[0]; fv[2][2] = l[3]; fv[2][3] = t[3];   /* WEST */
+    fv[3][0] = t[1]; fv[3][1] = t[0]; fv[3][2] = t[3]; fv[3][3] = t[2];   /* NORTH */
+    fv[4][0] = l[1]; fv[4][1] = t[1]; fv[4][2] = t[2]; fv[4][3] = l[2];   /* EAST */
+    fv[5][0] = l[0]; fv[5][1] = l[1]; fv[5][2] = l[2]; fv[5][3] = l[3];   /* SOUTH */
+    for (i = 0; i < 6; i++) {
+        PmPoly *p = &c->poly[i];
+        float pu0 = uv[i][0], pv0 = uv[i][1], pu1 = uv[i][2], pv1 = uv[i][3];
+        int k;
+
+        for (k = 0; k < 4; k++) {
+            p->v[k].x = fv[i][k][0]; p->v[k].y = fv[i][k][1]; p->v[k].z = fv[i][k][2];
+        }
+        p->v[0].u = pu1 / 64.0f; p->v[0].v = pv0 / 64.0f;
+        p->v[1].u = pu0 / 64.0f; p->v[1].v = pv0 / 64.0f;
+        p->v[2].u = pu0 / 64.0f; p->v[2].v = pv1 / 64.0f;
+        p->v[3].u = pu1 / 64.0f; p->v[3].v = pv1 / 64.0f;
+        p->n[0] = normals[i][0]; p->n[1] = normals[i][1]; p->n[2] = normals[i][2];
+    }
+}
+
+/* PlayerModel.createMesh: base layer then overlay (skin part bit: hat 0x40, jacket 0x02,
+ * left sleeve 0x04, right sleeve 0x08, left pants 0x10, right pants 0x20) per part. */
+static void pm_build_model(PmCube cubes[PM_NCUBES], int slim)
+{
+    float aw = slim ? 3.0f : 4.0f;
+    float rx = slim ? -2.0f : -3.0f;
+    int i = 0;
+
+    cubes[i].part = PM_HEAD; cubes[i].overlay = 0;    pm_build_cube(&cubes[i++], 0, 0, -4, -8, -4, 8, 8, 8, 0.0f);
+    cubes[i].part = PM_HEAD; cubes[i].overlay = 0x40; pm_build_cube(&cubes[i++], 32, 0, -4, -8, -4, 8, 8, 8, 0.5f);
+    cubes[i].part = PM_BODY; cubes[i].overlay = 0;    pm_build_cube(&cubes[i++], 16, 16, -4, 0, -2, 8, 12, 4, 0.0f);
+    cubes[i].part = PM_BODY; cubes[i].overlay = 0x02; pm_build_cube(&cubes[i++], 16, 32, -4, 0, -2, 8, 12, 4, 0.25f);
+    cubes[i].part = PM_RARM; cubes[i].overlay = 0;    pm_build_cube(&cubes[i++], 40, 16, rx, -2, -2, aw, 12, 4, 0.0f);
+    cubes[i].part = PM_RARM; cubes[i].overlay = 0x08; pm_build_cube(&cubes[i++], 40, 32, rx, -2, -2, aw, 12, 4, 0.25f);
+    cubes[i].part = PM_LARM; cubes[i].overlay = 0;    pm_build_cube(&cubes[i++], 32, 48, -1, -2, -2, aw, 12, 4, 0.0f);
+    cubes[i].part = PM_LARM; cubes[i].overlay = 0x04; pm_build_cube(&cubes[i++], 48, 48, -1, -2, -2, aw, 12, 4, 0.25f);
+    cubes[i].part = PM_RLEG; cubes[i].overlay = 0;    pm_build_cube(&cubes[i++], 0, 16, -2, 0, -2, 4, 12, 4, 0.0f);
+    cubes[i].part = PM_RLEG; cubes[i].overlay = 0x20; pm_build_cube(&cubes[i++], 0, 32, -2, 0, -2, 4, 12, 4, 0.25f);
+    cubes[i].part = PM_LLEG; cubes[i].overlay = 0;    pm_build_cube(&cubes[i++], 16, 48, -2, 0, -2, 4, 12, 4, 0.0f);
+    cubes[i].part = PM_LLEG; cubes[i].overlay = 0x10; pm_build_cube(&cubes[i++], 0, 48, -2, 0, -2, 4, 12, 4, 0.25f);
+}
+
+/* ---- animation state (LivingEntity: walk, swim amount, swing, head and body turn) ---- */
+
+typedef struct {
+    int init;
+    double x, y, z, xo, yo, zo;
+    float yRot, yRotO, xRot, xRotO;
+    float yHeadRot, yHeadRotO, yBodyRot, yBodyRotO;
+    float walkSpeedOld, walkSpeed, walkPosRaw;
+    float swimAmount, swimAmountO;
+    int swingActive, swingHand, swingType, swingDur, swingTicks;
+    float swingOld, swingAnim;
+    int headSteps;
+    float headTarget;
+    int tickCount;
+    int hurtTime, deathTime;
+    int fallFlyTicks;
+    int passenger;
+} PmAnim;
+
+/* One tick's inputs from the entity state. */
+typedef struct {
+    double x, y, z;
+    float yRot, xRot;
+    int pose;            /* Pose ordinal after this tick (remote) */
+    int swimPose;        /* the pose updateSwimAmount saw this tick */
+    int local;           /* local player: the head follows yRot, no head lerp */
+    int alive;
+    int passenger;
+    int fallFlying;
+} PmTick;
+
+static void pm_anim_spawn(PmAnim *a, double x, double y, double z, float yRot, float xRot, float yHead)
+{
+    memset(a, 0, sizeof(*a));
+    a->init = 1;
+    a->x = a->xo = x; a->y = a->yo = y; a->z = a->zo = z;
+    a->yRot = a->yRotO = yRot;
+    a->xRot = a->xRotO = xRot;
+    a->yHeadRot = a->yHeadRotO = yHead;
+    a->yBodyRot = a->yBodyRotO = yHead;
+}
+
+/* LivingEntity.SwingState.startIfAble */
+static void pm_anim_swing(PmAnim *a, int hand, int type, int duration)
+{
+    if (a->swingActive && a->swingTicks <= a->swingDur / 2 && a->swingTicks > 0) return;
+    if (!a->swingActive || a->swingHand != hand || a->swingType != type || a->swingDur != duration) {
+        a->swingOld = 0.0f;
+        a->swingAnim = 0.0f;
+    }
+    a->swingActive = 1;
+    a->swingHand = hand;
+    a->swingType = type;
+    a->swingDur = duration;
+    a->swingTicks = 0;
+}
+
+/* ClientboundRotateHeadPacket: Entity.lerpHeadTo(yRot, 3) */
+static void pm_anim_head_to(PmAnim *a, float yaw)
+{
+    a->headTarget = yaw;
+    a->headSteps = 3;
+}
+
+/* LivingEntity.tick for a player (remote: RemotePlayer.aiStep + calculateEntityAnimation(false);
+ * local: Player.aiStep sets yHeadRot = yRot). */
+static void pm_anim_tick(PmAnim *a, const PmTick *in)
+{
+    float yBodyRotT, yBodyRotD, headDiff;
+    double xd, zd;
+    float sideDist;
+
+    /* LivingEntity.baseTick: swingState.tick(), then Entity.baseTick's setOldPosAndRot */
+    a->swingOld = a->swingAnim;
+    if (a->swingActive) {
+        if (a->swingDur > 0) {
+            float r = (float)a->swingTicks / (float)a->swingDur;
+
+            a->swingAnim = r < 1.0f ? r : 1.0f;
+        }
+        if (a->swingTicks++ > a->swingDur) {
+            a->swingActive = 0;
+            a->swingAnim = 0.0f;
+        }
+    } else {
+        a->swingAnim = 0.0f;
+    }
+    a->xo = a->x; a->yo = a->y; a->zo = a->z;
+    a->yRotO = a->yRot;
+    a->xRotO = a->xRot;
+    a->yHeadRotO = a->yHeadRot;      /* the tail of LivingEntity.baseTick */
+    a->yBodyRotO = a->yBodyRot;
+    a->tickCount++;
+    if (a->hurtTime > 0) a->hurtTime--;
+    /* updateSwimAmount */
+    a->swimAmountO = a->swimAmount;
+    if (in->swimPose == MC_POSE_SWIMMING) {
+        a->swimAmount = a->swimAmount + 0.09f < 1.0f ? a->swimAmount + 0.09f : 1.0f;
+    } else {
+        a->swimAmount = a->swimAmount - 0.09f > 0.0f ? a->swimAmount - 0.09f : 0.0f;
+    }
+    /* aiStep */
+    a->x = in->x; a->y = in->y; a->z = in->z;
+    a->yRot = in->yRot;
+    a->xRot = in->xRot;
+    if (in->local) {
+        a->yHeadRot = a->yRot;
+    } else if (a->headSteps > 0) {
+        a->yHeadRot = (float)pm_rot_lerp_d(1.0 / (double)a->headSteps, (double)a->yHeadRot, (double)a->headTarget);
+        a->headSteps--;
+    }
+    /* the body turn at the end of LivingEntity.tick */
+    xd = a->x - a->xo;
+    zd = a->z - a->zo;
+    sideDist = (float)(xd * xd + zd * zd);
+    yBodyRotT = a->yBodyRot;
+    if (sideDist > 0.0025000002f) {
+        float walkDirection = (float)atan2(zd, xd) * (180.0f / PM_PI) - 90.0f;
+        float diff = fabsf(pm_wrap_degrees(a->yRot) - walkDirection);
+
+        if (95.0f < diff && diff < 265.0f) yBodyRotT = walkDirection - 180.0f;
+        else yBodyRotT = walkDirection;
+    }
+    if (a->swingAnim > 0.0f) yBodyRotT = a->yRot;
+    yBodyRotD = pm_wrap_degrees(yBodyRotT - a->yBodyRot);
+    a->yBodyRot += yBodyRotD * 0.3f;
+    headDiff = pm_wrap_degrees(a->yRot - a->yBodyRot);
+    if (fabsf(headDiff) > 50.0f) a->yBodyRot = a->yBodyRot + (headDiff - (float)pm_sign(headDiff) * 50.0f);
+    while (a->yRot - a->yRotO < -180.0f) a->yRotO -= 360.0f;
+    while (a->yRot - a->yRotO >= 180.0f) a->yRotO += 360.0f;
+    while (a->yBodyRot - a->yBodyRotO < -180.0f) a->yBodyRotO -= 360.0f;
+    while (a->yBodyRot - a->yBodyRotO >= 180.0f) a->yBodyRotO += 360.0f;
+    while (a->xRot - a->xRotO < -180.0f) a->xRotO -= 360.0f;
+    while (a->xRot - a->xRotO >= 180.0f) a->xRotO += 360.0f;
+    while (a->yHeadRot - a->yHeadRotO < -180.0f) a->yHeadRotO -= 360.0f;
+    while (a->yHeadRot - a->yHeadRotO >= 180.0f) a->yHeadRotO += 360.0f;
+    a->passenger = in->passenger;
+    /* calculateEntityAnimation(false) */
+    if (!in->passenger && in->alive) {
+        float distance = (float)sqrt((a->x - a->xo) * (a->x - a->xo) + 0.0 * 0.0 + (a->z - a->zo) * (a->z - a->zo));
+        float target = distance * 4.0f;
+
+        if (target > 1.0f) target = 1.0f;
+        a->walkSpeedOld = a->walkSpeed;
+        a->walkSpeed = a->walkSpeed + (target - a->walkSpeed) * 0.4f;
+        a->walkPosRaw = a->walkPosRaw + a->walkSpeed;
+    } else {
+        a->walkSpeedOld = a->walkSpeed = a->walkPosRaw = 0.0f;
+    }
+    if (in->fallFlying) a->fallFlyTicks++; else a->fallFlyTicks = 0;
+    if (in->alive) a->deathTime = 0; else if (a->deathTime < 20) a->deathTime++;
+}
+
+/* LivingEntityRenderer.extractRenderState + HumanoidMobRenderer.extractHumanoidRenderState for a player. */
+typedef struct {
+    float bodyRot;
+    PmState st;
+} PmRender;
+
+static float pm_swing_animation(const PmAnim *a, float partial)
+{
+    return a->swingAnim >= a->swingOld ? pm_lerp(partial, a->swingOld, a->swingAnim)
+                                       : pm_lerp(partial, a->swingOld, a->swingAnim + 1.0f);
+}
+
+static void pm_extract(const PmAnim *a, float partial, int pose, int crouching, int fallFlying, int mainArm,
+    int rightPose, int leftPose, PmRender *r)
+{
+    float headRot = pm_rot_lerp(partial, a->yHeadRotO, a->yHeadRot);
+    PmState *st = &r->st;
+
+    memset(r, 0, sizeof(*r));
+    r->bodyRot = pm_rot_lerp(partial, a->yBodyRotO, a->yBodyRot);
+    st->yRot = pm_wrap_degrees(headRot - r->bodyRot);
+    st->xRot = pm_lerp(partial, a->xRotO, a->xRot);
+    if (!a->passenger) {
+        st->walkPos = (a->walkPosRaw - a->walkSpeed * (1.0f - partial)) * 1.0f;
+        {
+            float s = pm_lerp(partial, a->walkSpeedOld, a->walkSpeed);
+
+            st->walkSpeed = s < 1.0f ? s : 1.0f;
+        }
+    }
+    st->speedValue = 1.0f;
+    st->swimAmount = pm_lerp(partial, a->swimAmountO, a->swimAmount);
+    st->isCrouching = crouching;
+    st->isFallFlying = fallFlying;
+    st->isPassenger = a->passenger;
+    st->mainArm = mainArm;
+    st->rightPose = rightPose;
+    st->leftPose = leftPose;
+    st->maxCharge = 25.0f;
+    st->ageInTicks = (float)a->tickCount + partial;
+    st->ageScale = 1.0f;
+    st->swingHand = a->swingActive ? a->swingHand : -1;
+    st->swingType = a->swingType;
+    st->swingAnimation = pm_swing_animation(a, partial);
+    (void)pose;
+}
+
+/* ---- the F5 camera (Camera.alignWithEntity, detached branch, and getMaxZoom) ---- */
+
+/* JOML Math.cosFromSin (not the FASTMATH variant) */
+static float pm_cos_from_sin(float sinv, float angle)
+{
+    double cosv = sqrt(1.0 - (double)sinv * (double)sinv);
+    double a = (double)angle + 1.57079632679489661923;
+    double b = a - (double)(int)(a / 6.28318530717958647692) * 6.28318530717958647692;
+
+    if (b < 0.0) b = 6.28318530717958647692 + b;
+    if (b >= 3.14159265358979323846) return (float)-cosv;
+    return (float)cosv;
+}
+
+/* Quaternionf.rotationYXZ */
+static void pm_quat_yxz(float angleY, float angleX, float angleZ, float q[4])
+{
+    float sx = (float)sin((double)(angleX * 0.5f)), cx = pm_cos_from_sin(sx, angleX * 0.5f);
+    float sy = (float)sin((double)(angleY * 0.5f)), cy = pm_cos_from_sin(sy, angleY * 0.5f);
+    float sz = (float)sin((double)(angleZ * 0.5f)), cz = pm_cos_from_sin(sz, angleZ * 0.5f);
+    float x = cy * sx, y = sy * cx, z = sy * sx, w = cy * cx;
+
+    q[0] = x * cz + y * sz;
+    q[1] = y * cz - x * sz;
+    q[2] = w * sz - z * cz;
+    q[3] = w * cz + z * sz;
+}
+
+/* Quaternionf.transform(Vector3f, Vector3f) */
+static void pm_quat_rotate(const float q[4], const float in[3], float out[3])
+{
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    float xx = x * x, yy = y * y, zz = z * z, ww = w * w, xy = x * y, xz = x * z, yz = y * z, xw = x * w, zw = z * w,
+        yw = y * w, k = 1.0f / (xx + yy + zz + ww);
+    float ox = in[0], oy = in[1], oz = in[2];
+
+    out[0] = fmaf((xx - yy - zz + ww) * k, ox, fmaf(2.0f * (xy - zw) * k, oy, (2.0f * (xz + yw) * k) * oz));
+    out[1] = fmaf(2.0f * (xy + zw) * k, ox, fmaf((yy - xx - zz + ww) * k, oy, (2.0f * (yz - xw) * k) * oz));
+    out[2] = fmaf(2.0f * (xz - yw) * k, ox, fmaf(2.0f * (yz + xw) * k, oy, ((zz - xx - yy + ww) * k) * oz));
+}
+
+/* The camera for CameraType THIRD_PERSON_BACK (mirrored 0) or THIRD_PERSON_FRONT (mirrored 1):
+ * eye is Camera.position before the detached move. Writes the camera position, the view
+ * yaw and pitch (flipped when mirrored), the forwards vector and the distance after the
+ * eight 0.1 corner clips of getMaxZoom (Block.VISUAL, Fluid.NONE). lp may be NULL (no clip). */
+static void pm_camera_third(McLocalPlayer *lp, const double eye[3], float yRot, float xRot, int mirrored,
+    float cameraDist, double out[3], float *outYaw, float *outPitch, float fwd[3], float *outDist)
+{
+    float ay, ax, zoom = cameraDist;
+    float q[4], v[3];
+    int i;
+    double pos[3] = {eye[0], eye[1], eye[2]};
+
+    if (mirrored) {
+        yRot = yRot + 180.0f;
+        xRot = -xRot;
+    }
+    /* Camera.setRotation: rotation.rotationYXZ(PI - yRot, -xRot, 0); forwards = (0, 0, -1) rotated */
+    ay = PM_PI - yRot * PM_DEG;
+    ax = -xRot * PM_DEG;
+    pm_quat_yxz(ay, ax, 0.0f, q);
+    v[0] = 0.0f; v[1] = 0.0f; v[2] = -1.0f;
+    pm_quat_rotate(q, v, fwd);
+    if (lp != NULL) {
+        for (i = 0; i < 8; i++) {
+            float offsetX = (float)((i & 1) * 2 - 1);
+            float offsetY = (float)((i >> 1 & 1) * 2 - 1);
+            float offsetZ = (float)((i >> 2 & 1) * 2 - 1);
+            double from[3], to[3];
+            McBlockTarget hit;
+            McError err;
+
+            from[0] = pos[0] + (double)(offsetX * 0.1f);
+            from[1] = pos[1] + (double)(offsetY * 0.1f);
+            from[2] = pos[2] + (double)(offsetZ * 0.1f);
+            to[0] = from[0] + (double)fwd[0] * (double)(-zoom);
+            to[1] = from[1] + (double)fwd[1] * (double)(-zoom);
+            to[2] = from[2] + (double)fwd[2] * (double)(-zoom);
+            mc_error_clear(&err);
+            if (mc_local_player_clip_visual(lp, from, to, &hit, &err) && hit.hit) {
+                double dx = hit.hit_x - pos[0], dy = hit.hit_y - pos[1], dz = hit.hit_z - pos[2];
+                float distSq = (float)(dx * dx + dy * dy + dz * dz);
+
+                if (distSq < zoom * zoom) zoom = pm_sqrtf(distSq);
+            }
+        }
+    }
+    v[0] = 0.0f; v[1] = 0.0f; v[2] = zoom;
+    pm_quat_rotate(q, v, v);
+    out[0] = pos[0] + (double)v[0];
+    out[1] = pos[1] + (double)v[1];
+    out[2] = pos[2] + (double)v[2];
+    *outYaw = yRot;
+    *outPitch = xRot;
+    *outDist = zoom;
+}
+
+/* Entity.getEyeHeight(pose) of a player */
+static float pm_eye_for_pose(int pose)
+{
+    switch (pose) {
+    case MC_POSE_CROUCHING: return 1.27f;
+    case MC_POSE_SWIMMING: case MC_POSE_FALL_FLYING: case MC_POSE_SPIN_ATTACK: return 0.4f;
+    case MC_POSE_SLEEPING: return 0.2f;
+    default: return 1.62f;
+    }
+}
+
+/* ---- the players the world tracks ---- */
+
+typedef struct {
+    int used;
+    int32_t id;
+    uint8_t uuid[16];
+    int skin;                /* DefaultPlayerSkin index 0..17 (0..8 slim, 9..17 wide) */
+    PmAnim a;
+    int pose;
+    int flags;               /* Entity shared flags (metadata index 0) */
+    int living;              /* LivingEntity flags (index 8) */
+    int mainArm;             /* 0 right, 1 left */
+    int parts;               /* PlayerModelPart mask (index 16) */
+    int32_t vehicle;
+    int32_t item[2];         /* main hand, off hand item ids (0 empty) */
+    int hasSprite;
+    float su0, sv0, su1, sv1;
+    int swingSeen;
+    int lastPose;
+    int named;
+    char name[40];
+} PmEnt;
+
+typedef struct {
+    PmEnt ent[PM_MAX_PLAYERS];
+    int n;
+    PmEnt local;
+    int hasLocal;
+    int32_t localId;
+    int perspective;          /* CameraType ordinal: 0 first person, 1 third back, 2 third front */
+    float eyeHeight, eyeHeightOld;
+    int eyeInit;
+    PmCube cubes[2][PM_NCUBES];
+    int built;
+} PmCtx;
+
+static const char *const PM_SKIN_NAMES[9] = {"alex", "ari", "efe", "kai", "makena", "noor", "steve", "sunny", "zuri"};
+
+/* DefaultPlayerSkin.get(UUID): floorMod(uuid.hashCode(), 18) */
+static int pm_default_skin(const uint8_t uuid[16])
+{
+    uint64_t msb = 0, lsb = 0, hilo;
+    int32_t h;
+    int i;
+
+    for (i = 0; i < 8; i++) msb = (msb << 8) | uuid[i];
+    for (i = 8; i < 16; i++) lsb = (lsb << 8) | uuid[i];
+    hilo = msb ^ lsb;
+    h = (int32_t)((uint32_t)(hilo >> 32) ^ (uint32_t)hilo);
+    return ((h % 18) + 18) % 18;
+}
+
+static int pm_skin_slim(int skin) { return skin < 9; }
+
+static void pm_skin_path(int skin, char *out, size_t n)
+{
+    snprintf(out, n, "entity/player/%s/%s", skin < 9 ? "slim" : "wide", PM_SKIN_NAMES[skin % 9]);
+}
+
+static void pm_init(PmCtx *pm)
+{
+    memset(pm, 0, sizeof(*pm));
+    pm->localId = -1;
+    pm_build_model(pm->cubes[0], 0);
+    pm_build_model(pm->cubes[1], 1);
+    pm->built = 1;
+}
+
+/* The skin texture lives in the block atlas: get its UV rectangle (main thread; the mesher
+ * lock keeps the worker threads away from the atlas while a sprite is added). */
+static void pm_ensure_skin(HMesher *m, PmEnt *e)
+{
+    char path[96];
+    Sprite *sp;
+
+    if (e->hasSprite || m == NULL) return;
+    pm_skin_path(e->skin, path, sizeof(path));
+    pthread_mutex_lock(&m->lock);
+    sp = get_sprite(m, path);
+    if (sp != NULL) {
+        e->su0 = sp->u0; e->sv0 = sp->v0; e->su1 = sp->u1; e->sv1 = sp->v1;
+        e->hasSprite = 1;
+    }
+    pthread_mutex_unlock(&m->lock);
+}
+
+static PmEnt *pm_find(PmCtx *pm, int32_t id)
+{
+    int i;
+
+    if (pm->hasLocal && pm->localId == id) return &pm->local;
+    for (i = 0; i < pm->n; i++) if (pm->ent[i].used && pm->ent[i].id == id) return &pm->ent[i];
+    return NULL;
+}
+
+static void pm_remove(PmCtx *pm, int32_t id)
+{
+    int i;
+
+    for (i = 0; i < pm->n; i++) {
+        if (pm->ent[i].used && pm->ent[i].id == id) {
+            pm->ent[i] = pm->ent[--pm->n];
+            return;
+        }
+    }
+}
+
+static float pm_angle(uint8_t raw) { return (float)(int8_t)raw * 360.0f / 256.0f; }
+
+static int pm_read_varint(const uint8_t **p, const uint8_t *end, int32_t *out)
+{
+    uint32_t v = 0;
+    int shift = 0;
+
+    for (;;) {
+        uint8_t b;
+
+        if (*p >= end || shift > 28) return 0;
+        b = *(*p)++;
+        v |= (uint32_t)(b & 0x7FU) << shift;
+        if ((b & 0x80U) == 0U) break;
+        shift += 7;
+    }
+    *out = (int32_t)v;
+    return 1;
+}
+
+static void pm_set_item(PmEnt *e, int slot, int32_t id) { if (slot >= 0 && slot < 2) e->item[slot] = id; }
+
+/* The play packets that carry player appearance: add_entity (uuid, head yaw), remove_entities,
+ * rotate_head, set_entity_data (flags, pose, main hand, skin parts), swing_animation,
+ * damage_event, set_passengers, set_equipment, login (the local id), respawn. */
+static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, size_t size)
+{
+    const uint8_t *p = payload, *end = payload + size;
+    int32_t eid = 0;
+    PmEnt *e;
+
+    switch (id) {
+    case 50:   /* login: the player id is the first int */
+        if (size >= 4U) {
+            pm->localId = (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]);
+            pm->hasLocal = 1;
+            memset(&pm->local, 0, sizeof(pm->local));
+            pm->local.id = pm->localId;
+            pm->local.vehicle = -1;
+            pm->local.used = 1;
+            pm->local.mainArm = 0;
+            pm->local.parts = 0x7F;
+        }
+        break;
+    case 1: {  /* add_entity: id, uuid, type, x y z, lp velocity, xRot yRot headYRot, data */
+        int32_t type = 0;
+        const uint8_t *q;
+        PmEnt *slot;
+
+        if (!pm_read_varint(&p, end, &eid) || (size_t)(end - p) < 16U) break;
+        q = p;
+        p += 16;
+        if (!pm_read_varint(&p, end, &type) || type != PM_PLAYER_TYPE) break;
+        if ((size_t)(end - p) < 24U + 1U) break;
+        p += 24;
+        if (p[0] == 0) { p += 1; }
+        else {
+            uint8_t first;
+
+            if ((size_t)(end - p) < 6U) break;
+            first = p[0];
+            p += 6;
+            if (first & 4U) { int32_t skip; if (!pm_read_varint(&p, end, &skip)) break; }
+        }
+        if ((size_t)(end - p) < 3U) break;
+        pm_remove(pm, eid);
+        if (pm->n >= PM_MAX_PLAYERS) break;
+        slot = &pm->ent[pm->n++];
+        memset(slot, 0, sizeof(*slot));
+        slot->used = 1;
+        slot->id = eid;
+        memcpy(slot->uuid, q, 16);
+        slot->skin = pm_default_skin(slot->uuid);
+        slot->vehicle = -1;
+        slot->mainArm = 0;
+        slot->parts = 0;
+        slot->lastPose = 0;
+        slot->a.init = 0;
+        slot->a.yHeadRot = pm_angle(p[2]);
+        slot->a.yRot = pm_angle(p[1]);
+        break;
+    }
+    case 78: { /* remove_entities */
+        int32_t n = 0, k;
+
+        if (!pm_read_varint(&p, end, &n)) break;
+        for (k = 0; k < n; k++) {
+            if (!pm_read_varint(&p, end, &eid)) break;
+            pm_remove(pm, eid);
+        }
+        break;
+    }
+    case 85:   /* rotate_head: id, angle */
+        if (pm_read_varint(&p, end, &eid) && p < end && (e = pm_find(pm, eid)) != NULL) {
+            if (e->a.init) pm_anim_head_to(&e->a, pm_angle(*p));
+            else e->a.yHeadRot = pm_angle(*p);
+        }
+        break;
+    case 123: { /* swing_animation: id, hand, type, duration */
+        int32_t hand = 0, type = 0, dur = 0;
+
+        if (pm_read_varint(&p, end, &eid) && pm_read_varint(&p, end, &hand) && pm_read_varint(&p, end, &type) &&
+                pm_read_varint(&p, end, &dur) && (e = pm_find(pm, eid)) != NULL && e != &pm->local && e->a.init) {
+            pm_anim_swing(&e->a, hand == 0 ? 0 : 1, type, dur);
+        }
+        break;
+    }
+    case 25:   /* damage_event: LivingEntity.handleDamageEvent */
+        if (pm_read_varint(&p, end, &eid) && (e = pm_find(pm, eid)) != NULL) {
+            e->a.walkSpeed = 1.5f;
+            e->a.hurtTime = 10;
+        }
+        break;
+    case 109: { /* set_passengers: vehicle, count, passengers */
+        int32_t vehicle = 0, n = 0, k, pid;
+        int i;
+
+        if (!pm_read_varint(&p, end, &vehicle) || !pm_read_varint(&p, end, &n)) break;
+        for (i = 0; i < pm->n; i++) if (pm->ent[i].vehicle == vehicle) pm->ent[i].vehicle = -1;
+        if (pm->hasLocal && pm->local.vehicle == vehicle) pm->local.vehicle = -1;
+        for (k = 0; k < n; k++) {
+            if (!pm_read_varint(&p, end, &pid)) break;
+            if ((e = pm_find(pm, pid)) != NULL) e->vehicle = vehicle;
+        }
+        break;
+    }
+    case 104: { /* set_equipment */
+        McReader reader;
+        McEntityEquipment eq;
+        size_t k;
+
+        memset(&eq, 0, sizeof(eq));
+        mc_reader_init(&reader, payload, size);
+        if (!mc_reader_entity_equipment(&reader, 777, &eq) || (e = pm_find(pm, eq.entity_id)) == NULL) break;
+        for (k = 0; k < eq.entry_count; k++) {
+            if (eq.entries[k].slot == MC_EQUIPMENT_MAIN_HAND) pm_set_item(e, 0, eq.entries[k].count > 0 ? eq.entries[k].item_id : 0);
+            if (eq.entries[k].slot == MC_EQUIPMENT_OFF_HAND) pm_set_item(e, 1, eq.entries[k].count > 0 ? eq.entries[k].item_id : 0);
+        }
+        break;
+    }
+    case 101: { /* set_entity_data */
+        McEntityMetadataPacket packet;
+        McEntityMetadataIterator it;
+        McEntityMetadataEntry entry;
+        McPacketFamily family = MC_FAMILY_ENTITY_METADATA;
+        McError err;
+
+        memset(&packet, 0, sizeof(packet));
+        mc_error_clear(&err);
+        if (mc_decode_packet(777, MC_STATE_PLAY, MC_PACKET_CLIENTBOUND, id, payload, size, MC_DECODE_VANILLA_COMPAT,
+                &packet, sizeof(packet), &family, &err) != 0) {
+            break;
+        }
+        if ((e = pm_find(pm, packet.entity_id)) == NULL) break;
+        if (!mc_entity_metadata_iterator(&packet, 777, &it)) break;
+        while (mc_entity_metadata_iterator_next(&it, &entry)) {
+            const uint8_t *v = entry.value.data;
+            const uint8_t *vend = v + entry.value.size;
+            int32_t num = 0;
+
+            if (entry.index == 0 && v < vend) e->flags = v[0];
+            else if (entry.index == 6 && pm_read_varint(&v, vend, &num)) e->pose = num;
+            else if (entry.index == 8 && v < vend) e->living = v[0];
+            else if (entry.index == 15 && pm_read_varint(&v, vend, &num)) e->mainArm = num == 0 ? 1 : 0;
+            else if (entry.index == 16 && v < vend) e->parts = v[0];
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* One game tick (20 Hz): feed every tracked player's animation from the entity state and the
+ * local one from the physics state. */
+static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPlayer *lp,
+    const McPlayerState *cur, int havePosition, const char *localName, int32_t localMain)
+{
+    int i;
+
+    if (!pm->built) pm_init(pm);
+    for (i = 0; i < pm->n; i++) {
+        PmEnt *e = &pm->ent[i];
+        McEntityState es;
+        PmTick t;
+
+        if (!e->used || !mc_world_entity_state(world, e->id, &es)) continue;
+        if (!e->a.init) {
+            float head = e->a.yHeadRot;
+
+            pm_anim_spawn(&e->a, es.x, es.y, es.z, es.y_rot, es.x_rot, head);
+            e->a.yRot = es.y_rot;
+            e->lastPose = es.pose;
+        }
+        pm_ensure_skin(mesher, e);
+        memset(&t, 0, sizeof(t));
+        t.x = es.x; t.y = es.y; t.z = es.z;
+        t.yRot = es.y_rot;
+        t.xRot = es.x_rot;
+        t.pose = es.pose;
+        t.swimPose = es.pose;
+        t.alive = es.alive && es.health > 0.0f;
+        t.passenger = e->vehicle >= 0;
+        t.fallFlying = (e->flags & 0x80) != 0;
+        e->pose = es.pose;
+        pm_anim_tick(&e->a, &t);
+    }
+    if (pm->hasLocal && havePosition) {
+        PmEnt *e = &pm->local;
+        PmTick t;
+        McPlayerState c = *cur;
+        int32_t swings = lp != NULL ? mc_local_player_swing_count(lp) : 0;
+
+        if (!e->a.init) {
+            McUuid uuid;
+
+            pm_anim_spawn(&e->a, c.x, c.y, c.z, c.yaw, c.pitch, c.yaw);
+            if (localName != NULL && mc_offline_uuid(localName, &uuid)) memcpy(e->uuid, uuid.bytes, 16);
+            e->skin = pm_default_skin(e->uuid);
+            e->swingSeen = swings;
+            e->lastPose = c.pose;
+        }
+        pm_ensure_skin(mesher, e);
+        e->item[0] = localMain;
+        if (swings != e->swingSeen) {
+            e->swingSeen = swings;
+            pm_anim_swing(&e->a, 0, 1, 6);     /* SwingAnimation.DEFAULT: whack, 6 ticks */
+        }
+        memset(&t, 0, sizeof(t));
+        t.x = c.x; t.y = c.y; t.z = c.z;
+        t.yRot = c.yaw;
+        t.xRot = c.pitch;
+        t.pose = c.pose;
+        t.swimPose = e->lastPose;      /* Player.updatePlayerPose runs after LivingEntity.tick */
+        t.local = 1;
+        t.alive = 1;
+        t.passenger = e->vehicle >= 0;
+        t.fallFlying = (c.flags & MC_PLAYER_FLAG_FALL_FLYING) != 0U;
+        e->pose = c.pose;
+        e->lastPose = c.pose;
+        pm_anim_tick(&e->a, &t);
+        /* Camera.tick: eyeHeight eases to the pose's eye height by half each tick */
+        {
+            float target = pm_eye_for_pose(c.pose);
+
+            if (!pm->eyeInit) { pm->eyeHeight = pm->eyeHeightOld = target; pm->eyeInit = 1; }
+            pm->eyeHeightOld = pm->eyeHeight;
+            pm->eyeHeight = pm->eyeHeight + (target - pm->eyeHeight) * 0.5f;
+        }
+    }
+}
+
+/* Camera.position's eye part: lerp(partial, eyeHeightOld, eyeHeight) */
+static float pm_camera_eye(const PmCtx *pm, float partial, float fallback)
+{
+    if (!pm->eyeInit) return fallback;
+    return pm_lerp(partial, pm->eyeHeightOld, pm->eyeHeight);
+}
+
+/* ---- emitting the model into a vertex buffer ---- */
+
+/* The vertex transform of one frame of one player: part pose, then LivingEntityRenderer's stack:
+ * translate(pos), YP(180 - bodyRot), [AvatarRenderer swim or death rotation], scale(-1,-1,1),
+ * scale(0.9375), translate(0,-1.501,0). */
+typedef struct {
+    double pos[3];
+    float bodyRot;
+    float swimAngle;       /* XP degrees, 0 when not swimming */
+    int swimming;          /* visually swimming: translate(0,-1,0.3) */
+    float deathRoll;       /* ZP degrees */
+    float scale;
+} PmFrame;
+
+static void pm_part_xform(const PmPart *pp, const float in[3], float out[3])
+{
+    /* rotationZYX: Rz * Ry * Rx applied to the vector */
+    float x = in[0], y = in[1], z = in[2], t;
+    float sx = (float)sin((double)pp->rx), cx = (float)cos((double)pp->rx);
+    float sy = (float)sin((double)pp->ry), cy = (float)cos((double)pp->ry);
+    float sz = (float)sin((double)pp->rz), cz = (float)cos((double)pp->rz);
+
+    t = y * cx - z * sx; z = y * sx + z * cx; y = t;
+    t = x * cy + z * sy; z = -x * sy + z * cy; x = t;
+    t = x * cz - y * sz; y = x * sz + y * cz; x = t;
+    out[0] = x; out[1] = y; out[2] = z;
+}
+
+static void pm_frame_point(const PmFrame *f, const float p[3], double out[3], int normal)
+{
+    double x = (double)p[0], y = (double)p[1], z = (double)p[2], t, c, s;
+
+    if (!normal) {
+        y -= 1.501;
+        x *= (double)f->scale; y *= (double)f->scale; z *= (double)f->scale;
+    }
+    x = -x; y = -y;
+    if (!normal && f->swimming) { y -= 1.0; z += 0.3; }
+    if (f->swimAngle != 0.0f) {
+        c = cos((double)f->swimAngle * 3.14159265358979323846 / 180.0);
+        s = sin((double)f->swimAngle * 3.14159265358979323846 / 180.0);
+        t = y * c - z * s; z = y * s + z * c; y = t;
+    }
+    if (f->deathRoll != 0.0f) {
+        c = cos((double)f->deathRoll * 3.14159265358979323846 / 180.0);
+        s = sin((double)f->deathRoll * 3.14159265358979323846 / 180.0);
+        t = x * c - y * s; y = x * s + y * c; x = t;
+    }
+    c = cos((double)(180.0f - f->bodyRot) * 3.14159265358979323846 / 180.0);
+    s = sin((double)(180.0f - f->bodyRot) * 3.14159265358979323846 / 180.0);
+    t = x * c + z * s; z = -x * s + z * c; x = t;
+    if (normal) { out[0] = x; out[1] = y; out[2] = z; }
+    else { out[0] = f->pos[0] + x; out[1] = f->pos[1] + y; out[2] = f->pos[2] + z; }
+}
+
+static float pm_normal_shade(const double n[3])
+{
+    double ax = fabs(n[0]), ay = fabs(n[1]), az = fabs(n[2]);
+
+    if (ay >= ax && ay >= az) return n[1] > 0.0 ? 1.0f : 0.5f;
+    if (az >= ax) return 0.8f;
+    return 0.6f;
+}
+
+static void pm_emit_model(HVertexBuf *buf, const PmCube cubes[PM_NCUBES], const PmPose *po, const PmFrame *fr,
+    const PmEnt *e, int skipHead, int sky, int blk)
+{
+    int c, i, k;
+
+    for (c = 0; c < PM_NCUBES; c++) {
+        const PmCube *cube = &cubes[c];
+        const PmPart *pp = &po->p[cube->part];
+
+        if (skipHead && cube->part == PM_HEAD) continue;
+        if (cube->overlay != 0 && (e->parts & cube->overlay) == 0) continue;
+        for (i = 0; i < 6; i++) {
+            const PmPoly *poly = &cube->poly[i];
+            HVertex vt[4];
+            double nrm[3];
+            float shade, nl[3];
+
+            pm_part_xform(pp, poly->n, nl);
+            pm_frame_point(fr, nl, nrm, 1);
+            shade = pm_normal_shade(nrm);
+            for (k = 0; k < 4; k++) {
+                float lp[3], pt[3];
+                double w[3];
+                float u = e->su0 + poly->v[k].u * (e->su1 - e->su0);
+                float v = e->sv0 + poly->v[k].v * (e->sv1 - e->sv0);
+
+                lp[0] = poly->v[k].x / 16.0f; lp[1] = poly->v[k].y / 16.0f; lp[2] = poly->v[k].z / 16.0f;
+                pm_part_xform(pp, lp, pt);
+                pt[0] += pp->x / 16.0f; pt[1] += pp->y / 16.0f; pt[2] += pp->z / 16.0f;
+                pm_frame_point(fr, pt, w, 0);
+                hv_set(buf, &vt[k], w[0], w[1], w[2], u, v, 255.0f * shade, 255.0f * shade, 255.0f * shade, 255,
+                    (float)(sky * 17), (float)(blk * 17));
+            }
+            vbuf_push(buf, vt);
+        }
+    }
+}
+
+/* One player for this frame. live yaw/pitch (degrees) replace the ticked head rotation of the local
+ * player so that the mouse turns the head without waiting for the next tick. */
+static void pm_emit_player(HVertexBuf *buf, PmCtx *pm, PmEnt *e, float partial, const double pos[3],
+    int isLocal, float liveYaw, float livePitch, int inWater, int sky, int blk)
+{
+    PmRender r;
+    PmPose pose;
+    PmFrame fr;
+    int mainItem, offItem, rightPose, leftPose;
+    int crouching = e->pose == MC_POSE_CROUCHING;
+    int fallFlying = e->pose == MC_POSE_FALL_FLYING;
+    const PmCube *cubes;
+
+    if (!e->hasSprite || !e->a.init) return;
+    mainItem = e->item[0] != 0;
+    offItem = e->item[1] != 0;
+    rightPose = (e->mainArm == 0 ? mainItem : offItem) ? PM_ARM_ITEM : PM_ARM_EMPTY;
+    leftPose = (e->mainArm == 0 ? offItem : mainItem) ? PM_ARM_ITEM : PM_ARM_EMPTY;
+    pm_extract(&e->a, partial, e->pose, crouching, fallFlying, e->mainArm, rightPose, leftPose, &r);
+    if (isLocal) {
+        float body = r.bodyRot;
+
+        r.st.xRot = livePitch;
+        r.st.yRot = pm_wrap_degrees(liveYaw - body);
+    }
+    if (e->pose == MC_POSE_SLEEPING) return;
+    pm_setup_anim(&r.st, &pose);
+    memset(&fr, 0, sizeof(fr));
+    fr.pos[0] = pos[0]; fr.pos[1] = pos[1]; fr.pos[2] = pos[2];
+    fr.bodyRot = r.bodyRot;
+    fr.scale = 0.9375f;
+    if (e->pose == MC_POSE_DYING) {
+        float fall = pm_sqrtf(((float)(e->a.deathTime > 0 ? e->a.deathTime - 1 : 0)) / 20.0f * 1.6f);
+
+        fr.deathRoll = (fall < 1.0f ? fall : 1.0f) * 90.0f;
+    } else if (r.st.swimAmount > 0.0f && !fallFlying) {
+        float target = inWater ? -90.0f - r.st.xRot : -90.0f;
+
+        fr.swimAngle = pm_lerp(r.st.swimAmount, 0.0f, target);
+        fr.swimming = e->pose == MC_POSE_SWIMMING;
+    } else if (fallFlying) {
+        float t = (float)e->a.fallFlyTicks + partial;
+
+        fr.swimAngle = pm_clamp(t * t / 100.0f, 0.0f, 1.0f) * (-90.0f - r.st.xRot);
+    }
+    cubes = pm->cubes[pm_skin_slim(e->skin) ? 1 : 0];
+    pm_emit_model(buf, cubes, &pose, &fr, e, isLocal && pm->perspective == 0, sky, blk);
+}
+
+/* ===== PLAYER MODEL END ===== */
+
 /* END PURE C */
 
 #ifndef RENDER_NO_METAL
@@ -6005,6 +7293,7 @@ typedef struct {
     int has_yaw, has_pitch;
     float yaw, pitch;
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
+    int perspective;     /* 0 first person, 1 third person back, 2 third person front (F5 cycles) */
     int no_hud;          /* --no-hud */
     const char *record;  /* --record PREFIX: write PREFIXnnn.png for every frame after the scene settles */
     float record_step;   /* --record-step DEG: yaw added after every recorded frame */
@@ -6071,6 +7360,7 @@ static const char *assets_find(const char *arg)
 @interface HighEngine : NSObject <MTKViewDelegate, NSWindowDelegate, NSApplicationDelegate> {
 @public
     Options opt;
+    PmCtx pm;                /* the player model region: F5 camera and the player models */
     const char *assetsDir;
     HBlocks *blocks;
     HMesher *mesher;
@@ -6185,6 +7475,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     self = [super init];
     if (self != nil) {
         opt = options;
+        pm_init(&pm);
+        pm.perspective = options.perspective;
         sections = [NSMutableDictionary dictionary];
         drawList = [NSMutableArray array];
         results = [NSMutableArray array];
@@ -6548,6 +7840,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     int sy;
 
     if (state != MC_STATE_PLAY) return;
+    pm_on_packet(&pm, id, payload, size);
     switch (id) {
     case PKT_LOGIN: {
         joined = 1; lastHealth = 20.0f; deadTicks = 0; pickupCount = 0;
@@ -6764,6 +8057,13 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         tickWarned++;
     }
     mc_local_player_state(mc_session_player(session), &curState);
+    {
+        McInventory *pinv = mc_session_inventory(session);
+        const McItemStack *heldItem = pinv != NULL ? mc_inventory_item(pinv, mc_inventory_selected_slot(pinv)) : NULL;
+
+        pm_tick(&pm, mesher, mc_session_world(session), mc_session_player(session), &curState, gotPosition,
+            opt.name, heldItem != NULL && heldItem->count > 0 ? heldItem->item_id : 0);
+    }
     /* A dead player gets no more chunks from the server until it requests a respawn; there is
      * no death screen yet, so ask after 1.5 s like the vanilla Respawn button would. */
     if (lastHealth <= 0.0f && joined) {
@@ -7178,6 +8478,8 @@ static int cmp_far_first(const void *a, const void *b)
     HVertexBuf dyn;
     int camOrigin[3];
     size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0;
+    double playerPos[3];
+    size_t playerStart = 0;
 
     if (partial > 1.0) partial = 1.0;
     if (partial < 0.0) partial = 0.0;
@@ -7187,7 +8489,19 @@ static int cmp_far_first(const void *a, const void *b)
     ez = a.z + (b.z - a.z) * partial;
     if ((b.flags & MC_PLAYER_FLAG_CROUCHING) != 0U) eye = 1.27;
     if ((b.flags & MC_PLAYER_FLAG_SWIMMING) != 0U) eye = 0.4;
-    ey += eye;
+    playerPos[0] = ex; playerPos[1] = ey; playerPos[2] = ez;
+    ey += (double)pm_camera_eye(&pm, (float)partial, (float)eye);
+    if (pm.perspective != 0 && gotPosition) {
+        /* CameraType.THIRD_PERSON_BACK/FRONT: Camera.alignWithEntity's detached branch */
+        double from[3] = {ex, ey, ez}, cam[3];
+        float cf[3], camYaw, camPitch, dist;
+
+        pm_camera_third(mc_session_player(session), from, yaw, pitch, pm.perspective == 2, 4.0f, cam, &camYaw, &camPitch, cf,
+            &dist);
+        ex = cam[0]; ey = cam[1]; ez = cam[2];
+        fyaw = camYaw * 3.14159265f / 180.0f;
+        fpitch = camPitch * 3.14159265f / 180.0f;
+    }
     fwd[0] = -sinf(fyaw) * cosf(fpitch);
     fwd[1] = -sinf(fpitch);
     fwd[2] = cosf(fyaw) * cosf(fpitch);
@@ -7289,6 +8603,11 @@ static int cmp_far_first(const void *a, const void *b)
                     fabs(es.z - ez) > 60.0 || fabs(es.y - ey) > 60.0) {
                 continue;
             }
+            if (es.type_id == PM_PLAYER_TYPE) {
+                PmEnt *pe = pm_find(&pm, entityIds[i]);
+
+                if (pe != NULL && pe->hasSprite && pe->a.init) continue;   /* drawn as a model below */
+            }
             if (es.type_id == ENTITY_TYPE_ITEM && itemsLocked) {
                 /* a dropped item: its model, or a generic sprite while the stack is unknown;
                  * the item entity is drawn at its interpolated position */
@@ -7352,7 +8671,39 @@ static int cmp_far_first(const void *a, const void *b)
             hm_emit_outline(mesher, &tmp, target.x, target.y, target.z, target.x + 1,
                 target.y + 1, target.z + 1, 0.0035);
         }
+        playerStart = tmp.count;
+        {
+            int k;
+            int32_t psky = 15, pblk = 0;
+
+            for (k = 0; k < pm.n; k++) {
+                PmEnt *pe = &pm.ent[k];
+                double pos[3];
+
+                if (!pe->used || !pe->a.init || !pe->hasSprite || tmp.count + 400U > capVerts) continue;
+                pos[0] = pm_lerpd(partial, pe->a.xo, pe->a.x);
+                pos[1] = pm_lerpd(partial, pe->a.yo, pe->a.y);
+                pos[2] = pm_lerpd(partial, pe->a.zo, pe->a.z);
+                if (fabs(pos[0] - ex) > 60.0 || fabs(pos[1] - ey) > 60.0 || fabs(pos[2] - ez) > 60.0) continue;
+                psky = 15; pblk = 0;
+                mc_world_light(world, (int32_t)floor(pos[0]), (int32_t)floor(pos[1] + 1.0), (int32_t)floor(pos[2]),
+                    &psky, &pblk);
+                pm_emit_player(&tmp, &pm, pe, (float)partial, pos, 0, 0.0f, 0.0f, pe->pose == MC_POSE_SWIMMING, (int)psky,
+                    (int)pblk);
+                entsDrawn++;
+            }
+            if (pm.hasLocal && pm.perspective != 0 && gotPosition && pm.local.a.init && pm.local.hasSprite &&
+                    tmp.count + 400U <= capVerts) {
+                psky = 15; pblk = 0;
+                mc_world_light(world, (int32_t)floor(playerPos[0]), (int32_t)floor(playerPos[1] + 1.0),
+                    (int32_t)floor(playerPos[2]), &psky, &pblk);
+                pm_emit_player(&tmp, &pm, &pm.local, (float)partial, playerPos, 1, yaw, pitch,
+                    (b.flags & MC_PLAYER_FLAG_IN_WATER) != 0U, (int)psky, (int)pblk);
+                entsDrawn++;
+            }
+        }
         if (tmp.count > capVerts) tmp.count = capVerts;
+        if (playerStart > tmp.count) playerStart = tmp.count;
         {
             McBreakState bs;
             McInventory *binv = mc_session_inventory(session);
@@ -7461,21 +8812,27 @@ static int cmp_far_first(const void *a, const void *b)
                 indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
             draws++;
         }
-        if (pass_i == 0 && dyn.count > 0U) {
-            float org[4];
+        {
+            /* boxes and the outline are opaque; the player models have cut-out skin layers */
+            size_t from = pass_i == 0 ? 0U : playerStart;
+            size_t to = pass_i == 0 ? playerStart : dyn.count;
 
-            [enc setCullMode:MTLCullModeNone];
+            if (to > from) {
+                float org[4];
 
-            org[0] = (float)((double)camOrigin[0] - ex);
-            org[1] = (float)((double)camOrigin[1] - ey);
-            org[2] = (float)((double)camOrigin[2] - ez);
-            org[3] = 0.0f;
-            [enc setVertexBytes:org length:sizeof(org) atIndex:2];
-            [enc setVertexBuffer:dynRing[slot] offset:0 atIndex:0];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                indexCount:(NSUInteger)(dyn.count / 4U) * 6U indexType:MTLIndexTypeUInt32
-                indexBuffer:indexBuffer indexBufferOffset:0];
-            draws++;
+                [enc setCullMode:MTLCullModeNone];
+
+                org[0] = (float)((double)camOrigin[0] - ex);
+                org[1] = (float)((double)camOrigin[1] - ey);
+                org[2] = (float)((double)camOrigin[2] - ez);
+                org[3] = 0.0f;
+                [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+                [enc setVertexBuffer:dynRing[slot] offset:from * sizeof(HVertex) atIndex:0];
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                    indexCount:(NSUInteger)((to - from) / 4U) * 6U indexType:MTLIndexTypeUInt32
+                    indexBuffer:indexBuffer indexBufferOffset:0];
+                draws++;
+            }
         }
     }
     /* translucent: far to near, no depth writes */
@@ -7757,7 +9114,7 @@ static int item_id_by_name(const char *name)
     f.inv = inv;
     f.flags = curState.flags;
     mc_local_player_vitals(mc_session_player(session), &f.vit);
-    f.draw_hands = f.show_hud && f.vit.game_mode != MC_GAME_MODE_SPECTATOR;
+    f.draw_hands = f.show_hud && f.vit.game_mode != MC_GAME_MODE_SPECTATOR && pm.perspective == 0;
     if (showDebug) {
         McPlayerState pa = gotPosition ? prevState : curState, pb = curState;
         double pp = accumulator / 0.05;
@@ -8449,6 +9806,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
     if (en->guiOpen) { [en guiKey:e]; return; }
     if (e.keyCode == 53) { [en releaseMouse]; return; }   /* Esc */
+    if (e.keyCode == 96) {                                /* F5: Options.cameraType.cycle() */
+        if (!e.isARepeat) en->pm.perspective = (en->pm.perspective + 1) % 3;
+        return;
+    }
     if (e.keyCode == 99) {                                /* F3: the debug screen, also with the mouse free */
         if (!e.isARepeat) en->showDebug = !en->showDebug;
         return;
@@ -8543,6 +9904,7 @@ static void usage(const char *prog)
         "       %s --connect HOST:PORT --audit REPORT.txt [--distance CHUNKS]  (block audit of the world)\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkclr]  (dev: keys held for the run)\n"
+        "          [--perspective 0|1|2]  (0 first person, 1 third person back, 2 third person front)\n"
         "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
         "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
@@ -8579,6 +9941,7 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--screenshot") == 0 && more) opt.screenshot = argv[++i];
         else if (strcmp(a, "--audit") == 0 && more) opt.audit = argv[++i];
         else if (strcmp(a, "--frames") == 0 && more) opt.frames = atoi(argv[++i]);
+        else if (strcmp(a, "--perspective") == 0 && more) opt.perspective = atoi(argv[++i]) % 3;
         else if (strcmp(a, "--distance") == 0 && more) opt.distance = atoi(argv[++i]);
         else if (strcmp(a, "--yaw") == 0 && more) { opt.yaw = (float)atof(argv[++i]); opt.has_yaw = 1; }
         else if (strcmp(a, "--pitch") == 0 && more) { opt.pitch = (float)atof(argv[++i]); opt.has_pitch = 1; }
