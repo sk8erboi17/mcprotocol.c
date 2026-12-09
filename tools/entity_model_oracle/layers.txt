@@ -44,3 +44,6 @@ minecraft:villager_baby#main
 minecraft:villager_no_hat#main
 minecraft:villager_baby_no_hat#main
 minecraft:wandering_trader#main
+minecraft:arrow#main
+minecraft:trident#main
+minecraft:wind_charge#main
