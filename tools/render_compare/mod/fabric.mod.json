@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "rcap",
+  "version": "1.0.0",
+  "name": "mcprotocol.c render compare capture",
+  "description": "Applies a scene and saves a framebuffer screenshot for the mcprotocol.c renderer comparison.",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["mcprotocol.rcap.RCap"]
+  },
+  "mixins": ["rcap.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "26.3",
+    "java": ">=25"
+  }
+}
