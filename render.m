@@ -13,6 +13,7 @@
 
 #include "api.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -997,12 +998,26 @@ typedef struct {
     char *val;
 } MTex;
 
+/* display transforms of an item model (the "display" object) */
+enum { HD_GUI, HD_GROUND, HD_FIXED, HD_FP_RIGHT, HD_FP_LEFT, HD_COUNT };
+static const char *const HD_NAME[HD_COUNT] = {
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand"
+};
+
+typedef struct {
+    int present;
+    float rot[3], tr[3], sc[3];
+} HDisp;
+
 typedef struct {
     char *name;
     MTex *tex;
     int ntex;
     MElem *el;
     int nel;
+    int generated;       /* inherits builtin/generated: the layerN textures are extruded */
+    int gui_front;       /* gui_light "front" */
+    HDisp disp[HD_COUNT];
 } Model;
 
 typedef struct {
@@ -1373,6 +1388,36 @@ static Model *model_get(HMesher *m, const char *id, int depth)
                     }
                 }
                 md->nel = pm->nel;
+            }
+        }
+    }
+    if (parent != NULL && strcmp(strip_ns(parent), "builtin/generated") == 0) md->generated = 1;
+    if (parent != NULL) {
+        Model *pm = model_get(m, parent, depth + 1);
+
+        if (pm != NULL) {
+            md->generated = md->generated || pm->generated;
+            md->gui_front = pm->gui_front;
+            memcpy(md->disp, pm->disp, sizeof(md->disp));
+        }
+    }
+    if (hjson_get(j, "gui_light") != NULL) {
+        md->gui_front = strcmp(hjson_str(hjson_get(j, "gui_light"), "side"), "front") == 0;
+    }
+    {
+        const HJson *dj = hjson_get(j, "display");
+        int k;
+
+        for (k = 0; dj != NULL && k < HD_COUNT; k++) {
+            const HJson *e = hjson_get(dj, HD_NAME[k]);
+            int c;
+
+            if (e == NULL) continue;
+            md->disp[k].present = 1;
+            for (c = 0; c < 3; c++) {
+                md->disp[k].rot[c] = (float)hjson_num(hjson_at(hjson_get(e, "rotation"), (size_t)c), 0.0);
+                md->disp[k].tr[c] = (float)hjson_num(hjson_at(hjson_get(e, "translation"), (size_t)c), 0.0);
+                md->disp[k].sc[c] = (float)hjson_num(hjson_at(hjson_get(e, "scale"), (size_t)c), 1.0);
             }
         }
     }
@@ -2349,6 +2394,1364 @@ static void hm_emit_outline(HMesher *m, HVertexBuf *buf, double x0, double y0, d
         }
     }
 }
+
+
+/* ===== HUD BEGIN ===== */
+/* The in-game HUD and GUI: vanilla layout maths, a 2D draw list (sprites, text,
+ * item icons) built from the MEDIUM state, item model resolution from
+ * items/NAME.json and models/item/NAME.json, and the container screens. Pure C so
+ * tests/high_hud_test.c can exercise it without Metal. The draw list uses the
+ * mesher atlas for every texture (GUI sprites, the font and item textures are
+ * loaded on demand like block textures). Callers hold the mesher lock. */
+
+typedef struct {
+    float x, y, z, u, v;
+    uint8_t r, g, b, a;
+} HudVert;
+
+typedef struct {
+    HudVert *v;
+    size_t n, cap;
+} HudBatch;
+
+static HudBatch *hud_batch;      /* where the draw helpers write */
+static HMesher *hud_mesher;      /* the atlas the sprites come from */
+
+static void hud_vert(float x, float y, float z, float u, float v, uint32_t argb)
+{
+    HudBatch *b = hud_batch;
+    HudVert *p;
+
+    if (b == NULL) return;
+    if (b->n == b->cap) {
+        size_t cap = b->cap == 0U ? 4096U : b->cap * 2U;
+        HudVert *g = realloc(b->v, cap * sizeof(HudVert));
+
+        if (g == NULL) return;
+        b->v = g;
+        b->cap = cap;
+    }
+    p = &b->v[b->n++];
+    p->x = x; p->y = y; p->z = z; p->u = u; p->v = v;
+    p->a = (uint8_t)(argb >> 24); p->r = (uint8_t)(argb >> 16);
+    p->g = (uint8_t)(argb >> 8); p->b = (uint8_t)argb;
+}
+
+/* Corners in the order of the shared quad index buffer: TL, BL, BR, TR. */
+static void hud_quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1,
+    float v1, uint32_t argb)
+{
+    hud_vert(x0, y0, 0.0f, u0, v0, argb);
+    hud_vert(x0, y1, 0.0f, u0, v1, argb);
+    hud_vert(x1, y1, 0.0f, u1, v1, argb);
+    hud_vert(x1, y0, 0.0f, u1, v0, argb);
+}
+
+static void hud_fill(float x0, float y0, float x1, float y1, uint32_t argb)
+{
+    float u, v;
+
+    hm_white_uv(hud_mesher, &u, &v);
+    hud_quad(x0, y0, x1, y1, u, v, u, v, argb);
+}
+
+static void hud_fill_gradient(float x0, float y0, float x1, float y1, uint32_t top, uint32_t bottom)
+{
+    float u, v;
+
+    hm_white_uv(hud_mesher, &u, &v);
+    hud_vert(x0, y0, 0.0f, u, v, top);
+    hud_vert(x0, y1, 0.0f, u, v, bottom);
+    hud_vert(x1, y1, 0.0f, u, v, bottom);
+    hud_vert(x1, y0, 0.0f, u, v, top);
+}
+
+/* A texture of textures/ (name without ".png"), cut to the sub-rectangle
+ * (sx, sy, sw, sh) in texels and drawn at (x, y) with size (dw, dh). */
+static void hud_blit_sub(const char *name, float x, float y, float dw, float dh, float sx,
+    float sy, float sw, float sh, uint32_t argb)
+{
+    Sprite *s = get_sprite(hud_mesher, name);
+    float w, h, du, dv;
+
+    if (s == NULL) return;
+    w = (float)s->w; h = (float)s->h;
+    du = s->u1 - s->u0; dv = s->v1 - s->v0;
+    hud_quad(x, y, x + dw, y + dh, s->u0 + sx / w * du, s->v0 + sy / h * dv,
+        s->u0 + (sx + sw) / w * du, s->v0 + (sy + sh) / h * dv, argb);
+}
+
+/* A GUI sprite at its own size. */
+static void hud_sprite_at(const char *name, float x, float y)
+{
+    Sprite *s = get_sprite(hud_mesher, name);
+
+    if (s == NULL) return;
+    hud_quad(x, y, x + (float)s->w, y + (float)s->h, s->u0, s->v0, s->u1, s->v1, 0xFFFFFFFFU);
+}
+
+/* ---- GUI scale and layout (Gui.java, Window.calculateScale) ---- */
+
+static int hud_gui_scale(int w, int h)
+{
+    int sx = w / 320, sy = h / 240, s = sx < sy ? sx : sy;
+
+    return s < 1 ? 1 : s;
+}
+
+static int hud_gui_dim(int pixels, int scale)
+{
+    return (pixels + scale - 1) / scale;
+}
+
+#define HUD_HOTBAR_SLOTS 9
+
+/* Top-left of the item of hotbar slot i (Gui.renderItemHotbar). */
+static void hud_hotbar_item_pos(int gw, int gh, int i, int *x, int *y)
+{
+    *x = gw / 2 - 90 + i * 20 + 2;
+    *y = gh - 16 - 3;
+}
+
+/* Top-left of the hotbar sprite and of the selection sprite. */
+static void hud_hotbar_pos(int gw, int gh, int *x, int *y)
+{
+    *x = gw / 2 - 91;
+    *y = gh - 22;
+}
+
+static void hud_selection_pos(int gw, int gh, int selected, int *x, int *y)
+{
+    *x = gw / 2 - 91 - 1 + selected * 20;
+    *y = gh - 22 - 1;
+}
+
+static void hud_offhand_pos(int gw, int gh, int *sprite_x, int *sprite_y, int *item_x, int *item_y)
+{
+    *sprite_x = gw / 2 - 91 - 29;
+    *sprite_y = gh - 23;
+    *item_x = gw / 2 - 91 - 26;
+    *item_y = gh - 16 - 3;
+}
+
+typedef struct {
+    int left_x;          /* x of the first heart and armor icon */
+    int right_x;         /* x of the right edge of the food bar */
+    int health_y;        /* y of the bottom heart row */
+    int row_height;      /* distance between heart rows */
+    int rows;            /* heart rows */
+    int armor_y;
+    int food_y;
+    int air_y;
+    int xp_x, xp_y;      /* top-left of the experience bar */
+    int level_y;         /* y of the experience level text */
+} HudBars;
+
+static HudBars hud_bars(int gw, int gh, float max_health, float health, float absorption)
+{
+    HudBars b;
+    float total = max_health > health ? max_health : health;
+    int absorb = (int)ceilf(absorption);
+    int rows = (int)ceilf((total + (float)absorb) / 2.0f / 10.0f);
+    int row_h;
+
+    if (rows < 1) rows = 1;
+    row_h = 10 - (rows - 2);
+    if (row_h < 3) row_h = 3;
+    b.left_x = gw / 2 - 91;
+    b.right_x = gw / 2 + 91;
+    b.health_y = gh - 39;
+    b.row_height = row_h;
+    b.rows = rows;
+    b.armor_y = b.health_y - (rows - 1) * row_h - 10;
+    b.food_y = gh - 39;
+    b.air_y = gh - 39 - 10;
+    b.xp_x = gw / 2 - 91;
+    b.xp_y = gh - 32 + 3;
+    b.level_y = gh - 31 - 4;
+    return b;
+}
+
+/* Heart index 0..: x/y of the sprite (before the low-health shake). */
+static void hud_heart_pos(const HudBars *b, int index, int *x, int *y)
+{
+    *x = b->left_x + (index % 10) * 8;
+    *y = b->health_y - (index / 10) * b->row_height;
+}
+
+static void hud_food_pos(const HudBars *b, int index, int *x, int *y)
+{
+    *x = b->right_x - index * 8 - 9;
+    *y = b->food_y;
+}
+
+static void hud_air_pos(const HudBars *b, int index, int *x, int *y)
+{
+    *x = b->right_x - index * 8 - 9;
+    *y = b->air_y;
+}
+
+static void hud_armor_pos(const HudBars *b, int index, int *x, int *y)
+{
+    *x = b->left_x + index * 8;
+    *y = b->armor_y;
+}
+
+/* ---- text: the ascii.png bitmap font with vanilla glyph widths ---- */
+
+static uint8_t hud_glyph_w[128];     /* pixel width of each glyph, 0 for none */
+static int hud_font_ready;
+
+static void hud_font_init(void)
+{
+    Sprite *s;
+    int c, x, y;
+
+    if (hud_font_ready) return;
+    s = get_sprite(hud_mesher, "font/ascii");
+    if (s == NULL || s->w < 128 || s->h < 128) return;
+    for (c = 0; c < 128; c++) {
+        int cx = (c & 15) * 8, cy = (c >> 4) * 8, last = -1;
+
+        for (x = 0; x < 8; x++) {
+            for (y = 0; y < 8; y++) {
+                const uint8_t *p = hud_mesher->atlas +
+                    ((size_t)(s->y + cy + y) * ATLAS_SIZE + (size_t)(s->x + cx + x)) * 4U;
+
+                if (p[3] > 0U) last = x;
+            }
+        }
+        hud_glyph_w[c] = (uint8_t)(last + 1);
+    }
+    hud_font_ready = 1;
+}
+
+static int hud_glyph_advance(int c)
+{
+    if (c == ' ') return 4;
+    if (c < 32 || c > 126) c = '?';
+    return (int)hud_glyph_w[c] + 1;
+}
+
+static int hud_next_char(const char **s)
+{
+    const unsigned char *p = (const unsigned char *)*s;
+    int c = *p;
+
+    if (c == 0) return 0;
+    *s += 1;
+    if (c < 0x80) return c;
+    while ((*(const unsigned char *)*s & 0xC0U) == 0x80U) *s += 1;
+    return '?';
+}
+
+static int hud_text_width(const char *s)
+{
+    int w = 0, c;
+
+    hud_font_init();
+    while ((c = hud_next_char(&s)) != 0) w += hud_glyph_advance(c);
+    return w;
+}
+
+static uint32_t hud_scale_rgb(uint32_t argb, float f)
+{
+    uint32_t r = (uint32_t)((float)((argb >> 16) & 255U) * f);
+    uint32_t g = (uint32_t)((float)((argb >> 8) & 255U) * f);
+    uint32_t b = (uint32_t)((float)(argb & 255U) * f);
+
+    return (argb & 0xFF000000U) | (r << 16) | (g << 8) | b;
+}
+
+/* The one text entry point of the HUD: draws string at (x, y) in GUI pixels,
+ * top-left of the line. color is ARGB (alpha 0 is taken as opaque); shadow
+ * draws the vanilla drop shadow (one pixel, a quarter of the brightness). */
+static void hud_draw_text(int x, int y, const char *string, uint32_t color, int shadow)
+{
+    const char *p;
+    int pass, c;
+
+    hud_font_init();
+    if ((color & 0xFF000000U) == 0U) color |= 0xFF000000U;
+    for (pass = shadow ? 0 : 1; pass < 2; pass++) {
+        int cx = x + (pass == 0 ? 1 : 0), cy = y + (pass == 0 ? 1 : 0);
+        uint32_t col = pass == 0 ? hud_scale_rgb(color, 0.25f) : color;
+
+        p = string;
+        while ((c = hud_next_char(&p)) != 0) {
+            int g = (c < 32 || c > 126) ? '?' : c;
+
+            if (c != ' ' && hud_glyph_w[g] > 0U) {
+                hud_blit_sub("font/ascii", (float)cx, (float)cy, (float)hud_glyph_w[g], 8.0f,
+                    (float)((g & 15) * 8), (float)((g >> 4) * 8), (float)hud_glyph_w[g], 8.0f, col);
+            }
+            cx += hud_glyph_advance(c);
+        }
+    }
+}
+
+/* ---- language file ---- */
+
+static HJson *hud_lang;
+static int hud_lang_tried;
+
+static const char *hud_lang_get(const char *key)
+{
+    if (!hud_lang_tried) {
+        hud_lang_tried = 1;
+        hud_lang = load_json(hud_mesher, "lang/en_us.json");
+    }
+    return hud_lang != NULL ? hjson_str(hjson_get(hud_lang, key), NULL) : NULL;
+}
+
+/* "diamond_pickaxe" -> "Diamond Pickaxe" when the language file has no entry. */
+static void hud_item_display_name(const char *item_key, char *out, size_t size)
+{
+    char key[160];
+    const char *name = strip_ns(item_key), *t;
+    size_t i, n = 0;
+
+    snprintf(key, sizeof(key), "item.minecraft.%s", name);
+    t = hud_lang_get(key);
+    if (t == NULL) {
+        snprintf(key, sizeof(key), "block.minecraft.%s", name);
+        t = hud_lang_get(key);
+    }
+    if (t != NULL) { snprintf(out, size, "%s", t); return; }
+    for (i = 0; name[i] != '\0' && n + 1U < size; i++) {
+        char ch = name[i];
+
+        if (ch == '_') ch = ' ';
+        else if (i == 0U || name[i - 1U] == '_') ch = (char)toupper((unsigned char)ch);
+        out[n++] = ch;
+    }
+    out[n] = '\0';
+}
+
+/* ---- item models ---- */
+
+typedef struct {
+    Quad *q;
+    int nq;
+    uint32_t tint[4];    /* 0xRRGGBB by tint index, white when absent */
+    int gui_front;
+    HDisp disp[HD_COUNT];
+} HItemPart;
+
+#define HUD_MAX_PARTS 4
+
+typedef struct {
+    HItemPart part[HUD_MAX_PARTS];
+    int np;
+} HItemMesh;
+
+enum { HC_GUI = 0, HC_GROUND, HC_FIXED, HC_FP_RIGHT, HC_FP_LEFT, HC_COUNT };
+
+typedef struct {
+    Model *model[HUD_MAX_PARTS];
+    uint32_t tint[HUD_MAX_PARTS][4];
+    int n;
+} HItemRes;
+
+static uint32_t hud_json_color(const HJson *v, uint32_t fallback)
+{
+    if (v == NULL) return fallback;
+    if (v->type == HJ_NUM) return (uint32_t)(int32_t)v->num & 0xFFFFFFU;
+    if (v->type == HJ_ARR && v->count >= 3U) {
+        uint32_t r = (uint32_t)(hjson_num(hjson_at(v, 0), 1.0) * 255.0 + 0.5);
+        uint32_t g = (uint32_t)(hjson_num(hjson_at(v, 1), 1.0) * 255.0 + 0.5);
+        uint32_t b = (uint32_t)(hjson_num(hjson_at(v, 2), 1.0) * 255.0 + 0.5);
+
+        return (r << 16) | (g << 8) | b;
+    }
+    return fallback;
+}
+
+static void hud_res_add_model(HItemRes *res, Model *md)
+{
+    int k;
+
+    if (md == NULL || res->n >= HUD_MAX_PARTS) return;
+    res->model[res->n] = md;
+    for (k = 0; k < 4; k++) res->tint[res->n][k] = 0xFFFFFFU;
+    res->n++;
+}
+
+static void hud_res_add(HItemRes *res, HMesher *m, const HJson *node)
+{
+    const HJson *tints;
+    int k;
+    Model *md = model_get(m, hjson_str(hjson_get(node, "model"), "missing"), 0);
+
+    if (md == NULL || res->n >= HUD_MAX_PARTS) return;
+    hud_res_add_model(res, md);
+    tints = hjson_get(node, "tints");
+    for (k = 0; tints != NULL && k < 4 && k < (int)tints->count; k++) {
+        const HJson *t = hjson_at(tints, (size_t)k);
+        const char *type = strip_ns(hjson_str(hjson_get(t, "type"), ""));
+        uint32_t c;
+
+        if (strcmp(type, "constant") == 0) {
+            c = hud_json_color(hjson_get(t, "value"), 0xFFFFFFU);
+        } else if (strcmp(type, "grass") == 0) {
+            double temp = hjson_num(hjson_get(t, "temperature"), 0.5);
+            double down = hjson_num(hjson_get(t, "downfall"), 1.0);
+            int cx = (int)((1.0 - temp) * 255.0), cy = (int)((1.0 - temp * down) * 255.0);
+
+            c = colormap_pixel(m, "textures/colormap/grass.png", cx, cy, 0x91bd59U) & 0xFFFFFFU;
+        } else {
+            c = hud_json_color(hjson_get(t, "default"), 0xFFFFFFU);
+        }
+        res->tint[res->n - 1][k] = c;
+    }
+}
+
+static int hud_when_has(const HJson *when, const char *want)
+{
+    size_t i;
+
+    if (when == NULL) return 0;
+    if (when->type == HJ_STR) return strcmp(strip_ns(when->str), want) == 0;
+    for (i = 0; i < when->count; i++) {
+        if (hud_when_has(hjson_at(when, i), want)) return 1;
+    }
+    return 0;
+}
+
+static const char *const HC_NAME[HC_COUNT] = {
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand"
+};
+
+/* Evaluates one node of an items/NAME.json model tree for the default stack:
+ * conditions are false, range dispatches read 0, selects match the display
+ * context and otherwise take their fallback. */
+static void hud_resolve_node(HMesher *m, const HJson *node, int ctx, HItemRes *res, int depth)
+{
+    const char *type;
+
+    if (node == NULL || depth > 8) return;
+    type = strip_ns(hjson_str(hjson_get(node, "type"), ""));
+    if (strcmp(type, "model") == 0) {
+        hud_res_add(res, m, node);
+    } else if (strcmp(type, "composite") == 0) {
+        const HJson *list = hjson_get(node, "models");
+        size_t i;
+
+        for (i = 0; list != NULL && i < list->count; i++) {
+            hud_resolve_node(m, hjson_at(list, i), ctx, res, depth + 1);
+        }
+    } else if (strcmp(type, "condition") == 0) {
+        hud_resolve_node(m, hjson_get(node, "on_false"), ctx, res, depth + 1);
+    } else if (strcmp(type, "select") == 0) {
+        const HJson *cases = hjson_get(node, "cases");
+        const char *prop = strip_ns(hjson_str(hjson_get(node, "property"), ""));
+        size_t i;
+
+        if (strcmp(prop, "display_context") == 0) {
+            for (i = 0; cases != NULL && i < cases->count; i++) {
+                const HJson *c = hjson_at(cases, i);
+
+                if (hud_when_has(hjson_get(c, "when"), HC_NAME[ctx])) {
+                    hud_resolve_node(m, hjson_get(c, "model"), ctx, res, depth + 1);
+                    return;
+                }
+            }
+        }
+        if (hjson_get(node, "fallback") != NULL) {
+            hud_resolve_node(m, hjson_get(node, "fallback"), ctx, res, depth + 1);
+        } else if (cases != NULL && cases->count > 0U) {
+            hud_resolve_node(m, hjson_get(hjson_at(cases, 0), "model"), ctx, res, depth + 1);
+        }
+    } else if (strcmp(type, "range_dispatch") == 0) {
+        const HJson *entries = hjson_get(node, "entries");
+        const HJson *pick = NULL;
+        double best = -1e30;
+        size_t i;
+
+        for (i = 0; entries != NULL && i < entries->count; i++) {
+            const HJson *e = hjson_at(entries, i);
+            double th = hjson_num(hjson_get(e, "threshold"), 0.0);
+
+            if (th <= 0.0 && th > best) { best = th; pick = e; }
+        }
+        if (pick != NULL) hud_resolve_node(m, hjson_get(pick, "model"), ctx, res, depth + 1);
+        else hud_resolve_node(m, hjson_get(node, "fallback"), ctx, res, depth + 1);
+    } else if (strcmp(type, "special") == 0) {
+        /* a special renderer (chest, banner, shield, head, bed): its base model */
+        const HJson *base = hjson_get(node, "base");
+
+        if (base != NULL && base->type == HJ_STR) hud_res_add_model(res, model_get(m, base->str, 0));
+    }
+    /* "empty" and bundle/selected_item draw nothing */
+}
+
+static int hud_resolve_item(HMesher *m, const char *name, int ctx, HItemRes *res)
+{
+    char rel[200];
+    HJson *j;
+
+    memset(res, 0, sizeof(*res));
+    snprintf(rel, sizeof(rel), "items/%s.json", strip_ns(name));
+    j = load_json(m, rel);
+    if (j == NULL) return 0;
+    hud_resolve_node(m, hjson_get(j, "model"), ctx, res, 0);
+    hjson_free(j);
+    return res->n > 0;
+}
+
+/* Quad in block space with the corners in FACE_CORNER order for direction dir. */
+static void hud_flat_quad(Quad *q, int dir, float x0, float y0, float z0, float x1, float y1,
+    float z1, float u0, float v0, float u1, float v1, int tint, int layer)
+{
+    int i, c;
+    const float lo[3] = {x0, y0, z0}, hi[3] = {x1, y1, z1};
+
+    for (i = 0; i < 4; i++) {
+        for (c = 0; c < 3; c++) q->p[i][c] = FACE_CORNER[dir][i][c] ? hi[c] : lo[c];
+    }
+    if (dir == D_SOUTH) {
+        /* corners: (0,1) (0,0) (1,0) (1,1): top-left first */
+        q->uv[0][0] = u0; q->uv[0][1] = v0; q->uv[1][0] = u0; q->uv[1][1] = v1;
+        q->uv[2][0] = u1; q->uv[2][1] = v1; q->uv[3][0] = u1; q->uv[3][1] = v0;
+    } else if (dir == D_NORTH) {
+        /* corners: (1,1) (1,0) (0,0) (0,1): x = 1 first */
+        q->uv[0][0] = u0; q->uv[0][1] = v0; q->uv[1][0] = u0; q->uv[1][1] = v1;
+        q->uv[2][0] = u1; q->uv[2][1] = v1; q->uv[3][0] = u1; q->uv[3][1] = v0;
+    } else {
+        for (i = 0; i < 4; i++) { q->uv[i][0] = u0; q->uv[i][1] = v0; }
+    }
+    q->cull = -1;
+    q->dir = (int8_t)dir;
+    q->tint = (int8_t)tint;
+    q->layer = (uint8_t)layer;
+}
+
+/* ItemModelGenerator: every layerN texture becomes a front and a back face one
+ * pixel thick (z 7.5/16..8.5/16) plus an edge face for each opaque pixel next to
+ * a transparent one. */
+static int hud_generated_quads(HMesher *m, const Model *md, Quad **out)
+{
+    int total = 0, cap = 0, layer;
+    Quad *q = NULL;
+
+    for (layer = 0; layer < 4; layer++) {
+        char key[16];
+        const char *tn;
+        Sprite *sp;
+        int px, py, w, h;
+
+        snprintf(key, sizeof(key), "layer%d", layer);
+        tn = resolve_tex(md, model_tex(md, key));
+        if (tn == NULL) break;
+        if (tn[0] == '!') tn++;
+        sp = get_sprite(m, tn);
+        if (sp == NULL) break;
+        w = sp->w; h = sp->h;
+        if (total + 2 + 4 * w * h > cap) {
+            Quad *g;
+
+            cap = total + 2 + 4 * w * h + 64;
+            g = realloc(q, (size_t)cap * sizeof(Quad));
+            if (g == NULL) { free(q); *out = NULL; return 0; }
+            q = g;
+        }
+        {
+            float du = sp->u1 - sp->u0, dv = sp->v1 - sp->v0;
+            float t0 = 7.5f / 16.0f, t1 = 8.5f / 16.0f;
+
+            hud_flat_quad(&q[total++], D_SOUTH, 0, 0, t1, 1, 1, t1, sp->u0, sp->v0, sp->u1, sp->v1,
+                layer, sp->layer);
+            /* seen from behind x = 1 is on the left: it carries u0 */
+            hud_flat_quad(&q[total++], D_NORTH, 0, 0, t0, 1, 1, t0, sp->u0, sp->v0, sp->u1, sp->v1,
+                layer, sp->layer);
+            for (py = 0; py < h; py++) {
+                for (px = 0; px < w; px++) {
+                    const uint8_t *a = m->atlas +
+                        ((size_t)(sp->y + py) * ATLAS_SIZE + (size_t)(sp->x + px)) * 4U;
+                    float fx0 = (float)px / (float)w, fx1 = (float)(px + 1) / (float)w;
+                    float fy1 = 1.0f - (float)py / (float)h, fy0 = 1.0f - (float)(py + 1) / (float)h;
+                    float tu = sp->u0 + ((float)px + 0.5f) / (float)w * du;
+                    float tv = sp->v0 + ((float)py + 0.5f) / (float)h * dv;
+                    int d;
+
+                    if (a[3] == 0U) continue;
+                    for (d = 0; d < 4; d++) {
+                        int nx = px + (d == 0 ? -1 : (d == 1 ? 1 : 0));
+                        int ny = py + (d == 2 ? -1 : (d == 3 ? 1 : 0));
+                        int open = 1;
+
+                        if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                            open = m->atlas[((size_t)(sp->y + ny) * ATLAS_SIZE +
+                                (size_t)(sp->x + nx)) * 4U + 3U] == 0U;
+                        }
+                        if (!open) continue;
+                        switch (d) {
+                        case 0: hud_flat_quad(&q[total++], D_WEST, fx0, fy0, t0, fx0, fy1, t1, tu, tv, tu, tv, layer, sp->layer); break;
+                        case 1: hud_flat_quad(&q[total++], D_EAST, fx1, fy0, t0, fx1, fy1, t1, tu, tv, tu, tv, layer, sp->layer); break;
+                        case 2: hud_flat_quad(&q[total++], D_UP, fx0, fy1, t0, fx1, fy1, t1, tu, tv, tu, tv, layer, sp->layer); break;
+                        default: hud_flat_quad(&q[total++], D_DOWN, fx0, fy0, t0, fx1, fy0, t1, tu, tv, tu, tv, layer, sp->layer); break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *out = q;
+    return total;
+}
+
+static int hud_bake_part(HMesher *m, Model *md, const uint32_t tint[4], HItemPart *part)
+{
+    int i, f;
+
+    memset(part, 0, sizeof(*part));
+    memcpy(part->tint, tint, sizeof(part->tint));
+    part->gui_front = md->gui_front;
+    memcpy(part->disp, md->disp, sizeof(part->disp));
+    if (md->generated) {
+        part->nq = hud_generated_quads(m, md, &part->q);
+        return part->nq > 0;
+    }
+    if (md->nel > 0) {
+        part->q = calloc((size_t)md->nel * 6U, sizeof(Quad));
+        if (part->q == NULL) return 0;
+        for (i = 0; i < md->nel; i++) {
+            for (f = 0; f < 6; f++) {
+                if (bake_face(m, md, &md->el[i], f, 0, 0, 0, &part->q[part->nq])) part->nq++;
+            }
+        }
+        return part->nq > 0;
+    }
+    {
+        /* builtin/entity models (chest, shield, bed, banner...): the particle texture on a cube */
+        const char *tn = resolve_tex(md, model_tex(md, "particle"));
+        Sprite *sp;
+
+        if (tn == NULL) return 0;
+        if (tn[0] == '!') tn++;
+        sp = get_sprite(m, tn);
+        part->q = calloc(6U, sizeof(Quad));
+        if (part->q == NULL || sp == NULL) return 0;
+        for (f = 0; f < 6; f++) {
+            Quad *q = &part->q[part->nq++];
+            int c;
+
+            for (i = 0; i < 4; i++) {
+                for (c = 0; c < 3; c++) q->p[i][c] = (float)FACE_CORNER[f][i][c];
+            }
+            q->uv[0][0] = sp->u0; q->uv[0][1] = sp->v0; q->uv[1][0] = sp->u0; q->uv[1][1] = sp->v1;
+            q->uv[2][0] = sp->u1; q->uv[2][1] = sp->v1; q->uv[3][0] = sp->u1; q->uv[3][1] = sp->v0;
+            q->cull = -1; q->dir = (int8_t)f; q->tint = -1; q->layer = (uint8_t)sp->layer;
+        }
+        return 1;
+    }
+}
+
+static void hud_mesh_free(HItemMesh *mesh)
+{
+    int i;
+
+    for (i = 0; i < mesh->np; i++) free(mesh->part[i].q);
+    memset(mesh, 0, sizeof(*mesh));
+}
+
+/* Resolves and bakes the item model for a display context. */
+static int hud_item_mesh(HMesher *m, const char *name, int ctx, HItemMesh *mesh)
+{
+    HItemRes res;
+    int i;
+
+    memset(mesh, 0, sizeof(*mesh));
+    if (!hud_resolve_item(m, name, ctx, &res)) return 0;
+    for (i = 0; i < res.n; i++) {
+        if (hud_bake_part(m, res.model[i], res.tint[i], &mesh->part[mesh->np])) mesh->np++;
+    }
+    return mesh->np > 0;
+}
+
+/* ---- display transforms (ItemTransform + JOML rotationXYZ) ---- */
+
+static void hud_rotate_xyz(const float rot_deg[3], const float in[3], float out[3])
+{
+    const float d2r = 3.14159265358979f / 180.0f;
+    float v[3] = {in[0], in[1], in[2]}, t;
+    float cx = cosf(rot_deg[0] * d2r), sx = sinf(rot_deg[0] * d2r);
+    float cy = cosf(rot_deg[1] * d2r), sy = sinf(rot_deg[1] * d2r);
+    float cz = cosf(rot_deg[2] * d2r), sz = sinf(rot_deg[2] * d2r);
+
+    /* q = qx * qy * qz applied to a vector: z first, then y, then x */
+    t = v[0] * cz - v[1] * sz; v[1] = v[0] * sz + v[1] * cz; v[0] = t;
+    t = v[0] * cy + v[2] * sy; v[2] = -v[0] * sy + v[2] * cy; v[0] = t;
+    t = v[1] * cx - v[2] * sx; v[2] = v[1] * sx + v[2] * cx; v[1] = t;
+    out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+}
+
+/* p in block space (0..1) to the space after the display transform, in blocks. */
+static void hud_display_point(const HDisp *d, const float p[3], float out[3])
+{
+    float v[3];
+    int c;
+
+    for (c = 0; c < 3; c++) v[c] = (p[c] - 0.5f) * (d->present ? d->sc[c] : 1.0f);
+    if (d->present) hud_rotate_xyz(d->rot, v, v);
+    for (c = 0; c < 3; c++) out[c] = v[c] + (d->present ? d->tr[c] / 16.0f : 0.0f);
+}
+
+/* Lighting.java: two directional lights plus ambient (light.glsl). */
+static float hud_diffuse(const float n[3], const float l0[3], const float l1[3])
+{
+    float la = sqrtf(l0[0] * l0[0] + l0[1] * l0[1] + l0[2] * l0[2]);
+    float lb = sqrtf(l1[0] * l1[0] + l1[1] * l1[1] + l1[2] * l1[2]);
+    float a = (l0[0] * n[0] + l0[1] * n[1] + l0[2] * n[2]) / la;
+    float b = (l1[0] * n[0] + l1[1] * n[1] + l1[2] * n[2]) / lb;
+    float s;
+
+    if (a < 0.0f) a = 0.0f;
+    if (b < 0.0f) b = 0.0f;
+    s = (a + b) * 0.6f + 0.4f;
+    return s > 1.0f ? 1.0f : s;
+}
+
+static const float HUD_LIGHT_ITEMS_3D[2][3] = {{0.2f, 1.0f, -0.7f}, {-0.2f, 1.0f, 0.7f}};
+
+static uint32_t hud_mul_color(uint32_t tint_rgb, float shade, uint32_t alpha)
+{
+    float r = (float)((tint_rgb >> 16) & 255U) * shade, g = (float)((tint_rgb >> 8) & 255U) * shade;
+    float b = (float)(tint_rgb & 255U) * shade;
+
+    return (alpha << 24) | ((uint32_t)(r + 0.5f) << 16) | ((uint32_t)(g + 0.5f) << 8) |
+        (uint32_t)(b + 0.5f);
+}
+
+typedef struct {
+    float depth;
+    int part, quad;
+} HudSortQuad;
+
+static int hud_cmp_depth(const void *a, const void *b)
+{
+    float x = ((const HudSortQuad *)a)->depth, y = ((const HudSortQuad *)b)->depth;
+
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* The GUI item icon: GuiGraphics.renderItem at (x, y), size 16 GUI pixels. The
+ * display "gui" transform positions the model, the y axis is flipped and the
+ * quads are drawn far to near. */
+static void hud_draw_item_mesh(const HItemMesh *mesh, float x, float y, float size)
+{
+    HudSortQuad order[512];
+    int n = 0, pi, qi, i, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+
+        for (qi = 0; qi < part->nq && n < 512; qi++) {
+            const Quad *q = &part->q[qi];
+            float zc = 0.0f, t[3];
+
+            for (i = 0; i < 4; i++) {
+                hud_display_point(&part->disp[HD_GUI], q->p[i], t);
+                zc += t[2];
+            }
+            order[n].depth = zc * 0.25f + (float)pi * 1e-4f;
+            order[n].part = pi;
+            order[n].quad = qi;
+            n++;
+        }
+    }
+    qsort(order, (size_t)n, sizeof(order[0]), hud_cmp_depth);
+    for (i = 0; i < n; i++) {
+        const HItemPart *part = &mesh->part[order[i].part];
+        const Quad *q = &part->q[order[i].quad];
+        float v[4][3], e1[3], e2[3], nrm[3], shade = 1.0f, len;
+        uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+        int k;
+
+        for (k = 0; k < 4; k++) hud_display_point(&part->disp[HD_GUI], q->p[k], v[k]);
+        for (c = 0; c < 3; c++) { e1[c] = v[1][c] - v[0][c]; e2[c] = v[2][c] - v[1][c]; }
+        nrm[0] = e1[1] * e2[2] - e1[2] * e2[1];
+        nrm[1] = e1[2] * e2[0] - e1[0] * e2[2];
+        nrm[2] = e1[0] * e2[1] - e1[1] * e2[0];
+        len = sqrtf(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+        if (len < 1e-8f) continue;
+        for (c = 0; c < 3; c++) nrm[c] /= len;
+        if (nrm[2] <= 0.0f) continue;   /* faces away from the viewer */
+        if (!part->gui_front) shade = hud_diffuse(nrm, HUD_LIGHT_ITEMS_3D[0], HUD_LIGHT_ITEMS_3D[1]);
+        for (k = 0; k < 4; k++) {
+            hud_vert(x + size * 0.5f + size * v[k][0], y + size * 0.5f - size * v[k][1], 0.0f,
+                q->uv[k][0], q->uv[k][1], hud_mul_color(tint, shade, 255U));
+        }
+    }
+}
+
+/* ---- item mesh cache: baked once per (item id, context) ---- */
+
+#define HUD_ITEM_CACHE 4096
+
+typedef struct {
+    HItemMesh mesh;
+    int state;           /* 0 unknown, 1 ready, 2 missing */
+} HudCacheEntry;
+
+static HudCacheEntry *hud_cache[HC_COUNT];
+
+static const HItemMesh *hud_item_cached(HMesher *m, int item_id, int ctx)
+{
+    const char *key;
+    HudCacheEntry *e;
+
+    if (item_id <= 0 || item_id >= HUD_ITEM_CACHE || ctx < 0 || ctx >= HC_COUNT) return NULL;
+    if (hud_cache[ctx] == NULL) hud_cache[ctx] = calloc(HUD_ITEM_CACHE, sizeof(HudCacheEntry));
+    if (hud_cache[ctx] == NULL) return NULL;
+    e = &hud_cache[ctx][item_id];
+    if (e->state == 0) {
+        key = mc_item_key(item_id);
+        e->state = (key != NULL && hud_item_mesh(m, key, ctx, &e->mesh)) ? 1 : 2;
+    }
+    return e->state == 1 ? &e->mesh : NULL;
+}
+
+static void hud_cache_free(void)
+{
+    int c, i;
+
+    for (c = 0; c < HC_COUNT; c++) {
+        if (hud_cache[c] == NULL) continue;
+        for (i = 0; i < HUD_ITEM_CACHE; i++) hud_mesh_free(&hud_cache[c][i].mesh);
+        free(hud_cache[c]);
+        hud_cache[c] = NULL;
+    }
+}
+
+/* ---- container screens ---- */
+
+typedef struct {
+    int idx;             /* slot index in the menu */
+    int x, y;            /* relative to the panel */
+} HudSlotPos;
+
+#define HUD_MAX_SLOTS 96
+
+typedef struct {
+    int valid;
+    int menu_type;
+    int w, h;                        /* panel size (the container texture region) */
+    const char *tex;                 /* texture under textures/, 256x256 */
+    int split_rows;                  /* generic container: rows of the top part, else 0 */
+    const char *title;
+    int title_x, title_y;
+    int inv_label_y;                 /* "Inventory" label, or -1 */
+    int nslots;
+    HudSlotPos slot[HUD_MAX_SLOTS];
+    int left, top;                   /* panel position in GUI pixels (hud_screen_place) */
+    int armor_icons;                 /* inventory menu: empty armor slot icons */
+} HudScreenLayout;
+
+static void hud_layout_add(HudScreenLayout *l, int idx, int x, int y)
+{
+    if (l->nslots < HUD_MAX_SLOTS) {
+        l->slot[l->nslots].idx = idx;
+        l->slot[l->nslots].x = x;
+        l->slot[l->nslots].y = y;
+        l->nslots++;
+    }
+}
+
+/* Player inventory (27 main + 9 hotbar) starting at menu slot first. */
+static void hud_layout_player(HudScreenLayout *l, int first, int main_y, int hotbar_y)
+{
+    int r, c;
+
+    for (r = 0; r < 3; r++) {
+        for (c = 0; c < 9; c++) hud_layout_add(l, first + r * 9 + c, 8 + c * 18, main_y + r * 18);
+    }
+    for (c = 0; c < 9; c++) hud_layout_add(l, first + 27 + c, 8 + c * 18, hotbar_y);
+}
+
+/* Slot positions of the menus the HUD draws (the vanilla Menu constructors).
+ * Returns 0 for a menu it does not draw. */
+static int hud_screen_layout(int menu_type, int slot_count, HudScreenLayout *l)
+{
+    int r, c, rows;
+
+    (void)slot_count;
+    memset(l, 0, sizeof(*l));
+    l->menu_type = menu_type;
+    l->w = 176;
+    l->inv_label_y = -1;
+    l->title_x = 8; l->title_y = 6;
+    if (menu_type == MC_MENU_INVENTORY) {
+        l->valid = 1; l->h = 166; l->tex = "gui/container/inventory";
+        l->title = "Crafting"; l->title_x = 97; l->title_y = 8;
+        l->armor_icons = 1;
+        hud_layout_add(l, 0, 154, 28);
+        hud_layout_add(l, 1, 98, 18); hud_layout_add(l, 2, 116, 18);
+        hud_layout_add(l, 3, 98, 36); hud_layout_add(l, 4, 116, 36);
+        for (r = 0; r < 4; r++) hud_layout_add(l, 5 + r, 8, 8 + r * 18);
+        hud_layout_player(l, 9, 84, 142);
+        hud_layout_add(l, 45, 77, 62);
+        return 1;
+    }
+    if (menu_type >= MC_MENU_GENERIC_9X1 && menu_type <= MC_MENU_GENERIC_9X6) {
+        rows = menu_type + 1;
+        l->valid = 1; l->h = 114 + rows * 18; l->tex = "gui/container/generic_54";
+        l->split_rows = rows; l->title = "Chest"; l->inv_label_y = l->h - 94;
+        for (r = 0; r < rows; r++) {
+            for (c = 0; c < 9; c++) hud_layout_add(l, r * 9 + c, 8 + c * 18, 18 + r * 18);
+        }
+        hud_layout_player(l, rows * 9, 103 + (rows - 4) * 18, 161 + (rows - 4) * 18);
+        return 1;
+    }
+    if (menu_type == MC_MENU_SHULKER_BOX) {
+        l->valid = 1; l->h = 166; l->tex = "gui/container/shulker_box";
+        l->title = "Shulker Box"; l->inv_label_y = 72;
+        for (r = 0; r < 3; r++) {
+            for (c = 0; c < 9; c++) hud_layout_add(l, r * 9 + c, 8 + c * 18, 18 + r * 18);
+        }
+        hud_layout_player(l, 27, 84, 142);
+        return 1;
+    }
+    if (menu_type == MC_MENU_GENERIC_3X3) {
+        l->valid = 1; l->h = 166; l->tex = "gui/container/dispenser";
+        l->title = "Dispenser"; l->inv_label_y = 72;
+        for (r = 0; r < 3; r++) {
+            for (c = 0; c < 3; c++) hud_layout_add(l, r * 3 + c, 62 + c * 18, 17 + r * 18);
+        }
+        hud_layout_player(l, 9, 84, 142);
+        return 1;
+    }
+    if (menu_type == MC_MENU_HOPPER) {
+        l->valid = 1; l->h = 133; l->tex = "gui/container/hopper";
+        l->title = "Item Hopper"; l->inv_label_y = 39;
+        for (c = 0; c < 5; c++) hud_layout_add(l, c, 44 + c * 18, 20);
+        hud_layout_player(l, 5, 51, 109);
+        return 1;
+    }
+    if (menu_type == MC_MENU_CRAFTING) {
+        l->valid = 1; l->h = 166; l->tex = "gui/container/crafting_table";
+        l->title = "Crafting"; l->title_x = 28; l->inv_label_y = 72;
+        hud_layout_add(l, 0, 124, 35);
+        for (r = 0; r < 3; r++) {
+            for (c = 0; c < 3; c++) hud_layout_add(l, 1 + r * 3 + c, 30 + c * 18, 17 + r * 18);
+        }
+        hud_layout_player(l, 10, 84, 142);
+        return 1;
+    }
+    if (menu_type == MC_MENU_FURNACE || menu_type == MC_MENU_BLAST_FURNACE ||
+            menu_type == MC_MENU_SMOKER) {
+        l->valid = 1; l->h = 166;
+        l->tex = menu_type == MC_MENU_FURNACE ? "gui/container/furnace" :
+            (menu_type == MC_MENU_BLAST_FURNACE ? "gui/container/blast_furnace" :
+            "gui/container/smoker");
+        l->title = menu_type == MC_MENU_FURNACE ? "Furnace" :
+            (menu_type == MC_MENU_BLAST_FURNACE ? "Blast Furnace" : "Smoker");
+        l->title_x = 60; l->inv_label_y = 72;
+        hud_layout_add(l, 0, 56, 17); hud_layout_add(l, 1, 56, 53); hud_layout_add(l, 2, 116, 35);
+        hud_layout_player(l, 3, 84, 142);
+        return 1;
+    }
+    return 0;
+}
+
+static void hud_screen_place(HudScreenLayout *l, int gw, int gh)
+{
+    l->left = (gw - l->w) / 2;
+    l->top = (gh - l->h) / 2;
+}
+
+/* AbstractContainerScreen.isHovering: the 16x16 slot grown by one pixel. Returns the
+ * menu slot index under the GUI point, MC_SLOT_CLICKED_OUTSIDE (-999) outside the
+ * panel, or -1 over the panel but off any slot. */
+static int hud_screen_hit(const HudScreenLayout *l, float gx, float gy)
+{
+    int i;
+    float rx = gx - (float)l->left, ry = gy - (float)l->top;
+
+    for (i = 0; i < l->nslots; i++) {
+        if (rx >= (float)(l->slot[i].x - 1) && rx < (float)(l->slot[i].x + 17) &&
+                ry >= (float)(l->slot[i].y - 1) && ry < (float)(l->slot[i].y + 17)) {
+            return l->slot[i].idx;
+        }
+    }
+    if (rx < 0.0f || ry < 0.0f || rx >= (float)l->w || ry >= (float)l->h) return MC_SLOT_CLICKED_OUTSIDE;
+    return -1;
+}
+
+/* ---- armor points of the worn pieces (the armor attribute is not tracked) ---- */
+
+static int hud_armor_points(const char *item_key)
+{
+    static const struct { const char *prefix; int pts[4]; } mat[] = {
+        {"leather_", {1, 3, 2, 1}}, {"golden_", {2, 5, 3, 1}}, {"chainmail_", {2, 5, 4, 1}},
+        {"iron_", {2, 6, 5, 2}}, {"diamond_", {3, 8, 6, 3}}, {"netherite_", {3, 8, 6, 3}},
+        {"turtle_", {2, 0, 0, 0}}
+    };
+    static const char *const piece[4] = {"helmet", "chestplate", "leggings", "boots"};
+    const char *n;
+    size_t i;
+    int k;
+
+    if (item_key == NULL) return 0;
+    n = strip_ns(item_key);
+    for (i = 0; i < sizeof(mat) / sizeof(mat[0]); i++) {
+        size_t pl = strlen(mat[i].prefix);
+
+        if (strncmp(n, mat[i].prefix, pl) != 0) continue;
+        for (k = 0; k < 4; k++) if (strcmp(n + pl, piece[k]) == 0) return mat[i].pts[k];
+    }
+    return 0;
+}
+
+
+/* ---- the frame: hotbar, status bars, container screens ---- */
+
+typedef struct {
+    int w, h;                /* framebuffer pixels */
+    float mx, my;            /* cursor in framebuffer pixels, top-left origin */
+    int screen;              /* the player inventory screen is open (E) */
+    int show_hud;
+    long tick;
+    McInventory *inv;
+    McPlayerVitals vit;
+    uint32_t flags;          /* McPlayerState.flags */
+} HudFrame;
+
+typedef struct {
+    int scale, gw, gh;
+    int screen_active;       /* a container screen is drawn */
+    HudScreenLayout layout;
+    int hover_slot;          /* menu slot under the cursor, -1 none */
+    int container_id;
+} HudResult;
+
+static uint32_t hud_hash(uint32_t a)
+{
+    a ^= a >> 16; a *= 0x7feb352dU; a ^= a >> 15; a *= 0x846ca68bU; a ^= a >> 16;
+    return a;
+}
+
+static void hud_draw_stack(const McItemStack *st, int x, int y, int counts)
+{
+    const HItemMesh *mesh;
+
+    if (st == NULL || mc_item_stack_is_empty(st)) return;
+    mesh = hud_item_cached(hud_mesher, st->item_id, HC_GUI);
+    if (mesh != NULL) hud_draw_item_mesh(mesh, (float)x, (float)y, 16.0f);
+    if (counts && st->count != 1) {
+        char s[16];
+
+        snprintf(s, sizeof(s), "%d", (int)st->count);
+        hud_draw_text(x + 19 - 2 - hud_text_width(s), y + 6 + 3, s, 0xFFFFFFFFU, 1);
+    }
+}
+
+static void hud_heart_sprite(char *out, size_t size, const char *kind, int hardcore, int half,
+    int container)
+{
+    if (container) snprintf(out, size, "gui/sprites/hud/heart/container%s", hardcore ? "_hardcore" : "");
+    else snprintf(out, size, "gui/sprites/hud/heart/%s%s%s", kind, hardcore ? "hardcore_" : "",
+        half ? "half" : "full");
+}
+
+static void hud_draw_status(const HudFrame *f, int gw, int gh, const McInventory *inv)
+{
+    const McPlayerVitals *v = &f->vit;
+    HudBars bars = hud_bars(gw, gh, v->max_health, v->health, v->absorption);
+    float total = v->max_health > v->health ? v->max_health : v->health;
+    int absorb_ceil = (int)ceilf(v->absorption), hearts = (int)ceilf((total + (float)absorb_ceil) / 2.0f);
+    int health_ceil = (int)ceilf(v->health), absorb_left = absorb_ceil, i;
+    int armor = 0, regen = (v->effects >> 9) & 1U, hunger = (v->effects >> 16) & 1U;
+    const char *kind = "";
+    char name[160];
+    uint32_t rnd = hud_hash((uint32_t)f->tick);
+
+    if ((v->effects >> 18) & 1U) kind = "poisoned_";
+    else if ((v->effects >> 19) & 1U) kind = "withered_";
+    else if (v->ticks_frozen >= 140) kind = "frozen_";
+    for (i = 36; i < 40; i++) {
+        const McItemStack *st = mc_inventory_item(inv, i);
+
+        if (st != NULL && !mc_item_stack_is_empty(st)) armor += hud_armor_points(mc_item_key(st->item_id));
+    }
+    if (armor > 0) {
+        for (i = 0; i < 10; i++) {
+            int x, y, idx = i * 2 + 1;
+
+            hud_armor_pos(&bars, i, &x, &y);
+            hud_sprite_at(idx < armor ? "gui/sprites/hud/armor_full" :
+                (idx == armor ? "gui/sprites/hud/armor_half" : "gui/sprites/hud/armor_empty"),
+                (float)x, (float)y);
+        }
+    }
+    /* hearts, from the last to the first so absorption takes the highest ones */
+    for (i = hearts - 1; i >= 0; i--) {
+        int x, y;
+        int regen_index = regen ? (int)((uint32_t)f->tick % (uint32_t)ceilf(total + 5.0f)) : -1;
+
+        hud_heart_pos(&bars, i, &x, &y);
+        if (v->health + v->absorption <= 4.0f) y += (int)((rnd >> (i & 15)) & 1U);
+        if (i == regen_index) y -= 2;
+        hud_heart_sprite(name, sizeof(name), "", v->hardcore, 0, 1);
+        hud_sprite_at(name, (float)x, (float)y);
+        if (absorb_left > 0) {
+            int half = absorb_left == absorb_ceil && (absorb_ceil % 2) == 1;
+
+            hud_heart_sprite(name, sizeof(name), "absorbing_", v->hardcore, half, 0);
+            hud_sprite_at(name, (float)x, (float)y);
+            absorb_left -= half ? 1 : 2;
+        } else if (i * 2 + 1 < health_ceil) {
+            hud_heart_sprite(name, sizeof(name), kind, v->hardcore, 0, 0);
+            hud_sprite_at(name, (float)x, (float)y);
+        } else if (i * 2 + 1 == health_ceil) {
+            hud_heart_sprite(name, sizeof(name), kind, v->hardcore, 1, 0);
+            hud_sprite_at(name, (float)x, (float)y);
+        }
+    }
+    /* food */
+    for (i = 0; i < 10; i++) {
+        int x, y, idx = i * 2 + 1;
+        const char *sfx = hunger ? "_hunger" : "";
+
+        hud_food_pos(&bars, i, &x, &y);
+        if (v->saturation <= 0.0f && v->food > 0 && (uint32_t)f->tick % (uint32_t)(v->food * 3 + 1) == 0U) {
+            y += (int)((rnd >> (i + 3)) % 3U) - 1;
+        }
+        snprintf(name, sizeof(name), "gui/sprites/hud/food_empty%s", sfx);
+        hud_sprite_at(name, (float)x, (float)y);
+        if (idx < v->food) snprintf(name, sizeof(name), "gui/sprites/hud/food_full%s", sfx);
+        else if (idx == v->food) snprintf(name, sizeof(name), "gui/sprites/hud/food_half%s", sfx);
+        else continue;
+        hud_sprite_at(name, (float)x, (float)y);
+    }
+    /* air bubbles */
+    if ((f->flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U || v->air_supply < v->max_air) {
+        int air = v->air_supply < 0 ? 0 : v->air_supply;
+        int full = (int)ceilf((float)(air - 2) * 10.0f / (float)v->max_air);
+        int part = (int)ceilf((float)air * 10.0f / (float)v->max_air) - full;
+
+        if (full < 0) full = 0;
+        for (i = 0; i < full + part; i++) {
+            int x, y;
+
+            hud_air_pos(&bars, i, &x, &y);
+            hud_sprite_at(i < full ? "gui/sprites/hud/air" : "gui/sprites/hud/air_bursting",
+                (float)x, (float)y);
+        }
+    }
+    /* experience */
+    hud_sprite_at("gui/sprites/hud/experience_bar_background", (float)bars.xp_x, (float)bars.xp_y);
+    {
+        int w = (int)(v->xp_progress * 183.0f);
+
+        if (w > 182) w = 182;
+        if (w > 0) {
+            hud_blit_sub("gui/sprites/hud/experience_bar_progress", (float)bars.xp_x, (float)bars.xp_y,
+                (float)w, 5.0f, 0.0f, 0.0f, (float)w, 5.0f, 0xFFFFFFFFU);
+        }
+    }
+    if (v->xp_level > 0) {
+        char s[16];
+        int x, y = bars.level_y;
+
+        snprintf(s, sizeof(s), "%d", v->xp_level);
+        x = (gw - hud_text_width(s)) / 2;
+        hud_draw_text(x + 1, y, s, 0xFF000000U, 0);
+        hud_draw_text(x - 1, y, s, 0xFF000000U, 0);
+        hud_draw_text(x, y + 1, s, 0xFF000000U, 0);
+        hud_draw_text(x, y - 1, s, 0xFF000000U, 0);
+        hud_draw_text(x, y, s, 0xFF80FF20U, 0);
+    }
+}
+
+static const char *const HUD_EMPTY_ICON[46] = {
+    [5] = "helmet", [6] = "chestplate", [7] = "leggings", [8] = "boots", [45] = "shield"
+};
+
+/* The inventory-menu slot of an inventory slot for the offhand/armor icon test is by index. */
+static void hud_draw_container(const HudFrame *f, HudResult *r, McInventory *inv, int gw, int gh)
+{
+    HudScreenLayout *l = &r->layout;
+    McMenuInfo info;
+    float gx = f->mx / (float)r->scale, gy = f->my / (float)r->scale;
+    int i;
+    char name[160];
+    const McItemStack *carried = mc_inventory_carried(inv);
+
+    mc_inventory_menu(inv, &info);
+    r->container_id = info.container_id;
+    hud_fill_gradient(0.0f, 0.0f, (float)gw, (float)gh, 0xC0101010U, 0xD0101010U);
+    if (!l->valid) {
+        const char *msg = "This screen is not drawn by the HUD (Esc closes it)";
+
+        hud_draw_text((gw - hud_text_width(msg)) / 2, gh / 2, msg, 0xFFFFFFFFU, 1);
+        return;
+    }
+    if (l->split_rows > 0) {
+        int top = l->split_rows * 18 + 17;
+
+        hud_blit_sub(l->tex, (float)l->left, (float)l->top, 176.0f, (float)top, 0, 0, 176.0f,
+            (float)top, 0xFFFFFFFFU);
+        hud_blit_sub(l->tex, (float)l->left, (float)(l->top + top), 176.0f, 96.0f, 0, 126.0f,
+            176.0f, 96.0f, 0xFFFFFFFFU);
+    } else {
+        hud_blit_sub(l->tex, (float)l->left, (float)l->top, (float)l->w, (float)l->h, 0, 0,
+            (float)l->w, (float)l->h, 0xFFFFFFFFU);
+    }
+    if (l->title != NULL) hud_draw_text(l->left + l->title_x, l->top + l->title_y, l->title, 0xFF404040U, 0);
+    if (l->inv_label_y >= 0 || l->menu_type == MC_MENU_INVENTORY) {
+        if (l->inv_label_y >= 0) hud_draw_text(l->left + 8, l->top + l->inv_label_y, "Inventory", 0xFF404040U, 0);
+    }
+    if (l->menu_type == MC_MENU_FURNACE || l->menu_type == MC_MENU_BLAST_FURNACE ||
+            l->menu_type == MC_MENU_SMOKER) {
+        int lit = 0, lit_total = 0, cook = 0, cook_total = 0;
+
+        (void)mc_inventory_data(inv, 0, &lit); (void)mc_inventory_data(inv, 1, &lit_total);
+        (void)mc_inventory_data(inv, 2, &cook); (void)mc_inventory_data(inv, 3, &cook_total);
+        if (lit > 0) {
+            float p = lit_total == 0 ? 200.0f : (float)lit / (float)lit_total;
+            int h = (int)ceilf(p * 13.0f) + 1;
+
+            if (h > 14) h = 14;
+            hud_blit_sub("gui/sprites/container/furnace/lit_progress", (float)(l->left + 56),
+                (float)(l->top + 36 + 14 - h), 14.0f, (float)h, 0, (float)(14 - h), 14.0f, (float)h,
+                0xFFFFFFFFU);
+        }
+        if (cook_total > 0 && cook > 0) {
+            int w = (int)ceilf((float)cook / (float)cook_total * 24.0f);
+
+            if (w > 24) w = 24;
+            hud_blit_sub("gui/sprites/container/furnace/burn_progress", (float)(l->left + 79),
+                (float)(l->top + 34), (float)w, 16.0f, 0, 0, (float)w, 16.0f, 0xFFFFFFFFU);
+        }
+    }
+    r->hover_slot = hud_screen_hit(l, gx, gy);
+    if (r->hover_slot < 0) r->hover_slot = -1;
+    if (r->hover_slot == MC_SLOT_CLICKED_OUTSIDE) r->hover_slot = -1;
+    for (i = 0; i < l->nslots; i++) {
+        int sx = l->left + l->slot[i].x, sy = l->top + l->slot[i].y, idx = l->slot[i].idx;
+        const McItemStack *st = mc_inventory_slot(inv, info.container_id, idx);
+        int hovered = idx == r->hover_slot;
+
+        if (l->armor_icons && idx < 46 && HUD_EMPTY_ICON[idx] != NULL &&
+                (st == NULL || mc_item_stack_is_empty(st))) {
+            snprintf(name, sizeof(name), "gui/sprites/container/slot/%s", HUD_EMPTY_ICON[idx]);
+            hud_sprite_at(name, (float)sx, (float)sy);
+        }
+        if (hovered) hud_blit_sub("gui/sprites/container/slot_highlight_back", (float)(sx - 4),
+            (float)(sy - 4), 24.0f, 24.0f, 0, 0, 24.0f, 24.0f, 0xFFFFFFFFU);
+        hud_draw_stack(st, sx, sy, 1);
+        if (hovered) hud_blit_sub("gui/sprites/container/slot_highlight_front", (float)(sx - 4),
+            (float)(sy - 4), 24.0f, 24.0f, 0, 0, 24.0f, 24.0f, 0xFFFFFFFFU);
+    }
+    if (carried != NULL && !mc_item_stack_is_empty(carried)) {
+        hud_draw_stack(carried, (int)gx - 8, (int)gy - 8, 1);
+    } else if (r->hover_slot >= 0) {
+        const McItemStack *st = mc_inventory_slot(inv, info.container_id, r->hover_slot);
+
+        if (st != NULL && !mc_item_stack_is_empty(st)) {
+            char text[160];
+            int tw, tx, ty;
+
+            hud_item_display_name(mc_item_key(st->item_id), text, sizeof(text));
+            tw = hud_text_width(text);
+            tx = (int)gx + 12;
+            ty = (int)gy - 12;
+            if (tx + tw + 4 > gw) tx -= 28 + tw;
+            if (ty < 4) ty = 4;
+            hud_fill((float)(tx - 3), (float)(ty - 4), (float)(tx + tw + 3), (float)(ty + 12), 0xF0100010U);
+            hud_fill((float)(tx - 3), (float)(ty - 3), (float)(tx - 2), (float)(ty + 11), 0x505000FFU);
+            hud_fill((float)(tx + tw + 2), (float)(ty - 3), (float)(tx + tw + 3), (float)(ty + 11), 0x505000FFU);
+            hud_fill((float)(tx - 3), (float)(ty - 3), (float)(tx + tw + 3), (float)(ty - 2), 0x505000FFU);
+            hud_fill((float)(tx - 3), (float)(ty + 10), (float)(tx + tw + 3), (float)(ty + 11), 0x5028007FU);
+            hud_draw_text(tx, ty, text, 0xFFFFFFFFU, 1);
+        }
+    }
+}
+
+/* Which container screen (if any) is up for this inventory state. */
+static int hud_active_layout(McInventory *inv, int screen_requested, int gw, int gh,
+    HudScreenLayout *l)
+{
+    McMenuInfo info;
+
+    mc_inventory_menu(inv, &info);
+    if (info.menu_type == MC_MENU_INVENTORY && !screen_requested) return 0;
+    hud_screen_layout(info.menu_type, info.slot_count, l);
+    if (l->valid) hud_screen_place(l, gw, gh);
+    return 1;
+}
+
+/* Builds the whole HUD: main is drawn with the atlas, cross with the inverting
+ * blend of the crosshair. Positions are framebuffer pixels. */
+static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFrame *f, HudResult *r)
+{
+    McInventory *inv = f->inv;
+    int gw, gh, i, selected;
+    size_t start;
+    McMenuInfo info;
+
+    memset(r, 0, sizeof(*r));
+    r->scale = hud_gui_scale(f->w, f->h);
+    gw = hud_gui_dim(f->w, r->scale);
+    gh = hud_gui_dim(f->h, r->scale);
+    r->gw = gw; r->gh = gh;
+    r->hover_slot = -1;
+    hud_mesher = m;
+    hud_batch = main;
+    if (inv == NULL || !f->show_hud) { hud_batch = NULL; return; }
+    start = main->n;
+    (void)start;
+    selected = mc_inventory_selected_slot(inv);
+    mc_inventory_menu(inv, &info);
+    {
+        int gm = f->vit.game_mode, sx, sy, ix, iy;
+        int survival = gm == MC_GAME_MODE_SURVIVAL || gm == MC_GAME_MODE_ADVENTURE;
+
+        if (gm != MC_GAME_MODE_SPECTATOR) {
+            hud_hotbar_pos(gw, gh, &sx, &sy);
+            hud_sprite_at("gui/sprites/hud/hotbar", (float)sx, (float)sy);
+            {
+                const McItemStack *off = mc_inventory_item(inv, MC_INVENTORY_SLOT_OFFHAND);
+
+                if (off != NULL && !mc_item_stack_is_empty(off)) {
+                    hud_offhand_pos(gw, gh, &sx, &sy, &ix, &iy);
+                    hud_sprite_at("gui/sprites/hud/hotbar_offhand_left", (float)sx, (float)sy);
+                    hud_draw_stack(off, ix, iy, 1);
+                }
+            }
+            hud_selection_pos(gw, gh, selected, &sx, &sy);
+            hud_sprite_at("gui/sprites/hud/hotbar_selection", (float)sx, (float)sy);
+            for (i = 0; i < HUD_HOTBAR_SLOTS; i++) {
+                hud_hotbar_item_pos(gw, gh, i, &ix, &iy);
+                hud_draw_stack(mc_inventory_item(inv, i), ix, iy, 1);
+            }
+        }
+        if (survival) hud_draw_status(f, gw, gh, inv);
+    }
+    if (hud_active_layout(inv, f->screen, gw, gh, &r->layout)) {
+        r->screen_active = 1;
+        hud_draw_container(f, r, inv, gw, gh);
+    }
+    for (i = 0; i < (int)main->n; i++) {
+        main->v[i].x *= (float)r->scale;
+        main->v[i].y *= (float)r->scale;
+    }
+    hud_batch = cross;
+    if (!r->screen_active) {
+        size_t n0 = cross->n;
+        int k;
+
+        hud_sprite_at("gui/sprites/hud/crosshair", (float)((gw - 15) / 2), (float)((gh - 15) / 2));
+        for (k = (int)n0; k < (int)cross->n; k++) {
+            cross->v[k].x *= (float)r->scale;
+            cross->v[k].y *= (float)r->scale;
+        }
+    }
+    hud_batch = NULL;
+}
+
+/* ===== HUD END ===== */
 
 /* END PURE C */
 

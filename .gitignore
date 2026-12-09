@@ -23,3 +23,4 @@ tests/medium_*_test
 # Mojang assets copied from the local 26.3 client: never committed
 /assets/
 tests/high_mesh_test
+tests/high_hud_test
