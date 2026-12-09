@@ -460,7 +460,7 @@ build/high: render.m api.h build/api_high.o
 	@if [ "$$(uname -s)" != Darwin ]; then \
 		echo "make high needs macOS (Metal)" >&2; exit 1; fi
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -fobjc-arc -x objective-c \
-		-Wall -Wextra -Wshadow -I. render.m build/api_high.o \
+		-Wall -Wextra -Wshadow -I. render.m -x none build/api_high.o \
 		$(HIGH_FRAMEWORKS) -lz -o $@
 
 high-data:

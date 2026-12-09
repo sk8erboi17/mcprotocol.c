@@ -1045,6 +1045,7 @@ typedef struct HMesher {
     uint8_t *atlas;
     uint8_t cells[ATLAS_CELLS * ATLAS_CELLS];
     unsigned version;
+    int used_height;
     BakedState **states;
     HJson **bs_json;
     uint8_t *bs_loaded;
@@ -1169,6 +1170,7 @@ static Sprite *sprite_add(HMesher *m, const char *name, const uint8_t *rgba, int
     s->u1 = (float)(s->x + w) / (float)ATLAS_SIZE;
     s->v1 = (float)(s->y + h) / (float)ATLAS_SIZE;
     m->version++;
+    if (s->y + ch * 16 > m->used_height) m->used_height = s->y + ch * 16;
     return s;
 }
 
@@ -2091,30 +2093,41 @@ static void emit_fluid(HMesher *m, HMesh *out, const Cache *c, int st, int fluid
 }
 
 /* The part that reads the world: must run on the thread that owns it. NULL
- * when the section column is not loaded. */
-static Cache *hm_snapshot(const McWorld *world, int sx, int sy, int sz)
+ * when the section column is not loaded, or (with *empty set) when the section
+ * holds only air and meshes to nothing. */
+static Cache *hm_snapshot(const McWorld *world, int sx, int sy, int sz, int *empty)
 {
     Cache *c = malloc(sizeof(*c));
-    int x, y, z;
+    int x, y, z, solid = 0;
     int x0 = sx * 16, y0 = sy * 16, z0 = sz * 16;
 
+    *empty = 0;
     if (c == NULL) return NULL;
     if (mc_world_get_block(world, x0, y0, z0) < 0) { free(c); return NULL; }
     for (y = 0; y < CN; y++) {
         for (z = 0; z < CN; z++) {
             for (x = 0; x < CN; x++) {
-                int wx = x0 + x - 1, wy = y0 + y - 1, wz = z0 + z - 1;
-                int32_t st = mc_world_get_block(world, wx, wy, wz);
-                int32_t sky = 0, blk = 0;
-                int idx = CI(x, y, z);
+                int wy = y0 + y - 1;
+                int32_t st = mc_world_get_block(world, x0 + x - 1, wy, z0 + z - 1);
 
                 if (st < 0 && (wy < WORLD_MIN_Y || wy >= WORLD_MAX_Y)) st = 0;
-                c->st[idx] = (int16_t)st;
-                if (st >= 0) {
-                    if (!mc_world_light(world, wx, wy, wz, &sky, &blk)) {
-                        sky = wy >= WORLD_MAX_Y ? 15 : 0;
-                        blk = 0;
-                    }
+                c->st[CI(x, y, z)] = (int16_t)st;
+                if (st != 0 && x >= 1 && x <= 16 && y >= 1 && y <= 16 && z >= 1 && z <= 16) solid = 1;
+            }
+        }
+    }
+    if (!solid) { free(c); *empty = 1; return NULL; }
+    for (y = 0; y < CN; y++) {
+        for (z = 0; z < CN; z++) {
+            for (x = 0; x < CN; x++) {
+                int idx = CI(x, y, z);
+                int wy = y0 + y - 1;
+                int32_t sky = 0, blk = 0;
+
+                if (c->st[idx] >= 0 &&
+                        !mc_world_light(world, x0 + x - 1, wy, z0 + z - 1, &sky, &blk)) {
+                    sky = wy >= WORLD_MAX_Y ? 15 : 0;
+                    blk = 0;
                 }
                 c->sky[idx] = (uint8_t)sky;
                 c->blk[idx] = (uint8_t)blk;
@@ -2161,9 +2174,13 @@ static void hm_mesh_cache(HMesher *m, const Cache *c, int sx, int sy, int sz, HM
 static int hm_mesh_section(HMesher *m, const McWorld *world, int sx, int sy, int sz,
     HMesh *out)
 {
-    Cache *c = hm_snapshot(world, sx, sy, sz);
+    int empty = 0;
+    Cache *c = hm_snapshot(world, sx, sy, sz, &empty);
 
-    if (c == NULL) return 0;
+    if (c == NULL) {
+        if (empty) hm_mesh_clear(out);
+        return empty;
+    }
     hm_mesh_cache(m, c, sx, sy, sz, out);
     free(c);
     return 1;
@@ -2330,7 +2347,1730 @@ static void hm_emit_outline(HMesher *m, HVertexBuf *buf, double x0, double y0, d
 /* END PURE C */
 
 #ifndef RENDER_NO_METAL
-/* APP */
+
+/* ------------------------------------------------------------------------
+ * Objective-C: Metal renderer, window, input, connection
+ * ---------------------------------------------------------------------- */
+
+#import <Cocoa/Cocoa.h>
+#import <Metal/Metal.h>
+#import <MetalKit/MetalKit.h>
+#include <stdatomic.h>
+#include <time.h>
+
+/* ---- shaders (compiled at run time) ---- */
+
+#define MSL(...) #__VA_ARGS__
+
+/* One vertex function and one fragment function; the three terrain passes are
+ * function-constant specialisations of the fragment function. The fragment
+ * shader is a texture sample, an alpha test and fog; the light is computed
+ * per vertex. */
+static const char *const kShaderSource =
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    MSL(
+    struct Frame {
+        float4x4 vp;
+        float4 fogColor;
+        float4 skyTop;
+        float4 camRight;
+        float4 camUp;
+        float4 camFwd;
+        float4 params;
+        float4 view;
+    };
+    struct VIn {
+        float3 pos [[attribute(0)]];
+        float2 uv [[attribute(1)]];
+        float2 light [[attribute(2)]];
+        float4 color [[attribute(3)]];
+    };
+    struct VOut {
+        float4 position [[position]];
+        float2 uv;
+        float4 color;
+        float fog;
+    };
+    constant int kPass [[function_constant(0)]];
+
+    float lightCurve(float l, float gamma) {
+        float v = l / (4.0 - 3.0 * l);
+        float g = 1.0 - pow(1.0 - v, 4.0);
+        return mix(v, g, gamma);
+    }
+
+    vertex VOut vs_main(VIn in [[stage_in]], constant Frame &f [[buffer(1)]],
+                        constant float4 &origin [[buffer(2)]]) {
+        float3 p = in.pos / 512.0 + origin.xyz;
+        VOut o;
+        o.position = f.vp * float4(p, 1.0);
+        float sky = in.light.x * f.params.z;
+        float blk = in.light.y;
+        float b = lightCurve(max(sky, blk), f.params.w);
+        float warm = saturate((blk - sky) * 2.0);
+        float3 tint = mix(float3(1.0), float3(1.0, 0.85, 0.65), warm);
+        o.color = float4(in.color.rgb * b * tint, in.color.a);
+        o.uv = in.uv;
+        o.fog = saturate((length(p) - f.params.x) / (f.params.y - f.params.x));
+        return o;
+    }
+
+    fragment float4 fs_main(VOut in [[stage_in]], constant Frame &f [[buffer(1)]],
+                            texture2d<float> atlas [[texture(0)]],
+                            sampler smp [[sampler(0)]]) {
+        float4 c = atlas.sample(smp, in.uv);
+        if (kPass == 1 && c.a < 0.5) discard_fragment();
+        float3 rgb = mix(c.rgb * in.color.rgb, f.fogColor.rgb, in.fog);
+        float a = (kPass == 2) ? c.a * in.color.a : 1.0;
+        return float4(rgb, a);
+    }
+
+    struct SOut {
+        float4 position [[position]];
+        float2 ndc;
+    };
+    vertex SOut vs_sky(uint vid [[vertex_id]]) {
+        float2 p = float2(float((vid << 1) & 2), float(vid & 2));
+        SOut o;
+        o.ndc = p * 2.0 - 1.0;
+        o.position = float4(o.ndc, 0.0, 1.0);
+        return o;
+    }
+    fragment float4 fs_sky(SOut in [[stage_in]], constant Frame &f [[buffer(1)]]) {
+        float3 d = normalize(f.camFwd.xyz + in.ndc.x * f.view.x * f.camRight.xyz +
+                             in.ndc.y * f.view.y * f.camUp.xyz);
+        float t = smoothstep(0.0, 0.45, d.y);
+        return float4(mix(f.fogColor.rgb, f.skyTop.rgb, t), 1.0);
+    }
+
+    vertex float4 vs_overlay(uint vid [[vertex_id]], constant float2 *p [[buffer(0)]]) {
+        return float4(p[vid], 0.0, 1.0);
+    }
+    fragment float4 fs_overlay() {
+        return float4(1.0, 1.0, 1.0, 0.8);
+    }
+    );
+
+typedef struct {
+    float vp[16];
+    float fogColor[4];
+    float skyTop[4];
+    float camRight[4];
+    float camUp[4];
+    float camFwd[4];
+    float params[4];   /* fog start, fog end, sky light factor, gamma */
+    float view[4];     /* tan(fov x / 2), tan(fov y / 2) */
+} FrameUniforms;
+
+#define FRAMES_IN_FLIGHT 3
+#define MAX_QUADS_PER_DRAW 65536U
+#define DYN_BUFFER_SIZE (512U * 1024U)
+
+/* ---- small math ---- */
+
+static void mat_mul(const float *a, const float *b, float *out)
+{
+    float r[16];
+    int c, row, k;
+
+    for (c = 0; c < 4; c++) {
+        for (row = 0; row < 4; row++) {
+            float s = 0.0f;
+
+            for (k = 0; k < 4; k++) s += a[k * 4 + row] * b[c * 4 + k];
+            r[c * 4 + row] = s;
+        }
+    }
+    memcpy(out, r, sizeof(r));
+}
+
+static double now_seconds(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* Fixed capacity sample set for the --stats line. */
+typedef struct {
+    double v[4096];
+    int n;
+} Samples;
+
+static void samples_add(Samples *s, double x)
+{
+    if (s->n < 4096) s->v[s->n++] = x;
+}
+
+static void samples_report(Samples *s, double *avg, double *p95)
+{
+    int i;
+    double sum = 0.0;
+
+    *avg = 0.0;
+    *p95 = 0.0;
+    if (s->n == 0) return;
+    for (i = 0; i < s->n; i++) sum += s->v[i];
+    *avg = sum / (double)s->n;
+    qsort(s->v, (size_t)s->n, sizeof(double), cmp_double);
+    *p95 = s->v[(int)((double)(s->n - 1) * 0.95)];
+}
+
+/* ---- sections and mesh jobs ---- */
+
+@interface SectionGPU : NSObject {
+@public
+    int sx, sy, sz;
+    id<MTLBuffer> buffer;
+    NSUInteger offset[HM_LAYERS];
+    uint32_t quads[HM_LAYERS];
+    BOOL dirty;
+    BOOL queued;
+}
+@end
+@implementation SectionGPU
+@end
+
+@interface MeshResult : NSObject {
+@public
+    long long key;
+    int sx, sy, sz;
+    id<MTLBuffer> buffer;
+    NSUInteger offset[HM_LAYERS];
+    uint32_t quads[HM_LAYERS];
+    unsigned atlasVersion;
+}
+@end
+@implementation MeshResult
+@end
+
+typedef struct {
+    int sx, sy, sz;
+    float d2;
+} Candidate;
+
+static long long section_key(int sx, int sy, int sz)
+{
+    return ((long long)(sx & 0xFFFFF) << 40) | ((long long)(sz & 0xFFFFF) << 20) |
+        (long long)(sy & 0xFFFFF);
+}
+
+static int cmp_candidate(const void *a, const void *b)
+{
+    float x = ((const Candidate *)a)->d2, y = ((const Candidate *)b)->d2;
+
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* ---- packet helpers ---- */
+
+typedef struct {
+    const unsigned char *p;
+    size_t n;
+    int bad;
+} PReader;
+
+static int32_t pr_varint(PReader *r)
+{
+    uint32_t v = 0;
+    int shift = 0;
+
+    for (;;) {
+        unsigned char b;
+
+        if (r->n == 0U || shift > 28) { r->bad = 1; return 0; }
+        b = *r->p++;
+        r->n--;
+        v |= (uint32_t)(b & 0x7FU) << shift;
+        if ((b & 0x80U) == 0U) break;
+        shift += 7;
+    }
+    return (int32_t)v;
+}
+
+static int64_t pr_long(PReader *r)
+{
+    uint64_t v = 0;
+    int i;
+
+    if (r->n < 8U) { r->bad = 1; return 0; }
+    for (i = 0; i < 8; i++) v = (v << 8) | r->p[i];
+    r->p += 8;
+    r->n -= 8U;
+    return (int64_t)v;
+}
+
+static int32_t pr_int(PReader *r)
+{
+    uint32_t v = 0;
+    int i;
+
+    if (r->n < 4U) { r->bad = 1; return 0; }
+    for (i = 0; i < 4; i++) v = (v << 8) | r->p[i];
+    r->p += 4;
+    r->n -= 4U;
+    return (int32_t)v;
+}
+
+#define PKT_ADD_ENTITY 1
+#define PKT_BLOCK_UPDATE 8
+#define PKT_DISCONNECT 32
+#define PKT_FORGET_CHUNK 38
+#define PKT_LEVEL_CHUNK 46
+#define PKT_LIGHT_UPDATE 49
+#define PKT_LOGIN 50
+#define PKT_PLAYER_POSITION 73
+#define PKT_REMOVE_ENTITIES 78
+#define PKT_SECTION_BLOCKS_UPDATE 86
+
+#define MIN_SECTION (-4)
+#define MAX_SECTION 20
+
+/* ---- command line ---- */
+
+typedef struct {
+    const char *host;
+    int port;
+    const char *name;
+    const char *assets;
+    const char *screenshot;
+    int frames;
+    int stats;
+    int distance;
+    int width, height;
+    int has_yaw, has_pitch;
+    float yaw, pitch;
+} Options;
+
+static int assets_ok(const char *dir)
+{
+    char probe[1100];
+    FILE *f;
+
+    if (dir == NULL || dir[0] == '\0') return 0;
+    snprintf(probe, sizeof(probe), "%s/reports/blocks.json", dir);
+    f = fopen(probe, "rb");
+    if (f == NULL) return 0;
+    fclose(f);
+    snprintf(probe, sizeof(probe), "%s/minecraft/blockstates/stone.json", dir);
+    f = fopen(probe, "rb");
+    if (f == NULL) return 0;
+    fclose(f);
+    return 1;
+}
+
+static const char *assets_find(const char *arg)
+{
+    static char path[1024];
+    const char *env = getenv("MC_ASSETS");
+    const char *candidates[3];
+    int i;
+
+    candidates[0] = arg;
+    candidates[1] = "./assets";
+    candidates[2] = env;
+    for (i = 0; i < 3; i++) {
+        if (assets_ok(candidates[i])) {
+            snprintf(path, sizeof(path), "%s", candidates[i]);
+            return path;
+        }
+    }
+    return NULL;
+}
+
+/* ---- engine ---- */
+
+@class HighEngine;
+
+@interface HighView : MTKView
+@property(nonatomic, weak) HighEngine *engine;
+@end
+
+@interface HighEngine : NSObject <MTKViewDelegate, NSWindowDelegate, NSApplicationDelegate> {
+@public
+    Options opt;
+    const char *assetsDir;
+    HBlocks *blocks;
+    HMesher *mesher;
+
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay;
+    id<MTLDepthStencilState> dsWrite, dsNoWrite, dsNone;
+    id<MTLSamplerState> sampler;
+    id<MTLBuffer> indexBuffer;
+    id<MTLBuffer> uniformRing;
+    id<MTLBuffer> dynRing[FRAMES_IN_FLIGHT];
+    id<MTLTexture> atlasTexture;
+    dispatch_semaphore_t inflightSemaphore;
+    int frameSlot;
+    unsigned atlasUploaded;
+    MTLPixelFormat colorFormat;
+
+    McSession *session;
+    int joined, gotPosition, disconnected;
+    char disconnectReason[256];
+    McPlayerState prevState, curState;
+    double accumulator;
+    double lastTime;
+    float yaw, pitch;
+    BOOL keys[256];
+    BOOL mouseLeft, mouseRight, captured;
+    long ticks;
+    BOOL tickWarned;
+    BOOL joinedView;
+
+    NSMutableDictionary<NSNumber *, SectionGPU *> *sections;
+    Candidate *cands;
+    int ncands, candCursor, candCap;
+    BOOL needScan;
+    int scanCountdown;
+    int lastChunkX, lastChunkZ;
+    dispatch_queue_t workQueue;
+    NSLock *resultLock;
+    NSMutableArray<MeshResult *> *results;
+    NSMutableArray<MeshResult *> *held;
+    atomic_int inflight;
+    HMesh workMesh;
+
+    int32_t entityIds[4096];
+    int entityCount;
+
+    Samples cpuSamples, gpuSamples, meshSamples, snapSamples;
+    NSLock *statsLock;
+    double statsStart;
+    size_t statVertices;
+    int statSections, statDrawn, statDraws;
+    long statFrames;
+
+    MTKView *view;
+    NSWindow *window;
+}
+- (instancetype)initWithOptions:(Options)options;
+- (BOOL)setup;
+- (BOOL)connectToServer;
+- (void)shutdown;
+- (void)releaseMouse;
+- (void)captureMouse;
+- (void)pumpGame;
+- (void)renderToPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
+             drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb;
+- (int)runScreenshot;
+@end
+
+static void engine_on_packet(void *userdata, McState state, int32_t id,
+    const unsigned char *payload, size_t size);
+
+@implementation HighEngine
+
+- (instancetype)initWithOptions:(Options)options
+{
+    self = [super init];
+    if (self != nil) {
+        opt = options;
+        sections = [NSMutableDictionary dictionary];
+        results = [NSMutableArray array];
+        held = [NSMutableArray array];
+        resultLock = [[NSLock alloc] init];
+        statsLock = [[NSLock alloc] init];
+        atomic_init(&inflight, 0);
+        yaw = options.has_yaw ? options.yaw : 0.0f;
+        pitch = options.has_pitch ? options.pitch : 0.0f;
+        lastChunkX = lastChunkZ = 1 << 30;
+        needScan = YES;
+    }
+    return self;
+}
+
+/* ---- setup ---- */
+
+- (id<MTLRenderPipelineState>)pipelineWithLibrary:(id<MTLLibrary>)lib vertex:(NSString *)vs
+    fragment:(NSString *)fs pass:(int)pass blend:(BOOL)blend vertexDesc:(MTLVertexDescriptor *)vd
+    depth:(BOOL)hasDepth
+{
+    NSError *error = nil;
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    MTLFunctionConstantValues *cv = [[MTLFunctionConstantValues alloc] init];
+    int p = pass;
+    id<MTLRenderPipelineState> state;
+
+    [cv setConstantValue:&p type:MTLDataTypeInt atIndex:0];
+    d.vertexFunction = [lib newFunctionWithName:vs];
+    if (pass >= 0) {
+        d.fragmentFunction = [lib newFunctionWithName:fs constantValues:cv error:&error];
+    } else {
+        d.fragmentFunction = [lib newFunctionWithName:fs];
+    }
+    if (d.vertexFunction == nil || d.fragmentFunction == nil) {
+        fprintf(stderr, "render: shader function %s/%s: %s\n", vs.UTF8String, fs.UTF8String,
+            error != nil ? error.localizedDescription.UTF8String : "missing");
+        return nil;
+    }
+    d.vertexDescriptor = vd;
+    d.colorAttachments[0].pixelFormat = colorFormat;
+    d.depthAttachmentPixelFormat = hasDepth ? MTLPixelFormatDepth32Float : MTLPixelFormatInvalid;
+    if (blend) {
+        MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
+
+        c.blendingEnabled = YES;
+        c.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    }
+    state = [device newRenderPipelineStateWithDescriptor:d error:&error];
+    if (state == nil) {
+        fprintf(stderr, "render: pipeline %s/%s: %s\n", vs.UTF8String, fs.UTF8String,
+            error.localizedDescription.UTF8String);
+    }
+    return state;
+}
+
+- (BOOL)setup
+{
+    char path[1200];
+    NSError *error = nil;
+    id<MTLLibrary> lib;
+    MTLVertexDescriptor *vd;
+    MTLDepthStencilDescriptor *dd;
+    MTLSamplerDescriptor *sd;
+    MTLTextureDescriptor *td;
+    uint32_t *idx;
+    uint32_t q;
+
+    assetsDir = assets_find(opt.assets);
+    if (assetsDir == NULL) {
+        fprintf(stderr,
+            "render: assets not found. Give --assets DIR (or set MC_ASSETS) where DIR holds\n"
+            "  minecraft/{blockstates,models,textures} (extracted from the 26.3 client) and\n"
+            "  reports/blocks.json (run `make high-data` once: it uses the 26.3 server jar).\n");
+        return NO;
+    }
+    snprintf(path, sizeof(path), "%s/reports/blocks.json", assetsDir);
+    blocks = hb_load(path);
+    if (blocks == NULL) {
+        fprintf(stderr, "render: cannot read %s\n", path);
+        return NO;
+    }
+    mesher = hm_create(assetsDir, blocks);
+    if (mesher == NULL) {
+        fprintf(stderr, "render: cannot create the mesher\n");
+        return NO;
+    }
+    device = MTLCreateSystemDefaultDevice();
+    if (device == nil) {
+        fprintf(stderr, "render: no Metal device\n");
+        return NO;
+    }
+    queue = [device newCommandQueue];
+    colorFormat = MTLPixelFormatBGRA8Unorm;
+
+    /* all pipeline states and the library are created here, once */
+    lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kShaderSource]
+                               options:nil error:&error];
+    if (lib == nil) {
+        fprintf(stderr, "render: shader compile failed: %s\n",
+            error.localizedDescription.UTF8String);
+        return NO;
+    }
+    vd = [[MTLVertexDescriptor alloc] init];
+    vd.attributes[0].format = MTLVertexFormatShort3;
+    vd.attributes[0].offset = 0;
+    vd.attributes[0].bufferIndex = 0;
+    vd.attributes[1].format = MTLVertexFormatUShort2Normalized;
+    vd.attributes[1].offset = 6;
+    vd.attributes[1].bufferIndex = 0;
+    vd.attributes[2].format = MTLVertexFormatUChar2Normalized;
+    vd.attributes[2].offset = 10;
+    vd.attributes[2].bufferIndex = 0;
+    vd.attributes[3].format = MTLVertexFormatUChar4Normalized;
+    vd.attributes[3].offset = 12;
+    vd.attributes[3].bufferIndex = 0;
+    vd.layouts[0].stride = sizeof(HVertex);
+    vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    psSolid = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_main" pass:0 blend:NO
+                             vertexDesc:vd depth:YES];
+    psCutout = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_main" pass:1 blend:NO
+                              vertexDesc:vd depth:YES];
+    psTranslucent = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_main" pass:2
+                                        blend:YES vertexDesc:vd depth:YES];
+    psSky = [self pipelineWithLibrary:lib vertex:@"vs_sky" fragment:@"fs_sky" pass:-1 blend:NO
+                           vertexDesc:nil depth:YES];
+    psOverlay = [self pipelineWithLibrary:lib vertex:@"vs_overlay" fragment:@"fs_overlay" pass:-1
+                                    blend:YES vertexDesc:nil depth:YES];
+    if (psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
+            psOverlay == nil) {
+        return NO;
+    }
+    dd = [[MTLDepthStencilDescriptor alloc] init];
+    dd.depthCompareFunction = MTLCompareFunctionLess;
+    dd.depthWriteEnabled = YES;
+    dsWrite = [device newDepthStencilStateWithDescriptor:dd];
+    dd.depthWriteEnabled = NO;
+    dsNoWrite = [device newDepthStencilStateWithDescriptor:dd];
+    dd.depthCompareFunction = MTLCompareFunctionAlways;
+    dsNone = [device newDepthStencilStateWithDescriptor:dd];
+
+    sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterNearest;
+    sd.magFilter = MTLSamplerMinMagFilterNearest;
+    sd.mipFilter = MTLSamplerMipFilterNearest;
+    sd.lodMaxClamp = 4.0f;
+    sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sampler = [device newSamplerStateWithDescriptor:sd];
+
+    /* one shared quad index buffer serves every draw */
+    indexBuffer = [device newBufferWithLength:(NSUInteger)MAX_QUADS_PER_DRAW * 6U * 4U
+                                      options:MTLResourceStorageModeShared];
+    idx = (uint32_t *)indexBuffer.contents;
+    for (q = 0; q < MAX_QUADS_PER_DRAW; q++) {
+        idx[q * 6U + 0U] = q * 4U + 0U; idx[q * 6U + 1U] = q * 4U + 1U;
+        idx[q * 6U + 2U] = q * 4U + 2U; idx[q * 6U + 3U] = q * 4U + 0U;
+        idx[q * 6U + 4U] = q * 4U + 2U; idx[q * 6U + 5U] = q * 4U + 3U;
+    }
+    uniformRing = [device newBufferWithLength:256U * FRAMES_IN_FLIGHT
+                                      options:MTLResourceStorageModeShared];
+    {
+        int i;
+
+        for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
+            dynRing[i] = [device newBufferWithLength:DYN_BUFFER_SIZE
+                                             options:MTLResourceStorageModeShared];
+        }
+    }
+    /* static data: the atlas lives in private storage, uploaded through a blit */
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                            width:2048 height:2048
+                                                        mipmapped:NO];
+    td.mipmapLevelCount = 5;
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    atlasTexture = [device newTextureWithDescriptor:td];
+    inflightSemaphore = dispatch_semaphore_create(FRAMES_IN_FLIGHT);
+    workQueue = dispatch_queue_create("high.mesh", DISPATCH_QUEUE_SERIAL);
+    statsStart = now_seconds();
+    return YES;
+}
+
+/* ---- connection ---- */
+
+- (BOOL)connectToServer
+{
+    char error[512] = {0};
+    McCallbacks callbacks;
+    McClientInformation info;
+
+    session = mc_session_create(error, sizeof(error));
+    if (session == NULL) {
+        fprintf(stderr, "render: cannot create the session: %s\n", error);
+        return NO;
+    }
+    memset(&callbacks, 0, sizeof(callbacks));
+    callbacks.on_packet = engine_on_packet;
+    mc_session_set_callbacks(session, &callbacks, (__bridge void *)self);
+    if (mc_session_connect(session, opt.host, (uint16_t)opt.port, opt.name, error,
+            sizeof(error)) != 0) {
+        fprintf(stderr, "render: cannot connect to %s:%d as %s: %s\n", opt.host, opt.port,
+            opt.name, error);
+        return NO;
+    }
+    memset(&info, 0, sizeof(info));
+    info.locale = "en_us";
+    info.view_distance = (int8_t)opt.distance;
+    info.chat_colors = true;
+    info.skin_parts = 0x7FU;
+    info.show_cape = true;
+    info.main_hand = 1;
+    info.server_listing = true;
+    if (mc_client_send_client_information(mc_session_client(session), &info, error,
+            sizeof(error)) != 0) {
+        fprintf(stderr, "render: client information: %s\n", error);
+        return NO;
+    }
+    lastTime = now_seconds();
+    return YES;
+}
+
+- (void)markSection:(int)sx y:(int)sy z:(int)sz
+{
+    SectionGPU *s = sections[@(section_key(sx, sy, sz))];
+
+    if (s != nil) s->dirty = YES;
+    needScan = YES;
+}
+
+- (void)markAround:(int)sx y:(int)sy z:(int)sz
+{
+    int d;
+
+    [self markSection:sx y:sy z:sz];
+    for (d = 0; d < 6; d++) [self markSection:sx + DV[d][0] y:sy + DV[d][1] z:sz + DV[d][2]];
+}
+
+- (void)packet:(int32_t)id state:(McState)state payload:(const unsigned char *)payload
+    size:(size_t)size
+{
+    PReader r = {payload, size, 0};
+    int sy;
+
+    if (state != MC_STATE_PLAY) return;
+    switch (id) {
+    case PKT_LOGIN: joined = 1; break;
+    case PKT_PLAYER_POSITION: gotPosition = 1; break;
+    case PKT_DISCONNECT:
+        disconnected = 1;
+        snprintf(disconnectReason, sizeof(disconnectReason), "the server closed the connection");
+        break;
+    case PKT_LEVEL_CHUNK: {
+        int32_t cx = pr_int(&r), cz = pr_int(&r);
+        int dx, dz;
+
+        if (r.bad) break;
+        for (dx = -1; dx <= 1; dx++) {
+            for (dz = -1; dz <= 1; dz++) {
+                for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
+                    [self markSection:cx + dx y:sy z:cz + dz];
+                }
+            }
+        }
+        break;
+    }
+    case PKT_BLOCK_UPDATE: {
+        int64_t pos = pr_long(&r);
+
+        if (r.bad) break;
+        [self markAround:(int)(pos >> 38 >> 4) y:(int)((pos << 52 >> 52) >> 4)
+                       z:(int)((pos << 26 >> 38) >> 4)];
+        break;
+    }
+    case PKT_SECTION_BLOCKS_UPDATE: {
+        int64_t pos = pr_long(&r);
+
+        if (r.bad) break;
+        [self markAround:(int)(pos >> 42) y:(int)(pos << 44 >> 44) z:(int)(pos << 22 >> 42)];
+        break;
+    }
+    case PKT_LIGHT_UPDATE: {
+        int32_t cx = pr_varint(&r), cz = pr_varint(&r);
+        int mask, k;
+
+        for (mask = 0; mask < 2 && !r.bad; mask++) {
+            int32_t longs = pr_varint(&r);
+
+            for (k = 0; k < longs && !r.bad; k++) {
+                int64_t bits = pr_long(&r);
+                int b;
+
+                for (b = 0; b < 64 && k < 1; b++) {
+                    if (((uint64_t)bits >> b) & 1U) {
+                        [self markAround:cx y:b - 1 + MIN_SECTION z:cz];
+                    }
+                }
+            }
+        }
+        if (r.bad) {
+            for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) [self markAround:cx y:sy z:cz];
+        }
+        break;
+    }
+    case PKT_ADD_ENTITY: {
+        int32_t eid = pr_varint(&r);
+
+        if (!r.bad && entityCount < 4096) entityIds[entityCount++] = eid;
+        break;
+    }
+    case PKT_REMOVE_ENTITIES: {
+        int32_t n = pr_varint(&r), i;
+
+        for (i = 0; i < n && !r.bad; i++) {
+            int32_t eid = pr_varint(&r);
+            int k;
+
+            for (k = 0; k < entityCount; k++) {
+                if (entityIds[k] == eid) { entityIds[k] = entityIds[--entityCount]; break; }
+            }
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+/* ---- game ---- */
+
+- (void)runTicks
+{
+    McPlayerInput in;
+    char error[256];
+
+    memset(&in, 0, sizeof(in));
+    in.forward = keys[13];
+    in.backward = keys[1];
+    in.left = keys[0];
+    in.right = keys[2];
+    in.jump = keys[49];
+    in.shift = keys[56] || keys[60];
+    in.sprint = keys[59] || keys[62];
+    in.yaw = yaw;
+    in.pitch = pitch;
+    in.use = captured && mouseRight;
+    in.attack = captured && mouseLeft;
+    prevState = curState;
+    error[0] = '\0';
+    if (mc_session_tick(session, &in, error, sizeof(error)) != 0 && !tickWarned) {
+        /* a refused use or attack (an item MEDIUM does not model) is not a disconnect */
+        fprintf(stderr, "render: tick: %s\n", error);
+        tickWarned = YES;
+    }
+    mc_local_player_state(mc_session_player(session), &curState);
+    ticks++;
+}
+
+- (void)pumpGame
+{
+    double t = now_seconds();
+    char error[256];
+    int polls = 0, r;
+
+    accumulator += t - lastTime;
+    lastTime = t;
+    if (accumulator > 0.5) accumulator = 0.5;
+    while (polls++ < 2000 && (r = mc_session_poll(session, 0, error, sizeof(error))) == 1) {}
+    if (r < 0 && !disconnected) {
+        disconnected = 1;
+        snprintf(disconnectReason, sizeof(disconnectReason), "connection lost: %s", error);
+    }
+    while (accumulator >= 0.05 && !disconnected) {
+        [self runTicks];
+        accumulator -= 0.05;
+        if (!gotPosition) continue;
+        if (ticks > 0 && prevState.x == 0.0 && prevState.y == 0.0 && prevState.z == 0.0) {
+            prevState = curState;
+        }
+    }
+    if (gotPosition && !opt.has_yaw && !joinedView) {
+        yaw = curState.yaw;
+        if (!opt.has_pitch) pitch = curState.pitch;
+        joinedView = YES;
+    }
+}
+
+/* ---- sections ---- */
+
+- (void)scanSections
+{
+    McWorld *world = mc_session_world(session);
+    int ccx = (int)floor(curState.x / 16.0), ccz = (int)floor(curState.z / 16.0);
+    int R = opt.distance, sx, sz, sy;
+    NSMutableArray<NSNumber *> *drop = nil;
+
+    ncands = 0;
+    candCursor = 0;
+    if (world == NULL) return;
+    for (sx = ccx - R; sx <= ccx + R; sx++) {
+        for (sz = ccz - R; sz <= ccz + R; sz++) {
+            float dx = (float)(sx - ccx), dz = (float)(sz - ccz);
+
+            if (dx * dx + dz * dz > (float)(R * R) + 1.0f) continue;
+            for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
+                SectionGPU *s = sections[@(section_key(sx, sy, sz))];
+                float dy = (float)sy - (float)floor(curState.y / 16.0);
+
+                if (s != nil && (!s->dirty || s->queued)) continue;
+                if (ncands == candCap) {
+                    int cap = candCap == 0 ? 1024 : candCap * 2;
+                    Candidate *g = realloc(cands, (size_t)cap * sizeof(Candidate));
+
+                    if (g == NULL) return;
+                    cands = g;
+                    candCap = cap;
+                }
+                cands[ncands].sx = sx;
+                cands[ncands].sy = sy;
+                cands[ncands].sz = sz;
+                cands[ncands].d2 = dx * dx + dz * dz + dy * dy * 0.25f;
+                ncands++;
+            }
+        }
+    }
+    qsort(cands, (size_t)ncands, sizeof(Candidate), cmp_candidate);
+    /* forget sections that left the view range or whose chunk was dropped */
+    for (NSNumber *key in sections) {
+        SectionGPU *s = sections[key];
+        float dx = (float)(s->sx - ccx), dz = (float)(s->sz - ccz);
+
+        if (s->queued) continue;
+        if (dx * dx + dz * dz > (float)((R + 2) * (R + 2)) ||
+                mc_world_get_block(world, s->sx * 16, s->sy * 16, s->sz * 16) < 0) {
+            if (drop == nil) drop = [NSMutableArray array];
+            [drop addObject:key];
+        }
+    }
+    if (drop != nil) [sections removeObjectsForKeys:drop];
+    needScan = NO;
+}
+
+- (void)dispatchSnapshots
+{
+    McWorld *world = mc_session_world(session);
+    int budget = 4;
+
+    while (candCursor < ncands && budget > 0 && atomic_load(&inflight) < 24) {
+        Candidate c = cands[candCursor++];
+        long long key = section_key(c.sx, c.sy, c.sz);
+        SectionGPU *s = sections[@(key)];
+        int empty = 0;
+        double t0 = now_seconds();
+        Cache *cache;
+
+        if (s != nil && (s->queued || !s->dirty)) continue;
+        cache = hm_snapshot(world, c.sx, c.sy, c.sz, &empty);
+        if (cache == NULL && !empty) continue;
+        [statsLock lock];
+        samples_add(&snapSamples, (now_seconds() - t0) * 1000.0);
+        [statsLock unlock];
+        if (s == nil) {
+            s = [[SectionGPU alloc] init];
+            s->sx = c.sx; s->sy = c.sy; s->sz = c.sz;
+            sections[@(key)] = s;
+        }
+        s->dirty = NO;
+        budget--;
+        if (empty) {
+            s->buffer = nil;
+            memset(s->quads, 0, sizeof(s->quads));
+            continue;
+        }
+        s->queued = YES;
+        atomic_fetch_add(&inflight, 1);
+        {
+            int sx = c.sx, sy = c.sy, sz = c.sz;
+            HMesher *m = mesher;
+            id<MTLDevice> dev = device;
+
+            dispatch_async(workQueue, ^{
+                double w0 = now_seconds();
+                MeshResult *res = [[MeshResult alloc] init];
+                size_t total = 0, off = 0;
+                int l;
+
+                hm_mesh_cache(m, cache, sx, sy, sz, &self->workMesh);
+                free(cache);
+                for (l = 0; l < HM_LAYERS; l++) total += self->workMesh.layer[l].count * sizeof(HVertex);
+                res->key = key;
+                res->sx = sx; res->sy = sy; res->sz = sz;
+                if (total > 0U) {
+                    res->buffer = [dev newBufferWithLength:total options:MTLResourceStorageModeShared];
+                    for (l = 0; l < HM_LAYERS; l++) {
+                        const HVertexBuf *b = &self->workMesh.layer[l];
+                        size_t quads = b->count / 4U;
+
+                        if (quads > MAX_QUADS_PER_DRAW) quads = MAX_QUADS_PER_DRAW;
+                        res->offset[l] = off;
+                        res->quads[l] = (uint32_t)quads;
+                        if (b->count > 0U) {
+                            memcpy((uint8_t *)res->buffer.contents + off, b->v,
+                                b->count * sizeof(HVertex));
+                        }
+                        off += b->count * sizeof(HVertex);
+                    }
+                }
+                res->atlasVersion = m->version;
+                [self->resultLock lock];
+                [self->results addObject:res];
+                [self->resultLock unlock];
+                [self->statsLock lock];
+                samples_add(&self->meshSamples, (now_seconds() - w0) * 1000.0);
+                [self->statsLock unlock];
+                atomic_fetch_sub(&self->inflight, 1);
+            });
+        }
+    }
+}
+
+- (void)installResults
+{
+    NSArray<MeshResult *> *fresh;
+    NSMutableArray<MeshResult *> *keep = [NSMutableArray array];
+
+    [resultLock lock];
+    fresh = [results copy];
+    [results removeAllObjects];
+    [resultLock unlock];
+    [held addObjectsFromArray:fresh];
+    for (MeshResult *r in held) {
+        SectionGPU *s;
+
+        if (r->atlasVersion > atlasUploaded) { [keep addObject:r]; continue; }
+        s = sections[@(r->key)];
+        if (s == nil) continue;
+        s->buffer = r->buffer;
+        memcpy(s->offset, r->offset, sizeof(s->offset));
+        memcpy(s->quads, r->quads, sizeof(s->quads));
+        s->queued = NO;
+    }
+    [held removeAllObjects];
+    [held addObjectsFromArray:keep];
+}
+
+/* ---- rendering ---- */
+
+- (void)uploadAtlas:(id<MTLCommandBuffer>)cb
+{
+    unsigned version;
+    int rows;
+    id<MTLBuffer> staging;
+    id<MTLBlitCommandEncoder> blit;
+    size_t bytes;
+
+    if (mesher->version == atlasUploaded) return;
+    if (pthread_mutex_trylock(&mesher->lock) != 0) return;
+    version = mesher->version;
+    rows = mesher->used_height;
+    bytes = (size_t)rows * ATLAS_SIZE * 4U;
+    staging = [device newBufferWithBytes:mesher->atlas length:bytes
+                                 options:MTLResourceStorageModeShared];
+    pthread_mutex_unlock(&mesher->lock);
+    blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:ATLAS_SIZE * 4U
+        sourceBytesPerImage:bytes sourceSize:MTLSizeMake(ATLAS_SIZE, (NSUInteger)rows, 1)
+        toTexture:atlasTexture destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit generateMipmapsForTexture:atlasTexture];
+    [blit endEncoding];
+    atlasUploaded = version;
+}
+
+static void frustum_planes(const float *m, float planes[6][4])
+{
+    /* rows of the column-major view-projection; Metal clip z is 0..1 */
+    float row[4][4];
+    int r, c, i;
+
+    for (r = 0; r < 4; r++) for (c = 0; c < 4; c++) row[r][c] = m[c * 4 + r];
+    for (c = 0; c < 4; c++) {
+        planes[0][c] = row[3][c] + row[0][c];
+        planes[1][c] = row[3][c] - row[0][c];
+        planes[2][c] = row[3][c] + row[1][c];
+        planes[3][c] = row[3][c] - row[1][c];
+        planes[4][c] = row[2][c];
+        planes[5][c] = row[3][c] - row[2][c];
+    }
+    for (i = 0; i < 6; i++) {
+        float n = sqrtf(planes[i][0] * planes[i][0] + planes[i][1] * planes[i][1] +
+            planes[i][2] * planes[i][2]);
+
+        if (n > 0.0f) for (c = 0; c < 4; c++) planes[i][c] /= n;
+    }
+}
+
+typedef struct {
+    __unsafe_unretained SectionGPU *s;
+    float d2;
+} VisibleSection;
+
+static int cmp_far_first(const void *a, const void *b)
+{
+    float x = ((const VisibleSection *)a)->d2, y = ((const VisibleSection *)b)->d2;
+
+    return x > y ? -1 : (x < y ? 1 : 0);
+}
+
+static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    uint32_t h = (uint32_t)type * 2654435761U;
+
+    *r = (uint8_t)(90U + ((h >> 16) & 127U));
+    *g = (uint8_t)(90U + ((h >> 8) & 127U));
+    *b = (uint8_t)(90U + (h & 127U));
+}
+
+- (void)renderToPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
+    drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb
+{
+    McPlayerState a = prevState, b = curState;
+    double partial = accumulator / 0.05, ex, ey, ez;
+    double eye = 1.62;
+    float fyaw = yaw * 3.14159265f / 180.0f, fpitch = pitch * 3.14159265f / 180.0f;
+    float fwd[3], right[3], up[3], proj[16], viewm[16], vp[16];
+    float aspect = (float)w / (float)h, fov = 70.0f * 3.14159265f / 180.0f;
+    float f = 1.0f / tanf(fov * 0.5f), nearz = 0.05f, farz = 1024.0f;
+    float planes[6][4];
+    FrameUniforms *u;
+    NSUInteger slot = (NSUInteger)frameSlot;
+    int underwater = (b.flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U;
+    float fogEnd = (float)(opt.distance - 1) * 16.0f;
+    id<MTLRenderCommandEncoder> enc;
+    VisibleSection *vis;
+    size_t nvis = 0, vertices = 0;
+    int draws = 0, i;
+    HVertexBuf dyn;
+    int camOrigin[3];
+
+    if (partial > 1.0) partial = 1.0;
+    if (partial < 0.0) partial = 0.0;
+    if (!gotPosition) { a = b; }
+    ex = a.x + (b.x - a.x) * partial;
+    ey = a.y + (b.y - a.y) * partial;
+    ez = a.z + (b.z - a.z) * partial;
+    if ((b.flags & MC_PLAYER_FLAG_CROUCHING) != 0U) eye = 1.27;
+    if ((b.flags & MC_PLAYER_FLAG_SWIMMING) != 0U) eye = 0.4;
+    ey += eye;
+    fwd[0] = -sinf(fyaw) * cosf(fpitch);
+    fwd[1] = -sinf(fpitch);
+    fwd[2] = cosf(fyaw) * cosf(fpitch);
+    right[0] = -fwd[2]; right[1] = 0.0f; right[2] = fwd[0];
+    {
+        float n = sqrtf(right[0] * right[0] + right[2] * right[2]);
+
+        if (n < 1e-6f) { right[0] = -1.0f; right[2] = 0.0f; n = 1.0f; }
+        right[0] /= n; right[2] /= n;
+    }
+    up[0] = right[1] * fwd[2] - right[2] * fwd[1];
+    up[1] = right[2] * fwd[0] - right[0] * fwd[2];
+    up[2] = right[0] * fwd[1] - right[1] * fwd[0];
+
+    memset(proj, 0, sizeof(proj));
+    proj[0] = f / aspect;
+    proj[5] = f;
+    proj[10] = farz / (nearz - farz);
+    proj[11] = -1.0f;
+    proj[14] = nearz * farz / (nearz - farz);
+    memset(viewm, 0, sizeof(viewm));
+    viewm[0] = right[0]; viewm[1] = up[0]; viewm[2] = -fwd[0];
+    viewm[4] = right[1]; viewm[5] = up[1]; viewm[6] = -fwd[1];
+    viewm[8] = right[2]; viewm[9] = up[2]; viewm[10] = -fwd[2];
+    viewm[15] = 1.0f;
+    mat_mul(proj, viewm, vp);
+    frustum_planes(vp, planes);
+
+    u = (FrameUniforms *)((uint8_t *)uniformRing.contents + slot * 256U);
+    memset(u, 0, sizeof(*u));
+    memcpy(u->vp, vp, sizeof(vp));
+    if (underwater) {
+        u->fogColor[0] = 0.08f; u->fogColor[1] = 0.18f; u->fogColor[2] = 0.42f;
+        u->params[0] = 0.0f; u->params[1] = 24.0f;
+    } else {
+        u->fogColor[0] = 0.753f; u->fogColor[1] = 0.847f; u->fogColor[2] = 1.0f;
+        u->params[0] = fogEnd * 0.55f; u->params[1] = fogEnd;
+    }
+    u->fogColor[3] = 1.0f;
+    u->skyTop[0] = underwater ? 0.08f : 0.47f;
+    u->skyTop[1] = underwater ? 0.18f : 0.65f;
+    u->skyTop[2] = underwater ? 0.42f : 1.0f;
+    memcpy(u->camRight, right, sizeof(right));
+    memcpy(u->camUp, up, sizeof(up));
+    memcpy(u->camFwd, fwd, sizeof(fwd));
+    u->params[2] = 1.0f;
+    u->params[3] = 0.5f;
+    u->view[0] = tanf(fov * 0.5f) * aspect;
+    u->view[1] = tanf(fov * 0.5f);
+
+    /* entities (boxes) and the targeted block outline, in the frame's dynamic buffer */
+    memset(&dyn, 0, sizeof(dyn));
+    camOrigin[0] = (int)floor(ex); camOrigin[1] = (int)floor(ey); camOrigin[2] = (int)floor(ez);
+    {
+        HVertex *store = (HVertex *)dynRing[slot].contents;
+        size_t capVerts = DYN_BUFFER_SIZE / sizeof(HVertex);
+        McWorld *world = mc_session_world(session);
+        HVertexBuf tmp;
+        McBlockTarget target;
+        McError err;
+
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.origin[0] = camOrigin[0]; tmp.origin[1] = camOrigin[1]; tmp.origin[2] = camOrigin[2];
+        for (i = 0; i < entityCount; i++) {
+            McEntityState es;
+            uint8_t r, g, bl;
+
+            if (!mc_world_entity_state(world, entityIds[i], &es)) {
+                entityIds[i--] = entityIds[--entityCount];
+                continue;
+            }
+            if (!es.alive || fabs(es.x - ex) > 60.0 || fabs(es.z - ez) > 60.0 ||
+                    fabs(es.y - ey) > 60.0) {
+                continue;
+            }
+            entity_color(es.type_id, &r, &g, &bl);
+            hm_emit_box(mesher, &tmp, es.min_x, es.min_y, es.min_z, es.max_x, es.max_y,
+                es.max_z, r, g, bl, 255);
+        }
+        mc_error_clear(&err);
+        if (gotPosition && mc_local_player_pick(mc_session_player(session), &target, &err) &&
+                target.hit) {
+            hm_emit_outline(mesher, &tmp, target.x, target.y, target.z, target.x + 1,
+                target.y + 1, target.z + 1, 0.0035);
+        }
+        if (tmp.count > capVerts) tmp.count = capVerts;
+        if (tmp.count > 0U) memcpy(store, tmp.v, tmp.count * sizeof(HVertex));
+        dyn = tmp;
+        dyn.v = NULL;
+        free(tmp.v);
+    }
+
+    enc = [cb renderCommandEncoderWithDescriptor:pass];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0.0, 1.0}];
+    /* sky */
+    [enc setRenderPipelineState:psSky];
+    [enc setDepthStencilState:dsNone];
+    [enc setFragmentBuffer:uniformRing offset:slot * 256U atIndex:1];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    [enc setVertexBuffer:uniformRing offset:slot * 256U atIndex:1];
+    [enc setFragmentBuffer:uniformRing offset:slot * 256U atIndex:1];
+    [enc setFragmentTexture:atlasTexture atIndex:0];
+    [enc setFragmentSamplerState:sampler atIndex:0];
+
+    vis = malloc((sections.count + 1U) * sizeof(VisibleSection));
+    if (vis != NULL) {
+        for (NSNumber *key in sections) {
+            SectionGPU *s = sections[key];
+            float cx = (float)(s->sx * 16 + 8) - (float)ex;
+            float cy = (float)(s->sy * 16 + 8) - (float)ey;
+            float cz = (float)(s->sz * 16 + 8) - (float)ez;
+            int k, inside = 1;
+
+            if (s->buffer == nil) continue;
+            for (k = 0; k < 6 && inside; k++) {
+                if (planes[k][0] * cx + planes[k][1] * cy + planes[k][2] * cz + planes[k][3] < -14.0f) {
+                    inside = 0;
+                }
+            }
+            if (!inside) continue;
+            vis[nvis].s = s;
+            vis[nvis].d2 = cx * cx + cy * cy + cz * cz;
+            nvis++;
+        }
+        qsort(vis, nvis, sizeof(VisibleSection), cmp_far_first);
+    }
+    /* solid and cut-out, near to far is fine for the depth test; reuse the far-first order backwards */
+    for (int pass_i = 0; pass_i < 2; pass_i++) {
+        size_t k;
+
+        [enc setRenderPipelineState:pass_i == 0 ? psSolid : psCutout];
+        [enc setDepthStencilState:dsWrite];
+        for (k = nvis; k-- > 0;) {
+            SectionGPU *s = vis[k].s;
+            float org[4];
+
+            if (s->quads[pass_i] == 0U) continue;
+            org[0] = (float)((double)(s->sx * 16) - ex);
+            org[1] = (float)((double)(s->sy * 16) - ey);
+            org[2] = (float)((double)(s->sz * 16) - ez);
+            org[3] = 0.0f;
+            [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+            [enc setVertexBuffer:s->buffer offset:s->offset[pass_i] atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:s->quads[pass_i] * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+            vertices += (size_t)s->quads[pass_i] * 4U;
+            draws++;
+        }
+        if (pass_i == 0 && dyn.count > 0U) {
+            float org[4];
+
+            org[0] = (float)((double)camOrigin[0] - ex);
+            org[1] = (float)((double)camOrigin[1] - ey);
+            org[2] = (float)((double)camOrigin[2] - ez);
+            org[3] = 0.0f;
+            [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+            [enc setVertexBuffer:dynRing[slot] offset:0 atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                indexCount:(NSUInteger)(dyn.count / 4U) * 6U indexType:MTLIndexTypeUInt32
+                indexBuffer:indexBuffer indexBufferOffset:0];
+            draws++;
+        }
+    }
+    /* translucent: far to near, no depth writes */
+    [enc setRenderPipelineState:psTranslucent];
+    [enc setDepthStencilState:dsNoWrite];
+    {
+        size_t k;
+
+        for (k = 0; k < nvis; k++) {
+            SectionGPU *s = vis[k].s;
+            float org[4];
+
+            if (s->quads[HM_TRANSLUCENT] == 0U) continue;
+            org[0] = (float)((double)(s->sx * 16) - ex);
+            org[1] = (float)((double)(s->sy * 16) - ey);
+            org[2] = (float)((double)(s->sz * 16) - ez);
+            org[3] = 0.0f;
+            [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+            [enc setVertexBuffer:s->buffer offset:s->offset[HM_TRANSLUCENT] atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                indexCount:s->quads[HM_TRANSLUCENT] * 6U indexType:MTLIndexTypeUInt32
+                indexBuffer:indexBuffer indexBufferOffset:0];
+            vertices += (size_t)s->quads[HM_TRANSLUCENT] * 4U;
+            draws++;
+        }
+    }
+    free(vis);
+    /* crosshair */
+    {
+        float px = 2.0f / (float)w, py = 2.0f / (float)h;
+        float len = 9.0f, th = 1.0f;
+        float p[12][2] = {
+            {-len * px, -th * py}, {len * px, -th * py}, {len * px, th * py},
+            {-len * px, -th * py}, {len * px, th * py}, {-len * px, th * py},
+            {-th * px, -len * py}, {th * px, -len * py}, {th * px, len * py},
+            {-th * px, -len * py}, {th * px, len * py}, {-th * px, len * py}
+        };
+
+        [enc setRenderPipelineState:psOverlay];
+        [enc setDepthStencilState:dsNone];
+        [enc setVertexBytes:p length:sizeof(p) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
+    }
+    [enc endEncoding];
+    if (drawable != nil) [cb presentDrawable:drawable];
+    [statsLock lock];
+    statVertices = vertices;
+    statSections = (int)sections.count;
+    statDrawn = (int)nvis;
+    statDraws = draws;
+    [statsLock unlock];
+}
+
+/* One frame: game step, section scheduling, GPU work. Returns the encoded
+ * command buffer (not yet committed). */
+- (id<MTLCommandBuffer>)frameWithPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w
+    height:(NSUInteger)h drawable:(id<MTLDrawable>)drawable
+{
+    id<MTLCommandBuffer> cb;
+    double cpu0;
+    int ccx, ccz;
+
+    dispatch_semaphore_wait(inflightSemaphore, DISPATCH_TIME_FOREVER);
+    cpu0 = now_seconds();
+    frameSlot = (frameSlot + 1) % FRAMES_IN_FLIGHT;
+    [self pumpGame];
+    ccx = (int)floor(curState.x / 16.0);
+    ccz = (int)floor(curState.z / 16.0);
+    if (ccx != lastChunkX || ccz != lastChunkZ) { needScan = YES; lastChunkX = ccx; lastChunkZ = ccz; }
+    if (gotPosition) {
+        if (--scanCountdown <= 0 && (needScan || scanCountdown < -30)) {
+            [self scanSections];
+            scanCountdown = needScan ? 3 : 3;
+        }
+        [self dispatchSnapshots];
+    }
+    cb = [queue commandBuffer];
+    [self uploadAtlas:cb];
+    [self installResults];
+    [self renderToPass:pass width:w height:h drawable:drawable commandBuffer:cb];
+    {
+        dispatch_semaphore_t sem = inflightSemaphore;
+
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            double gpu = (done.GPUEndTime - done.GPUStartTime) * 1000.0;
+
+            [self->statsLock lock];
+            samples_add(&self->gpuSamples, gpu);
+            [self->statsLock unlock];
+            dispatch_semaphore_signal(sem);
+        }];
+    }
+    [statsLock lock];
+    samples_add(&cpuSamples, (now_seconds() - cpu0) * 1000.0);
+    statFrames++;
+    [statsLock unlock];
+    if (opt.stats && now_seconds() - statsStart >= 1.0) [self printStats];
+    return cb;
+}
+
+- (void)printStats
+{
+    double ca, cp, ga, gp, ma, mp, sa, sp;
+    long frames;
+    size_t vertices;
+    int secs, drawn, draws;
+
+    [statsLock lock];
+    samples_report(&cpuSamples, &ca, &cp);
+    samples_report(&gpuSamples, &ga, &gp);
+    samples_report(&meshSamples, &ma, &mp);
+    samples_report(&snapSamples, &sa, &sp);
+    frames = statFrames;
+    vertices = statVertices;
+    secs = statSections;
+    drawn = statDrawn;
+    draws = statDraws;
+    cpuSamples.n = gpuSamples.n = meshSamples.n = snapSamples.n = 0;
+    statFrames = 0;
+    [statsLock unlock];
+    fprintf(stderr,
+        "stats: %ld frames/s | cpu %.2f avg %.2f p95 ms | gpu %.2f avg %.2f p95 ms | "
+        "mesh %.2f avg %.2f p95 ms/section (worker) | snapshot %.2f avg %.2f p95 ms (main) | "
+        "sections %d (%d drawn, %d draws) | %zu vertices (%.1f MB) | queue %d\n",
+        frames, ca, cp, ga, gp, ma, mp, sa, sp, secs, drawn, draws, vertices,
+        (double)vertices * (double)sizeof(HVertex) / 1048576.0,
+        atomic_load(&inflight) + (ncands - candCursor));
+    statsStart = now_seconds();
+}
+
+/* ---- offscreen screenshot ---- */
+
+- (int)runScreenshot
+{
+    NSUInteger w = (NSUInteger)opt.width, h = (NSUInteger)opt.height;
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:colorFormat
+        width:w height:h mipmapped:NO];
+    MTLTextureDescriptor *dd = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h
+        mipmapped:NO];
+    id<MTLTexture> color, depth;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    double deadline = now_seconds() + 90.0, settled = 0.0;
+    int rendered = 0;
+    uint8_t *pixels;
+    size_t i;
+    int rc;
+
+    cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    cd.storageMode = MTLStorageModeShared;
+    dd.usage = MTLTextureUsageRenderTarget;
+    dd.storageMode = MTLStorageModePrivate;
+    color = [device newTextureWithDescriptor:cd];
+    depth = [device newTextureWithDescriptor:dd];
+    pass.colorAttachments[0].texture = color;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.depthAttachment.texture = depth;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.clearDepth = 1.0;
+    pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    for (;;) {
+        id<MTLCommandBuffer> cb;
+        int pending;
+
+        @autoreleasepool {
+            if (disconnected) {
+                fprintf(stderr, "render: %s\n", disconnectReason);
+                return 1;
+            }
+            if (now_seconds() > deadline) {
+                fprintf(stderr, "render: no scene after 90 s (joined %d, position %d, sections %lu)\n",
+                    joined, gotPosition, (unsigned long)sections.count);
+                return 1;
+            }
+            cb = [self frameWithPass:pass width:w height:h drawable:nil];
+            [cb commit];
+            [cb waitUntilCompleted];
+            pending = atomic_load(&inflight) + (ncands - candCursor) + (int)held.count;
+            [resultLock lock];
+            pending += (int)results.count;
+            [resultLock unlock];
+            if (gotPosition && pending == 0 && ticks > 40) {
+                if (settled == 0.0) settled = now_seconds();
+            } else {
+                settled = 0.0;
+            }
+            if (settled != 0.0) {
+                rendered++;
+                if (rendered >= opt.frames && now_seconds() - settled > 0.5) break;
+            }
+            usleep(settled != 0.0 ? 20000 : 5000);
+        }
+    }
+    pixels = malloc(w * h * 4U);
+    if (pixels == NULL) return 1;
+    [color getBytes:pixels bytesPerRow:w * 4U fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    for (i = 0; i < w * h; i++) {
+        uint8_t t = pixels[i * 4U];
+
+        pixels[i * 4U] = pixels[i * 4U + 2U];   /* BGRA -> RGBA */
+        pixels[i * 4U + 2U] = t;
+        pixels[i * 4U + 3U] = 255;
+    }
+    rc = hpng_write(opt.screenshot, pixels, (int)w, (int)h);
+    free(pixels);
+    if (rc != 0) {
+        fprintf(stderr, "render: cannot write %s\n", opt.screenshot);
+        return 1;
+    }
+    fprintf(stderr, "render: wrote %s (%lux%lu, %d frames, %lu sections)\n", opt.screenshot,
+        (unsigned long)w, (unsigned long)h, rendered, (unsigned long)sections.count);
+    return 0;
+}
+
+/* ---- window ---- */
+
+- (void)captureMouse
+{
+    if (captured) return;
+    captured = YES;
+    CGAssociateMouseAndMouseCursorPosition(false);
+    [NSCursor hide];
+}
+
+- (void)releaseMouse
+{
+    if (!captured) return;
+    captured = NO;
+    CGAssociateMouseAndMouseCursorPosition(true);
+    [NSCursor unhide];
+    memset(keys, 0, sizeof(keys));
+    mouseLeft = mouseRight = NO;
+}
+
+- (void)mtkView:(MTKView *)v drawableSizeWillChange:(CGSize)size
+{
+    (void)v;
+    (void)size;
+}
+
+- (void)drawInMTKView:(MTKView *)v
+{
+    @autoreleasepool {
+        MTLRenderPassDescriptor *pass = v.currentRenderPassDescriptor;
+        id<MTLDrawable> drawable = v.currentDrawable;
+        id<MTLCommandBuffer> cb;
+
+        if (pass == nil || drawable == nil) return;
+        cb = [self frameWithPass:pass width:(NSUInteger)v.drawableSize.width
+            height:(NSUInteger)v.drawableSize.height drawable:drawable];
+        [cb commit];
+        if (disconnected) {
+            fprintf(stderr, "render: %s\n", disconnectReason);
+            [self shutdown];
+            [NSApp terminate:nil];
+        }
+    }
+}
+
+- (void)windowWillClose:(NSNotification *)n
+{
+    (void)n;
+    [self releaseMouse];
+    [NSApp terminate:nil];
+}
+
+- (void)windowDidResignKey:(NSNotification *)n
+{
+    (void)n;
+    [self releaseMouse];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)n
+{
+    (void)n;
+    [self releaseMouse];
+    [self shutdown];
+}
+
+- (void)shutdown
+{
+    if (window == nil && session == NULL && mesher == NULL) return;
+    if (workQueue != nil) dispatch_sync(workQueue, ^{});
+    if (session != NULL) {
+        mc_session_set_callbacks(session, NULL, NULL);
+        mc_session_destroy(session);
+        session = NULL;
+    }
+    [sections removeAllObjects];
+    hm_mesh_free(&workMesh);
+    free(cands);
+    cands = NULL;
+    if (mesher != NULL) { hm_destroy(mesher); mesher = NULL; }
+    if (blocks != NULL) { hb_free(blocks); blocks = NULL; }
+    view.delegate = nil;
+    window = nil;
+}
+
+@end
+
+static void engine_on_packet(void *userdata, McState state, int32_t id,
+    const unsigned char *payload, size_t size)
+{
+    HighEngine *engine = (__bridge HighEngine *)userdata;
+
+    [engine packet:id state:state payload:payload size:size];
+}
+
+@implementation HighView
+
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)isOpaque { return YES; }
+
+- (void)keyDown:(NSEvent *)e
+{
+    HighEngine *en = self.engine;
+
+    if (e.keyCode == 53) { [en releaseMouse]; return; }   /* Esc */
+    if (e.keyCode < 256) en->keys[e.keyCode] = YES;
+}
+
+- (void)keyUp:(NSEvent *)e
+{
+    HighEngine *en = self.engine;
+
+    if (e.keyCode < 256) en->keys[e.keyCode] = NO;
+}
+
+- (void)flagsChanged:(NSEvent *)e
+{
+    HighEngine *en = self.engine;
+    NSEventModifierFlags f = e.modifierFlags;
+
+    en->keys[56] = (f & NSEventModifierFlagShift) != 0;
+    en->keys[60] = NO;
+    en->keys[59] = (f & NSEventModifierFlagControl) != 0;
+    en->keys[62] = NO;
+}
+
+- (void)look:(NSEvent *)e
+{
+    HighEngine *en = self.engine;
+
+    if (!en->captured) return;
+    en->yaw += (float)e.deltaX * 0.15f;
+    en->pitch += (float)e.deltaY * 0.15f;
+    if (en->pitch > 90.0f) en->pitch = 90.0f;
+    if (en->pitch < -90.0f) en->pitch = -90.0f;
+    if (en->yaw > 360.0f) en->yaw -= 360.0f;
+    if (en->yaw < -360.0f) en->yaw += 360.0f;
+}
+
+- (void)mouseMoved:(NSEvent *)e { [self look:e]; }
+- (void)mouseDragged:(NSEvent *)e { [self look:e]; }
+- (void)rightMouseDragged:(NSEvent *)e { [self look:e]; }
+
+- (void)mouseDown:(NSEvent *)e
+{
+    HighEngine *en = self.engine;
+
+    (void)e;
+    if (!en->captured) { [en captureMouse]; return; }
+    en->mouseLeft = YES;
+}
+
+- (void)mouseUp:(NSEvent *)e { (void)e; self.engine->mouseLeft = NO; }
+- (void)rightMouseDown:(NSEvent *)e { (void)e; if (self.engine->captured) self.engine->mouseRight = YES; }
+- (void)rightMouseUp:(NSEvent *)e { (void)e; self.engine->mouseRight = NO; }
+
+@end
+
+/* ---- main ---- */
+
+static void usage(const char *prog)
+{
+    fprintf(stderr,
+        "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
+        "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
+        "          [--yaw DEG] [--pitch DEG]\n"
+        "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
+        "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
+        "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog);
+}
+
+int main(int argc, char **argv)
+{
+    Options opt;
+    int i;
+    HighEngine *engine;
+
+    memset(&opt, 0, sizeof(opt));
+    opt.name = "Bot";
+    opt.frames = 1;
+    opt.distance = 8;
+    opt.width = 1280;
+    opt.height = 720;
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        int more = i + 1 < argc;
+
+        if (strcmp(a, "--connect") == 0 && more) {
+            char *spec = strdup(argv[++i]);
+            char *colon = strrchr(spec, ':');
+
+            opt.host = spec;
+            opt.port = 25565;
+            if (colon != NULL) { *colon = '\0'; opt.port = atoi(colon + 1); }
+        } else if (strcmp(a, "--name") == 0 && more) opt.name = argv[++i];
+        else if (strcmp(a, "--assets") == 0 && more) opt.assets = argv[++i];
+        else if (strcmp(a, "--screenshot") == 0 && more) opt.screenshot = argv[++i];
+        else if (strcmp(a, "--frames") == 0 && more) opt.frames = atoi(argv[++i]);
+        else if (strcmp(a, "--distance") == 0 && more) opt.distance = atoi(argv[++i]);
+        else if (strcmp(a, "--yaw") == 0 && more) { opt.yaw = (float)atof(argv[++i]); opt.has_yaw = 1; }
+        else if (strcmp(a, "--pitch") == 0 && more) { opt.pitch = (float)atof(argv[++i]); opt.has_pitch = 1; }
+        else if (strcmp(a, "--size") == 0 && more) {
+            if (sscanf(argv[++i], "%dx%d", &opt.width, &opt.height) != 2) { usage(argv[0]); return 2; }
+        } else if (strcmp(a, "--stats") == 0) opt.stats = 1;
+        else { usage(argv[0]); return 2; }
+    }
+    if (opt.host == NULL || opt.host[0] == '\0' || opt.port <= 0 || opt.port > 65535) {
+        usage(argv[0]);
+        return 2;
+    }
+    if (opt.distance < 2) opt.distance = 2;
+    if (opt.distance > 32) opt.distance = 32;
+    if (opt.frames < 1) opt.frames = 1;
+    if (opt.width < 64 || opt.height < 64) { usage(argv[0]); return 2; }
+
+    @autoreleasepool {
+        engine = [[HighEngine alloc] initWithOptions:opt];
+        if (![engine setup] || ![engine connectToServer]) {
+            [engine shutdown];
+            return 1;
+        }
+        if (opt.screenshot != NULL) {
+            int rc = [engine runScreenshot];
+
+            [engine shutdown];
+            return rc;
+        }
+        {
+            NSApplication *app = [NSApplication sharedApplication];
+            NSRect frame = NSMakeRect(0, 0, opt.width, opt.height);
+            NSMenu *menubar = [[NSMenu alloc] init];
+            NSMenuItem *appItem = [[NSMenuItem alloc] init];
+            NSMenu *appMenu = [[NSMenu alloc] init];
+            HighView *view;
+
+            [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+            [appMenu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+            [appItem setSubmenu:appMenu];
+            [menubar addItem:appItem];
+            [app setMainMenu:menubar];
+            view = [[HighView alloc] initWithFrame:frame device:engine->device];
+            view.engine = engine;
+            view.colorPixelFormat = engine->colorFormat;
+            view.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
+            view.clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
+            view.delegate = engine;
+            view.preferredFramesPerSecond = 120;
+            engine->view = view;
+            engine->window = [[NSWindow alloc] initWithContentRect:frame
+                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                backing:NSBackingStoreBuffered defer:NO];
+            engine->window.title = [NSString stringWithFormat:@"mcprotocol.c HIGH - %s:%d",
+                opt.host, opt.port];
+            engine->window.delegate = engine;
+            engine->window.acceptsMouseMovedEvents = YES;
+            engine->window.contentView = view;
+            [engine->window center];
+            [engine->window makeKeyAndOrderFront:nil];
+            [engine->window makeFirstResponder:view];
+            [app setDelegate:engine];
+            [app activateIgnoringOtherApps:YES];
+            [app run];
+        }
+    }
+    return 0;
+}
+
 #endif /* RENDER_NO_METAL */
 
 #endif /* MC_MEDIUM_AVAILABLE */
