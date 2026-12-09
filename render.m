@@ -6002,7 +6002,6 @@ typedef struct {
     float yaw, pitch;
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
     int no_hud;          /* --no-hud */
-    int vsync;           /* --vsync: lock the window to the display refresh (default: uncapped) */
     int inventory;       /* --inventory: open the player inventory screen */
     int hotbar;          /* --hotbar N: select hotbar slot N (1-9) */
     int has_mouse;       /* --mouse X,Y: cursor position in pixels */
@@ -8444,7 +8443,6 @@ static void usage(const char *prog)
         "       %s --connect HOST:PORT --audit REPORT.txt [--distance CHUNKS]  (block audit of the world)\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkclr]  (dev: keys held for the run)\n"
-        "          [--vsync] (cap the window at the display refresh; default is uncapped)\n"
         "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
         "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
@@ -8490,7 +8488,6 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
         else if (strcmp(a, "--f3") == 0 || strcmp(a, "--debug") == 0) opt.f3 = 1;
         else if (strcmp(a, "--no-hud") == 0) opt.no_hud = 1;
-        else if (strcmp(a, "--vsync") == 0) opt.vsync = 1;
         else if (strcmp(a, "--skin") == 0 && more) opt.skin = argv[++i];
         else if (strcmp(a, "--left-handed") == 0) opt.left_handed = 1;
         else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];
@@ -8554,20 +8551,6 @@ int main(int argc, char **argv)
             view.clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
             view.delegate = engine;
             view.preferredFramesPerSecond = 120;
-            if (!opt.vsync) {
-                /* no frame cap: the display link would stop at the refresh rate, so draw from a
-                 * 0.5 ms timer on the main queue with the layer's display sync off */
-                static dispatch_source_t drawTimer;
-
-                ((CAMetalLayer *)view.layer).displaySyncEnabled = NO;
-                view.paused = YES;
-                view.enableSetNeedsDisplay = NO;
-                drawTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                    dispatch_get_main_queue());
-                dispatch_source_set_timer(drawTimer, DISPATCH_TIME_NOW, 500 * NSEC_PER_USEC, 0);
-                dispatch_source_set_event_handler(drawTimer, ^{ [view draw]; });
-                dispatch_resume(drawTimer);
-            }
             engine->view = view;
             engine->window = [[NSWindow alloc] initWithContentRect:frame
                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
