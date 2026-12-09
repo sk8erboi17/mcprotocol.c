@@ -1090,7 +1090,7 @@ typedef struct HMesher {
     BakedState **states;
     HJson **bs_json;
     uint8_t *bs_loaded;
-    uint32_t grass, foliage;
+    uint32_t grass, foliage, dry_foliage;
     BakedState *au;      /* the state being baked: where the bake counts its problems */
     pthread_mutex_t lock;
 } HMesher;
@@ -2172,19 +2172,33 @@ static void unpack_rgb(uint32_t c, float out[3])
     out[2] = (float)(c & 255U) / 255.0f;
 }
 
-static void tint_rgb(const HMesher *m, const char *name, int tint, int state, float out[3])
+/* The tint of a face whose model has a tintindex, as the vanilla block colour
+ * providers give it (default biome colours here). Returns 0 when the block has no
+ * provider: the game then draws the texture untinted (white), which for a grey texture
+ * is a defect the audit flags. Tint index -1 is plain white and returns 1. */
+static int tint_rgb(const HMesher *m, const char *name, int tint, int state, float out[3])
 {
     out[0] = out[1] = out[2] = 1.0f;
-    if (tint < 0) return;
+    if (tint < 0) return 1;
     if (strcmp(name, "grass_block") == 0 || strcmp(name, "short_grass") == 0 ||
             strcmp(name, "tall_grass") == 0 || strcmp(name, "fern") == 0 ||
             strcmp(name, "large_fern") == 0 || strcmp(name, "sugar_cane") == 0 ||
-            strcmp(name, "bush") == 0 || strncmp(name, "potted_fern", 11) == 0) {
+            strcmp(name, "bush") == 0 || strncmp(name, "potted_fern", 11) == 0 ||
+            strcmp(name, "pink_petals") == 0 || strcmp(name, "wildflowers") == 0) {
+        /* the flowerbeds tint only their stem (index 1) */
+        if ((strcmp(name, "pink_petals") == 0 || strcmp(name, "wildflowers") == 0) && tint == 0) return 1;
         unpack_rgb(m->grass, out);
+    } else if (strcmp(name, "leaf_litter") == 0) {
+        unpack_rgb(m->dry_foliage, out);
     } else if (strcmp(name, "birch_leaves") == 0) {
         unpack_rgb(0x80a755U, out);
     } else if (strcmp(name, "spruce_leaves") == 0) {
         unpack_rgb(0x619961U, out);
+    } else if (strcmp(name, "mangrove_leaves") == 0) {
+        unpack_rgb(0x92c648U, out);
+    } else if (strcmp(name, "cherry_leaves") == 0 || strcmp(name, "pale_oak_leaves") == 0 ||
+            strcmp(name, "azalea_leaves") == 0 || strcmp(name, "flowering_azalea_leaves") == 0) {
+        return 1;   /* no colour provider: the texture is drawn as it is */
     } else if (strstr(name, "leaves") != NULL || strcmp(name, "vine") == 0) {
         unpack_rgb(m->foliage, out);
     } else if (strcmp(name, "water") == 0 || strcmp(name, "water_cauldron") == 0 ||
@@ -2192,7 +2206,8 @@ static void tint_rgb(const HMesher *m, const char *name, int tint, int state, fl
         unpack_rgb(0x3f76e4U, out);
     } else if (strcmp(name, "lily_pad") == 0) {
         unpack_rgb(0x208030U, out);
-    } else if (strstr(name, "stem") != NULL) {
+    } else if (strstr(name, "stem") != NULL && strstr(name, "stripped") == NULL &&
+            strncmp(name, "potted", 6) != 0) {
         unpack_rgb(0x58a830U, out);
     } else if (strcmp(name, "redstone_wire") == 0) {
         const char *pw = hb_prop(m->blocks, state, "power");
@@ -2201,7 +2216,15 @@ static void tint_rgb(const HMesher *m, const char *name, int tint, int state, fl
         out[0] = p * 0.6f + 0.4f;
         out[1] = fmaxf(0.0f, p * p * 0.7f - 0.5f);
         out[2] = fmaxf(0.0f, p * p * 0.6f - 0.7f);
+    } else if (strstr(name, "bamboo") != NULL) {
+        return 1;
+    } else if (strcmp(name, "stonecutter") == 0 || strcmp(name, "lava_cauldron") == 0 ||
+            strcmp(name, "powder_snow_cauldron") == 0) {
+        return 1;   /* the model has a tint index, the game has no colour for it */
+    } else {
+        return 0;
     }
+    return 1;
 }
 
 /* ---- section meshing ---- */
@@ -2647,6 +2670,7 @@ static HMesher *hm_create(const char *assets_root, const HBlocks *blocks)
     }
     m->grass = colormap_pixel(m, "textures/colormap/grass.png", 51, 173, 0x91bd59U);
     m->foliage = colormap_pixel(m, "textures/colormap/foliage.png", 51, 173, 0x77ab2fU);
+    m->dry_foliage = colormap_pixel(m, "textures/colormap/dry_foliage.png", 51, 173, 0xae7c4eU);
     (void)i;
     return m;
 }
@@ -2744,7 +2768,9 @@ enum {
     HA_ANIMATED = 1 << 9,    /* uses an animated texture, the first frame is drawn */
     HA_EMPTYMODEL = 1 << 10, /* its models are only a particle texture: vanilla draws nothing */
     HA_EMPTYMP = 1 << 11,    /* multipart blockstate where no part applies: vanilla draws nothing */
-    HA_PROBLEM_MASK = HA_NOMODEL | HA_MISSTEX | HA_UNRESOLVED | HA_NOQUADS | HA_BADPARENT
+    HA_NOTINT = 1 << 12,     /* a tint index with no colour rule: a grey texture would show grey */
+    HA_PROBLEM_MASK = HA_NOMODEL | HA_MISSTEX | HA_UNRESOLVED | HA_NOQUADS | HA_BADPARENT |
+        HA_NOTINT
 };
 
 typedef struct {
@@ -2787,6 +2813,22 @@ static void hm_audit_state(HMesher *m, int state, Cache *c, HMesh *mesh, HAuditR
     if (bs->animated) row->flags |= HA_ANIMATED;
     if (bs->empty_model) row->flags |= HA_EMPTYMODEL;
     if (bs->empty_mp) row->flags |= HA_EMPTYMP;
+    {
+        const char *full = hb_name(m->blocks, state);
+        const char *nm = full != NULL ? strip_ns(full) : "";
+        int g, a, q;
+
+        for (g = 0; g < bs->ng; g++) {
+            const Alt *alt = &bs->g[g].alt[0];
+
+            for (q = 0; q < alt->nq; q++) {
+                float rgb[3];
+
+                a = alt->q[q].tint;
+                if (a >= 0 && !tint_rgb(m, nm, a, state, rgb)) row->flags |= HA_NOTINT;
+            }
+        }
+    }
     if (row->quads == 0 && !(row->flags & (HA_HIDDEN | HA_EMPTYMODEL | HA_EMPTYMP))) {
         row->flags |= HA_NOQUADS;
     }
@@ -2895,6 +2937,7 @@ static int audit_severity(unsigned f)
     if (f & HA_MISSTEX) return 1;
     if (f & HA_UNRESOLVED) return 2;
     if (f & HA_NOQUADS) return 3;
+    if (f & HA_NOTINT) return 3;
     if (f & HA_BADPARENT) return 4;
     if (f & HA_STANDIN) return 5;
     if (f & (HA_HIDDEN | HA_EMPTYMODEL | HA_EMPTYMP)) return 6;
@@ -2914,7 +2957,7 @@ static void audit_flag_names(unsigned f, char *out, size_t cap)
 {
     static const struct { unsigned bit; const char *name; } names[] = {
         {HA_NOMODEL, "NO-MODEL"}, {HA_MISSTEX, "MISSING-TEXTURE"}, {HA_UNRESOLVED, "UNRESOLVED-#VAR"},
-        {HA_NOQUADS, "NO-QUADS"}, {HA_BADPARENT, "BAD-PARENT"}, {HA_BUILTIN, "builtin"},
+        {HA_NOQUADS, "NO-QUADS"}, {HA_NOTINT, "NO-TINT-RULE"}, {HA_BADPARENT, "BAD-PARENT"}, {HA_BUILTIN, "builtin"},
         {HA_STANDIN, "stand-in"}, {HA_HIDDEN, "hidden"}, {HA_EMPTYMODEL, "empty-model"}, {HA_EMPTYMP, "multipart-none"}, {HA_FLUID, "fluid"},
         {HA_ANIMATED, "animated"}
     };
