@@ -88,9 +88,97 @@ static void test_fixture(void)
     check(rows > 200, "fixture rows");
 }
 
+
+static void put_u64(uint8_t *p, uint64_t v)
+{
+    int i;
+
+    for (i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (56 - 8 * i));
+}
+
+/* update_time, ClientClockManager and the client tick: the clock advances with the game time */
+static void test_clock_and_packets(void)
+{
+    SkWorld w;
+    uint8_t pk[64];
+    size_t n = 0;
+    float one = 1.0f, half = 0.5f;
+    uint32_t u;
+
+    sk_world_init(&w);
+    put_u64(pk, 1000); n = 8;
+    pk[n++] = 1;                      /* one clock */
+    pk[n++] = 0;                      /* the overworld clock */
+    pk[n++] = (uint8_t)(6000 & 0x7F) | 0x80; pk[n++] = (uint8_t)(6000 >> 7);   /* varlong 6000 */
+    memset(pk + n, 0, 4); n += 4;     /* partial 0 */
+    memcpy(&u, &one, 4);
+    pk[n++] = (uint8_t)(u >> 24); pk[n++] = (uint8_t)(u >> 16); pk[n++] = (uint8_t)(u >> 8); pk[n++] = (uint8_t)u;
+    sk_on_packet(&w, SK_PKT_UPDATE_TIME, pk, n);
+    check(w.gotTime && w.gameTime == 1000 && w.clock[0].total == 6000, "update_time sets the clock");
+    sk_world_tick(&w); sk_world_tick(&w); sk_world_tick(&w);
+    check(w.clock[0].total == 6003 && w.gameTime == 1003, "three client ticks advance the clock by three");
+    /* a clock at half rate: two ticks make one */
+    w.clock[0].rate = half; w.clock[0].partial = 0.0f; w.clock[0].total = 100;
+    sk_world_tick(&w); sk_world_tick(&w);
+    check(w.clock[0].total == 101, "rate 0.5 advances every second tick");
+    /* game events: rain level, thunder level, start and stop raining */
+    {
+        uint8_t ev[5] = {7, 0x3F, 0x00, 0x00, 0x00};   /* RAIN_LEVEL_CHANGE 0.5 */
+        uint8_t th[5] = {8, 0x3F, 0x80, 0x00, 0x00};   /* THUNDER_LEVEL_CHANGE 1.0 */
+
+        sk_on_packet(&w, SK_PKT_GAME_EVENT, ev, 5);
+        check(fabsf(sk_rain_level(&w) - 0.5f) < 1e-6f, "rain level 0.5");
+        sk_on_packet(&w, SK_PKT_GAME_EVENT, th, 5);
+        check(fabsf(sk_thunder_level(&w) - 0.5f) < 1e-6f, "thunder level is thunder * rain");
+    }
+}
+
+static void test_lightmap(void)
+{
+    SkEnv e;
+    SkLightIn in;
+    uint8_t lm[1024];
+
+    sk_env_compute(0, 6000, 0.0f, 0.0f, 1, &e);
+    sk_light_in(&e, 0.0f, &in);
+    sk_lightmap_build(&in, lm);
+    check(lm[(15 * 16 + 0) * 4] == 255 && lm[(15 * 16 + 0) * 4 + 2] == 255, "noon: sky 15 is white");
+    check(lm[0] == 24, "noon: light 0 is the ambient colour with the gamma curve (24)");
+    sk_env_compute(0, 18000, 0.0f, 0.0f, 1, &e);
+    sk_light_in(&e, 0.0f, &in);
+    sk_lightmap_build(&in, lm);
+    check(lm[(15 * 16) * 4] < 120 && lm[(15 * 16) * 4 + 2] > lm[(15 * 16) * 4], "midnight: sky 15 is dark and blue");
+    check(lm[(0 * 16 + 15) * 4] > 200, "midnight: block light 15 stays bright");
+}
+
+static void test_meshes(void)
+{
+    static SkVert stars[SK_STAR_VERTS];
+    int n = sk_build_stars(stars), i, bad = 0;
+    SkVert disc[24];
+    uint8_t cells[4] = {1, 0, 0, 1};
+    SkCloudTex tex = {cells, 2, 2};
+    SkCloudVert cv[64];
+    size_t nq;
+
+    check(n > 6 * 600 && n % 6 == 0 && n <= SK_STAR_VERTS, "star count");
+    for (i = 0; i < n; i++) {
+        float d = sqrtf(stars[i].p[0] * stars[i].p[0] + stars[i].p[1] * stars[i].p[1] + stars[i].p[2] * stars[i].p[2]);
+
+        if (fabsf(d - 100.0f) > 0.6f) bad++;
+    }
+    check(bad == 0, "stars lie on the sphere of radius 100");
+    check(sk_build_disc(disc, 16.0f) == 24, "sky disc has 8 triangles");
+    nq = sk_cloud_mesh(&tex, SK_CLOUD_BELOW, 0, 0, 0, 1, cv, 16);
+    check(nq == 1, "flat clouds: one face for the one solid cell within radius 1");
+}
+
 int main(void)
 {
     test_fixture();
+    test_clock_and_packets();
+    test_lightmap();
+    test_meshes();
     if (failures == 0) puts("high sky tests passed");
     return failures == 0 ? 0 : 1;
 }
