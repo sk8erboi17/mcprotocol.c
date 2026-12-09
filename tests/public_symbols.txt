@@ -181,6 +181,7 @@ mc_item_stack_read
 mc_item_stack_same_item_same_components
 mc_item_stack_set
 mc_item_stack_write
+mc_item_key
 mc_local_player_add_effect
 mc_local_player_attack_strength
 mc_local_player_apply_packet
@@ -196,6 +197,7 @@ mc_local_player_set_option
 mc_local_player_set_name
 mc_local_player_swing_count
 mc_local_player_state
+mc_local_player_vitals
 mc_local_player_tick
 mc_local_player_tick_move
 mc_medium_build_error

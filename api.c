@@ -32988,6 +32988,13 @@ typedef struct {                   /* Player / Avatar */
     int32_t game_mode;               /* GameType id of the local player */
     int32_t food_level;              /* FoodData.foodLevel */
     float saturation_level;
+    /* HUD read-outs (mc_local_player_vitals): presentation state only */
+    int32_t air_supply;              /* DATA_AIR_SUPPLY_ID */
+    float absorption;                /* DATA_PLAYER_ABSORPTION_ID */
+    float xp_progress;               /* set_experience */
+    int32_t xp_level, xp_total;
+    uint32_t hud_effects;            /* bit n: mob effect registry id n is active (n < 32) */
+    bool hardcore;                   /* login packet */
     bool sleeping;                   /* LivingEntity.isSleeping (sleeping position present) */
     int32_t sleep_counter;
     /* Inventory and PlayerEquipment live in the McInventory attached to
@@ -57990,6 +57997,7 @@ static void mc777_player_init(McLocalPlayer *player)
     /* FoodData */
     fields->food_level = 20;
     fields->saturation_level = 5.0F;
+    fields->air_supply = 300;
     /* Entity.<init>: dimensions = EntityTypes.PLAYER dimensions */
     player->entity.dimensions = mc777t_default_dimensions(MC777_POSE_STANDING);
     player->entity.eye_height = player->entity.dimensions.eye_height;
@@ -60054,6 +60062,7 @@ static void mc777_fluid_block_entity_inside(McLocalPlayer *player,
 #define MC777_CB_SET_ENTITY_DATA 101
 #define MC777_CB_SET_ENTITY_MOTION 103
 #define MC777_CB_SET_HEALTH 106
+#define MC777_CB_SET_EXPERIENCE 105
 #define MC777_CB_UPDATE_ATTRIBUTES 134
 #define MC777_CB_UPDATE_MOB_EFFECT 135
 #define MC777_CFG_REGISTRY_DATA 7
@@ -61751,6 +61760,7 @@ static bool mc777_lp_handle_update_mob_effect(McLocalPlayer *player,
         return false;
     }
     const int effect = mc777_effect_from_registry_id(effect_id);
+    if (effect_id >= 0 && effect_id < 32) player->player.hud_effects |= UINT32_C(1) << (unsigned)effect_id;
     if (effect >= 0) {
         (void)mc777_living_add_effect(player, (Mc777EffectId)effect, amplifier,
             duration, (flags & 1U) != 0U, (flags & 2U) != 0U, (flags & 4U) != 0U);
@@ -61768,6 +61778,7 @@ static bool mc777_lp_handle_remove_mob_effect(McLocalPlayer *player,
         return false;
     }
     const int effect = mc777_effect_from_registry_id(effect_id);
+    if (effect_id >= 0 && effect_id < 32) player->player.hud_effects &= ~(UINT32_C(1) << (unsigned)effect_id);
     if (effect >= 0) mc777_living_remove_effect(player, (Mc777EffectId)effect);
     return true;
 }
@@ -61850,6 +61861,35 @@ static bool mc777_lp_skip_entity_data(McReader *reader, int32_t serializer)
     }
 }
 
+#define MC777_SER_PARTICLES 17
+
+/* HUD only: the effect particle list (colour particles: a registry id and an ARGB
+ * int each) is the one entry that hides the entries behind it; walk past it on a
+ * copy of the reader and read the player's absorption float. Any surprise ends
+ * the scan without a failure. */
+static void mc777_lp_scan_absorption(McLocalPlayer *player, McReader reader)
+{
+    int32_t count = 0;
+    if (!mc_reader_varint(&reader, &count) || count < 0 || count > 64) return;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0;
+        if (!mc_reader_varint(&reader, &id) || !mc_reader_skip(&reader, 4U)) return;
+    }
+    for (;;) {
+        uint8_t index = 0U;
+        int32_t serializer = 0;
+        if (!mc_reader_u8(&reader, &index) || index == 0xFFU
+            || !mc_reader_varint(&reader, &serializer)) return;
+        if (serializer == MC777_SER_FLOAT && index > MC777_DATA_SLEEPING_POS) {
+            float value = 0.0F;
+            if (!mc_reader_float(&reader, &value)) return;
+            player->player.absorption = value;
+        } else if (!mc777_lp_skip_entity_data(&reader, serializer)) {
+            return;
+        }
+    }
+}
+
 /* ClientPacketListener.handleSetEntityData for the local player (SynchedEntityData.assignValues) */
 static bool mc777_lp_handle_set_entity_data(McLocalPlayer *player,
     McReader *reader)
@@ -61887,6 +61927,15 @@ static bool mc777_lp_handle_set_entity_data(McLocalPlayer *player,
                 player->living.living_flags = value;
                 mc777_lp_on_living_flags(player);
             }
+        } else if (index == 1 && serializer == MC777_SER_INT) {
+            int32_t value = 0;
+            if (!mc_reader_varint(reader, &value)) return false;
+            player->player.air_supply = value;
+        } else if (index > MC777_DATA_SLEEPING_POS && serializer == MC777_SER_FLOAT) {
+            /* the only float a player adds above LivingEntity: absorption */
+            float value = 0.0F;
+            if (!mc_reader_float(reader, &value)) return false;
+            player->player.absorption = value;
         } else if (index == MC777_DATA_HEALTH && serializer == MC777_SER_FLOAT) {
             float value = 0.0F;
             if (!mc_reader_float(reader, &value)) return false;
@@ -61899,7 +61948,9 @@ static bool mc777_lp_handle_set_entity_data(McLocalPlayer *player,
             player->player.sleeping = present;
         } else if (!mc777_lp_skip_entity_data(reader, serializer)) {
             /* a value MEDIUM cannot decode: the remaining entries carry no
-             * state the local physics reads, stop here */
+             * state the local physics reads, stop here (the HUD still looks
+             * for the absorption behind an effect particle list) */
+            if (serializer == MC777_SER_PARTICLES) mc777_lp_scan_absorption(player, *reader);
             return true;
         }
     }
@@ -62065,6 +62116,7 @@ static bool mc777_lp_handle_login(McLocalPlayer *player, McReader *reader,
         || mc_reader_remaining(reader) != 0U) {
         return false;
     }
+    player->player.hardcore = hardcore;
     /* new ClientLevel */
     if (hook != NULL && !hook(hook_context, player, &info, true, error)) {
         return false;
@@ -62224,6 +62276,18 @@ static bool mc777_lp_apply(McLocalPlayer *player, int32_t packet_id,
         case MC777_CB_PLAYER_ABILITIES:
             ok = mc777_lp_handle_player_abilities(player, &reader);
             break;
+        case MC777_CB_SET_EXPERIENCE: {
+            float progress = 0.0F;
+            int32_t level = 0, total = 0;
+            ok = mc_reader_float(&reader, &progress) && mc_reader_varint(&reader, &level)
+                && mc_reader_varint(&reader, &total) && mc_reader_remaining(&reader) == 0U;
+            if (ok) {
+                player->player.xp_progress = progress;
+                player->player.xp_level = level;
+                player->player.xp_total = total;
+            }
+            break;
+        }
         case MC777_CB_GAME_EVENT:
             ok = mc777_lp_handle_game_event(player, &reader);
             break;
@@ -63054,6 +63118,28 @@ void mc_local_player_state(const McLocalPlayer *player, McPlayerState *state)
     memset(state, 0, sizeof(*state));
     if (player == NULL) return;
     mc777_player_snapshot(player, state);
+}
+
+void mc_local_player_vitals(const McLocalPlayer *player, McPlayerVitals *vitals)
+{
+    if (vitals == NULL) return;
+    memset(vitals, 0, sizeof(*vitals));
+    if (player == NULL) return;
+    vitals->health = player->living.health;
+    vitals->max_health = (float)mc777_living_get_attribute_value((McLocalPlayer *)player,
+        MC777_ATTR_MAX_HEALTH);
+    vitals->absorption = player->player.absorption;
+    vitals->saturation = player->player.saturation_level;
+    vitals->xp_progress = player->player.xp_progress;
+    vitals->food = player->player.food_level;
+    vitals->air_supply = player->player.air_supply;
+    vitals->max_air = 300;
+    vitals->xp_level = player->player.xp_level;
+    vitals->xp_total = player->player.xp_total;
+    vitals->ticks_frozen = player->entity.ticks_frozen;
+    vitals->game_mode = player->player.game_mode;
+    vitals->effects = player->player.hud_effects;
+    vitals->hardcore = player->player.hardcore;
 }
 
 McSession *mc_session_create(char *error, size_t error_size)
@@ -66273,6 +66359,12 @@ static const char *const mc777_gen_inv_item_keys[MC777_GEN_INV_ITEM_COUNT] = {
     "minecraft:waxed_oxidized_copper_golem_statue", "minecraft:trial_spawner", "minecraft:trial_key", "minecraft:ominous_trial_key",
     "minecraft:vault", "minecraft:ominous_bottle"
 };
+
+const char *mc_item_key(int32_t item_id)
+{
+    if (item_id < 0 || item_id >= MC777_GEN_INV_ITEM_COUNT) return NULL;
+    return mc777_gen_inv_item_keys[item_id];
+}
 
 /* item ids in strcmp order of their keys (mc777_item_by_key) */
 static const uint16_t mc777_gen_inv_item_by_key[MC777_GEN_INV_ITEM_COUNT] = {

@@ -1382,13 +1382,59 @@ the CPU brand string, resident memory of the process, the drawable size and GUI
 scale, CPU/GPU frame times (moving average of the same samples as `--stats`),
 and the section, vertex, draw and mesh queue counters.
 
-`make test-high` runs the mesher unit tests (`tests/high_mesh_test.c` includes
-`render.m` with `RENDER_NO_METAL`, so they need no GPU) and the HUD tests
-(`tests/high_text_test.c`: glyph metrics read from the real `ascii.png`, the
-text-to-quads builder with vertex counts, UV bounds and shadow offset, and the
-F3 lines). Not done yet: entity
-models (entities are coloured boxes), particles, sound, GUI, biome colours
-(plains tints only), day/night, block entities (chests, signs, beds).
+Controls and the HUD: 1-9 and the scroll wheel select the hotbar slot, left click
+attacks and breaks (the block shows its destroy stage texture, stage =
+floor(progress * 10)), right click uses, `E` opens the inventory (also opened by
+the server for chests, crafting tables, furnaces, hoppers, dispensers: the menu
+types of `McMenuInfo`), Esc closes it, `Q` over a slot drops, number keys swap
+with the hotbar, shift-click moves, double click collects, and the carried stack
+follows the cursor. The HUD is drawn like `Gui.java` at the GUI scale
+`floor(min(w/320, h/240))`: hotbar with the off-hand slot, item icons from
+`items/*.json` and the models (iso cubes for blocks, extruded sprites, tints),
+counts, hearts (absorption, poison, wither, frozen, hardcore), food (hunger),
+armor, air, xp bar and level, the crosshair sprite and the targeted-block
+outline; hidden in creative/spectator where the game hides it. All text goes
+through `hud_draw_text`. Dropped items (`minecraft:item`) are drawn with their
+model, bobbing and spinning (ground display transform); the stack comes from the
+entity data, with a paper sprite while it is unknown.
+
+First person hands (region `HUD HANDS` of `render.m`): a port of
+`FirstPersonHandsAndItems` (20 Hz height/swap state, swing state, partial tick
+interpolation) and `FirstPersonHandsAndItemsRenderer` for both hands: equip,
+swing, eating and drinking, bow, trident, crossbow loading, shield and blocking
+poses, brush, bundle, spin attack, `display.firstperson_*` transforms (left hand
+flipped like `ItemTransform.apply`), the camera lag rotation (`xBob`/`yBob`), the
+real arm and sleeve cubes of the 26.3 player model with the skin (default
+`steve`, `--skin alex:slim`, `--left-handed`), the 70 degree hand projection
+with near plane clipping, entity lighting with the world lights and the
+lightmap at the eye. The transforms are checked against Mojang's code:
+`tools/hands_oracle/run.sh` runs the real `FirstPersonHandsAndItemsRenderer`
+(Java 25 and `../mcprotocol-ref/26.3/classpath.txt`, nothing of it is
+committed) for 42 scenarios into `tests/fixtures/hands/hands.txt`, and
+`tests/high_hud_test.c` compares every matrix within 2e-4.
+
+Dev flags: `--size WxH`, `--fov DEG`, `--hotbar N`, `--inventory`,
+`--mouse X,Y` (hover and tooltip), `--hold wasdjkclr` (l/r hold attack/use),
+`--no-hud`, `--fake-menu chest|bigchest|furnace|crafting|dispenser|hopper`,
+`--tick N --partial F` (pin the hand animation: the swing at tick N, or with
+`--use eat|drink|bow|block|brush|trident|crossbow` that use animation with N
+ticks used), `--skin`, `--left-handed`, `--wait S`. `make test-high` runs the
+mesher, text (F3: glyph metrics from the real `ascii.png`, text-to-quads, F3 lines) and HUD unit tests (`tests/high_mesh_test.c`, `tests/high_text_test.c`, `tests/high_hud_test.c`
+include `render.m` with `RENDER_NO_METAL`, so they need no GPU; the HUD tests
+need the assets for the model checks).
+
+Not done or approximate: the spear use and stab animations
+(`SpearAnimations`), maps in hand (drawn as plain items), the spyglass scope
+overlay, the charged crossbow pose, off-hand use and swing (the swing is always
+the main hand), haste/fatigue swing speed, bobHurt and bobView (damage tilt and walking bob of the hands), the screen-space
+perspective of the hand is exact only to the cell size (large faces are cut
+into cells), the hand uses a painter order instead of a depth buffer, the
+use-item state is driven from an item table (food needs hunger, bows need no
+arrows) because MEDIUM does not expose it, durability bars, the
+`gui_light: front` shading of flat items in hand, stacks of dropped items drawn
+as one copy, other entities are boxes, particles, sound, biome colours (plains
+tints only), day/night, block entities (chests, signs, beds), the equipped
+armor on entities.
 
 ## Verification
 

@@ -51,104 +51,102 @@ static const char *find_assets(void)
     return NULL;
 }
 
-static int adv(const HFont *f, char c)
+static int adv(char c)
 {
-    return f->adv[hfont_find(f, (unsigned char)c)];
+    return hud_glyph_advance((unsigned char)c);
 }
 
-static void test_metrics(const HFont *f)
+/* the glyph widths of the vanilla ascii.png, as the HUD font reads them from the atlas */
+static void test_metrics(HMesher *m)
 {
-    check(f->cellW == 8 && f->cellH == 8, "the ASCII page has 8x8 cells");
-    check(f->height == 8 && f->ascent == 7, "provider height 8, ascent 7");
-    check(f->texW == 128 && f->texH == 128 + 8, "texture is the page plus the solid rows");
+    Sprite *sp;
+
+    hud_mesher = m;
+    hud_font_init();
+    check(hud_font_ready, "the font loads from the assets");
+    if (!hud_font_ready) return;
     /* vanilla advances: visible width + 1 */
-    check(adv(f, ' ') == 4, "space advances 4 (space provider)");
-    check(adv(f, 'A') == 6, "A advances 6");
-    check(adv(f, 'a') == 6, "a advances 6");
-    check(adv(f, 'i') == 2, "i advances 2");
-    check(adv(f, '!') == 2, "! advances 2");
-    check(adv(f, '.') == 2, ". advances 2");
-    check(adv(f, ':') == 2, ": advances 2");
-    check(adv(f, 'l') == 3, "l advances 3");
-    check(adv(f, 'I') == 4, "I advances 4");
-    check(adv(f, 't') == 4, "t advances 4");
-    check(adv(f, 'f') == 5, "f advances 5");
-    check(adv(f, 'k') == 5, "k advances 5");
-    check(adv(f, '0') == 6 && adv(f, '9') == 6, "digits advance 6");
-    check(f->gw[hfont_find(f, 'i')] == 1, "i is 1 texel wide");
-    check(f->gw[hfont_find(f, 'A')] == 5, "A is 5 texels wide");
-    check(f->gw[hfont_find(f, ' ')] == 0, "space has no glyph");
-    check(hfont_text_width(f, "") == 0, "empty string has no width");
-    check(hfont_text_width(f, "Hello") == adv(f, 'H') + adv(f, 'e') + adv(f, 'l') * 2 + adv(f, 'o'),
+    check(adv(' ') == 4, "space advances 4 (space provider)");
+    check(adv('A') == 6, "A advances 6");
+    check(adv('a') == 6, "a advances 6");
+    check(adv('i') == 2, "i advances 2");
+    check(adv('!') == 2, "! advances 2");
+    check(adv('.') == 2, ". advances 2");
+    check(adv(':') == 2, ": advances 2");
+    check(adv('l') == 3, "l advances 3");
+    check(adv('I') == 4, "I advances 4");
+    check(adv('t') == 4, "t advances 4");
+    check(adv('f') == 5, "f advances 5");
+    check(adv('k') == 5, "k advances 5");
+    check(adv('0') == 6 && adv('9') == 6, "digits advance 6");
+    check(hud_glyph_w['i'] == 1, "i is 1 texel wide");
+    check(hud_glyph_w['A'] == 5, "A is 5 texels wide");
+    check(hud_glyph_w[' '] == 0, "space has no glyph");
+    check(hud_text_width("") == 0, "empty string has no width");
+    check(hud_text_width("Hello") == adv('H') + adv('e') + adv('l') * 2 + adv('o'),
         "text width is the sum of the advances");
     /* a character the ASCII page does not have falls back to '?' */
-    check(hfont_find(f, 0x00E9) == f->fallback, "e acute falls back");
-    check(hfont_find(f, 0x4E2D) == f->fallback, "a CJK character falls back");
-    check(hfont_text_width(f, "\xC3\xA9") == adv(f, '?'), "an unsupported character is as wide as ?");
-    check(hfont_text_width(f, "\xE2\x96\x88") > 0, "block characters of the page are present");
-    check(f->fallback == hfont_find(f, '?') && f->gw[f->fallback] > 0, "? is a real glyph");
+    check(hud_text_width("\xC3\xA9") == adv('?'), "an unsupported character is as wide as ?");
+    check(hud_text_width("\xE2\x96\x88") == adv('?'), "a CJK or block character falls back to ?");
+    check(hud_glyph_w['?'] > 0U, "? is a real glyph");
     /* the glyph pixels agree with the computed width: the last column of A is lit */
-    {
-        int g = hfont_find(f, 'A'), x, y, lit_last = 0, lit_after = 0;
+    sp = get_sprite(m, "font/ascii");
+    check(sp != NULL, "the ascii page is in the atlas");
+    if (sp != NULL) {
+        int cx = ('A' & 15) * 8, cy = ('A' >> 4) * 8, x, y, lit_last = 0, lit_after = 0;
 
-        for (y = 0; y < f->cellH; y++) {
-            if (f->rgba[((size_t)(f->cy[g] + y) * (size_t)f->texW + (size_t)(f->cx[g] + f->gw[g] - 1)) * 4U + 3U] != 0U) lit_last = 1;
-            for (x = f->gw[g]; x < f->cellW; x++) {
-                if (f->rgba[((size_t)(f->cy[g] + y) * (size_t)f->texW + (size_t)(f->cx[g] + x)) * 4U + 3U] != 0U) lit_after = 1;
+        for (y = 0; y < 8; y++) {
+            for (x = 0; x < 8; x++) {
+                const uint8_t *p = m->atlas + ((size_t)(sp->y + cy + y) * ATLAS_SIZE +
+                    (size_t)(sp->x + cx + x)) * 4U;
+
+                if (p[3] != 0U && x == hud_glyph_w['A'] - 1) lit_last = 1;
+                if (p[3] != 0U && x >= hud_glyph_w['A']) lit_after = 1;
             }
         }
         check(lit_last && !lit_after, "no visible pixel past the computed width of A");
     }
-    /* the solid block is opaque white */
-    check(f->rgba[((size_t)f->solidY * (size_t)f->texW + (size_t)f->solidX) * 4U + 3U] == 255U,
-        "the solid block is opaque");
 }
 
-static void test_builder(const HFont *f)
+static void test_builder(HMesher *m)
 {
-    HUiBuf b;
+    HudBatch b;
     size_t i, k;
     int width;
+    float u, v;
 
     memset(&b, 0, sizeof(b));
+    hud_mesher = m;
+    hud_batch = &b;
     /* plain text: one quad per visible glyph, spaces make none */
-    width = hui_text(&b, f, 10.0f, 20.0f, "Hi A", 0xFFFFFFFFU, false);
-    check(b.count == 3U * 4U, "'Hi A' builds 3 quads (the space has none)");
-    check(width == hfont_text_width(f, "Hi A"), "hui_text returns the text width");
-    for (i = 0; i < b.count; i++) {
+    hud_draw_text(10, 20, "Hi A", 0xFFFFFFFFU, 0);
+    check(b.n == 3U * 4U, "'Hi A' builds 3 quads (the space has none)");
+    width = hud_text_width("Hi A");
+    check(width == adv('H') + adv('i') + adv(' ') + adv('A'), "text width of 'Hi A'");
+    for (i = 0; i < b.n; i++) {
         check(b.v[i].u >= 0.0f && b.v[i].u <= 1.0f && b.v[i].v >= 0.0f && b.v[i].v <= 1.0f,
             "UVs are in 0..1");
-        check(b.v[i].v <= 128.0f / (float)f->texH, "text UVs stay on the font page");
     }
-    for (k = 0; k < b.count / 4U; k++) {
-        const HUiVertex *q = b.v + k * 4U;
+    for (k = 0; k < b.n / 4U; k++) {
+        const HudVert *q = b.v + k * 4U;   /* TL, BL, BR, TR */
 
-        check(q[0].y == 20.0f && q[2].y == 28.0f, "glyph quads are 8 pixels high at the line top");
-        check(q[1].x > q[0].x && q[1].x - q[0].x <= 8.0f, "glyph quad width is 1..8 pixels");
-        check(q[0].x == q[3].x && q[1].x == q[2].x, "quads are axis aligned");
+        check(q[0].y == 20.0f && q[1].y == 28.0f, "glyph quads are 8 pixels high at the line top");
+        check(q[2].x > q[0].x && q[2].x - q[0].x <= 8.0f, "glyph quad width is 1..8 pixels");
+        check(q[0].x == q[1].x && q[2].x == q[3].x, "quads are axis aligned");
         check(q[0].r == 255 && q[0].a == 255, "plain colour");
     }
     check(b.v[0].x == 10.0f, "the first glyph starts at x");
-    check(b.v[4].x == 10.0f + (float)adv(f, 'H'), "the second glyph is one advance later");
-    check(b.v[8].x == 10.0f + (float)(adv(f, 'H') + adv(f, 'i') + adv(f, ' ')),
+    check(b.v[4].x == 10.0f + (float)adv('H'), "the second glyph is one advance later");
+    check(b.v[8].x == 10.0f + (float)(adv('H') + adv('i') + adv(' ')),
         "the glyph after a space skips its advance");
-    {
-        /* UV of 'H': its cell, trimmed to the visible width */
-        int g = hfont_find(f, 'H');
-        float u0 = (float)f->cx[g] / (float)f->texW;
-        float u1 = (float)(f->cx[g] + f->gw[g]) / (float)f->texW;
-
-        check(b.v[0].u == u0 && b.v[1].u == u1, "H samples its own cell, trimmed");
-        check(b.v[0].v == (float)f->cy[g] / (float)f->texH &&
-            b.v[2].v == (float)(f->cy[g] + 8) / (float)f->texH, "H samples 8 rows");
-    }
+    check(b.v[2].x - b.v[0].x == (float)hud_glyph_w['H'], "H is as wide as its visible texels");
 
     /* the shadow: the same quads one pixel right and down, a quarter bright, drawn first */
-    b.count = 0;
-    hui_text(&b, f, 10.0f, 20.0f, "Hi", 0xFFE0E0E0U, true);
-    check(b.count == 2U * 2U * 4U, "'Hi' with a shadow builds 4 quads");
+    b.n = 0;
+    hud_draw_text(10, 20, "Hi", 0xFFE0E0E0U, 1);
+    check(b.n == 2U * 2U * 4U, "'Hi' with a shadow builds 4 quads");
     for (k = 0; k < 2U; k++) {
-        const HUiVertex *sh = b.v + k * 4U, *fg = b.v + (k + 2U) * 4U;
+        const HudVert *sh = b.v + k * 4U, *fg = b.v + (k + 2U) * 4U;
         int c;
 
         for (c = 0; c < 4; c++) {
@@ -161,35 +159,40 @@ static void test_builder(const HFont *f)
     }
 
     /* an unsupported character draws the '?' quad */
-    b.count = 0;
-    hui_text(&b, f, 0.0f, 0.0f, "\xC3\xA9", 0xFFFFFFFFU, false);
-    check(b.count == 4U, "an unsupported character builds one quad");
+    b.n = 0;
+    hud_draw_text(0, 0, "\xC3\xA9", 0xFFFFFFFFU, 0);
+    check(b.n == 4U, "an unsupported character builds one quad");
     {
-        int g = f->fallback;
+        size_t n1 = b.n;
+        float ue = b.v[0].u, ve = b.v[0].v;
 
-        check(b.v[0].u == (float)f->cx[g] / (float)f->texW, "it samples the ? glyph");
+        b.n = 0;
+        hud_draw_text(0, 0, "?", 0xFFFFFFFFU, 0);
+        check(b.n == n1 && b.v[0].u == ue && b.v[0].v == ve, "it samples the ? glyph");
     }
 
-    /* a rectangle samples the solid block */
-    b.count = 0;
-    hui_rect(&b, f, 1.0f, 2.0f, 5.0f, 6.0f, 0x90505050U);
-    check(b.count == 4U, "a rectangle is one quad");
+    /* a rectangle samples the solid pixel of the atlas */
+    b.n = 0;
+    hud_fill(1.0f, 2.0f, 5.0f, 6.0f, 0x90505050U);
+    hm_white_uv(m, &u, &v);
+    check(b.n == 4U, "a rectangle is one quad");
     check(b.v[0].x == 1.0f && b.v[2].x == 5.0f && b.v[0].y == 2.0f && b.v[2].y == 6.0f,
         "rectangle corners");
     check(b.v[0].a == 0x90 && b.v[0].r == 0x50, "rectangle colour and alpha");
-    check(b.v[0].v >= (float)f->solidY / (float)f->texH && b.v[0].v <= 1.0f &&
-        b.v[0].u == b.v[2].u && b.v[0].v == b.v[2].v, "rectangle UV is inside the solid block");
+    check(b.v[0].u == u && b.v[0].v == v && b.v[2].u == u && b.v[2].v == v,
+        "rectangle UV is the white pixel");
+    hud_batch = NULL;
     free(b.v);
 }
 
 static void test_scale(void)
 {
-    check(hui_gui_scale(320, 240) == 1, "320x240 is scale 1");
-    check(hui_gui_scale(100, 100) == 1, "tiny windows are scale 1");
-    check(hui_gui_scale(1280, 720) == 3, "1280x720 is scale 3");
-    check(hui_gui_scale(1920, 1080) == 4, "1920x1080 is scale 4");
-    check(hui_gui_scale(2560, 1440) == 6, "2560x1440 is scale 6");
-    check(hui_gui_scale(3000, 480) == 2, "the smaller axis decides");
+    check(hud_gui_scale(320, 240) == 1, "320x240 is scale 1");
+    check(hud_gui_scale(100, 100) == 1, "tiny windows are scale 1");
+    check(hud_gui_scale(1280, 720) == 3, "1280x720 is scale 3");
+    check(hud_gui_scale(1920, 1080) == 4, "1920x1080 is scale 4");
+    check(hud_gui_scale(2560, 1440) == 6, "2560x1440 is scale 6");
+    check(hud_gui_scale(3000, 480) == 2, "the smaller axis decides");
 }
 
 static bool has_line(const HF3Lines *l, const char *text)
@@ -202,11 +205,11 @@ static bool has_line(const HF3Lines *l, const char *text)
     return false;
 }
 
-static void test_f3_lines(const HFont *f, HBlocks *blocks)
+static void test_f3_lines(HMesher *m, HBlocks *blocks)
 {
     HF3Info in;
     HF3Lines left, right;
-    HUiBuf b;
+    HudBatch b;
     int state = hb_find(blocks, "oak_stairs", "facing=east,half=top,shape=straight,waterlogged=false");
     int i;
 
@@ -272,15 +275,18 @@ static void test_f3_lines(const HFont *f, HBlocks *blocks)
     memset(&b, 0, sizeof(b));
     hf3_left(&left, &in);
     hf3_right(&right, &in);
-    hf3_draw(&b, f, &left, &right, 427, true);
-    check(b.count > 0U && b.count % 4U == 0U, "the F3 screen builds whole quads");
+    hud_mesher = m;
+    hud_batch = &b;
+    hf3_draw(&left, &right, 427, 1);
+    hud_batch = NULL;
+    check(b.n > 0U && b.n % 4U == 0U, "the F3 screen builds whole quads");
     check(b.v[0].x == 1.0f && b.v[0].y == 1.0f && b.v[0].a == 0x90, "the first strip starts at (1,1)");
     check(b.v[2].y == 10.0f, "a strip is 9 pixels tall");
     {
         float maxx = 0.0f;
         size_t k;
 
-        for (k = 0; k < b.count; k++) {
+        for (k = 0; k < b.n; k++) {
             check(b.v[k].x >= 0.0f && b.v[k].x <= 427.0f, "everything stays inside the HUD");
             if (b.v[k].x > maxx) maxx = b.v[k].x;
         }
@@ -293,25 +299,26 @@ int main(void)
 {
     const char *assets = find_assets();
     char path[1200];
-    HFont font;
+    HMesher *mesher;
     HBlocks *blocks;
 
     if (assets == NULL) {
         puts("SKIP high text (no assets: set HIGH_ASSETS or MC_ASSETS)");
         return 0;
     }
-    check(hfont_load(&font, assets) == 0, "the font loads from the assets");
-    if (failures != 0) return 1;
     snprintf(path, sizeof(path), "%s/reports/blocks.json", assets);
     blocks = hb_load(path);
     check(blocks != NULL, "blocks.json loads");
     if (blocks == NULL) return 1;
-    test_metrics(&font);
-    test_builder(&font);
+    mesher = hm_create(assets, blocks);
+    check(mesher != NULL, "the mesher loads (atlas with the font page)");
+    if (mesher == NULL) return 1;
+    test_metrics(mesher);
+    test_builder(mesher);
     test_scale();
-    test_f3_lines(&font, blocks);
+    test_f3_lines(mesher, blocks);
+    hm_destroy(mesher);
     hb_free(blocks);
-    hfont_free(&font);
     if (failures != 0) {
         fprintf(stderr, "high text: %d failure(s)\n", failures);
         return 1;

@@ -13,6 +13,7 @@
 
 #include "api.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -1020,12 +1021,26 @@ typedef struct {
     char *val;
 } MTex;
 
+/* display transforms of an item model (the "display" object) */
+enum { HD_GUI, HD_GROUND, HD_FIXED, HD_FP_RIGHT, HD_FP_LEFT, HD_COUNT };
+static const char *const HD_NAME[HD_COUNT] = {
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand"
+};
+
+typedef struct {
+    int present;
+    float rot[3], tr[3], sc[3];
+} HDisp;
+
 typedef struct {
     char *name;
     MTex *tex;
     int ntex;
     MElem *el;
     int nel;
+    int generated;       /* inherits builtin/generated: the layerN textures are extruded */
+    int gui_front;       /* gui_light "front" */
+    HDisp disp[HD_COUNT];
 } Model;
 
 typedef struct {
@@ -1396,6 +1411,36 @@ static Model *model_get(HMesher *m, const char *id, int depth)
                     }
                 }
                 md->nel = pm->nel;
+            }
+        }
+    }
+    if (parent != NULL && strcmp(strip_ns(parent), "builtin/generated") == 0) md->generated = 1;
+    if (parent != NULL) {
+        Model *pm = model_get(m, parent, depth + 1);
+
+        if (pm != NULL) {
+            md->generated = md->generated || pm->generated;
+            md->gui_front = pm->gui_front;
+            memcpy(md->disp, pm->disp, sizeof(md->disp));
+        }
+    }
+    if (hjson_get(j, "gui_light") != NULL) {
+        md->gui_front = strcmp(hjson_str(hjson_get(j, "gui_light"), "side"), "front") == 0;
+    }
+    {
+        const HJson *dj = hjson_get(j, "display");
+        int k;
+
+        for (k = 0; dj != NULL && k < HD_COUNT; k++) {
+            const HJson *e = hjson_get(dj, HD_NAME[k]);
+            int c;
+
+            if (e == NULL) continue;
+            md->disp[k].present = 1;
+            for (c = 0; c < 3; c++) {
+                md->disp[k].rot[c] = (float)hjson_num(hjson_at(hjson_get(e, "rotation"), (size_t)c), 0.0);
+                md->disp[k].tr[c] = (float)hjson_num(hjson_at(hjson_get(e, "translation"), (size_t)c), 0.0);
+                md->disp[k].sc[c] = (float)hjson_num(hjson_at(hjson_get(e, "scale"), (size_t)c), 1.0);
             }
         }
     }
@@ -2470,315 +2515,9 @@ static void hm_emit_outline(HMesher *m, HVertexBuf *buf, double x0, double y0, d
 }
 
 /* ------------------------------------------------------------------------
- * HUD: the vanilla bitmap font, text and rectangles as quads, and the lines
- * of the F3 debug screen. Pure C: the Metal side only uploads the texture and
- * draws the vertices.
+ * The lines of the F3 debug screen. Pure C; they are drawn by hf3_draw in the
+ * HUD pass (HUD region below), with the HUD font.
  * ---------------------------------------------------------------------- */
-
-#define HFONT_MAX_GLYPHS 256
-
-typedef struct {
-    int n;
-    int cp[HFONT_MAX_GLYPHS];
-    int cx[HFONT_MAX_GLYPHS], cy[HFONT_MAX_GLYPHS];  /* top-left texel of the glyph cell */
-    uint8_t gw[HFONT_MAX_GLYPHS];    /* visible width in texels, trailing empty columns removed */
-    uint8_t adv[HFONT_MAX_GLYPHS];   /* advance in GUI pixels: gw + 1 (a space glyph: its own) */
-    int ascii[128];                  /* glyph of a code point below 128, -1 when none */
-    int cellW, cellH;                /* one cell of the font page, in texels */
-    int height, ascent;              /* the provider's "height" (8) and "ascent" (7) */
-    int texW, texH;                  /* the font page plus 8 rows holding a solid white block */
-    uint8_t *rgba;                   /* texW * texH * 4, malloc'd */
-    int solidX, solidY;              /* first texel of the solid 8x8 block */
-    int fallback;                    /* glyph drawn for an unknown character: '?' */
-} HFont;
-
-/* The next code point of a UTF-8 string and the pointer past it (a bad
- * sequence gives U+FFFD and skips one byte). The caller stops at the NUL. */
-static int hfont_next_cp(const unsigned char **p)
-{
-    const unsigned char *s = *p;
-    int cp, n, i;
-
-    if (s[0] < 0x80U) { *p = s + 1; return s[0]; }
-    if ((s[0] & 0xE0U) == 0xC0U) { cp = s[0] & 0x1F; n = 1; }
-    else if ((s[0] & 0xF0U) == 0xE0U) { cp = s[0] & 0x0F; n = 2; }
-    else if ((s[0] & 0xF8U) == 0xF0U) { cp = s[0] & 0x07; n = 3; }
-    else { *p = s + 1; return 0xFFFD; }
-    for (i = 1; i <= n; i++) {
-        if ((s[i] & 0xC0U) != 0x80U) { *p = s + i; return 0xFFFD; }
-        cp = (cp << 6) | (int)(s[i] & 0x3FU);
-    }
-    *p = s + n + 1;
-    return cp;
-}
-
-static void hfont_free(HFont *f)
-{
-    free(f->rgba);
-    memset(f, 0, sizeof(*f));
-}
-
-static int hfont_add(HFont *f, int cp, int cx, int cy, int gw, int adv)
-{
-    int i;
-
-    for (i = 0; i < f->n; i++) {
-        if (f->cp[i] == cp) break;
-    }
-    if (i == f->n) {
-        if (f->n >= HFONT_MAX_GLYPHS) return -1;
-        f->n++;
-    }
-    f->cp[i] = cp;
-    f->cx[i] = cx;
-    f->cy[i] = cy;
-    f->gw[i] = (uint8_t)gw;
-    f->adv[i] = (uint8_t)adv;
-    if (cp >= 0 && cp < 128) f->ascii[cp] = i;
-    return i;
-}
-
-static int hfont_find(const HFont *f, int cp)
-{
-    int i;
-
-    if (cp >= 0 && cp < 128) {
-        if (f->ascii[cp] >= 0) return f->ascii[cp];
-    } else {
-        for (i = 0; i < f->n; i++) {
-            if (f->cp[i] == cp) return i;
-        }
-    }
-    return f->fallback;
-}
-
-/* Loads the ASCII bitmap page of the default font from the assets:
- * minecraft/font/include/default.json names the provider (file, chars grid,
- * height, ascent), minecraft/font/include/space.json the space advances and
- * minecraft/textures/<file> is the page. Glyph widths are computed like the
- * vanilla BitmapProvider: the last texel column holding a visible pixel, plus
- * one pixel of spacing. Returns 0 on success. */
-static int hfont_load(HFont *f, const char *assets_root)
-{
-    char path[1100];
-    size_t n = 0, row, col;
-    char *data;
-    HJson *defs = NULL, *space = NULL;
-    const HJson *providers, *prov = NULL, *chars;
-    const char *file = NULL;
-    HImage img;
-    int rows, cols = 0, i, y, x;
-
-    memset(f, 0, sizeof(*f));
-    memset(&img, 0, sizeof(img));
-    for (i = 0; i < 128; i++) f->ascii[i] = -1;
-    f->fallback = -1;
-    snprintf(path, sizeof(path), "%s/minecraft/font/include/default.json", assets_root);
-    data = read_file(path, &n);
-    if (data == NULL) return -1;
-    defs = hjson_parse(data, n);
-    free(data);
-    providers = hjson_get(defs, "providers");
-    for (i = 0; (prov = hjson_at(providers, (size_t)i)) != NULL; i++) {
-        const char *type = hjson_str(hjson_get(prov, "type"), "");
-        const char *name = hjson_str(hjson_get(prov, "file"), "");
-        size_t len = strlen(name);
-
-        if (strcmp(type, "bitmap") == 0 && len >= 14U &&
-                strcmp(name + len - 14U, "font/ascii.png") == 0) {
-            file = name;
-            break;
-        }
-    }
-    if (file == NULL) { hjson_free(defs); return -1; }
-    chars = hjson_get(prov, "chars");
-    f->height = (int)hjson_num(hjson_get(prov, "height"), 8.0);
-    f->ascent = (int)hjson_num(hjson_get(prov, "ascent"), 7.0);
-    snprintf(path, sizeof(path), "%s/minecraft/textures/%s", assets_root, strip_ns(file));
-    data = read_file(path, &n);
-    if (data == NULL || hpng_decode((const uint8_t *)data, n, &img) != 0) {
-        free(data);
-        hjson_free(defs);
-        return -1;
-    }
-    free(data);
-    rows = chars != NULL ? (int)chars->count : 0;
-    if (rows > 0) {
-        const unsigned char *p = (const unsigned char *)hjson_str(hjson_at(chars, 0), "");
-
-        while (*p != 0U) { (void)hfont_next_cp(&p); cols++; }
-    }
-    if (rows <= 0 || cols <= 0 || img.width % cols != 0 || img.height % rows != 0 ||
-            f->height <= 0) {
-        free(img.rgba);
-        hjson_free(defs);
-        return -1;
-    }
-    f->cellW = img.width / cols;
-    f->cellH = img.height / rows;
-    f->texW = img.width;
-    f->texH = img.height + 8;
-    f->rgba = calloc((size_t)f->texW * (size_t)f->texH * 4U, 1);
-    if (f->rgba == NULL) { free(img.rgba); hjson_free(defs); return -1; }
-    memcpy(f->rgba, img.rgba, (size_t)img.width * (size_t)img.height * 4U);
-    f->solidX = 0;
-    f->solidY = img.height;
-    memset(f->rgba + (size_t)f->solidY * (size_t)f->texW * 4U, 255,
-        (size_t)8 * (size_t)f->texW * 4U);
-    for (row = 0; row < (size_t)rows; row++) {
-        const unsigned char *p = (const unsigned char *)hjson_str(hjson_at(chars, row), "");
-
-        for (col = 0; *p != 0U && col < (size_t)cols; col++) {
-            int cp = hfont_next_cp(&p), gw = 0;
-            int ox = (int)col * f->cellW, oy = (int)row * f->cellH;
-
-            if (cp == 0) continue;   /* an unused cell */
-            for (x = f->cellW - 1; x >= 0 && gw == 0; x--) {
-                for (y = 0; y < f->cellH; y++) {
-                    if (img.rgba[((size_t)(oy + y) * (size_t)img.width + (size_t)(ox + x)) * 4U + 3U] != 0U) {
-                        gw = x + 1;
-                        break;
-                    }
-                }
-            }
-            if (hfont_add(f, cp, ox, oy, gw,
-                    (int)(0.5 + (double)gw * (double)f->height / (double)f->cellH) + 1) < 0) {
-                break;
-            }
-        }
-    }
-    free(img.rgba);
-    /* the space provider: advances without a glyph; it comes first in the
-     * font, so it wins over the page */
-    snprintf(path, sizeof(path), "%s/minecraft/font/include/space.json", assets_root);
-    data = read_file(path, &n);
-    space = data != NULL ? hjson_parse(data, n) : NULL;
-    free(data);
-    {
-        const HJson *sp = hjson_at(hjson_get(space, "providers"), 0);
-        const HJson *adv = hjson_get(sp, "advances");
-        size_t k;
-
-        for (k = 0; adv != NULL && adv->type == HJ_OBJ && k < adv->count; k++) {
-            const unsigned char *key = (const unsigned char *)adv->keys[k];
-            int cp = hfont_next_cp(&key);
-
-            hfont_add(f, cp, 0, 0, 0, (int)hjson_num(adv->items[k], 0.0));
-        }
-    }
-    hjson_free(space);
-    hjson_free(defs);
-    f->fallback = f->ascii[(int)'?'];
-    if (f->fallback < 0 || f->ascii[(int)' '] < 0) { hfont_free(f); return -1; }
-    return 0;
-}
-
-/* Width in GUI pixels of a UTF-8 string. */
-static int hfont_text_width(const HFont *f, const char *s)
-{
-    const unsigned char *p = (const unsigned char *)s;
-    int w = 0;
-
-    while (*p != 0U) w += f->adv[hfont_find(f, hfont_next_cp(&p))];
-    return w;
-}
-
-typedef struct {
-    float x, y;       /* GUI pixels, origin top left */
-    float u, v;
-    uint8_t r, g, b, a;
-} HUiVertex;
-
-typedef struct {
-    HUiVertex *v;
-    size_t count, cap;
-} HUiBuf;
-
-static int hui_reserve(HUiBuf *b, size_t extra)
-{
-    if (b->count + extra > b->cap) {
-        size_t cap = b->cap != 0U ? b->cap : 4096U;
-        HUiVertex *grown;
-
-        while (cap < b->count + extra) cap *= 2U;
-        grown = realloc(b->v, cap * sizeof(*grown));
-        if (grown == NULL) return 0;
-        b->v = grown;
-        b->cap = cap;
-    }
-    return 1;
-}
-
-static void hui_quad(HUiBuf *b, float x0, float y0, float x1, float y1, float u0, float v0,
-    float u1, float v1, uint32_t argb)
-{
-    HUiVertex *q;
-    uint8_t r = (uint8_t)(argb >> 16), g = (uint8_t)(argb >> 8), bl = (uint8_t)argb;
-    uint8_t a = (uint8_t)(argb >> 24);
-
-    if (!hui_reserve(b, 4U)) return;
-    q = b->v + b->count;
-    q[0] = (HUiVertex){x0, y0, u0, v0, r, g, bl, a};
-    q[1] = (HUiVertex){x1, y0, u1, v0, r, g, bl, a};
-    q[2] = (HUiVertex){x1, y1, u1, v1, r, g, bl, a};
-    q[3] = (HUiVertex){x0, y1, u0, v1, r, g, bl, a};
-    b->count += 4U;
-}
-
-/* A filled rectangle (x0,y0)-(x1,y1) in GUI pixels, argb colour. */
-static void hui_rect(HUiBuf *b, const HFont *f, float x0, float y0, float x1, float y1,
-    uint32_t argb)
-{
-    float u = ((float)f->solidX + 4.0f) / (float)f->texW;
-    float v = ((float)f->solidY + 4.0f) / (float)f->texH;
-
-    hui_quad(b, x0, y0, x1, y1, u, v, u, v, argb);
-}
-
-static void hui_text_pass(HUiBuf *b, const HFont *f, float x, float y, const char *s,
-    uint32_t argb)
-{
-    const unsigned char *p = (const unsigned char *)s;
-    float pen = x;
-
-    while (*p != 0U) {
-        int g = hfont_find(f, hfont_next_cp(&p));
-
-        if (f->gw[g] != 0U) {
-            float gy = y + (float)(7 - f->ascent);
-            float w = (float)f->gw[g] * (float)f->height / (float)f->cellH;
-
-            hui_quad(b, pen, gy, pen + w, gy + (float)f->height,
-                (float)f->cx[g] / (float)f->texW, (float)f->cy[g] / (float)f->texH,
-                (float)(f->cx[g] + f->gw[g]) / (float)f->texW,
-                (float)(f->cy[g] + f->cellH) / (float)f->texH, argb);
-        }
-        pen += (float)f->adv[g];
-    }
-}
-
-/* Draws a string at (x,y), the top left of its 8 pixel line, and returns its
- * width. With a shadow the whole string is drawn first one pixel right and
- * down in the vanilla shadow colour (each channel a quarter, alpha kept). */
-static int hui_text(HUiBuf *b, const HFont *f, float x, float y, const char *s, uint32_t argb,
-    bool shadow)
-{
-    if (shadow) {
-        hui_text_pass(b, f, x + 1.0f, y + 1.0f, s,
-            (argb & 0xFF000000U) | ((argb & 0xFCFCFCU) >> 2));
-    }
-    hui_text_pass(b, f, x, y, s, argb);
-    return hfont_text_width(f, s);
-}
-
-/* The GUI scale of vanilla's "auto": the largest integer such that the GUI
- * is still 320x240, at least 1. */
-static int hui_gui_scale(int width, int height)
-{
-    int sx = width / 320, sy = height / 240, s = sx < sy ? sx : sy;
-
-    return s < 1 ? 1 : s;
-}
 
 /* ---- the F3 screen ---- */
 
@@ -2915,12 +2654,307 @@ static void hf3_right(HF3Lines *l, const HF3Info *in)
     hf3_add(l, "Mesh queue: %d", in->queued);
 }
 
-/* The vanilla layout of DebugScreenOverlay.renderLines: lines 9 pixels apart
- * from y = 2, the text at x = 2 (right column: 2 from the right edge), a
- * translucent grey strip one pixel around each non-empty line. All strips go
- * first so that a strip never covers the shadow of a neighbouring line. */
-static void hf3_draw(HUiBuf *b, const HFont *f, const HF3Lines *left, const HF3Lines *right,
-    int hudWidth, bool shadow)
+
+/* ===== HUD BEGIN ===== */
+/* The in-game HUD and GUI: vanilla layout maths, a 2D draw list (sprites, text,
+ * item icons) built from the MEDIUM state, item model resolution from
+ * items/NAME.json and models/item/NAME.json, and the container screens. Pure C so
+ * tests/high_hud_test.c can exercise it without Metal. The draw list uses the
+ * mesher atlas for every texture (GUI sprites, the font and item textures are
+ * loaded on demand like block textures). Callers hold the mesher lock. */
+
+typedef struct {
+    float x, y, z, u, v;
+    uint8_t r, g, b, a;
+} HudVert;
+
+typedef struct {
+    HudVert *v;
+    size_t n, cap;
+} HudBatch;
+
+static HudBatch *hud_batch;      /* where the draw helpers write */
+static HMesher *hud_mesher;      /* the atlas the sprites come from */
+
+static void hud_vert(float x, float y, float z, float u, float v, uint32_t argb)
+{
+    HudBatch *b = hud_batch;
+    HudVert *p;
+
+    if (b == NULL) return;
+    if (b->n == b->cap) {
+        size_t cap = b->cap == 0U ? 4096U : b->cap * 2U;
+        HudVert *g = realloc(b->v, cap * sizeof(HudVert));
+
+        if (g == NULL) return;
+        b->v = g;
+        b->cap = cap;
+    }
+    p = &b->v[b->n++];
+    p->x = x; p->y = y; p->z = z; p->u = u; p->v = v;
+    p->a = (uint8_t)(argb >> 24); p->r = (uint8_t)(argb >> 16);
+    p->g = (uint8_t)(argb >> 8); p->b = (uint8_t)argb;
+}
+
+/* Corners in the order of the shared quad index buffer: TL, BL, BR, TR. */
+static void hud_quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1,
+    float v1, uint32_t argb)
+{
+    hud_vert(x0, y0, 0.0f, u0, v0, argb);
+    hud_vert(x0, y1, 0.0f, u0, v1, argb);
+    hud_vert(x1, y1, 0.0f, u1, v1, argb);
+    hud_vert(x1, y0, 0.0f, u1, v0, argb);
+}
+
+static void hud_fill(float x0, float y0, float x1, float y1, uint32_t argb)
+{
+    float u, v;
+
+    hm_white_uv(hud_mesher, &u, &v);
+    hud_quad(x0, y0, x1, y1, u, v, u, v, argb);
+}
+
+static void hud_fill_gradient(float x0, float y0, float x1, float y1, uint32_t top, uint32_t bottom)
+{
+    float u, v;
+
+    hm_white_uv(hud_mesher, &u, &v);
+    hud_vert(x0, y0, 0.0f, u, v, top);
+    hud_vert(x0, y1, 0.0f, u, v, bottom);
+    hud_vert(x1, y1, 0.0f, u, v, bottom);
+    hud_vert(x1, y0, 0.0f, u, v, top);
+}
+
+/* A texture of textures/ (name without ".png"), cut to the sub-rectangle
+ * (sx, sy, sw, sh) in texels and drawn at (x, y) with size (dw, dh). */
+static void hud_blit_sub(const char *name, float x, float y, float dw, float dh, float sx,
+    float sy, float sw, float sh, uint32_t argb)
+{
+    Sprite *s = get_sprite(hud_mesher, name);
+    float w, h, du, dv;
+
+    if (s == NULL) return;
+    w = (float)s->w; h = (float)s->h;
+    du = s->u1 - s->u0; dv = s->v1 - s->v0;
+    hud_quad(x, y, x + dw, y + dh, s->u0 + sx / w * du, s->v0 + sy / h * dv,
+        s->u0 + (sx + sw) / w * du, s->v0 + (sy + sh) / h * dv, argb);
+}
+
+/* A GUI sprite at its own size. */
+static void hud_sprite_at(const char *name, float x, float y)
+{
+    Sprite *s = get_sprite(hud_mesher, name);
+
+    if (s == NULL) return;
+    hud_quad(x, y, x + (float)s->w, y + (float)s->h, s->u0, s->v0, s->u1, s->v1, 0xFFFFFFFFU);
+}
+
+/* ---- GUI scale and layout (Gui.java, Window.calculateScale) ---- */
+
+static int hud_gui_scale(int w, int h)
+{
+    int sx = w / 320, sy = h / 240, s = sx < sy ? sx : sy;
+
+    return s < 1 ? 1 : s;
+}
+
+static int hud_gui_dim(int pixels, int scale)
+{
+    return (pixels + scale - 1) / scale;
+}
+
+#define HUD_HOTBAR_SLOTS 9
+
+/* Top-left of the item of hotbar slot i (Gui.renderItemHotbar). */
+static void hud_hotbar_item_pos(int gw, int gh, int i, int *x, int *y)
+{
+    *x = gw / 2 - 90 + i * 20 + 2;
+    *y = gh - 16 - 3;
+}
+
+/* Top-left of the hotbar sprite and of the selection sprite. */
+static void hud_hotbar_pos(int gw, int gh, int *x, int *y)
+{
+    *x = gw / 2 - 91;
+    *y = gh - 22;
+}
+
+static void hud_selection_pos(int gw, int gh, int selected, int *x, int *y)
+{
+    *x = gw / 2 - 91 - 1 + selected * 20;
+    *y = gh - 22 - 1;
+}
+
+static void hud_offhand_pos(int gw, int gh, int *sprite_x, int *sprite_y, int *item_x, int *item_y)
+{
+    *sprite_x = gw / 2 - 91 - 29;
+    *sprite_y = gh - 23;
+    *item_x = gw / 2 - 91 - 26;
+    *item_y = gh - 16 - 3;
+}
+
+typedef struct {
+    int left_x;          /* x of the first heart and armor icon */
+    int right_x;         /* x of the right edge of the food bar */
+    int health_y;        /* y of the bottom heart row */
+    int row_height;      /* distance between heart rows */
+    int rows;            /* heart rows */
+    int armor_y;
+    int food_y;
+    int air_y;
+    int xp_x, xp_y;      /* top-left of the experience bar */
+    int level_y;         /* y of the experience level text */
+} HudBars;
+
+static HudBars hud_bars(int gw, int gh, float max_health, float health, float absorption)
+{
+    HudBars b;
+    float total = max_health > health ? max_health : health;
+    int absorb = (int)ceilf(absorption);
+    int rows = (int)ceilf((total + (float)absorb) / 2.0f / 10.0f);
+    int row_h;
+
+    if (rows < 1) rows = 1;
+    row_h = 10 - (rows - 2);
+    if (row_h < 3) row_h = 3;
+    b.left_x = gw / 2 - 91;
+    b.right_x = gw / 2 + 91;
+    b.health_y = gh - 39;
+    b.row_height = row_h;
+    b.rows = rows;
+    b.armor_y = b.health_y - (rows - 1) * row_h - 10;
+    b.food_y = gh - 39;
+    b.air_y = gh - 39 - 10;
+    b.xp_x = gw / 2 - 91;
+    b.xp_y = gh - 32 + 3;
+    b.level_y = gh - 31 - 4;
+    return b;
+}
+
+/* Heart index 0..: x/y of the sprite (before the low-health shake). */
+static void hud_heart_pos(const HudBars *b, int index, int *x, int *y)
+{
+    *x = b->left_x + (index % 10) * 8;
+    *y = b->health_y - (index / 10) * b->row_height;
+}
+
+static void hud_food_pos(const HudBars *b, int index, int *x, int *y)
+{
+    *x = b->right_x - index * 8 - 9;
+    *y = b->food_y;
+}
+
+static void hud_air_pos(const HudBars *b, int index, int *x, int *y)
+{
+    *x = b->right_x - index * 8 - 9;
+    *y = b->air_y;
+}
+
+static void hud_armor_pos(const HudBars *b, int index, int *x, int *y)
+{
+    *x = b->left_x + index * 8;
+    *y = b->armor_y;
+}
+
+/* ---- text: the ascii.png bitmap font with vanilla glyph widths ---- */
+
+static uint8_t hud_glyph_w[128];     /* pixel width of each glyph, 0 for none */
+static int hud_font_ready;
+
+static void hud_font_init(void)
+{
+    Sprite *s;
+    int c, x, y;
+
+    if (hud_font_ready) return;
+    s = get_sprite(hud_mesher, "font/ascii");
+    if (s == NULL || s->w < 128 || s->h < 128) return;
+    for (c = 0; c < 128; c++) {
+        int cx = (c & 15) * 8, cy = (c >> 4) * 8, last = -1;
+
+        for (x = 0; x < 8; x++) {
+            for (y = 0; y < 8; y++) {
+                const uint8_t *p = hud_mesher->atlas +
+                    ((size_t)(s->y + cy + y) * ATLAS_SIZE + (size_t)(s->x + cx + x)) * 4U;
+
+                if (p[3] > 0U) last = x;
+            }
+        }
+        hud_glyph_w[c] = (uint8_t)(last + 1);
+    }
+    hud_font_ready = 1;
+}
+
+static int hud_glyph_advance(int c)
+{
+    if (c == ' ') return 4;
+    if (c < 32 || c > 126) c = '?';
+    return (int)hud_glyph_w[c] + 1;
+}
+
+static int hud_next_char(const char **s)
+{
+    const unsigned char *p = (const unsigned char *)*s;
+    int c = *p;
+
+    if (c == 0) return 0;
+    *s += 1;
+    if (c < 0x80) return c;
+    while ((*(const unsigned char *)*s & 0xC0U) == 0x80U) *s += 1;
+    return '?';
+}
+
+static int hud_text_width(const char *s)
+{
+    int w = 0, c;
+
+    hud_font_init();
+    while ((c = hud_next_char(&s)) != 0) w += hud_glyph_advance(c);
+    return w;
+}
+
+static uint32_t hud_scale_rgb(uint32_t argb, float f)
+{
+    uint32_t r = (uint32_t)((float)((argb >> 16) & 255U) * f);
+    uint32_t g = (uint32_t)((float)((argb >> 8) & 255U) * f);
+    uint32_t b = (uint32_t)((float)(argb & 255U) * f);
+
+    return (argb & 0xFF000000U) | (r << 16) | (g << 8) | b;
+}
+
+/* The one text entry point of the HUD: draws string at (x, y) in GUI pixels,
+ * top-left of the line. color is ARGB (alpha 0 is taken as opaque); shadow
+ * draws the vanilla drop shadow (one pixel, a quarter of the brightness). */
+static void hud_draw_text(int x, int y, const char *string, uint32_t color, int shadow)
+{
+    const char *p;
+    int pass, c;
+
+    hud_font_init();
+    if ((color & 0xFF000000U) == 0U) color |= 0xFF000000U;
+    for (pass = shadow ? 0 : 1; pass < 2; pass++) {
+        int cx = x + (pass == 0 ? 1 : 0), cy = y + (pass == 0 ? 1 : 0);
+        uint32_t col = pass == 0 ? hud_scale_rgb(color, 0.25f) : color;
+
+        p = string;
+        while ((c = hud_next_char(&p)) != 0) {
+            int g = (c < 32 || c > 126) ? '?' : c;
+
+            if (c != ' ' && hud_glyph_w[g] > 0U) {
+                hud_blit_sub("font/ascii", (float)cx, (float)cy, (float)hud_glyph_w[g], 8.0f,
+                    (float)((g & 15) * 8), (float)((g >> 4) * 8), (float)hud_glyph_w[g], 8.0f, col);
+            }
+            cx += hud_glyph_advance(c);
+        }
+    }
+}
+
+/* The F3 screen in the HUD pass: the vanilla layout of DebugScreenOverlay.renderLines,
+ * lines 9 pixels apart from y = 2, the text at x = 2 (right column: 2 from the right
+ * edge), a translucent grey strip one pixel around each non-empty line. All strips go
+ * first so that a strip never covers the shadow of a neighbouring line. Coordinates
+ * are GUI pixels; hudWidth is the GUI width. Writes into the current hud_batch. */
+static void hf3_draw(const HF3Lines *left, const HF3Lines *right, int hudWidth, int shadow)
 {
     int pass, i;
 
@@ -2929,29 +2963,1966 @@ static void hf3_draw(HUiBuf *b, const HFont *f, const HF3Lines *left, const HF3L
             int y = 2 + 9 * i, w;
 
             if (left->text[i][0] == '\0') continue;
-            w = hfont_text_width(f, left->text[i]);
+            w = hud_text_width(left->text[i]);
             if (pass == 0) {
-                hui_rect(b, f, 1.0f, (float)(y - 1), (float)(2 + w + 1), (float)(y + 8),
-                    HF3_BACKGROUND);
+                hud_fill(1.0f, (float)(y - 1), (float)(2 + w + 1), (float)(y + 8), HF3_BACKGROUND);
             } else {
-                hui_text(b, f, 2.0f, (float)y, left->text[i], HF3_TEXT_COLOR, shadow);
+                hud_draw_text(2, y, left->text[i], HF3_TEXT_COLOR, shadow);
             }
         }
         for (i = 0; i < right->n; i++) {
             int y = 2 + 9 * i, w, x;
 
             if (right->text[i][0] == '\0') continue;
-            w = hfont_text_width(f, right->text[i]);
+            w = hud_text_width(right->text[i]);
             x = hudWidth - 2 - w;
             if (pass == 0) {
-                hui_rect(b, f, (float)(x - 1), (float)(y - 1), (float)(x + w + 1), (float)(y + 8),
+                hud_fill((float)(x - 1), (float)(y - 1), (float)(x + w + 1), (float)(y + 8),
                     HF3_BACKGROUND);
             } else {
-                hui_text(b, f, (float)x, (float)y, right->text[i], HF3_TEXT_COLOR, shadow);
+                hud_draw_text(x, y, right->text[i], HF3_TEXT_COLOR, shadow);
             }
         }
     }
 }
+
+/* ---- language file ---- */
+
+static HJson *hud_lang;
+static int hud_lang_tried;
+
+static const char *hud_lang_get(const char *key)
+{
+    if (!hud_lang_tried) {
+        hud_lang_tried = 1;
+        hud_lang = load_json(hud_mesher, "lang/en_us.json");
+    }
+    return hud_lang != NULL ? hjson_str(hjson_get(hud_lang, key), NULL) : NULL;
+}
+
+/* "diamond_pickaxe" -> "Diamond Pickaxe" when the language file has no entry. */
+static void hud_item_display_name(const char *item_key, char *out, size_t size)
+{
+    char key[160];
+    const char *name = strip_ns(item_key), *t;
+    size_t i, n = 0;
+
+    snprintf(key, sizeof(key), "item.minecraft.%s", name);
+    t = hud_lang_get(key);
+    if (t == NULL) {
+        snprintf(key, sizeof(key), "block.minecraft.%s", name);
+        t = hud_lang_get(key);
+    }
+    if (t != NULL) { snprintf(out, size, "%s", t); return; }
+    for (i = 0; name[i] != '\0' && n + 1U < size; i++) {
+        char ch = name[i];
+
+        if (ch == '_') ch = ' ';
+        else if (i == 0U || name[i - 1U] == '_') ch = (char)toupper((unsigned char)ch);
+        out[n++] = ch;
+    }
+    out[n] = '\0';
+}
+
+/* ---- item models ---- */
+
+typedef struct {
+    Quad *q;
+    int nq;
+    uint32_t tint[4];    /* 0xRRGGBB by tint index, white when absent */
+    int gui_front;
+    HDisp disp[HD_COUNT];
+} HItemPart;
+
+#define HUD_MAX_PARTS 4
+
+typedef struct {
+    HItemPart part[HUD_MAX_PARTS];
+    int np;
+} HItemMesh;
+
+enum { HC_GUI = 0, HC_GROUND, HC_FIXED, HC_FP_RIGHT, HC_FP_LEFT, HC_COUNT };
+
+typedef struct {
+    Model *model[HUD_MAX_PARTS];
+    uint32_t tint[HUD_MAX_PARTS][4];
+    int n;
+} HItemRes;
+
+static uint32_t hud_json_color(const HJson *v, uint32_t fallback)
+{
+    if (v == NULL) return fallback;
+    if (v->type == HJ_NUM) return (uint32_t)(int32_t)v->num & 0xFFFFFFU;
+    if (v->type == HJ_ARR && v->count >= 3U) {
+        uint32_t r = (uint32_t)(hjson_num(hjson_at(v, 0), 1.0) * 255.0 + 0.5);
+        uint32_t g = (uint32_t)(hjson_num(hjson_at(v, 1), 1.0) * 255.0 + 0.5);
+        uint32_t b = (uint32_t)(hjson_num(hjson_at(v, 2), 1.0) * 255.0 + 0.5);
+
+        return (r << 16) | (g << 8) | b;
+    }
+    return fallback;
+}
+
+static void hud_res_add_model(HItemRes *res, Model *md)
+{
+    int k;
+
+    if (md == NULL || res->n >= HUD_MAX_PARTS) return;
+    res->model[res->n] = md;
+    for (k = 0; k < 4; k++) res->tint[res->n][k] = 0xFFFFFFU;
+    res->n++;
+}
+
+static void hud_res_add(HItemRes *res, HMesher *m, const HJson *node)
+{
+    const HJson *tints;
+    int k;
+    Model *md = model_get(m, hjson_str(hjson_get(node, "model"), "missing"), 0);
+
+    if (md == NULL || res->n >= HUD_MAX_PARTS) return;
+    hud_res_add_model(res, md);
+    tints = hjson_get(node, "tints");
+    for (k = 0; tints != NULL && k < 4 && k < (int)tints->count; k++) {
+        const HJson *t = hjson_at(tints, (size_t)k);
+        const char *type = strip_ns(hjson_str(hjson_get(t, "type"), ""));
+        uint32_t c;
+
+        if (strcmp(type, "constant") == 0) {
+            c = hud_json_color(hjson_get(t, "value"), 0xFFFFFFU);
+        } else if (strcmp(type, "grass") == 0) {
+            double temp = hjson_num(hjson_get(t, "temperature"), 0.5);
+            double down = hjson_num(hjson_get(t, "downfall"), 1.0);
+            int cx = (int)((1.0 - temp) * 255.0), cy = (int)((1.0 - temp * down) * 255.0);
+
+            c = colormap_pixel(m, "textures/colormap/grass.png", cx, cy, 0x91bd59U) & 0xFFFFFFU;
+        } else {
+            c = hud_json_color(hjson_get(t, "default"), 0xFFFFFFU);
+        }
+        res->tint[res->n - 1][k] = c;
+    }
+}
+
+static int hud_when_has(const HJson *when, const char *want)
+{
+    size_t i;
+
+    if (when == NULL) return 0;
+    if (when->type == HJ_STR) return strcmp(strip_ns(when->str), want) == 0;
+    for (i = 0; i < when->count; i++) {
+        if (hud_when_has(hjson_at(when, i), want)) return 1;
+    }
+    return 0;
+}
+
+static const char *const HC_NAME[HC_COUNT] = {
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand"
+};
+
+/* Evaluates one node of an items/NAME.json model tree for the default stack:
+ * conditions are false, range dispatches read 0, selects match the display
+ * context and otherwise take their fallback. */
+static void hud_resolve_node(HMesher *m, const HJson *node, int ctx, HItemRes *res, int depth)
+{
+    const char *type;
+
+    if (node == NULL || depth > 8) return;
+    type = strip_ns(hjson_str(hjson_get(node, "type"), ""));
+    if (strcmp(type, "model") == 0) {
+        hud_res_add(res, m, node);
+    } else if (strcmp(type, "composite") == 0) {
+        const HJson *list = hjson_get(node, "models");
+        size_t i;
+
+        for (i = 0; list != NULL && i < list->count; i++) {
+            hud_resolve_node(m, hjson_at(list, i), ctx, res, depth + 1);
+        }
+    } else if (strcmp(type, "condition") == 0) {
+        hud_resolve_node(m, hjson_get(node, "on_false"), ctx, res, depth + 1);
+    } else if (strcmp(type, "select") == 0) {
+        const HJson *cases = hjson_get(node, "cases");
+        const char *prop = strip_ns(hjson_str(hjson_get(node, "property"), ""));
+        size_t i;
+
+        if (strcmp(prop, "display_context") == 0) {
+            for (i = 0; cases != NULL && i < cases->count; i++) {
+                const HJson *c = hjson_at(cases, i);
+
+                if (hud_when_has(hjson_get(c, "when"), HC_NAME[ctx])) {
+                    hud_resolve_node(m, hjson_get(c, "model"), ctx, res, depth + 1);
+                    return;
+                }
+            }
+        }
+        if (hjson_get(node, "fallback") != NULL) {
+            hud_resolve_node(m, hjson_get(node, "fallback"), ctx, res, depth + 1);
+        } else if (cases != NULL && cases->count > 0U) {
+            hud_resolve_node(m, hjson_get(hjson_at(cases, 0), "model"), ctx, res, depth + 1);
+        }
+    } else if (strcmp(type, "range_dispatch") == 0) {
+        const HJson *entries = hjson_get(node, "entries");
+        const HJson *pick = NULL;
+        double best = -1e30;
+        size_t i;
+
+        for (i = 0; entries != NULL && i < entries->count; i++) {
+            const HJson *e = hjson_at(entries, i);
+            double th = hjson_num(hjson_get(e, "threshold"), 0.0);
+
+            if (th <= 0.0 && th > best) { best = th; pick = e; }
+        }
+        if (pick != NULL) hud_resolve_node(m, hjson_get(pick, "model"), ctx, res, depth + 1);
+        else hud_resolve_node(m, hjson_get(node, "fallback"), ctx, res, depth + 1);
+    } else if (strcmp(type, "special") == 0) {
+        /* a special renderer (chest, banner, shield, head, bed): its base model */
+        const HJson *base = hjson_get(node, "base");
+
+        if (base != NULL && base->type == HJ_STR) hud_res_add_model(res, model_get(m, base->str, 0));
+    }
+    /* "empty" and bundle/selected_item draw nothing */
+}
+
+static int hud_resolve_item(HMesher *m, const char *name, int ctx, HItemRes *res)
+{
+    char rel[200];
+    HJson *j;
+
+    memset(res, 0, sizeof(*res));
+    snprintf(rel, sizeof(rel), "items/%s.json", strip_ns(name));
+    j = load_json(m, rel);
+    if (j == NULL) return 0;
+    hud_resolve_node(m, hjson_get(j, "model"), ctx, res, 0);
+    hjson_free(j);
+    return res->n > 0;
+}
+
+/* Quad in block space with the corners in FACE_CORNER order for direction dir. */
+static void hud_flat_quad(Quad *q, int dir, float x0, float y0, float z0, float x1, float y1,
+    float z1, float u0, float v0, float u1, float v1, int tint, int layer)
+{
+    int i, c;
+    const float lo[3] = {x0, y0, z0}, hi[3] = {x1, y1, z1};
+
+    for (i = 0; i < 4; i++) {
+        for (c = 0; c < 3; c++) q->p[i][c] = FACE_CORNER[dir][i][c] ? hi[c] : lo[c];
+    }
+    if (dir == D_SOUTH) {
+        /* corners: (0,1) (0,0) (1,0) (1,1): top-left first */
+        q->uv[0][0] = u0; q->uv[0][1] = v0; q->uv[1][0] = u0; q->uv[1][1] = v1;
+        q->uv[2][0] = u1; q->uv[2][1] = v1; q->uv[3][0] = u1; q->uv[3][1] = v0;
+    } else if (dir == D_NORTH) {
+        /* corners: (1,1) (1,0) (0,0) (0,1): x = 1 first */
+        q->uv[0][0] = u0; q->uv[0][1] = v0; q->uv[1][0] = u0; q->uv[1][1] = v1;
+        q->uv[2][0] = u1; q->uv[2][1] = v1; q->uv[3][0] = u1; q->uv[3][1] = v0;
+    } else {
+        for (i = 0; i < 4; i++) { q->uv[i][0] = u0; q->uv[i][1] = v0; }
+    }
+    q->cull = -1;
+    q->dir = (int8_t)dir;
+    q->tint = (int8_t)tint;
+    q->layer = (uint8_t)layer;
+}
+
+/* ItemModelGenerator: every layerN texture becomes a front and a back face one
+ * pixel thick (z 7.5/16..8.5/16) plus an edge face for each opaque pixel next to
+ * a transparent one. */
+static int hud_generated_quads(HMesher *m, const Model *md, Quad **out)
+{
+    int total = 0, cap = 0, layer;
+    Quad *q = NULL;
+
+    for (layer = 0; layer < 4; layer++) {
+        char key[16];
+        const char *tn;
+        Sprite *sp;
+        int px, py, w, h;
+
+        snprintf(key, sizeof(key), "layer%d", layer);
+        tn = resolve_tex(md, model_tex(md, key));
+        if (tn == NULL) break;
+        if (tn[0] == '!') tn++;
+        sp = get_sprite(m, tn);
+        if (sp == NULL) break;
+        w = sp->w; h = sp->h;
+        if (total + 2 + 4 * w * h > cap) {
+            Quad *g;
+
+            cap = total + 2 + 4 * w * h + 64;
+            g = realloc(q, (size_t)cap * sizeof(Quad));
+            if (g == NULL) { free(q); *out = NULL; return 0; }
+            q = g;
+        }
+        {
+            float du = sp->u1 - sp->u0, dv = sp->v1 - sp->v0;
+            float t0 = 7.5f / 16.0f, t1 = 8.5f / 16.0f;
+
+            hud_flat_quad(&q[total++], D_SOUTH, 0, 0, t1, 1, 1, t1, sp->u0, sp->v0, sp->u1, sp->v1,
+                layer, sp->layer);
+            /* seen from behind x = 1 is on the left: it carries u0 */
+            hud_flat_quad(&q[total++], D_NORTH, 0, 0, t0, 1, 1, t0, sp->u0, sp->v0, sp->u1, sp->v1,
+                layer, sp->layer);
+            for (py = 0; py < h; py++) {
+                for (px = 0; px < w; px++) {
+                    const uint8_t *a = m->atlas +
+                        ((size_t)(sp->y + py) * ATLAS_SIZE + (size_t)(sp->x + px)) * 4U;
+                    float fx0 = (float)px / (float)w, fx1 = (float)(px + 1) / (float)w;
+                    float fy1 = 1.0f - (float)py / (float)h, fy0 = 1.0f - (float)(py + 1) / (float)h;
+                    float tu = sp->u0 + ((float)px + 0.5f) / (float)w * du;
+                    float tv = sp->v0 + ((float)py + 0.5f) / (float)h * dv;
+                    int d;
+
+                    if (a[3] == 0U) continue;
+                    for (d = 0; d < 4; d++) {
+                        int nx = px + (d == 0 ? -1 : (d == 1 ? 1 : 0));
+                        int ny = py + (d == 2 ? -1 : (d == 3 ? 1 : 0));
+                        int open = 1;
+
+                        if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                            open = m->atlas[((size_t)(sp->y + ny) * ATLAS_SIZE +
+                                (size_t)(sp->x + nx)) * 4U + 3U] == 0U;
+                        }
+                        if (!open) continue;
+                        switch (d) {
+                        case 0: hud_flat_quad(&q[total++], D_WEST, fx0, fy0, t0, fx0, fy1, t1, tu, tv, tu, tv, layer, sp->layer); break;
+                        case 1: hud_flat_quad(&q[total++], D_EAST, fx1, fy0, t0, fx1, fy1, t1, tu, tv, tu, tv, layer, sp->layer); break;
+                        case 2: hud_flat_quad(&q[total++], D_UP, fx0, fy1, t0, fx1, fy1, t1, tu, tv, tu, tv, layer, sp->layer); break;
+                        default: hud_flat_quad(&q[total++], D_DOWN, fx0, fy0, t0, fx1, fy0, t1, tu, tv, tu, tv, layer, sp->layer); break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *out = q;
+    return total;
+}
+
+static int hud_bake_part(HMesher *m, Model *md, const uint32_t tint[4], HItemPart *part)
+{
+    int i, f;
+
+    memset(part, 0, sizeof(*part));
+    memcpy(part->tint, tint, sizeof(part->tint));
+    part->gui_front = md->gui_front;
+    memcpy(part->disp, md->disp, sizeof(part->disp));
+    if (md->generated) {
+        part->nq = hud_generated_quads(m, md, &part->q);
+        return part->nq > 0;
+    }
+    if (md->nel > 0) {
+        part->q = calloc((size_t)md->nel * 6U, sizeof(Quad));
+        if (part->q == NULL) return 0;
+        for (i = 0; i < md->nel; i++) {
+            for (f = 0; f < 6; f++) {
+                if (bake_face(m, md, &md->el[i], f, 0, 0, 0, &part->q[part->nq])) part->nq++;
+            }
+        }
+        return part->nq > 0;
+    }
+    {
+        /* builtin/entity models (chest, shield, bed, banner...): the particle texture on a cube */
+        const char *tn = resolve_tex(md, model_tex(md, "particle"));
+        Sprite *sp;
+
+        if (tn == NULL) return 0;
+        if (tn[0] == '!') tn++;
+        sp = get_sprite(m, tn);
+        part->q = calloc(6U, sizeof(Quad));
+        if (part->q == NULL || sp == NULL) return 0;
+        for (f = 0; f < 6; f++) {
+            Quad *q = &part->q[part->nq++];
+            int c;
+
+            for (i = 0; i < 4; i++) {
+                for (c = 0; c < 3; c++) q->p[i][c] = (float)FACE_CORNER[f][i][c];
+            }
+            q->uv[0][0] = sp->u0; q->uv[0][1] = sp->v0; q->uv[1][0] = sp->u0; q->uv[1][1] = sp->v1;
+            q->uv[2][0] = sp->u1; q->uv[2][1] = sp->v1; q->uv[3][0] = sp->u1; q->uv[3][1] = sp->v0;
+            q->cull = -1; q->dir = (int8_t)f; q->tint = -1; q->layer = (uint8_t)sp->layer;
+        }
+        return 1;
+    }
+}
+
+static void hud_mesh_free(HItemMesh *mesh)
+{
+    int i;
+
+    for (i = 0; i < mesh->np; i++) free(mesh->part[i].q);
+    memset(mesh, 0, sizeof(*mesh));
+}
+
+/* Resolves and bakes the item model for a display context. */
+static int hud_item_mesh(HMesher *m, const char *name, int ctx, HItemMesh *mesh)
+{
+    HItemRes res;
+    int i;
+
+    memset(mesh, 0, sizeof(*mesh));
+    if (!hud_resolve_item(m, name, ctx, &res)) return 0;
+    for (i = 0; i < res.n; i++) {
+        if (hud_bake_part(m, res.model[i], res.tint[i], &mesh->part[mesh->np])) mesh->np++;
+    }
+    return mesh->np > 0;
+}
+
+/* ---- display transforms (ItemTransform + JOML rotationXYZ) ---- */
+
+static void hud_rotate_xyz(const float rot_deg[3], const float in[3], float out[3])
+{
+    const float d2r = 3.14159265358979f / 180.0f;
+    float v[3] = {in[0], in[1], in[2]}, t;
+    float cx = cosf(rot_deg[0] * d2r), sx = sinf(rot_deg[0] * d2r);
+    float cy = cosf(rot_deg[1] * d2r), sy = sinf(rot_deg[1] * d2r);
+    float cz = cosf(rot_deg[2] * d2r), sz = sinf(rot_deg[2] * d2r);
+
+    /* q = qx * qy * qz applied to a vector: z first, then y, then x */
+    t = v[0] * cz - v[1] * sz; v[1] = v[0] * sz + v[1] * cz; v[0] = t;
+    t = v[0] * cy + v[2] * sy; v[2] = -v[0] * sy + v[2] * cy; v[0] = t;
+    t = v[1] * cx - v[2] * sx; v[2] = v[1] * sx + v[2] * cx; v[1] = t;
+    out[0] = v[0]; out[1] = v[1]; out[2] = v[2];
+}
+
+/* p in block space (0..1) to the space after the display transform, in blocks. */
+static void hud_display_point(const HDisp *d, const float p[3], float out[3])
+{
+    float v[3];
+    int c;
+
+    for (c = 0; c < 3; c++) v[c] = (p[c] - 0.5f) * (d->present ? d->sc[c] : 1.0f);
+    if (d->present) hud_rotate_xyz(d->rot, v, v);
+    for (c = 0; c < 3; c++) out[c] = v[c] + (d->present ? d->tr[c] / 16.0f : 0.0f);
+}
+
+/* Lighting.java: two directional lights plus ambient (light.glsl). */
+static float hud_diffuse(const float n[3], const float l0[3], const float l1[3])
+{
+    float la = sqrtf(l0[0] * l0[0] + l0[1] * l0[1] + l0[2] * l0[2]);
+    float lb = sqrtf(l1[0] * l1[0] + l1[1] * l1[1] + l1[2] * l1[2]);
+    float a = (l0[0] * n[0] + l0[1] * n[1] + l0[2] * n[2]) / la;
+    float b = (l1[0] * n[0] + l1[1] * n[1] + l1[2] * n[2]) / lb;
+    float s;
+
+    if (a < 0.0f) a = 0.0f;
+    if (b < 0.0f) b = 0.0f;
+    s = (a + b) * 0.6f + 0.4f;
+    return s > 1.0f ? 1.0f : s;
+}
+
+static const float HUD_LIGHT_ITEMS_3D[2][3] = {{0.2f, 1.0f, -0.7f}, {-0.2f, 1.0f, 0.7f}};
+
+static uint32_t hud_mul_color(uint32_t tint_rgb, float shade, uint32_t alpha)
+{
+    float r = (float)((tint_rgb >> 16) & 255U) * shade, g = (float)((tint_rgb >> 8) & 255U) * shade;
+    float b = (float)(tint_rgb & 255U) * shade;
+
+    return (alpha << 24) | ((uint32_t)(r + 0.5f) << 16) | ((uint32_t)(g + 0.5f) << 8) |
+        (uint32_t)(b + 0.5f);
+}
+
+typedef struct {
+    float depth;
+    int part, quad;
+} HudSortQuad;
+
+static int hud_cmp_depth(const void *a, const void *b)
+{
+    float x = ((const HudSortQuad *)a)->depth, y = ((const HudSortQuad *)b)->depth;
+
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* The GUI item icon: GuiGraphics.renderItem at (x, y), size 16 GUI pixels. The
+ * display "gui" transform positions the model, the y axis is flipped and the
+ * quads are drawn far to near. */
+static void hud_draw_item_mesh(const HItemMesh *mesh, float x, float y, float size)
+{
+    HudSortQuad order[512];
+    int n = 0, pi, qi, i, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+
+        for (qi = 0; qi < part->nq && n < 512; qi++) {
+            const Quad *q = &part->q[qi];
+            float zc = 0.0f, t[3];
+
+            for (i = 0; i < 4; i++) {
+                hud_display_point(&part->disp[HD_GUI], q->p[i], t);
+                zc += t[2];
+            }
+            order[n].depth = zc * 0.25f + (float)pi * 1e-4f;
+            order[n].part = pi;
+            order[n].quad = qi;
+            n++;
+        }
+    }
+    qsort(order, (size_t)n, sizeof(order[0]), hud_cmp_depth);
+    for (i = 0; i < n; i++) {
+        const HItemPart *part = &mesh->part[order[i].part];
+        const Quad *q = &part->q[order[i].quad];
+        float v[4][3], e1[3], e2[3], nrm[3], shade = 1.0f, len;
+        uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+        int k;
+
+        for (k = 0; k < 4; k++) hud_display_point(&part->disp[HD_GUI], q->p[k], v[k]);
+        for (c = 0; c < 3; c++) { e1[c] = v[1][c] - v[0][c]; e2[c] = v[2][c] - v[1][c]; }
+        nrm[0] = e1[1] * e2[2] - e1[2] * e2[1];
+        nrm[1] = e1[2] * e2[0] - e1[0] * e2[2];
+        nrm[2] = e1[0] * e2[1] - e1[1] * e2[0];
+        len = sqrtf(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+        if (len < 1e-8f) continue;
+        for (c = 0; c < 3; c++) nrm[c] /= len;
+        if (nrm[2] <= 0.0f) continue;   /* faces away from the viewer */
+        if (!part->gui_front) shade = hud_diffuse(nrm, HUD_LIGHT_ITEMS_3D[0], HUD_LIGHT_ITEMS_3D[1]);
+        for (k = 0; k < 4; k++) {
+            hud_vert(x + size * 0.5f + size * v[k][0], y + size * 0.5f - size * v[k][1], 0.0f,
+                q->uv[k][0], q->uv[k][1], hud_mul_color(tint, shade, 255U));
+        }
+    }
+}
+
+/* ---- item mesh cache: baked once per (item id, context) ---- */
+
+#define HUD_ITEM_CACHE 4096
+
+typedef struct {
+    HItemMesh mesh;
+    int state;           /* 0 unknown, 1 ready, 2 missing */
+} HudCacheEntry;
+
+static HudCacheEntry *hud_cache[HC_COUNT];
+
+static const HItemMesh *hud_item_cached(HMesher *m, int item_id, int ctx)
+{
+    const char *key;
+    HudCacheEntry *e;
+
+    if (item_id <= 0 || item_id >= HUD_ITEM_CACHE || ctx < 0 || ctx >= HC_COUNT) return NULL;
+    if (hud_cache[ctx] == NULL) hud_cache[ctx] = calloc(HUD_ITEM_CACHE, sizeof(HudCacheEntry));
+    if (hud_cache[ctx] == NULL) return NULL;
+    e = &hud_cache[ctx][item_id];
+    if (e->state == 0) {
+        key = mc_item_key(item_id);
+        e->state = (key != NULL && hud_item_mesh(m, key, ctx, &e->mesh)) ? 1 : 2;
+    }
+    return e->state == 1 ? &e->mesh : NULL;
+}
+
+static void hud_cache_free(void)
+{
+    int c, i;
+
+    for (c = 0; c < HC_COUNT; c++) {
+        if (hud_cache[c] == NULL) continue;
+        for (i = 0; i < HUD_ITEM_CACHE; i++) hud_mesh_free(&hud_cache[c][i].mesh);
+        free(hud_cache[c]);
+        hud_cache[c] = NULL;
+    }
+}
+
+/* ---- container screens ---- */
+
+typedef struct {
+    int idx;             /* slot index in the menu */
+    int x, y;            /* relative to the panel */
+} HudSlotPos;
+
+#define HUD_MAX_SLOTS 96
+
+typedef struct {
+    int valid;
+    int menu_type;
+    int w, h;                        /* panel size (the container texture region) */
+    const char *tex;                 /* texture under textures/, 256x256 */
+    int split_rows;                  /* generic container: rows of the top part, else 0 */
+    const char *title;
+    int title_x, title_y;
+    int inv_label_y;                 /* "Inventory" label, or -1 */
+    int nslots;
+    HudSlotPos slot[HUD_MAX_SLOTS];
+    int left, top;                   /* panel position in GUI pixels (hud_screen_place) */
+    int armor_icons;                 /* inventory menu: empty armor slot icons */
+} HudScreenLayout;
+
+static void hud_layout_add(HudScreenLayout *l, int idx, int x, int y)
+{
+    if (l->nslots < HUD_MAX_SLOTS) {
+        l->slot[l->nslots].idx = idx;
+        l->slot[l->nslots].x = x;
+        l->slot[l->nslots].y = y;
+        l->nslots++;
+    }
+}
+
+/* Player inventory (27 main + 9 hotbar) starting at menu slot first. */
+static void hud_layout_player(HudScreenLayout *l, int first, int main_y, int hotbar_y)
+{
+    int r, c;
+
+    for (r = 0; r < 3; r++) {
+        for (c = 0; c < 9; c++) hud_layout_add(l, first + r * 9 + c, 8 + c * 18, main_y + r * 18);
+    }
+    for (c = 0; c < 9; c++) hud_layout_add(l, first + 27 + c, 8 + c * 18, hotbar_y);
+}
+
+/* Slot positions of the menus the HUD draws (the vanilla Menu constructors).
+ * Returns 0 for a menu it does not draw. */
+static int hud_screen_layout(int menu_type, int slot_count, HudScreenLayout *l)
+{
+    int r, c, rows;
+
+    (void)slot_count;
+    memset(l, 0, sizeof(*l));
+    l->menu_type = menu_type;
+    l->w = 176;
+    l->inv_label_y = -1;
+    l->title_x = 8; l->title_y = 6;
+    if (menu_type == MC_MENU_INVENTORY) {
+        l->valid = 1; l->h = 166; l->tex = "gui/container/inventory";
+        l->title = "Crafting"; l->title_x = 97; l->title_y = 8;
+        l->armor_icons = 1;
+        hud_layout_add(l, 0, 154, 28);
+        hud_layout_add(l, 1, 98, 18); hud_layout_add(l, 2, 116, 18);
+        hud_layout_add(l, 3, 98, 36); hud_layout_add(l, 4, 116, 36);
+        for (r = 0; r < 4; r++) hud_layout_add(l, 5 + r, 8, 8 + r * 18);
+        hud_layout_player(l, 9, 84, 142);
+        hud_layout_add(l, 45, 77, 62);
+        return 1;
+    }
+    if (menu_type >= MC_MENU_GENERIC_9X1 && menu_type <= MC_MENU_GENERIC_9X6) {
+        rows = menu_type + 1;
+        l->valid = 1; l->h = 114 + rows * 18; l->tex = "gui/container/generic_54";
+        l->split_rows = rows; l->title = "Chest"; l->inv_label_y = l->h - 94;
+        for (r = 0; r < rows; r++) {
+            for (c = 0; c < 9; c++) hud_layout_add(l, r * 9 + c, 8 + c * 18, 18 + r * 18);
+        }
+        hud_layout_player(l, rows * 9, 103 + (rows - 4) * 18, 161 + (rows - 4) * 18);
+        return 1;
+    }
+    if (menu_type == MC_MENU_SHULKER_BOX) {
+        l->valid = 1; l->h = 166; l->tex = "gui/container/shulker_box";
+        l->title = "Shulker Box"; l->inv_label_y = 72;
+        for (r = 0; r < 3; r++) {
+            for (c = 0; c < 9; c++) hud_layout_add(l, r * 9 + c, 8 + c * 18, 18 + r * 18);
+        }
+        hud_layout_player(l, 27, 84, 142);
+        return 1;
+    }
+    if (menu_type == MC_MENU_GENERIC_3X3) {
+        l->valid = 1; l->h = 166; l->tex = "gui/container/dispenser";
+        l->title = "Dispenser"; l->inv_label_y = 72;
+        for (r = 0; r < 3; r++) {
+            for (c = 0; c < 3; c++) hud_layout_add(l, r * 3 + c, 62 + c * 18, 17 + r * 18);
+        }
+        hud_layout_player(l, 9, 84, 142);
+        return 1;
+    }
+    if (menu_type == MC_MENU_HOPPER) {
+        l->valid = 1; l->h = 133; l->tex = "gui/container/hopper";
+        l->title = "Item Hopper"; l->inv_label_y = 39;
+        for (c = 0; c < 5; c++) hud_layout_add(l, c, 44 + c * 18, 20);
+        hud_layout_player(l, 5, 51, 109);
+        return 1;
+    }
+    if (menu_type == MC_MENU_CRAFTING) {
+        l->valid = 1; l->h = 166; l->tex = "gui/container/crafting_table";
+        l->title = "Crafting"; l->title_x = 28; l->inv_label_y = 72;
+        hud_layout_add(l, 0, 124, 35);
+        for (r = 0; r < 3; r++) {
+            for (c = 0; c < 3; c++) hud_layout_add(l, 1 + r * 3 + c, 30 + c * 18, 17 + r * 18);
+        }
+        hud_layout_player(l, 10, 84, 142);
+        return 1;
+    }
+    if (menu_type == MC_MENU_FURNACE || menu_type == MC_MENU_BLAST_FURNACE ||
+            menu_type == MC_MENU_SMOKER) {
+        l->valid = 1; l->h = 166;
+        l->tex = menu_type == MC_MENU_FURNACE ? "gui/container/furnace" :
+            (menu_type == MC_MENU_BLAST_FURNACE ? "gui/container/blast_furnace" :
+            "gui/container/smoker");
+        l->title = menu_type == MC_MENU_FURNACE ? "Furnace" :
+            (menu_type == MC_MENU_BLAST_FURNACE ? "Blast Furnace" : "Smoker");
+        l->title_x = 60; l->inv_label_y = 72;
+        hud_layout_add(l, 0, 56, 17); hud_layout_add(l, 1, 56, 53); hud_layout_add(l, 2, 116, 35);
+        hud_layout_player(l, 3, 84, 142);
+        return 1;
+    }
+    return 0;
+}
+
+static void hud_screen_place(HudScreenLayout *l, int gw, int gh)
+{
+    l->left = (gw - l->w) / 2;
+    l->top = (gh - l->h) / 2;
+}
+
+/* AbstractContainerScreen.isHovering: the 16x16 slot grown by one pixel. Returns the
+ * menu slot index under the GUI point, MC_SLOT_CLICKED_OUTSIDE (-999) outside the
+ * panel, or -1 over the panel but off any slot. */
+static int hud_screen_hit(const HudScreenLayout *l, float gx, float gy)
+{
+    int i;
+    float rx = gx - (float)l->left, ry = gy - (float)l->top;
+
+    for (i = 0; i < l->nslots; i++) {
+        if (rx >= (float)(l->slot[i].x - 1) && rx < (float)(l->slot[i].x + 17) &&
+                ry >= (float)(l->slot[i].y - 1) && ry < (float)(l->slot[i].y + 17)) {
+            return l->slot[i].idx;
+        }
+    }
+    if (rx < 0.0f || ry < 0.0f || rx >= (float)l->w || ry >= (float)l->h) return MC_SLOT_CLICKED_OUTSIDE;
+    return -1;
+}
+
+/* ---- armor points of the worn pieces (the armor attribute is not tracked) ---- */
+
+static int hud_armor_points(const char *item_key)
+{
+    static const struct { const char *prefix; int pts[4]; } mat[] = {
+        {"leather_", {1, 3, 2, 1}}, {"golden_", {2, 5, 3, 1}}, {"chainmail_", {2, 5, 4, 1}},
+        {"iron_", {2, 6, 5, 2}}, {"diamond_", {3, 8, 6, 3}}, {"netherite_", {3, 8, 6, 3}},
+        {"turtle_", {2, 0, 0, 0}}
+    };
+    static const char *const piece[4] = {"helmet", "chestplate", "leggings", "boots"};
+    const char *n;
+    size_t i;
+    int k;
+
+    if (item_key == NULL) return 0;
+    n = strip_ns(item_key);
+    for (i = 0; i < sizeof(mat) / sizeof(mat[0]); i++) {
+        size_t pl = strlen(mat[i].prefix);
+
+        if (strncmp(n, mat[i].prefix, pl) != 0) continue;
+        for (k = 0; k < 4; k++) if (strcmp(n + pl, piece[k]) == 0) return mat[i].pts[k];
+    }
+    return 0;
+}
+
+
+/* ===== HUD HANDS BEGIN ===== */
+
+/* First person hands: a port of FirstPersonHandsAndItems (the 20 Hz animation state) and of
+ * FirstPersonHandsAndItemsRenderer (the transforms) of 26.3. The numbers are checked against
+ * the real code by tools/hands_oracle (tests/fixtures/hands/hands.txt, tests/high_hud_test.c).
+ * Matrices are column major like JOML. */
+
+typedef struct { float m[16]; } HMat;
+
+static float hh_sin_tab[65536];
+static int hh_sin_ready;
+
+/* Mth.sin / Mth.cos: the 65536 entry table of the game, not libm. */
+static float hh_sin(float x)
+{
+    if (!hh_sin_ready) {
+        int i;
+
+        for (i = 0; i < 65536; i++) hh_sin_tab[i] = (float)sin((double)i / 10430.378350470453);
+        hh_sin_ready = 1;
+    }
+    return hh_sin_tab[(int)((long long)((double)x * 10430.378350470453) & 65535LL)];
+}
+
+static float hh_cos(float x)
+{
+    (void)hh_sin(0.0f);
+    return hh_sin_tab[(int)((long long)((double)x * 10430.378350470453 + 16384.0) & 65535LL)];
+}
+
+#define HH_PI 3.14159274f
+#define HH_TWO_PI 6.28318548f
+
+static float hh_clamp(float v, float lo, float hi) { return v < lo ? lo : (v < hi ? v : hi); }
+
+static void hm_ident(HMat *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->m[0] = a->m[5] = a->m[10] = a->m[15] = 1.0f;
+}
+
+/* PoseStack.translate: M = M * T */
+static void hm_translate(HMat *a, float x, float y, float z)
+{
+    int r;
+
+    for (r = 0; r < 4; r++) a->m[12 + r] += a->m[r] * x + a->m[4 + r] * y + a->m[8 + r] * z;
+}
+
+static void hm_scale(HMat *a, float x, float y, float z)
+{
+    int r;
+
+    for (r = 0; r < 4; r++) { a->m[r] *= x; a->m[4 + r] *= y; a->m[8 + r] *= z; }
+}
+
+/* M = M * R for a rotation given as a 3x3 (row major) */
+static void hm_mul3(HMat *a, const float r[9])
+{
+    float c[12];
+    int i, j, k;
+
+    for (j = 0; j < 3; j++) {
+        for (i = 0; i < 4; i++) {
+            float s = 0.0f;
+
+            for (k = 0; k < 3; k++) s += a->m[k * 4 + i] * r[k * 3 + j];
+            c[j * 4 + i] = s;
+        }
+    }
+    memcpy(a->m, c, sizeof(c));
+}
+
+/* PoseStack.rotateDegrees(Axis.XP/YP/ZP, deg); a negative angle is Axis.XN etc. */
+static void hm_rot(HMat *a, int axis, float deg)
+{
+    float rad = deg * 0.017453292f, c = cosf(rad), s = sinf(rad), r[9];
+
+    memset(r, 0, sizeof(r));
+    if (axis == 0) { r[0] = 1; r[4] = c; r[5] = -s; r[7] = s; r[8] = c; }
+    else if (axis == 1) { r[0] = c; r[2] = s; r[4] = 1; r[6] = -s; r[8] = c; }
+    else { r[0] = c; r[1] = -s; r[3] = s; r[4] = c; r[8] = 1; }
+    hm_mul3(a, r);
+}
+
+static void hm_apply(const HMat *a, const float p[3], float out[3])
+{
+    out[0] = a->m[0] * p[0] + a->m[4] * p[1] + a->m[8] * p[2] + a->m[12];
+    out[1] = a->m[1] * p[0] + a->m[5] * p[1] + a->m[9] * p[2] + a->m[13];
+    out[2] = a->m[2] * p[0] + a->m[6] * p[1] + a->m[10] * p[2] + a->m[14];
+}
+
+/* ItemUseAnimation ids */
+enum { HUA_NONE, HUA_EAT, HUA_DRINK, HUA_BLOCK, HUA_BOW, HUA_TRIDENT, HUA_CROSSBOW, HUA_SPYGLASS,
+    HUA_TOOT_HORN, HUA_BRUSH, HUA_BUNDLE, HUA_SPEAR };
+enum { HK_EMPTY, HK_ITEM, HK_CROSSBOW };
+
+typedef struct {
+    int right_main;              /* the main arm is the right one */
+    float partial;
+    float attack;                /* avatarRenderState.swingAnimation */
+    int attack_hand;             /* 0 main, 1 off */
+    float h[2], oh[2];           /* mainHandHeight, oldMainHandHeight, off hand */
+    float swap_scale[2];         /* swapAnimationScale of the item (1.0 for all) */
+    float view_x, view_y, x_bob, y_bob;
+    int using_item, use_hand, use_remaining;
+    int use_dur[2], charge_dur[2];
+    int spin;                    /* isAutoSpinAttack */
+    int kind[2];                 /* HK_ */
+    int anim[2];                 /* HUA_ of the item in the hand */
+    int shield[2];               /* the item is a shield (BLOCK without the sword pose) */
+    int sel[2];                  /* HandRenderSelection: hand drawn */
+} HHandIn;
+
+static float hh_lerp(float a, float p0, float p1) { return p0 + a * (p1 - p0); }
+
+static void hh_item_arm_transform(HMat *m, int invert, float inv_h)
+{
+    hm_translate(m, (float)invert * 0.56f, -0.52f + inv_h * -0.6f, -0.72f);
+}
+
+static void hh_attack_transform(HMat *m, int invert, float attack)
+{
+    float y = hh_sin(attack * attack * HH_PI);
+    float xz = hh_sin((float)sqrt((double)attack) * HH_PI);
+
+    hm_rot(m, 1, (float)invert * (45.0f + y * -20.0f));
+    hm_rot(m, 2, (float)invert * xz * -20.0f);
+    hm_rot(m, 0, xz * -80.0f);
+    hm_rot(m, 1, (float)invert * -45.0f);
+}
+
+static void hh_swing_arm(HMat *m, float anim, int invert)
+{
+    float sq = (float)sqrt((double)anim);
+    float xs = -0.4f * hh_sin(sq * HH_PI);
+    float ys = 0.2f * hh_sin(sq * HH_TWO_PI);
+    float zs = -0.2f * hh_sin(anim * HH_PI);
+
+    hm_translate(m, (float)invert * xs, ys, zs);
+    hh_attack_transform(m, invert, anim);
+}
+
+static void hh_eat_transform(HMat *m, float partial, int invert, int remaining, int use_dur)
+{
+    float cur = (float)remaining - partial + 1.0f;
+    float scaled = cur / (float)use_dur;
+    float jiggle;
+
+    if (scaled < 0.8f) hm_translate(m, 0.0f, fabsf(hh_cos(cur / 4.0f * HH_PI) * 0.1f), 0.0f);
+    jiggle = 1.0f - (float)pow((double)scaled, 27.0);
+    hm_translate(m, jiggle * 0.6f * (float)invert, jiggle * -0.5f, jiggle * 0.0f);
+    hm_rot(m, 1, (float)invert * jiggle * 90.0f);
+    hm_rot(m, 0, jiggle * 10.0f);
+    hm_rot(m, 2, (float)invert * jiggle * 30.0f);
+}
+
+static void hh_brush_transform(HMat *m, float partial, int right, int remaining)
+{
+    float rem = fmodf((float)remaining, 10.0f);
+    float delta = rem - partial + 1.0f;
+    float scaled = 1.0f - delta / 10.0f;
+    float angle = -15.0f + 75.0f * hh_cos(scaled * 2.0f * HH_PI);
+
+    if (!right) {
+        hm_translate(m, 0.1f, 0.83f, 0.35f);
+        hm_rot(m, 0, -80.0f);
+        hm_rot(m, 1, -90.0f);
+        hm_rot(m, 0, angle);
+        hm_translate(m, -0.3f, 0.22f, 0.35f);
+    } else {
+        hm_translate(m, -0.25f, 0.22f, 0.35f);
+        hm_rot(m, 0, -80.0f);
+        hm_rot(m, 1, 90.0f);
+        hm_rot(m, 2, 0.0f);
+        hm_rot(m, 0, angle);
+    }
+}
+
+/* the shake and push shared by the bow, the crossbow and the trident */
+static void hh_charge_shake(HMat *m, float held, float power, float push)
+{
+    if (power > 0.1f) {
+        float shake = hh_sin((held - 0.1f) * 1.3f) * (power - 0.1f);
+
+        hm_translate(m, shake * 0.0f, shake * 0.004f, shake * 0.0f);
+    }
+    hm_translate(m, 0.0f, 0.0f, power * push);
+    hm_scale(m, 1.0f, 1.0f, 1.0f + power * 0.2f);
+}
+
+/* renderPlayerArm: the pose of the arm model (the origin of the model part tree) */
+static void hh_player_arm(HMat *m, int right, float inv_h, float attack)
+{
+    float invert = right ? 1.0f : -1.0f;
+    float sq = (float)sqrt((double)attack);
+    float xs = -0.3f * hh_sin(sq * HH_PI);
+    float ys = 0.4f * hh_sin(sq * HH_TWO_PI);
+    float zs = -0.4f * hh_sin(attack * HH_PI);
+    float zr = hh_sin(attack * attack * HH_PI);
+    float yr = hh_sin(sq * HH_PI);
+
+    hm_translate(m, invert * (xs + 0.64000005f), ys + -0.6f + inv_h * -0.6f, zs + -0.71999997f);
+    hm_rot(m, 1, invert * 45.0f);
+    hm_rot(m, 1, invert * yr * 70.0f);
+    hm_rot(m, 2, invert * zr * -20.0f);
+    hm_translate(m, invert * -1.0f, 3.6f, 3.5f);
+    hm_rot(m, 2, invert * 120.0f);
+    hm_rot(m, 0, 200.0f);
+    hm_rot(m, 1, invert * -135.0f);
+    hm_translate(m, invert * 5.6f, 0.0f, 0.0f);
+}
+
+/* submitHandsWithItems + submitArmWithItem for one hand: the pose at which the item (or the
+ * arm model, is_arm = 1) is submitted. Returns 0 when the hand draws nothing. Not ported:
+ * maps (drawn as plain items), the spear use and stab animations (SpearAnimations), the
+ * spyglass scope and the charged crossbow of a loaded bolt (see the README). */
+static int hh_hand_pose(const HHandIn *in, int hand, HMat *out, int *is_arm)
+{
+    HMat m;
+    int main = hand == 0, right = main ? in->right_main : !in->right_main, invert = right ? 1 : -1;
+    float attack = in->attack_hand == hand ? in->attack : 0.0f;
+    float inv_h = in->swap_scale[hand] * (1.0f - hh_lerp(in->partial, in->oh[hand], in->h[hand]));
+    int using_hand = in->using_item && in->use_remaining > 0 && in->use_hand == hand;
+
+    *is_arm = 0;
+    if (!in->sel[hand]) return 0;
+    hm_ident(&m);
+    hm_rot(&m, 0, (in->view_x - in->x_bob) * 0.1f);
+    hm_rot(&m, 1, (in->view_y - in->y_bob) * 0.1f);
+    if (in->kind[hand] == HK_EMPTY) {
+        if (!main) return 0;
+        hh_player_arm(&m, right, inv_h, attack);
+        *is_arm = 1;
+    } else if (in->kind[hand] == HK_CROSSBOW) {
+        hh_item_arm_transform(&m, invert, inv_h);
+        if (using_hand) {
+            float held = (float)in->use_dur[hand] - ((float)in->use_remaining - in->partial + 1.0f);
+            float power = held / (float)in->charge_dur[hand];
+
+            hm_translate(&m, (float)invert * -0.4785682f, -0.094387f, 0.05731531f);
+            hm_rot(&m, 0, -11.935f);
+            hm_rot(&m, 1, (float)invert * 65.3f);
+            hm_rot(&m, 2, (float)invert * -9.785f);
+            if (power > 1.0f) power = 1.0f;
+            hh_charge_shake(&m, held, power, 0.04f);
+            hm_rot(&m, 1, -(float)invert * 45.0f);
+        } else {
+            hh_swing_arm(&m, attack, invert);
+        }
+    } else if (using_hand) {
+        int a = in->anim[hand];
+        float held = (float)in->use_dur[hand] - ((float)in->use_remaining - in->partial + 1.0f);
+
+        if (a != HUA_EAT && a != HUA_DRINK && a != HUA_SPEAR) hh_item_arm_transform(&m, invert, inv_h);
+        switch (a) {
+        case HUA_EAT:
+        case HUA_DRINK:
+            hh_eat_transform(&m, in->partial, invert, in->use_remaining, in->use_dur[hand]);
+            hh_item_arm_transform(&m, invert, inv_h);
+            break;
+        case HUA_BLOCK:
+            if (!in->shield[hand]) {
+                hm_translate(&m, (float)invert * -0.14142136f, 0.08f, 0.14142136f);
+                hm_rot(&m, 0, -102.25f);
+                hm_rot(&m, 1, (float)invert * 13.365f);
+                hm_rot(&m, 2, (float)invert * 78.05f);
+            }
+            break;
+        case HUA_BOW: {
+            float power = held / 20.0f;
+
+            hm_translate(&m, (float)invert * -0.2785682f, 0.18344387f, 0.15731531f);
+            hm_rot(&m, 0, -13.935f);
+            hm_rot(&m, 1, (float)invert * 35.3f);
+            hm_rot(&m, 2, (float)invert * -9.785f);
+            power = (power * power + power * 2.0f) / 3.0f;
+            if (power > 1.0f) power = 1.0f;
+            hh_charge_shake(&m, held, power, 0.04f);
+            hm_rot(&m, 1, -(float)invert * 45.0f);
+            break;
+        }
+        case HUA_TRIDENT: {
+            float power = held / 10.0f;
+
+            hm_translate(&m, (float)invert * -0.5f, 0.7f, 0.1f);
+            hm_rot(&m, 0, -55.0f);
+            hm_rot(&m, 1, (float)invert * 35.3f);
+            hm_rot(&m, 2, (float)invert * -9.785f);
+            if (power > 1.0f) power = 1.0f;
+            hh_charge_shake(&m, held, power, 0.2f);
+            hm_rot(&m, 1, -(float)invert * 45.0f);
+            break;
+        }
+        case HUA_BRUSH:
+            hh_brush_transform(&m, in->partial, right, in->use_remaining);
+            break;
+        case HUA_BUNDLE:
+            hh_swing_arm(&m, attack, invert);
+            break;
+        case HUA_SPEAR:
+            hm_translate(&m, (float)invert * 0.56f, -0.52f, -0.72f);   /* SpearAnimations.firstPersonUse not ported */
+            break;
+        default: break;
+        }
+    } else if (in->spin) {
+        hh_item_arm_transform(&m, invert, inv_h);
+        hm_translate(&m, (float)invert * -0.4f, 0.8f, 0.3f);
+        hm_rot(&m, 1, (float)invert * 65.0f);
+        hm_rot(&m, 2, (float)invert * -85.0f);
+    } else {
+        hh_item_arm_transform(&m, invert, inv_h);
+        if (in->attack_hand == hand) hh_swing_arm(&m, attack, invert);
+    }
+    *out = m;
+    return 1;
+}
+
+/* ---- the animation state (FirstPersonHandsAndItems.tick, LivingEntity.SwingState) ---- */
+
+typedef struct {
+    int vis[2];                  /* item ids shown (0 empty) */
+    float h[2], oh[2];           /* mainHandHeight / offHandHeight and their old values */
+    int sw_active, sw_hand, sw_ticks, sw_dur;
+    float sw_anim, sw_old;
+    int swing_seen;
+    int use_on, use_remaining, use_dur, use_item, use_anim;
+    int use_cool;
+    int force_attack;            /* dev: a pinned swing/use frame */
+} HHands;
+
+typedef struct {
+    int item[2];                 /* the items the player holds now (0 empty) */
+    float swap_scale;            /* Player.getItemSwapScale(1) */
+    int swing_count;             /* mc_local_player_swing_count */
+    int use_key;                 /* the use key is held and the use is possible */
+    int use_anim, use_dur;       /* of the main hand item, from hh_classify_item */
+} HHandsTick;
+
+static void hh_swing_start(HHands *s, int hand)
+{
+    /* SwingState.startIfAble(hand, WHACK, 6) */
+    if (s->sw_active && s->sw_ticks <= s->sw_dur / 2 && s->sw_ticks > 0) return;
+    if (!s->sw_active || s->sw_hand != hand) { s->sw_old = 0.0f; s->sw_anim = 0.0f; }
+    s->sw_active = 1;
+    s->sw_hand = hand;
+    s->sw_dur = 6;
+    s->sw_ticks = 0;
+}
+
+/* SwingState.tick */
+static void hh_swing_tick(HHands *s)
+{
+    s->sw_old = s->sw_anim;
+    if (s->sw_active) {
+        float a = (float)s->sw_ticks / (float)s->sw_dur;
+
+        s->sw_anim = a < 1.0f ? a : 1.0f;
+        if (s->sw_ticks++ > s->sw_dur) { s->sw_active = 0; s->sw_anim = 0.0f; }
+    } else {
+        s->sw_anim = 0.0f;
+    }
+}
+
+static float hh_swing_value(const HHands *s, float partial)
+{
+    return s->sw_anim >= s->sw_old ? hh_lerp(partial, s->sw_old, s->sw_anim)
+                                   : hh_lerp(partial, s->sw_old, s->sw_anim + 1.0f);
+}
+
+static void hh_tick(HHands *s, const HHandsTick *t)
+{
+    float target[2];
+    int hand;
+
+    if (s->swing_seen == -1) s->swing_seen = t->swing_count;
+    if (t->swing_count != s->swing_seen) {
+        s->swing_seen = t->swing_count;
+        hh_swing_start(s, 0);
+    }
+    hh_swing_tick(s);
+    s->oh[0] = s->h[0];
+    s->oh[1] = s->h[1];
+    target[0] = s->vis[0] != t->item[0] ? 0.0f : t->swap_scale * t->swap_scale * t->swap_scale;
+    target[1] = s->vis[1] != t->item[1] ? 0.0f : 1.0f;
+    for (hand = 0; hand < 2; hand++) {
+        s->h[hand] += hh_clamp(target[hand] - s->h[hand], -0.4f, 0.4f);
+        if (s->h[hand] < 0.1f) s->vis[hand] = t->item[hand];
+    }
+    /* the use of the main hand item: Minecraft.startUseItem, then LivingEntity.tickUsingItem */
+    if (s->use_cool > 0) s->use_cool--;
+    if (s->use_on) {
+        if (!t->use_key || s->use_item != t->item[0]) {
+            s->use_on = 0;
+        } else if (--s->use_remaining <= 0) {
+            s->use_on = 0;
+            s->use_cool = 4;
+        }
+    } else if (t->use_key && t->use_anim != HUA_NONE && s->use_cool == 0 && s->vis[0] == t->item[0]) {
+        s->use_on = 1;
+        s->use_item = t->item[0];
+        s->use_anim = t->use_anim;
+        s->use_dur = t->use_dur;
+        s->use_remaining = t->use_dur;
+    }
+}
+
+/* ItemUseAnimation and use duration of an item by its registry name: the stack components
+ * that carry them are not decoded by MEDIUM, so this is a table of the vanilla items. */
+static int hh_classify_item(const char *key, int food, int *dur, int *shield, int *crossbow)
+{
+    static const char *const eat[] = {"apple", "bread", "beef", "porkchop", "chicken", "mutton",
+        "rabbit", "cod", "salmon", "potato", "carrot", "beetroot", "melon_slice", "sweet_berries",
+        "glow_berries", "cookie", "pumpkin_pie", "stew", "soup", "rotten_flesh", "spider_eye",
+        "tropical_fish", "pufferfish", "chorus_fruit", "dried_kelp"};
+    static const char *const always[] = {"golden_apple", "chorus_fruit", "suspicious_stew"};
+    size_t i;
+
+    *dur = 0; *shield = 0; *crossbow = 0;
+    if (key == NULL) return HUA_NONE;
+    if (strncmp(key, "minecraft:", 10) == 0) key += 10;
+    if (strcmp(key, "shield") == 0) { *dur = 72000; *shield = 1; return HUA_BLOCK; }
+    if (strcmp(key, "bow") == 0) { *dur = 72000; return HUA_BOW; }
+    if (strcmp(key, "trident") == 0) { *dur = 72000; return HUA_TRIDENT; }
+    if (strcmp(key, "brush") == 0) { *dur = 200; return HUA_BRUSH; }
+    if (strcmp(key, "crossbow") == 0) { *dur = 72000; *crossbow = 1; return HUA_CROSSBOW; }
+    if (strcmp(key, "potion") == 0 || strcmp(key, "milk_bucket") == 0) { *dur = 32; return HUA_DRINK; }
+    if (strcmp(key, "honey_bottle") == 0) { *dur = 40; return HUA_DRINK; }
+    if (strcmp(key, "dried_kelp") == 0 && food < 20) { *dur = 16; return HUA_EAT; }
+    for (i = 0; i < sizeof(eat) / sizeof(eat[0]); i++) {
+        if (strstr(key, eat[i]) != NULL && strstr(key, "seeds") == NULL && strstr(key, "block") == NULL &&
+            strstr(key, "sword") == NULL && strstr(key, "bucket") == NULL && strstr(key, "bowl") == NULL) {
+            size_t k;
+            int ok = food < 20;
+
+            for (k = 0; k < sizeof(always) / sizeof(always[0]); k++) {
+                if (strstr(key, always[k]) != NULL) ok = 1;
+            }
+            if (!ok) return HUA_NONE;
+            *dur = 32;
+            return HUA_EAT;
+        }
+    }
+    return HUA_NONE;
+}
+
+/* ---- the arm model (PlayerModel arm and sleeve cubes) ---- */
+
+typedef struct {
+    float p[4][3];
+    float uv[4][2];
+    float n[3];
+    uint32_t tint;
+    float depth;
+} HhQuad;
+
+#define HH_MAX_QUADS 600
+
+/* ModelPart.Cube: six polygons from the texture offset, the corner and the size in model
+ * pixels, grown on each side; fills the vertices in the order of the game. */
+static int hh_cube(HhQuad *out, int n, int tu, int tv, float x, float y, float z, float w, float h,
+    float d, float grow)
+{
+    float minx = x - grow, miny = y - grow, minz = z - grow, maxx = x + w + grow, maxy = y + h + grow,
+        maxz = z + d + grow;
+    float v[8][3] = {{minx, miny, minz}, {maxx, miny, minz}, {maxx, maxy, minz}, {minx, maxy, minz},
+        {minx, miny, maxz}, {maxx, miny, maxz}, {maxx, maxy, maxz}, {minx, maxy, maxz}};
+    float u1 = (float)tu + d, u2 = u1 + w, u22 = u2 + w, u3 = u2 + d, u4 = u3 + w;
+    float v1 = (float)tv + d, v2 = v1 + h;
+    /* polygon: vertex indices, U0 V0 U1 V1, normal */
+    static const int idx[6][4] = {{5, 4, 0, 1}, {2, 3, 7, 6}, {0, 4, 7, 3}, {1, 0, 3, 2}, {5, 1, 2, 6},
+        {4, 5, 6, 7}};
+    static const float nrm[6][3] = {{0, -1, 0}, {0, 1, 0}, {-1, 0, 0}, {0, 0, -1}, {1, 0, 0}, {0, 0, 1}};
+    float tex[6][4];
+    int f, k, c;
+
+    tex[0][0] = u1; tex[0][1] = (float)tv; tex[0][2] = u2; tex[0][3] = v1;
+    tex[1][0] = u2; tex[1][1] = v1; tex[1][2] = u22; tex[1][3] = (float)tv;
+    tex[2][0] = (float)tu; tex[2][1] = v1; tex[2][2] = u1; tex[2][3] = v2;
+    tex[3][0] = u1; tex[3][1] = v1; tex[3][2] = u2; tex[3][3] = v2;
+    tex[4][0] = u2; tex[4][1] = v1; tex[4][2] = u3; tex[4][3] = v2;
+    tex[5][0] = u3; tex[5][1] = v1; tex[5][2] = u4; tex[5][3] = v2;
+    for (f = 0; f < 6 && n < HH_MAX_QUADS; f++) {
+        HhQuad *q = &out[n++];
+
+        for (k = 0; k < 4; k++) {
+            for (c = 0; c < 3; c++) q->p[k][c] = v[idx[f][k]][c] / 16.0f;
+        }
+        q->uv[0][0] = tex[f][2] / 64.0f; q->uv[0][1] = tex[f][1] / 64.0f;
+        q->uv[1][0] = tex[f][0] / 64.0f; q->uv[1][1] = tex[f][1] / 64.0f;
+        q->uv[2][0] = tex[f][0] / 64.0f; q->uv[2][1] = tex[f][3] / 64.0f;
+        q->uv[3][0] = tex[f][2] / 64.0f; q->uv[3][1] = tex[f][3] / 64.0f;
+        for (c = 0; c < 3; c++) q->n[c] = nrm[f][c];
+        q->tint = 0xFFFFFFU;
+    }
+    return n;
+}
+
+/* The arm and its sleeve as the model part tree: pivot (-5 2 0) / (5 2 0), zRot +-0.1 */
+static int hh_arm_cubes(HhQuad *out, int right, int slim)
+{
+    int n = 0, first;
+    float w = slim ? 3.0f : 4.0f;
+    float x = right ? (slim ? -2.0f : -3.0f) : -1.0f;
+    HMat m;
+    float zr = right ? 0.1f : -0.1f, c = cosf(zr), s = sinf(zr);
+    int i, k;
+
+    n = hh_cube(out, n, right ? 40 : 32, right ? 16 : 48, x, -2.0f, -2.0f, w, 12.0f, 4.0f, 0.0f);
+    n = hh_cube(out, n, right ? 40 : 48, right ? 32 : 48, x, -2.0f, -2.0f, w, 12.0f, 4.0f, 0.25f);
+    first = 0;
+    /* ModelPart.translateAndRotate: translate(pivot / 16), then rotationZYX */
+    hm_ident(&m);
+    hm_translate(&m, (right ? -5.0f : 5.0f) / 16.0f, 2.0f / 16.0f, 0.0f);
+    m.m[0] = c; m.m[1] = s; m.m[4] = -s; m.m[5] = c;
+    for (i = first; i < n; i++) {
+        float nn[3];
+
+        for (k = 0; k < 4; k++) {
+            float t[3];
+
+            hm_apply(&m, out[i].p[k], t);
+            memcpy(out[i].p[k], t, sizeof(t));
+        }
+        nn[0] = c * out[i].n[0] - s * out[i].n[1];
+        nn[1] = s * out[i].n[0] + c * out[i].n[1];
+        nn[2] = out[i].n[2];
+        memcpy(out[i].n, nn, sizeof(nn));
+    }
+    return n;
+}
+
+typedef struct {
+    int gw, gh;                  /* GUI size the vertices are written in */
+    float aspect;
+    float light;                 /* lightmap brightness 0..1 */
+    float warm;                  /* block light warmth 0..1 */
+    float dir[2][3];             /* the two diffuse lights in camera space */
+    const char *skin;            /* textures/entity/player/{wide,slim}/NAME */
+    int slim;
+} HHandsView;
+
+/* Projects the quads (camera space, the hand projection: fov 70, near 0.05), culls the back
+ * faces, lights them like entities (Lighting.java two lights + the lightmap) and emits them
+ * far to near into the HUD batch. Painter order replaces the depth buffer the game clears
+ * for the hand pass. */
+static void hh_emit(HhQuad *q, int n, const HHandsView *v)
+{
+    int idx[HH_MAX_QUADS], i, k, c;
+    float th = tanf(35.0f * 0.017453292f);
+
+    for (i = 0; i < n; i++) {
+        float cen[3] = {0, 0, 0}, nn[3], len;
+
+        idx[i] = i;
+        for (k = 0; k < 4; k++) for (c = 0; c < 3; c++) cen[c] += q[i].p[k][c] * 0.25f;
+        len = sqrtf(q[i].n[0] * q[i].n[0] + q[i].n[1] * q[i].n[1] + q[i].n[2] * q[i].n[2]);
+        for (c = 0; c < 3; c++) nn[c] = len > 0.0f ? q[i].n[c] / len : 0.0f;
+        /* facing: normal against the direction to the eye (the origin) */
+        if (nn[0] * -cen[0] + nn[1] * -cen[1] + nn[2] * -cen[2] <= 0.0f) { q[i].depth = 1e9f; continue; }
+        q[i].depth = -cen[2];
+        for (c = 0; c < 3; c++) q[i].n[c] = nn[c];
+    }
+    for (;;) {                   /* insertion sort, farthest first (n is small) */
+        int swapped = 0;
+
+        for (i = 0; i + 1 < n; i++) {
+            if (q[idx[i]].depth < q[idx[i + 1]].depth) {
+                int t = idx[i]; idx[i] = idx[i + 1]; idx[i + 1] = t; swapped = 1;
+            }
+        }
+        if (!swapped) break;
+    }
+    for (i = 0; i < n; i++) {
+        const HhQuad *a = &q[idx[i]];
+        float shade, tint[3], ext = 0.0f;
+        int ok = a->depth < 1e8f, div, si, ti, behind = 0;
+        uint32_t col;
+
+        if (!ok) continue;
+        for (k = 0; k < 4; k++) {
+            float z = -a->p[k][2], x, y;
+
+            if (z < 0.05f) { behind = 1; continue; }
+            x = a->p[k][0] / (z * th * v->aspect) * 0.5f * (float)v->gw;
+            y = a->p[k][1] / (z * th) * 0.5f * (float)v->gh;
+            if (fabsf(x) > ext) ext = fabsf(x);
+            if (fabsf(y) > ext) ext = fabsf(y);
+        }
+        shade = hud_diffuse(a->n, v->dir[0], v->dir[1]) * v->light;
+        for (c = 0; c < 3; c++) tint[c] = (float)((a->tint >> (16 - 8 * c)) & 255U) * shade;
+        tint[1] *= 1.0f - 0.15f * v->warm; tint[2] *= 1.0f - 0.35f * v->warm;
+        col = 0xFF000000U | ((uint32_t)(tint[0] > 255.0f ? 255.0f : tint[0]) << 16) |
+            ((uint32_t)(tint[1] > 255.0f ? 255.0f : tint[1]) << 8) |
+            (uint32_t)(tint[2] > 255.0f ? 255.0f : tint[2]);
+        /* the batch interpolates texture coordinates in screen space: a large quad is cut
+         * into cells so that the perspective error stays below a texel */
+        div = behind ? 8 : (int)ceilf(ext / 12.0f);
+        if (div < 1) div = 1;
+        if (div > 12) div = 12;
+        for (ti = 0; ti < div; ti++) {
+            for (si = 0; si < div; si++) {
+                float cell[8][5], out[8][5];
+                int m = 0, j, nin = 4;
+                float s0 = (float)si / (float)div, s1 = (float)(si + 1) / (float)div;
+                float t0 = (float)ti / (float)div, t1 = (float)(ti + 1) / (float)div;
+                const float ss[4] = {s0, s1, s1, s0}, tt[4] = {t0, t0, t1, t1};
+
+                for (j = 0; j < 4; j++) {
+                    float u = ss[j], w = tt[j];
+
+                    for (c = 0; c < 3; c++) {
+                        float lo = a->p[0][c] + (a->p[1][c] - a->p[0][c]) * u;
+                        float hi = a->p[3][c] + (a->p[2][c] - a->p[3][c]) * u;
+
+                        cell[j][c] = lo + (hi - lo) * w;
+                    }
+                    for (c = 0; c < 2; c++) {
+                        float lo = a->uv[0][c] + (a->uv[1][c] - a->uv[0][c]) * u;
+                        float hi = a->uv[3][c] + (a->uv[2][c] - a->uv[3][c]) * u;
+
+                        cell[j][3 + c] = lo + (hi - lo) * w;
+                    }
+                }
+                /* clip against the near plane z = -0.05 (Sutherland-Hodgman) */
+                for (j = 0; j < nin; j++) {
+                    const float *p0 = cell[j], *p1 = cell[(j + 1) % nin];
+                    int in0 = -p0[2] >= 0.05f, in1 = -p1[2] >= 0.05f;
+
+                    if (in0) { memcpy(out[m++], p0, sizeof(out[0])); }
+                    if (in0 != in1) {
+                        float t = (-0.05f - p0[2]) / (p1[2] - p0[2]);
+
+                        for (c = 0; c < 5; c++) out[m][c] = p0[c] + (p1[c] - p0[c]) * t;
+                        m++;
+                    }
+                }
+                if (m < 3) continue;
+                for (j = 0; j < m; j++) {
+                    float z = -out[j][2];
+
+                    out[j][0] = (out[j][0] / (z * th * v->aspect) * 0.5f + 0.5f) * (float)v->gw;
+                    out[j][1] = (0.5f - out[j][1] / (z * th) * 0.5f) * (float)v->gh;
+                }
+                {
+                    int first = 1, kk = 1;
+
+                    /* a fan of quads: (0 1 2 3), (0 3 4 5), ...; a short last quad repeats its corner */
+                    while (kk + 1 < m) {
+                        int q2 = kk + 1, q3 = kk + 2 < m ? kk + 2 : kk + 1, vi[4], e;
+
+                        vi[0] = 0; vi[1] = kk; vi[2] = q2; vi[3] = q3;
+                        for (e = 0; e < 4; e++) {
+                            hud_vert(out[vi[e]][0], out[vi[e]][1], 0.0f, out[vi[e]][3], out[vi[e]][4], col);
+                        }
+                        kk += 2;
+                        first = 0;
+                    }
+                    (void)first;
+                }
+            }
+        }
+    }
+}
+
+/* the camera-space light directions of the world lights (yaw, pitch in degrees) */
+static void hh_light_dirs(float yaw_deg, float pitch_deg, float out[2][3])
+{
+    static const float L[2][3] = {{0.2f, 1.0f, -0.7f}, {-0.2f, 1.0f, 0.7f}};
+    float y = yaw_deg * 0.017453292f, p = pitch_deg * 0.017453292f;
+    float f[3] = {-sinf(y) * cosf(p), -sinf(p), cosf(y) * cosf(p)};
+    float r[3] = {-cosf(y), 0.0f, -sinf(y)};
+    float u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        out[i][0] = L[i][0] * r[0] + L[i][1] * r[1] + L[i][2] * r[2];
+        out[i][1] = L[i][0] * u[0] + L[i][1] * u[1] + L[i][2] * u[2];
+        out[i][2] = -(L[i][0] * f[0] + L[i][1] * f[1] + L[i][2] * f[2]);
+    }
+}
+
+/* The textured quads of the held item in camera space for a hand pose */
+static int hh_item_quads(HhQuad *out, const HItemMesh *mesh, const HMat *pose, int left)
+{
+    int n = 0, pi, qi, k, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        HDisp d = part->disp[left && part->disp[HD_FP_LEFT].present ? HD_FP_LEFT : HD_FP_RIGHT];
+
+        if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }
+        for (qi = 0; qi < part->nq && n < HH_MAX_QUADS; qi++) {
+            const Quad *q = &part->q[qi];
+            HhQuad *o = &out[n++];
+            float e1[3], e2[3];
+
+            for (k = 0; k < 4; k++) {
+                float t[3];
+
+                hud_display_point(&d, q->p[k], t);
+                hm_apply(pose, t, o->p[k]);
+                o->uv[k][0] = q->uv[k][0];
+                o->uv[k][1] = q->uv[k][1];
+            }
+            for (c = 0; c < 3; c++) { e1[c] = o->p[1][c] - o->p[0][c]; e2[c] = o->p[2][c] - o->p[1][c]; }
+            o->n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            o->n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            o->n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            o->tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+        }
+    }
+    return n;
+}
+
+
+/* Draws the hands (the item or the arm model of each) into the HUD batch. */
+static void hh_draw(const HHandIn *in, const int item_id[2], const HHandsView *v)
+{
+    static HhQuad quads[HH_MAX_QUADS];
+    int hand;
+
+    for (hand = 0; hand < 2; hand++) {
+        HMat pose;
+        int is_arm, n = 0, left = hand == 0 ? !in->right_main : in->right_main, i, k, c;
+
+        if (!hh_hand_pose(in, hand, &pose, &is_arm)) continue;
+        if (is_arm) {
+            char name[96];
+            Sprite *sp;
+
+            n = hh_arm_cubes(quads, !left, v->slim);
+            snprintf(name, sizeof(name), "entity/player/%s/%s", v->slim ? "slim" : "wide", v->skin);
+            sp = get_sprite(hud_mesher, name);
+            for (i = 0; i < n; i++) {
+                float nn[3];
+
+                for (k = 0; k < 4; k++) {
+                    float t[3];
+
+                    hm_apply(&pose, quads[i].p[k], t);
+                    memcpy(quads[i].p[k], t, sizeof(t));
+                    quads[i].uv[k][0] = sp->u0 + quads[i].uv[k][0] * (sp->u1 - sp->u0);
+                    quads[i].uv[k][1] = sp->v0 + quads[i].uv[k][1] * (sp->v1 - sp->v0);
+                }
+                for (c = 0; c < 3; c++) {
+                    nn[c] = pose.m[c] * quads[i].n[0] + pose.m[4 + c] * quads[i].n[1] + pose.m[8 + c] * quads[i].n[2];
+                }
+                memcpy(quads[i].n, nn, sizeof(nn));
+            }
+        } else {
+            const HItemMesh *mesh = item_id[hand] > 0 ?
+                hud_item_cached(hud_mesher, item_id[hand], left ? HC_FP_LEFT : HC_FP_RIGHT) : NULL;
+
+            if (mesh == NULL) continue;
+            n = hh_item_quads(quads, mesh, &pose, left);
+        }
+        hh_emit(quads, n, v);
+    }
+}
+
+/* ===== HUD HANDS END ===== */
+
+/* ---- the frame: hotbar, status bars, container screens ---- */
+
+typedef struct {
+    int w, h;                /* framebuffer pixels */
+    float mx, my;            /* cursor in framebuffer pixels, top-left origin */
+    int screen;              /* the player inventory screen is open (E) */
+    int show_hud;
+    long tick;
+    McInventory *inv;
+    McPlayerVitals vit;
+    uint32_t flags;          /* McPlayerState.flags */
+    int draw_hands;
+    HHandIn hand_in;
+    int hand_item[2];
+    HHandsView hand_view;
+    const HF3Lines *f3_left, *f3_right;   /* the F3 screen, NULL when off */
+} HudFrame;
+
+typedef struct {
+    int scale, gw, gh;
+    int screen_active;       /* a container screen is drawn */
+    HudScreenLayout layout;
+    int hover_slot;          /* menu slot under the cursor, -1 none */
+    int container_id;
+} HudResult;
+
+static uint32_t hud_hash(uint32_t a)
+{
+    a ^= a >> 16; a *= 0x7feb352dU; a ^= a >> 15; a *= 0x846ca68bU; a ^= a >> 16;
+    return a;
+}
+
+static void hud_draw_stack(const McItemStack *st, int x, int y, int counts)
+{
+    const HItemMesh *mesh;
+
+    if (st == NULL || mc_item_stack_is_empty(st)) return;
+    mesh = hud_item_cached(hud_mesher, st->item_id, HC_GUI);
+    if (mesh != NULL) hud_draw_item_mesh(mesh, (float)x, (float)y, 16.0f);
+    if (counts && st->count != 1) {
+        char s[16];
+
+        snprintf(s, sizeof(s), "%d", (int)st->count);
+        hud_draw_text(x + 19 - 2 - hud_text_width(s), y + 6 + 3, s, 0xFFFFFFFFU, 1);
+    }
+}
+
+static void hud_heart_sprite(char *out, size_t size, const char *kind, int hardcore, int half,
+    int container)
+{
+    if (container) snprintf(out, size, "gui/sprites/hud/heart/container%s", hardcore ? "_hardcore" : "");
+    else snprintf(out, size, "gui/sprites/hud/heart/%s%s%s", kind, hardcore ? "hardcore_" : "",
+        half ? "half" : "full");
+}
+
+static void hud_draw_status(const HudFrame *f, int gw, int gh, const McInventory *inv)
+{
+    const McPlayerVitals *v = &f->vit;
+    HudBars bars = hud_bars(gw, gh, v->max_health, v->health, v->absorption);
+    float total = v->max_health > v->health ? v->max_health : v->health;
+    int absorb_ceil = (int)ceilf(v->absorption), hearts = (int)ceilf((total + (float)absorb_ceil) / 2.0f);
+    int health_ceil = (int)ceilf(v->health), absorb_left = absorb_ceil, i;
+    int armor = 0, regen = (v->effects >> 9) & 1U, hunger = (v->effects >> 16) & 1U;
+    const char *kind = "";
+    char name[160];
+    uint32_t rnd = hud_hash((uint32_t)f->tick);
+
+    if ((v->effects >> 18) & 1U) kind = "poisoned_";
+    else if ((v->effects >> 19) & 1U) kind = "withered_";
+    else if (v->ticks_frozen >= 140) kind = "frozen_";
+    for (i = 36; i < 40; i++) {
+        const McItemStack *st = mc_inventory_item(inv, i);
+
+        if (st != NULL && !mc_item_stack_is_empty(st)) armor += hud_armor_points(mc_item_key(st->item_id));
+    }
+    if (armor > 0) {
+        for (i = 0; i < 10; i++) {
+            int x, y, idx = i * 2 + 1;
+
+            hud_armor_pos(&bars, i, &x, &y);
+            hud_sprite_at(idx < armor ? "gui/sprites/hud/armor_full" :
+                (idx == armor ? "gui/sprites/hud/armor_half" : "gui/sprites/hud/armor_empty"),
+                (float)x, (float)y);
+        }
+    }
+    /* hearts, from the last to the first so absorption takes the highest ones */
+    for (i = hearts - 1; i >= 0; i--) {
+        int x, y;
+        int regen_index = regen ? (int)((uint32_t)f->tick % (uint32_t)ceilf(total + 5.0f)) : -1;
+
+        hud_heart_pos(&bars, i, &x, &y);
+        if (v->health + v->absorption <= 4.0f) y += (int)((rnd >> (i & 15)) & 1U);
+        if (i == regen_index) y -= 2;
+        hud_heart_sprite(name, sizeof(name), "", v->hardcore, 0, 1);
+        hud_sprite_at(name, (float)x, (float)y);
+        if (absorb_left > 0) {
+            int half = absorb_left == absorb_ceil && (absorb_ceil % 2) == 1;
+
+            hud_heart_sprite(name, sizeof(name), "absorbing_", v->hardcore, half, 0);
+            hud_sprite_at(name, (float)x, (float)y);
+            absorb_left -= half ? 1 : 2;
+        } else if (i * 2 + 1 < health_ceil) {
+            hud_heart_sprite(name, sizeof(name), kind, v->hardcore, 0, 0);
+            hud_sprite_at(name, (float)x, (float)y);
+        } else if (i * 2 + 1 == health_ceil) {
+            hud_heart_sprite(name, sizeof(name), kind, v->hardcore, 1, 0);
+            hud_sprite_at(name, (float)x, (float)y);
+        }
+    }
+    /* food */
+    for (i = 0; i < 10; i++) {
+        int x, y, idx = i * 2 + 1;
+        const char *sfx = hunger ? "_hunger" : "";
+
+        hud_food_pos(&bars, i, &x, &y);
+        if (v->saturation <= 0.0f && v->food > 0 && (uint32_t)f->tick % (uint32_t)(v->food * 3 + 1) == 0U) {
+            y += (int)((rnd >> (i + 3)) % 3U) - 1;
+        }
+        snprintf(name, sizeof(name), "gui/sprites/hud/food_empty%s", sfx);
+        hud_sprite_at(name, (float)x, (float)y);
+        if (idx < v->food) snprintf(name, sizeof(name), "gui/sprites/hud/food_full%s", sfx);
+        else if (idx == v->food) snprintf(name, sizeof(name), "gui/sprites/hud/food_half%s", sfx);
+        else continue;
+        hud_sprite_at(name, (float)x, (float)y);
+    }
+    /* air bubbles */
+    if ((f->flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U || v->air_supply < v->max_air) {
+        int air = v->air_supply < 0 ? 0 : v->air_supply;
+        int full = (int)ceilf((float)(air - 2) * 10.0f / (float)v->max_air);
+        int part = (int)ceilf((float)air * 10.0f / (float)v->max_air) - full;
+
+        if (full < 0) full = 0;
+        for (i = 0; i < full + part; i++) {
+            int x, y;
+
+            hud_air_pos(&bars, i, &x, &y);
+            hud_sprite_at(i < full ? "gui/sprites/hud/air" : "gui/sprites/hud/air_bursting",
+                (float)x, (float)y);
+        }
+    }
+    /* experience */
+    hud_sprite_at("gui/sprites/hud/experience_bar_background", (float)bars.xp_x, (float)bars.xp_y);
+    {
+        int w = (int)(v->xp_progress * 183.0f);
+
+        if (w > 182) w = 182;
+        if (w > 0) {
+            hud_blit_sub("gui/sprites/hud/experience_bar_progress", (float)bars.xp_x, (float)bars.xp_y,
+                (float)w, 5.0f, 0.0f, 0.0f, (float)w, 5.0f, 0xFFFFFFFFU);
+        }
+    }
+    if (v->xp_level > 0) {
+        char s[16];
+        int x, y = bars.level_y;
+
+        snprintf(s, sizeof(s), "%d", v->xp_level);
+        x = (gw - hud_text_width(s)) / 2;
+        hud_draw_text(x + 1, y, s, 0xFF000000U, 0);
+        hud_draw_text(x - 1, y, s, 0xFF000000U, 0);
+        hud_draw_text(x, y + 1, s, 0xFF000000U, 0);
+        hud_draw_text(x, y - 1, s, 0xFF000000U, 0);
+        hud_draw_text(x, y, s, 0xFF80FF20U, 0);
+    }
+}
+
+static const char *const HUD_EMPTY_ICON[46] = {
+    [5] = "helmet", [6] = "chestplate", [7] = "leggings", [8] = "boots", [45] = "shield"
+};
+
+/* The inventory-menu slot of an inventory slot for the offhand/armor icon test is by index. */
+static void hud_draw_container(const HudFrame *f, HudResult *r, McInventory *inv, int gw, int gh)
+{
+    HudScreenLayout *l = &r->layout;
+    McMenuInfo info;
+    float gx = f->mx / (float)r->scale, gy = f->my / (float)r->scale;
+    int i;
+    char name[160];
+    const McItemStack *carried = mc_inventory_carried(inv);
+
+    mc_inventory_menu(inv, &info);
+    r->container_id = info.container_id;
+    hud_fill_gradient(0.0f, 0.0f, (float)gw, (float)gh, 0xC0101010U, 0xD0101010U);
+    if (!l->valid) {
+        const char *msg = "This screen is not drawn by the HUD (Esc closes it)";
+
+        hud_draw_text((gw - hud_text_width(msg)) / 2, gh / 2, msg, 0xFFFFFFFFU, 1);
+        return;
+    }
+    if (l->split_rows > 0) {
+        int top = l->split_rows * 18 + 17;
+
+        hud_blit_sub(l->tex, (float)l->left, (float)l->top, 176.0f, (float)top, 0, 0, 176.0f,
+            (float)top, 0xFFFFFFFFU);
+        hud_blit_sub(l->tex, (float)l->left, (float)(l->top + top), 176.0f, 96.0f, 0, 126.0f,
+            176.0f, 96.0f, 0xFFFFFFFFU);
+    } else {
+        hud_blit_sub(l->tex, (float)l->left, (float)l->top, (float)l->w, (float)l->h, 0, 0,
+            (float)l->w, (float)l->h, 0xFFFFFFFFU);
+    }
+    if (l->title != NULL) hud_draw_text(l->left + l->title_x, l->top + l->title_y, l->title, 0xFF404040U, 0);
+    if (l->inv_label_y >= 0 || l->menu_type == MC_MENU_INVENTORY) {
+        if (l->inv_label_y >= 0) hud_draw_text(l->left + 8, l->top + l->inv_label_y, "Inventory", 0xFF404040U, 0);
+    }
+    if (l->menu_type == MC_MENU_FURNACE || l->menu_type == MC_MENU_BLAST_FURNACE ||
+            l->menu_type == MC_MENU_SMOKER) {
+        int lit = 0, lit_total = 0, cook = 0, cook_total = 0;
+
+        (void)mc_inventory_data(inv, 0, &lit); (void)mc_inventory_data(inv, 1, &lit_total);
+        (void)mc_inventory_data(inv, 2, &cook); (void)mc_inventory_data(inv, 3, &cook_total);
+        if (lit > 0) {
+            float p = lit_total == 0 ? 200.0f : (float)lit / (float)lit_total;
+            int h = (int)ceilf(p * 13.0f) + 1;
+
+            if (h > 14) h = 14;
+            hud_blit_sub("gui/sprites/container/furnace/lit_progress", (float)(l->left + 56),
+                (float)(l->top + 36 + 14 - h), 14.0f, (float)h, 0, (float)(14 - h), 14.0f, (float)h,
+                0xFFFFFFFFU);
+        }
+        if (cook_total > 0 && cook > 0) {
+            int w = (int)ceilf((float)cook / (float)cook_total * 24.0f);
+
+            if (w > 24) w = 24;
+            hud_blit_sub("gui/sprites/container/furnace/burn_progress", (float)(l->left + 79),
+                (float)(l->top + 34), (float)w, 16.0f, 0, 0, (float)w, 16.0f, 0xFFFFFFFFU);
+        }
+    }
+    r->hover_slot = hud_screen_hit(l, gx, gy);
+    if (r->hover_slot < 0) r->hover_slot = -1;
+    if (r->hover_slot == MC_SLOT_CLICKED_OUTSIDE) r->hover_slot = -1;
+    for (i = 0; i < l->nslots; i++) {
+        int sx = l->left + l->slot[i].x, sy = l->top + l->slot[i].y, idx = l->slot[i].idx;
+        const McItemStack *st = mc_inventory_slot(inv, info.container_id, idx);
+        int hovered = idx == r->hover_slot;
+
+        if (l->armor_icons && idx < 46 && HUD_EMPTY_ICON[idx] != NULL &&
+                (st == NULL || mc_item_stack_is_empty(st))) {
+            snprintf(name, sizeof(name), "gui/sprites/container/slot/%s", HUD_EMPTY_ICON[idx]);
+            hud_sprite_at(name, (float)sx, (float)sy);
+        }
+        if (hovered) hud_blit_sub("gui/sprites/container/slot_highlight_back", (float)(sx - 4),
+            (float)(sy - 4), 24.0f, 24.0f, 0, 0, 24.0f, 24.0f, 0xFFFFFFFFU);
+        hud_draw_stack(st, sx, sy, 1);
+        if (hovered) hud_blit_sub("gui/sprites/container/slot_highlight_front", (float)(sx - 4),
+            (float)(sy - 4), 24.0f, 24.0f, 0, 0, 24.0f, 24.0f, 0xFFFFFFFFU);
+    }
+    if (carried != NULL && !mc_item_stack_is_empty(carried)) {
+        hud_draw_stack(carried, (int)gx - 8, (int)gy - 8, 1);
+    } else if (r->hover_slot >= 0) {
+        const McItemStack *st = mc_inventory_slot(inv, info.container_id, r->hover_slot);
+
+        if (st != NULL && !mc_item_stack_is_empty(st)) {
+            char text[160];
+            int tw, tx, ty;
+
+            hud_item_display_name(mc_item_key(st->item_id), text, sizeof(text));
+            tw = hud_text_width(text);
+            tx = (int)gx + 12;
+            ty = (int)gy - 12;
+            if (tx + tw + 4 > gw) tx -= 28 + tw;
+            if (ty < 4) ty = 4;
+            hud_fill((float)(tx - 3), (float)(ty - 4), (float)(tx + tw + 3), (float)(ty + 12), 0xF0100010U);
+            hud_fill((float)(tx - 3), (float)(ty - 3), (float)(tx - 2), (float)(ty + 11), 0x505000FFU);
+            hud_fill((float)(tx + tw + 2), (float)(ty - 3), (float)(tx + tw + 3), (float)(ty + 11), 0x505000FFU);
+            hud_fill((float)(tx - 3), (float)(ty - 3), (float)(tx + tw + 3), (float)(ty - 2), 0x505000FFU);
+            hud_fill((float)(tx - 3), (float)(ty + 10), (float)(tx + tw + 3), (float)(ty + 11), 0x5028007FU);
+            hud_draw_text(tx, ty, text, 0xFFFFFFFFU, 1);
+        }
+    }
+}
+
+/* Which container screen (if any) is up for this inventory state. */
+static int hud_active_layout(McInventory *inv, int screen_requested, int gw, int gh,
+    HudScreenLayout *l)
+{
+    McMenuInfo info;
+
+    mc_inventory_menu(inv, &info);
+    if (info.menu_type == MC_MENU_INVENTORY && !screen_requested) return 0;
+    hud_screen_layout(info.menu_type, info.slot_count, l);
+    if (l->valid) hud_screen_place(l, gw, gh);
+    return 1;
+}
+
+/* Builds the whole HUD: main is drawn with the atlas, cross with the inverting
+ * blend of the crosshair. Positions are framebuffer pixels. */
+static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFrame *f, HudResult *r)
+{
+    McInventory *inv = f->inv;
+    int gw, gh, i, selected;
+    size_t start;
+    McMenuInfo info;
+
+    memset(r, 0, sizeof(*r));
+    r->scale = hud_gui_scale(f->w, f->h);
+    gw = hud_gui_dim(f->w, r->scale);
+    gh = hud_gui_dim(f->h, r->scale);
+    r->gw = gw; r->gh = gh;
+    r->hover_slot = -1;
+    hud_mesher = m;
+    hud_batch = main;
+    if (inv == NULL || !f->show_hud) {
+        if (f->f3_left != NULL && f->f3_right != NULL) {
+            int k;
+
+            hf3_draw(f->f3_left, f->f3_right, gw, 1);
+            for (k = 0; k < (int)main->n; k++) {
+                main->v[k].x *= (float)r->scale;
+                main->v[k].y *= (float)r->scale;
+            }
+        }
+        hud_batch = NULL;
+        return;
+    }
+    if (f->draw_hands) {
+        HHandsView hv = f->hand_view;
+
+        hv.gw = gw; hv.gh = gh;
+        hv.aspect = (float)f->w / (float)f->h;
+        hh_draw(&f->hand_in, f->hand_item, &hv);
+    }
+    start = main->n;
+    (void)start;
+    selected = mc_inventory_selected_slot(inv);
+    mc_inventory_menu(inv, &info);
+    {
+        int gm = f->vit.game_mode, sx, sy, ix, iy;
+        int survival = gm == MC_GAME_MODE_SURVIVAL || gm == MC_GAME_MODE_ADVENTURE;
+
+        if (gm != MC_GAME_MODE_SPECTATOR) {
+            hud_hotbar_pos(gw, gh, &sx, &sy);
+            hud_sprite_at("gui/sprites/hud/hotbar", (float)sx, (float)sy);
+            {
+                const McItemStack *off = mc_inventory_item(inv, MC_INVENTORY_SLOT_OFFHAND);
+
+                if (off != NULL && !mc_item_stack_is_empty(off)) {
+                    hud_offhand_pos(gw, gh, &sx, &sy, &ix, &iy);
+                    hud_sprite_at("gui/sprites/hud/hotbar_offhand_left", (float)sx, (float)sy);
+                    hud_draw_stack(off, ix, iy, 1);
+                }
+            }
+            hud_selection_pos(gw, gh, selected, &sx, &sy);
+            hud_sprite_at("gui/sprites/hud/hotbar_selection", (float)sx, (float)sy);
+            for (i = 0; i < HUD_HOTBAR_SLOTS; i++) {
+                hud_hotbar_item_pos(gw, gh, i, &ix, &iy);
+                hud_draw_stack(mc_inventory_item(inv, i), ix, iy, 1);
+            }
+        }
+        if (survival) hud_draw_status(f, gw, gh, inv);
+    }
+    if (hud_active_layout(inv, f->screen, gw, gh, &r->layout)) {
+        r->screen_active = 1;
+        hud_draw_container(f, r, inv, gw, gh);
+    }
+    if (f->f3_left != NULL && f->f3_right != NULL) hf3_draw(f->f3_left, f->f3_right, gw, 1);
+    for (i = 0; i < (int)main->n; i++) {
+        main->v[i].x *= (float)r->scale;
+        main->v[i].y *= (float)r->scale;
+    }
+    hud_batch = cross;
+    if (!r->screen_active) {
+        size_t n0 = cross->n;
+        int k;
+
+        hud_sprite_at("gui/sprites/hud/crosshair", (float)((gw - 15) / 2), (float)((gh - 15) / 2));
+        for (k = (int)n0; k < (int)cross->n; k++) {
+            cross->v[k].x *= (float)r->scale;
+            cross->v[k].y *= (float)r->scale;
+        }
+    }
+    hud_batch = NULL;
+}
+
+/* The destroy stage overlay of a block being broken: a slightly grown cube whose
+ * faces carry the destroy_stage_N texture (the real overlay follows the block's
+ * shape; the cube is exact for full blocks). uv is u0, v0, u1, v1. */
+static void hud_emit_crumble(HVertexBuf *buf, int bx, int by, int bz, const float uv[4])
+{
+    int d, i, c;
+    const double lo[3] = {bx - 0.002, by - 0.002, bz - 0.002};
+    const double hi[3] = {bx + 1.002, by + 1.002, bz + 1.002};
+
+    for (d = 0; d < 6; d++) {
+        HVertex vt[4];
+
+        for (i = 0; i < 4; i++) {
+            double pc[3];
+
+            for (c = 0; c < 3; c++) pc[c] = FACE_CORNER[d][i][c] ? hi[c] : lo[c];
+            hv_set(buf, &vt[i], pc[0], pc[1], pc[2], i < 2 ? uv[0] : uv[2],
+                (i == 0 || i == 3) ? uv[1] : uv[3], 255.0f, 255.0f, 255.0f, 255, 255.0f, 255.0f);
+        }
+        vbuf_push(buf, vt);
+    }
+}
+
+/* registry id of an item by name (0 when unknown); cached */
+static int hud_item_by_key(const char *key)
+{
+    static int cached_id = -1;
+    int i;
+
+    if (cached_id >= 0) return cached_id;
+    cached_id = 0;
+    for (i = 1; i < 1658; i++) {
+        const char *k = mc_item_key(i);
+
+        if (k != NULL && strcmp(k, key) == 0) { cached_id = i; break; }
+    }
+    return cached_id;
+}
+
+/* A dropped item (ItemEntityRenderer): bobbing and spinning, the model with its "ground"
+ * display transform. world position of the entity (feet), age in ticks + partial, the
+ * per-entity bob phase. Quads go into buf with the world lights of Lighting.java. */
+static void hud_emit_item_entity(HVertexBuf *buf, const HItemMesh *mesh, double x, double y, double z,
+    float age, float phase)
+{
+    float bob = sinf(age / 10.0f + phase) * 0.1f + 0.1f;
+    float spin = age / 20.0f + phase, cs = cosf(spin), sn = sinf(spin);
+    int pi, qi, k, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        const HDisp *d = &part->disp[HD_GROUND];
+        float lift = bob + 0.25f * (d->present ? d->sc[1] : 1.0f);
+
+        for (qi = 0; qi < part->nq; qi++) {
+            const Quad *q = &part->q[qi];
+            float w[4][3], e1[3], e2[3], n[3], len, shade;
+            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            HVertex vt[4];
+
+            for (k = 0; k < 4; k++) {
+                float t[3];
+
+                hud_display_point(d, q->p[k], t);
+                /* Axis.YP rotation, then the lift */
+                w[k][0] = t[0] * cs + t[2] * sn;
+                w[k][1] = t[1] + lift;
+                w[k][2] = -t[0] * sn + t[2] * cs;
+            }
+            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (len < 1e-8f) continue;
+            for (c = 0; c < 3; c++) n[c] /= len;
+            shade = hud_diffuse(n, HUD_LIGHT_ITEMS_3D[0], HUD_LIGHT_ITEMS_3D[1]);
+            for (k = 0; k < 4; k++) {
+                hv_set(buf, &vt[k], x + (double)w[k][0], y + (double)w[k][1], z + (double)w[k][2], q->uv[k][0],
+                    q->uv[k][1], (float)((tint >> 16) & 255U) * shade, (float)((tint >> 8) & 255U) * shade,
+                    (float)(tint & 255U) * shade, 255, 255.0f, 0.0f);
+            }
+            vbuf_push(buf, vt);
+        }
+    }
+}
+
+/* ===== HUD END ===== */
 
 /* END PURE C */
 
@@ -3057,6 +5028,36 @@ static const char *const kShaderSource =
         return float4(mix(f.fogColor.rgb, f.skyTop.rgb, t), 1.0);
     }
 
+    struct HIn {
+        float3 pos [[attribute(0)]];
+        float2 uv [[attribute(1)]];
+        float4 color [[attribute(2)]];
+    };
+    struct HOut {
+        float4 position [[position]];
+        float2 uv;
+        float4 color;
+    };
+    vertex HOut vs_hud(HIn in [[stage_in]], constant float4x4 &m [[buffer(1)]]) {
+        HOut o;
+        o.position = m * float4(in.pos, 1.0);
+        o.uv = in.uv;
+        o.color = in.color;
+        return o;
+    }
+    fragment float4 fs_hud(HOut in [[stage_in]], texture2d<float> atlas [[texture(0)]],
+                           sampler smp [[sampler(0)]]) {
+        float4 c = atlas.sample(smp, in.uv) * in.color;
+        if (c.a < 0.004) discard_fragment();
+        return c;
+    }
+    fragment float4 fs_crumble(VOut in [[stage_in]], texture2d<float> atlas [[texture(0)]],
+                               sampler smp [[sampler(0)]]) {
+        float4 c = atlas.sample(smp, in.uv);
+        if (c.a < 0.1) discard_fragment();
+        return float4(c.rgb, 1.0);
+    }
+
     vertex float4 vs_overlay(uint vid [[vertex_id]], constant float2 *p [[buffer(0)]]) {
         return float4(p[vid], 0.0, 1.0);
     }
@@ -3064,28 +5065,6 @@ static const char *const kShaderSource =
         return float4(1.0, 1.0, 1.0, 0.8);
     }
 
-    struct HudIn {
-        float2 pos [[attribute(0)]];
-        float2 uv [[attribute(1)]];
-        float4 color [[attribute(2)]];
-    };
-    struct HudOut {
-        float4 position [[position]];
-        float2 uv;
-        float4 color;
-    };
-    vertex HudOut vs_hud(HudIn in [[stage_in]], constant float2 &scale [[buffer(1)]]) {
-        HudOut o;
-        o.position = float4(in.pos.x * scale.x - 1.0, 1.0 - in.pos.y * scale.y, 0.0, 1.0);
-        o.uv = in.uv;
-        o.color = in.color;
-        return o;
-    }
-    fragment float4 fs_hud(HudOut in [[stage_in]], texture2d<float> font [[texture(0)]],
-                           sampler smp [[sampler(0)]]) {
-        float4 c = font.sample(smp, in.uv);
-        return float4(in.color.rgb * c.rgb, in.color.a * c.a);
-    }
     );
 
 typedef struct {
@@ -3102,7 +5081,7 @@ typedef struct {
 #define FRAMES_IN_FLIGHT 3
 #define MAX_QUADS_PER_DRAW 65536U
 #define DYN_BUFFER_SIZE (512U * 1024U)
-#define HUD_BUFFER_SIZE (1024U * 1024U)
+#define HUD_BUFFER_SIZE (3U * 1024U * 1024U)
 
 /* ---- small math ---- */
 
@@ -3274,6 +5253,8 @@ static int32_t pr_int(PReader *r)
 #define PKT_PLAYER_POSITION 73
 #define PKT_SET_HEALTH 106
 #define PKT_REMOVE_ENTITIES 78
+#define PKT_SET_ENTITY_DATA 101
+#define ENTITY_TYPE_ITEM 72
 #define PKT_SECTION_BLOCKS_UPDATE 86
 
 #define MIN_SECTION (-4)
@@ -3297,6 +5278,20 @@ typedef struct {
     int has_yaw, has_pitch;
     float yaw, pitch;
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
+    int no_hud;          /* --no-hud */
+    int inventory;       /* --inventory: open the player inventory screen */
+    int hotbar;          /* --hotbar N: select hotbar slot N (1-9) */
+    int has_mouse;       /* --mouse X,Y: cursor position in pixels */
+    float mouse_x, mouse_y;
+    int has_tick;        /* --tick N / --partial F: deterministic hand animation frame */
+    long tick;
+    float partial;
+    float fov;           /* --fov DEG */
+    float wait;          /* --wait S: seconds before the screenshot is taken */
+    const char *skin;    /* --skin NAME[:slim]: the arm skin (default steve) */
+    int left_handed;     /* --left-handed: the main arm is the left one */
+    const char *use_pose; /* --use eat|drink|bow|block|brush|trident|crossbow: pin the use animation (with --tick) */
+    const char *fake_menu; /* dev: --fake-menu chest|furnace|crafting|dispenser|hopper: injects an open_screen */
 } Options;
 
 static int assets_ok(const char *dir)
@@ -3352,7 +5347,19 @@ static const char *assets_find(const char *arg)
 
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay, psHud;
+    id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay;
+    id<MTLRenderPipelineState> psHud, psHudInvert, psCrumble;
+    id<MTLSamplerState> samplerUI;
+    id<MTLBuffer> hudRing[FRAMES_IN_FLIGHT];
+    HudBatch hudMain, hudCross;
+    HudResult hudRes;
+    BOOL screenRequested, guiOpen, recapture;
+    float mouseX, mouseY;
+    float scrollAcc;
+    double lastClickTime;
+    int lastClickSlot;
+    float crumbleUV[10][4];
+    BOOL crumbleReady, hotbarApplied, fakeDone;
     id<MTLDepthStencilState> dsWrite, dsNoWrite, dsNone;
     id<MTLSamplerState> sampler;
     id<MTLBuffer> indexBuffer;
@@ -3376,7 +5383,10 @@ static const char *assets_find(const char *arg)
     BOOL keys[256];
     BOOL mouseLeft, mouseRight, captured;
     long ticks;
-    BOOL tickWarned;
+    int tickWarned;
+    HHands hands;
+    int handsSince, lastMainItem;
+    float xBob, yBob, xBobO, yBobO;
     BOOL joinedView;
 
     NSMutableDictionary<NSNumber *, SectionGPU *> *sections;
@@ -3394,6 +5404,7 @@ static const char *assets_find(const char *arg)
     HMesh workMesh;
 
     int32_t entityIds[4096];
+    int32_t entityItem[4096];      /* the item id of a dropped item (0 until its entity data arrives) */
     int entityCount;
     struct { double prev[3], cur[3]; long tick; } entTrack[4096];   /* parallel to entityIds */
 
@@ -3407,11 +5418,7 @@ static const char *assets_find(const char *arg)
     long statFrames;
 
     /* the F3 debug screen */
-    HFont hudFont;
-    BOOL hudFontOK, showDebug;
-    id<MTLTexture> fontTexture;
-    id<MTLBuffer> hudRing[FRAMES_IN_FLIGHT];
-    HUiBuf hudBuf;
+    BOOL showDebug;
     char cpuBrand[128];
     double physicalMB, residentMB, residentTime;
     double fpsWindowStart, emaCpu, emaGpu;
@@ -3454,6 +5461,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         yaw = options.has_yaw ? options.yaw : 0.0f;
         pitch = options.has_pitch ? options.pitch : 0.0f;
         lastChunkX = lastChunkZ = 1 << 30;
+        screenRequested = options.inventory != 0;
+        mouseX = options.has_mouse ? options.mouse_x : -1000.0f;
+        mouseY = options.has_mouse ? options.mouse_y : -1000.0f;
+        lastClickSlot = -2;
         needScan = YES;
         for (const char *h = options.hold; h != NULL && *h != '\0'; h++) {
             switch (*h) {
@@ -3464,6 +5475,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             case 'j': keys[49] = YES; break;
             case 'k': keys[56] = YES; break;
             case 'c': keys[59] = YES; break;
+            case 'l': mouseLeft = YES; captured = YES; break;   /* attack held */
+            case 'r': mouseRight = YES; captured = YES; break;  /* use held */
             default: break;
             }
         }
@@ -3474,7 +5487,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 /* ---- setup ---- */
 
 - (id<MTLRenderPipelineState>)pipelineWithLibrary:(id<MTLLibrary>)lib vertex:(NSString *)vs
-    fragment:(NSString *)fs pass:(int)pass blend:(BOOL)blend vertexDesc:(MTLVertexDescriptor *)vd
+    fragment:(NSString *)fs pass:(int)pass blend:(int)blend vertexDesc:(MTLVertexDescriptor *)vd
     depth:(BOOL)hasDepth
 {
     NSError *error = nil;
@@ -3506,6 +5519,17 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         c.sourceAlphaBlendFactor = MTLBlendFactorOne;
         c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        if (blend == 2) {            /* the crosshair: invert the colours under it */
+            c.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationColor;
+            c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
+            c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            c.destinationAlphaBlendFactor = MTLBlendFactorZero;
+        } else if (blend == 3) {     /* destroy stages: dst * src + src * dst */
+            c.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+            c.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
+            c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            c.destinationAlphaBlendFactor = MTLBlendFactorZero;
+        }
     }
     state = [device newRenderPipelineStateWithDescriptor:d error:&error];
     if (state == nil) {
@@ -3590,22 +5614,26 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     {
         MTLVertexDescriptor *hd = [[MTLVertexDescriptor alloc] init];
 
-        hd.attributes[0].format = MTLVertexFormatFloat2;
-        hd.attributes[0].offset = offsetof(HUiVertex, x);
+        hd.attributes[0].format = MTLVertexFormatFloat3;
+        hd.attributes[0].offset = 0;
         hd.attributes[0].bufferIndex = 0;
         hd.attributes[1].format = MTLVertexFormatFloat2;
-        hd.attributes[1].offset = offsetof(HUiVertex, u);
+        hd.attributes[1].offset = 12;
         hd.attributes[1].bufferIndex = 0;
         hd.attributes[2].format = MTLVertexFormatUChar4Normalized;
-        hd.attributes[2].offset = offsetof(HUiVertex, r);
+        hd.attributes[2].offset = 20;
         hd.attributes[2].bufferIndex = 0;
-        hd.layouts[0].stride = sizeof(HUiVertex);
+        hd.layouts[0].stride = sizeof(HudVert);
         hd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
-        psHud = [self pipelineWithLibrary:lib vertex:@"vs_hud" fragment:@"fs_hud" pass:-1
-                                    blend:YES vertexDesc:hd depth:YES];
+        psHud = [self pipelineWithLibrary:lib vertex:@"vs_hud" fragment:@"fs_hud" pass:-1 blend:1
+                               vertexDesc:hd depth:YES];
+        psHudInvert = [self pipelineWithLibrary:lib vertex:@"vs_hud" fragment:@"fs_hud" pass:-1
+                                          blend:2 vertexDesc:hd depth:YES];
+        psCrumble = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_crumble" pass:-1
+                                        blend:3 vertexDesc:vd depth:YES];
     }
-    if (psHud == nil || psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
-            psOverlay == nil) {
+    if (psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
+            psOverlay == nil || psHud == nil || psHudInvert == nil || psCrumble == nil) {
         return NO;
     }
     dd = [[MTLDepthStencilDescriptor alloc] init];
@@ -3625,6 +5653,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler = [device newSamplerStateWithDescriptor:sd];
+    sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    sd.lodMaxClamp = 0.0f;
+    samplerUI = [device newSamplerStateWithDescriptor:sd];
 
     /* one shared quad index buffer serves every draw */
     indexBuffer = [device newBufferWithLength:(NSUInteger)MAX_QUADS_PER_DRAW * 6U * 4U
@@ -3643,6 +5674,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
             dynRing[i] = [device newBufferWithLength:DYN_BUFFER_SIZE
                                              options:MTLResourceStorageModeShared];
+            hudRing[i] = [device newBufferWithLength:HUD_BUFFER_SIZE
+                                             options:MTLResourceStorageModeShared];
         }
     }
     /* static data: the atlas lives in private storage, uploaded through a blit */
@@ -3653,26 +5686,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     td.storageMode = MTLStorageModePrivate;
     td.usage = MTLTextureUsageShaderRead;
     atlasTexture = [device newTextureWithDescriptor:td];
-    /* the HUD font (the vanilla ASCII page) and what the F3 screen reports about the machine */
-    if (hfont_load(&hudFont, assetsDir) == 0) {
-        MTLTextureDescriptor *fd = [MTLTextureDescriptor
-            texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-            width:(NSUInteger)hudFont.texW height:(NSUInteger)hudFont.texH mipmapped:NO];
-        int i;
-
-        fd.usage = MTLTextureUsageShaderRead;
-        fontTexture = [device newTextureWithDescriptor:fd];
-        [fontTexture replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)hudFont.texW,
-            (NSUInteger)hudFont.texH) mipmapLevel:0 withBytes:hudFont.rgba
-            bytesPerRow:(NSUInteger)hudFont.texW * 4U];
-        for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
-            hudRing[i] = [device newBufferWithLength:HUD_BUFFER_SIZE
-                                             options:MTLResourceStorageModeShared];
-        }
-        hudFontOK = YES;
-    } else {
-        fprintf(stderr, "render: font not found under %s/minecraft/font: no F3 screen\n", assetsDir);
-    }
+    /* what the F3 screen reports about the machine */
     {
         size_t len = sizeof(cpuBrand);
         uint64_t mem = 0;
@@ -3857,7 +5871,55 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         if (!r.bad && entityCount < 4096) {
             memset(&entTrack[entityCount], 0, sizeof(entTrack[0]));
             entTrack[entityCount].tick = -1;
+            entityItem[entityCount] = 0;
             entityIds[entityCount++] = eid;
+        }
+        break;
+    }
+    case PKT_SET_ENTITY_DATA: {
+        /* ItemEntity.DATA_ITEM (index 8, the item stack serializer 7): the entries before it are
+         * walked by serializer; the first one this walk cannot skip ends it */
+        int32_t eid = pr_varint(&r);
+        int k;
+
+        for (k = 0; k < entityCount && entityIds[k] != eid; k++) {}
+        if (k == entityCount || r.bad) break;
+        while (!r.bad && r.n > 0U) {
+            unsigned idx = *r.p++;
+            int32_t ser;
+
+            r.n--;
+            if (idx == 0xFFU) break;
+            ser = pr_varint(&r);
+            if (r.bad) break;
+            if (ser == 7) {
+                McReader rd;
+                McItemStack st;
+                McError e;
+
+                mc_item_stack_init(&st);
+                mc_error_clear(&e);
+                mc_reader_init(&rd, r.p, r.n);
+                if (!mc_item_stack_read(&st, &rd, &e)) { mc_item_stack_clear(&st); break; }
+                r.p += r.n - mc_reader_remaining(&rd);
+                r.n = mc_reader_remaining(&rd);
+                if (idx == 8U) entityItem[k] = mc_item_stack_is_empty(&st) ? 0 : st.item_id;
+                mc_item_stack_clear(&st);
+            } else if (ser == 0 || ser == 8) {
+                if (r.n < 1U) break;
+                r.p++; r.n--;
+            } else if (ser == 1 || ser == 12 || ser == 20) {
+                (void)pr_varint(&r);
+            } else if (ser == 3) {
+                (void)pr_int(&r);
+            } else if (ser == 2) {
+                (void)pr_long(&r);
+            } else if (ser == 6) {
+                if (r.n < 1U || r.p[0] != 0U) break;   /* an optional name: absent */
+                r.p++; r.n--;
+            } else {
+                break;
+            }
         }
         break;
     }
@@ -3872,6 +5934,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 if (entityIds[k] == eid) {
                     entityIds[k] = entityIds[--entityCount];
                     entTrack[k] = entTrack[entityCount];
+                    entityItem[k] = entityItem[entityCount];
                     break;
                 }
             }
@@ -3899,14 +5962,43 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     in.sprint = keys[59] || keys[62];
     in.yaw = yaw;
     in.pitch = pitch;
-    in.use = captured && mouseRight;
-    in.attack = captured && mouseLeft;
+    in.use = captured && mouseRight && !guiOpen;
+    in.attack = captured && mouseLeft && !guiOpen;
+    if (guiOpen) {
+        in.forward = in.backward = in.left = in.right = in.jump = in.shift = in.sprint = false;
+    }
     prevState = curState;
+    {
+        McInventory *hinv = mc_session_inventory(session);
+        McPlayerVitals hv;
+        HHandsTick ht;
+        const McItemStack *ms = mc_inventory_item(hinv, mc_inventory_selected_slot(hinv));
+        const McItemStack *os = mc_inventory_item(hinv, MC_INVENTORY_SLOT_OFFHAND);
+        int dur = 0, shield = 0, xbow = 0;
+
+        memset(&ht, 0, sizeof(ht));
+        ht.item[0] = ms != NULL && !mc_item_stack_is_empty(ms) ? ms->item_id : 0;
+        ht.item[1] = os != NULL && !mc_item_stack_is_empty(os) ? os->item_id : 0;
+        mc_local_player_vitals(mc_session_player(session), &hv);
+        if (hands.swing_seen == 0 && ticks == 0) hands.swing_seen = -1;
+        if (ht.item[0] != lastMainItem) { handsSince = 0; lastMainItem = ht.item[0]; } else if (handsSince < 100) handsSince++;
+        ht.swap_scale = handsSince <= 12 ? mc_local_player_attack_strength(mc_session_player(session), 1.0f) : 1.0f;
+        ht.swing_count = mc_local_player_swing_count(mc_session_player(session));
+        ht.use_key = in.use && gotPosition;
+        ht.use_anim = ht.item[0] > 0 ? hh_classify_item(mc_item_key(ht.item[0]), hv.food, &dur, &shield, &xbow) : HUA_NONE;
+        ht.use_dur = dur;
+        if (gotPosition) hh_tick(&hands, &ht);
+        /* LocalPlayer.aiStep: the camera lags behind the view by half the difference per tick */
+        xBobO = xBob; yBobO = yBob;
+        xBob += (pitch - xBob) * 0.5f;
+        yBob += (yaw - yBob) * 0.5f;
+    }
     error[0] = '\0';
-    if (mc_session_tick(session, &in, error, sizeof(error)) != 0 && !tickWarned) {
+    if (mc_session_tick(session, &in, error, sizeof(error)) != 0 && tickWarned < 3) {
         /* a refused use or attack (an item MEDIUM does not model) is not a disconnect */
-        fprintf(stderr, "render: tick: %s\n", error);
-        tickWarned = YES;
+        fprintf(stderr, "render: tick %ld: %s (selected slot %d)\n", ticks, error,
+            mc_inventory_selected_slot(mc_session_inventory(session)));
+        tickWarned++;
     }
     mc_local_player_state(mc_session_player(session), &curState);
     /* A dead player gets no more chunks from the server until it requests a respawn; there is
@@ -4200,7 +6292,7 @@ static int cmp_far_first(const void *a, const void *b)
     double eye = 1.62;
     float fyaw = yaw * 3.14159265f / 180.0f, fpitch = pitch * 3.14159265f / 180.0f;
     float fwd[3], right[3], up[3], proj[16], viewm[16], vp[16];
-    float aspect = (float)w / (float)h, fov = 70.0f * 3.14159265f / 180.0f;
+    float aspect = (float)w / (float)h, fov = (opt.fov > 0.0f ? opt.fov : 70.0f) * 3.14159265f / 180.0f;
     float f = 1.0f / tanf(fov * 0.5f), nearz = 0.05f, farz = 1024.0f;
     float planes[6][4];
     FrameUniforms *u;
@@ -4211,9 +6303,9 @@ static int cmp_far_first(const void *a, const void *b)
     VisibleSection *vis;
     size_t nvis = 0, vertices = 0;
     int draws = 0, i, entsDrawn = 0;
-    double feetY;
     HVertexBuf dyn;
     int camOrigin[3];
+    size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0;
 
     if (partial > 1.0) partial = 1.0;
     if (partial < 0.0) partial = 0.0;
@@ -4221,7 +6313,6 @@ static int cmp_far_first(const void *a, const void *b)
     ex = a.x + (b.x - a.x) * partial;
     ey = a.y + (b.y - a.y) * partial;
     ez = a.z + (b.z - a.z) * partial;
-    feetY = ey;
     if ((b.flags & MC_PLAYER_FLAG_CROUCHING) != 0U) eye = 1.27;
     if ((b.flags & MC_PLAYER_FLAG_SWIMMING) != 0U) eye = 0.4;
     ey += eye;
@@ -4282,12 +6373,17 @@ static int cmp_far_first(const void *a, const void *b)
         HVertex *store = (HVertex *)dynRing[slot].contents;
         size_t capVerts = DYN_BUFFER_SIZE / sizeof(HVertex);
         McWorld *world = mc_session_world(session);
-        HVertexBuf tmp;
+        HVertexBuf tmp, itm;
         McBlockTarget target;
+        int itemsLocked = 0;
         McError err;
 
         memset(&tmp, 0, sizeof(tmp));
         tmp.origin[0] = camOrigin[0]; tmp.origin[1] = camOrigin[1]; tmp.origin[2] = camOrigin[2];
+        itm = tmp;
+        /* the item models come from the mesher cache (atlas, lock): skipped for a frame when it is busy */
+        itemsLocked = pthread_mutex_trylock(&mesher->lock) == 0;
+        if (itemsLocked) hud_mesher = mesher;
         for (i = 0; i < entityCount; i++) {
             McEntityState es;
             uint8_t r, g, bl;
@@ -4298,6 +6394,7 @@ static int cmp_far_first(const void *a, const void *b)
             if (!mc_world_entity_state(world, entityIds[i], &es)) {
                 entityIds[i] = entityIds[--entityCount];
                 entTrack[i] = entTrack[entityCount];
+                entityItem[i] = entityItem[entityCount];
                 i--;
                 continue;
             }
@@ -4320,6 +6417,18 @@ static int cmp_far_first(const void *a, const void *b)
                     fabs(es.z - ez) > 60.0 || fabs(es.y - ey) > 60.0) {
                 continue;
             }
+            if (es.type_id == ENTITY_TYPE_ITEM && itemsLocked) {
+                /* a dropped item: its model, or a generic sprite while the stack is unknown;
+                 * the item entity is drawn at its interpolated position */
+                const HItemMesh *mesh = hud_item_cached(mesher, entityItem[i] > 0 ? entityItem[i] : hud_item_by_key("minecraft:paper"), HC_GROUND);
+                float phase = (float)(hud_hash((uint32_t)entityIds[i]) & 0xFFFFU) / 65536.0f * 6.2831853f;
+
+                if (mesh != NULL) {
+                    hud_emit_item_entity(&itm, mesh, (float)(es.x + d[0]), (float)(es.y + d[1]),
+                        (float)(es.z + d[2]), (float)ticks + (float)partial, phase);
+                    continue;
+                }
+            }
             hm_entity_color(es.type_id, &r, &g, &bl);
             bb[0] = es.min_x; bb[1] = es.min_y; bb[2] = es.min_z;
             bb[3] = es.max_x; bb[4] = es.max_y; bb[5] = es.max_z;
@@ -4334,16 +6443,43 @@ static int cmp_far_first(const void *a, const void *b)
                 box[3] + d[0], box[4] + d[1], box[5] + d[2], r, g, bl, 255, sky, blk);
         }
         mc_error_clear(&err);
+        if (itemsLocked) pthread_mutex_unlock(&mesher->lock);
         if (gotPosition && mc_local_player_pick(mc_session_player(session), &target, &err) &&
                 target.hit) {
             hm_emit_outline(mesher, &tmp, target.x, target.y, target.z, target.x + 1,
                 target.y + 1, target.z + 1, 0.0035);
         }
         if (tmp.count > capVerts) tmp.count = capVerts;
-        if (tmp.count > 0U) memcpy(store, tmp.v, tmp.count * sizeof(HVertex));
-        dyn = tmp;
-        dyn.v = NULL;
-        free(tmp.v);
+        {
+            McBreakState bs;
+            McInventory *binv = mc_session_inventory(session);
+            size_t base = tmp.count;
+
+            if (binv != NULL && crumbleReady && base + 24U <= capVerts &&
+                    mc_inventory_break_state(binv, &bs) && bs.destroying) {
+                int stage = (int)(bs.progress * 10.0f);
+
+                if (stage < 0) stage = 0;
+                if (stage > 9) stage = 9;
+                hud_emit_crumble(&tmp, bs.x, bs.y, bs.z, crumbleUV[stage]);
+                crumbleStart = base / 4U;
+                crumbleQuads = (tmp.count - base) / 4U;
+            }
+            if (itm.count > 0U && tmp.count + itm.count <= capVerts) {
+                size_t q;
+
+                itemStart = tmp.count / 4U;
+                for (q = 0; q < itm.count; q += 4U) vbuf_push(&tmp, itm.v + q);
+                itemQuads = itm.count / 4U;
+            }
+            free(itm.v);
+            if (tmp.count > capVerts) tmp.count = capVerts;
+            if (tmp.count > 0U) memcpy(store, tmp.v, tmp.count * sizeof(HVertex));
+            dyn = tmp;
+            dyn.count = base;
+            dyn.v = NULL;
+            free(tmp.v);
+        }
     }
 
     enc = [cb renderCommandEncoderWithDescriptor:pass];
@@ -4403,6 +6539,19 @@ static int cmp_far_first(const void *a, const void *b)
             vertices += (size_t)s->quads[pass_i] * 4U;
             draws++;
         }
+        if (pass_i == 1 && itemQuads > 0U) {
+            float org[4];
+
+            org[0] = (float)((double)camOrigin[0] - ex);
+            org[1] = (float)((double)camOrigin[1] - ey);
+            org[2] = (float)((double)camOrigin[2] - ez);
+            org[3] = 0.0f;
+            [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+            [enc setVertexBuffer:dynRing[slot] offset:itemStart * 4U * sizeof(HVertex) atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:itemQuads * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+            draws++;
+        }
         if (pass_i == 0 && dyn.count > 0U) {
             float org[4];
 
@@ -4443,21 +6592,48 @@ static int cmp_far_first(const void *a, const void *b)
         }
     }
     free(vis);
-    /* crosshair */
-    {
-        float px = 2.0f / (float)w, py = 2.0f / (float)h;
-        float len = 9.0f, th = 1.0f;
-        float p[12][2] = {
-            {-len * px, -th * py}, {len * px, -th * py}, {len * px, th * py},
-            {-len * px, -th * py}, {len * px, th * py}, {-len * px, th * py},
-            {-th * px, -len * py}, {th * px, -len * py}, {th * px, len * py},
-            {-th * px, -len * py}, {th * px, len * py}, {-th * px, len * py}
-        };
+    if (crumbleQuads > 0U) {
+        float org[4];
 
-        [enc setRenderPipelineState:psOverlay];
+        org[0] = (float)((double)camOrigin[0] - ex);
+        org[1] = (float)((double)camOrigin[1] - ey);
+        org[2] = (float)((double)camOrigin[2] - ez);
+        org[3] = 0.0f;
+        [enc setRenderPipelineState:psCrumble];
+        [enc setDepthStencilState:dsNoWrite];
+        [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+        [enc setVertexBuffer:dynRing[slot] offset:crumbleStart * 4U * sizeof(HVertex) atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:crumbleQuads * 6U
+            indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+    }
+    /* HUD: the 2D draw list over everything, then the crosshair with its inverting blend */
+    {
+        float m2d[16] = {2.0f / (float)w, 0, 0, 0, 0, -2.0f / (float)h, 0, 0, 0, 0, 0, 0, -1.0f, 1.0f, 0.5f, 1.0f};
+        size_t nm = hudMain.n, nc = hudCross.n;
+        const size_t mainBytes = HUD_BUFFER_SIZE * 2U / 3U;
+        const size_t halfv = mainBytes / sizeof(HudVert);
+        const size_t crossv = (HUD_BUFFER_SIZE / 3U) / sizeof(HudVert);
+        uint8_t *dst = (uint8_t *)hudRing[slot].contents;
+
+        if (nm > halfv) nm = halfv & ~(size_t)3U;
+        if (nc > crossv) nc = crossv & ~(size_t)3U;
+        if (nm > 0U) memcpy(dst, hudMain.v, nm * sizeof(HudVert));
+        if (nc > 0U) memcpy(dst + mainBytes, hudCross.v, nc * sizeof(HudVert));
         [enc setDepthStencilState:dsNone];
-        [enc setVertexBytes:p length:sizeof(p) atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
+        [enc setFragmentSamplerState:samplerUI atIndex:0];
+        [enc setVertexBytes:m2d length:sizeof(m2d) atIndex:1];
+        if (nm > 0U) {
+            [enc setRenderPipelineState:psHud];
+            [enc setVertexBuffer:hudRing[slot] offset:0 atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(nm / 4U) * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+        }
+        if (nc > 0U) {
+            [enc setRenderPipelineState:psHudInvert];
+            [enc setVertexBuffer:hudRing[slot] offset:mainBytes atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(nc / 4U) * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+        }
     }
     [statsLock lock];
     statVertices = vertices;
@@ -4466,30 +6642,24 @@ static int cmp_far_first(const void *a, const void *b)
     statDraws = draws;
     statEntitiesDrawn = entsDrawn;
     [statsLock unlock];
-    if (showDebug && hudFontOK) {
-        [self drawDebugScreen:enc width:w height:h slot:slot x:ex y:feetY z:ez];
-    }
     [enc endEncoding];
     if (drawable != nil) [cb presentDrawable:drawable];
 }
 
-/* The F3 screen: the lines of hf3_left/hf3_right as quads in GUI pixels, drawn
- * orthographic and alpha blended after the 3D scene. */
-- (void)drawDebugScreen:(id<MTLRenderCommandEncoder>)enc width:(NSUInteger)w height:(NSUInteger)h
-    slot:(NSUInteger)slot x:(double)fx y:(double)fy z:(double)fz
+/* The F3 screen: fills the lines of hf3_left/hf3_right; hud_build draws them in the HUD pass
+ * (GUI pixels, orthographic, alpha blended, over the hotbar and the other screens). */
+- (void)fillDebugLines:(HF3Lines *)left right:(HF3Lines *)right width:(NSUInteger)w
+    height:(NSUInteger)h x:(double)fx y:(double)fy z:(double)fz
 {
     HF3Info in;
-    HF3Lines left, right;
     McWorld *world = mc_session_world(session);
     McBlockTarget bt;
     McEntityTarget et;
     McError err;
-    int gui = hui_gui_scale((int)w, (int)h);
+    int gui = hud_gui_scale((int)w, (int)h);
     int bx = (int)floor(fx), by = (int)floor(fy), bz = (int)floor(fz);
     int32_t sky = 0, blk = 0;
     double now = now_seconds();
-    size_t count, maxVertices = HUD_BUFFER_SIZE / sizeof(HUiVertex);
-    float scale[2];
 
     if (now - residentTime > 1.0 || residentMB == 0.0) {
         mach_task_basic_info_data_t info;
@@ -4545,24 +6715,376 @@ static int cmp_far_first(const void *a, const void *b)
     in.residentMB = residentMB;
     in.physicalMB = physicalMB;
     in.queued = atomic_load(&inflight) + (ncands - candCursor);
-    hf3_left(&left, &in);
-    hf3_right(&right, &in);
-    hudBuf.count = 0;
-    hf3_draw(&hudBuf, &hudFont, &left, &right, (int)w / gui, true);
-    count = hudBuf.count < maxVertices ? hudBuf.count : maxVertices;
-    count -= count % 4U;
-    if (count == 0U) return;
-    memcpy(hudRing[slot].contents, hudBuf.v, count * sizeof(HUiVertex));
-    scale[0] = 2.0f * (float)gui / (float)w;
-    scale[1] = 2.0f * (float)gui / (float)h;
-    [enc setRenderPipelineState:psHud];
-    [enc setDepthStencilState:dsNone];
-    [enc setVertexBuffer:hudRing[slot] offset:0 atIndex:0];
-    [enc setVertexBytes:scale length:sizeof(scale) atIndex:1];
-    [enc setFragmentTexture:fontTexture atIndex:0];
-    [enc setFragmentSamplerState:sampler atIndex:0];
-    [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(count / 4U) * 6U
-        indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+    hf3_left(left, &in);
+    hf3_right(right, &in);
+}
+
+/* ---- HUD glue ---- */
+
+/* Dev: injects an open_screen and a container_set_content as a server would, to
+ * look at the container screens MEDIUM cannot open by itself (no block use). */
+static int item_id_by_name(const char *name)
+{
+    int i;
+
+    for (i = 1; i < 1658; i++) {
+        const char *k = mc_item_key(i);
+
+        if (k != NULL && strcmp(k, name) == 0) return i;
+    }
+    return 0;
+}
+
+- (void)injectFakeMenu
+{
+    static const struct { const char *name; int type, size; } menus[] = {
+        {"chest", MC_MENU_GENERIC_9X3, 27}, {"bigchest", MC_MENU_GENERIC_9X6, 54},
+        {"furnace", MC_MENU_FURNACE, 3}, {"crafting", MC_MENU_CRAFTING, 10},
+        {"dispenser", MC_MENU_GENERIC_3X3, 9}, {"hopper", MC_MENU_HOPPER, 5}
+    };
+    McInventory *inv = mc_session_inventory(session);
+    unsigned char buf[8192];
+    size_t n = 0, k;
+    int type = -1, size = 0, i;
+    McError err;
+    const char *title = "Chest";
+    static const char *const fill[] = {"minecraft:diamond", "minecraft:iron_ingot", "minecraft:golden_apple",
+        "minecraft:oak_log", "minecraft:redstone", "minecraft:bread"};
+
+    for (k = 0; k < sizeof(menus) / sizeof(menus[0]); k++) {
+        if (strcmp(menus[k].name, opt.fake_menu) == 0) { type = menus[k].type; size = menus[k].size; }
+    }
+    if (type < 0) return;
+    mc_error_clear(&err);
+    buf[n++] = 5;                    /* container id */
+    buf[n++] = (unsigned char)type;
+    buf[n++] = 8;                    /* nameless NBT string: the title */
+    buf[n++] = 0;
+    buf[n++] = (unsigned char)strlen(title);
+    memcpy(buf + n, title, strlen(title));
+    n += strlen(title);
+    mc_inventory_apply_packet(inv, 60, buf, n, &err);
+    n = 0;
+    buf[n++] = 5;
+    buf[n++] = 1;                    /* state id */
+    buf[n++] = (unsigned char)(size + 36);
+    for (i = 0; i < size + 36; i++) {
+        const McItemStack *st = NULL;
+        int id = 0, count = 0;
+
+        if (i < size) {
+            id = item_id_by_name(fill[i % 6]);
+            count = (i % 3 == 0) ? 1 : 2 + i * 3;
+            if (i % 4 == 3) id = 0;
+        } else {
+            int p = i - size;
+
+            st = mc_inventory_item(inv, p < 27 ? 9 + p : p - 27);
+            if (st != NULL && !mc_item_stack_is_empty(st)) { id = st->item_id; count = st->count; }
+        }
+        if (id == 0) { buf[n++] = 0; continue; }
+        buf[n++] = (unsigned char)count;
+        buf[n++] = (unsigned char)(id & 0x7F) | (id > 127 ? 0x80 : 0);
+        if (id > 127) buf[n++] = (unsigned char)(id >> 7);
+        buf[n++] = 0;
+        buf[n++] = 0;
+    }
+    buf[n++] = 0;                    /* carried */
+    mc_inventory_apply_packet(inv, 18, buf, n, &err);
+}
+
+- (void)closeScreen
+{
+    McError err;
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+
+    mc_error_clear(&err);
+    if (inv != NULL) (void)mc_inventory_close(inv, NULL, NULL, &err);
+    screenRequested = NO;
+}
+
+/* Opens and closes the cursor mode with the screens (the player keeps ticking). */
+- (void)updateGui
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    McMenuInfo info;
+    BOOL gui;
+
+    if (inv == NULL) return;
+    mc_inventory_menu(inv, &info);
+    gui = screenRequested || info.menu_type != MC_MENU_INVENTORY;
+    if (gui == guiOpen) return;
+    guiOpen = gui;
+    if (window == nil) return;
+    if (gui) {
+        BOOL was = captured;
+
+        [self releaseMouse];
+        recapture = was;
+        CGAssociateMouseAndMouseCursorPosition(true);
+    } else if (recapture) {
+        recapture = NO;
+        [self captureMouse];
+    }
+}
+
+- (void)buildHudWidth:(NSUInteger)w height:(NSUInteger)h
+{
+    HudFrame f;
+    McInventory *inv;
+    HF3Lines *f3Left = NULL, *f3Right = NULL;
+    int i;
+
+    if (session == NULL || mesher == NULL) return;
+    inv = mc_session_inventory(session);
+    memset(&f, 0, sizeof(f));
+    f.w = (int)w; f.h = (int)h;
+    f.mx = mouseX; f.my = mouseY;
+    f.screen = screenRequested;
+    f.show_hud = !opt.no_hud && gotPosition;
+    f.tick = ticks;
+    f.inv = inv;
+    f.flags = curState.flags;
+    mc_local_player_vitals(mc_session_player(session), &f.vit);
+    f.draw_hands = f.show_hud && f.vit.game_mode != MC_GAME_MODE_SPECTATOR;
+    if (showDebug) {
+        McPlayerState pa = gotPosition ? prevState : curState, pb = curState;
+        double pp = accumulator / 0.05;
+
+        if (pp > 1.0) pp = 1.0;
+        if (pp < 0.0) pp = 0.0;
+        f3Left = calloc(1, sizeof(*f3Left));
+        f3Right = calloc(1, sizeof(*f3Right));
+        if (f3Left != NULL && f3Right != NULL) {
+            [self fillDebugLines:f3Left right:f3Right width:w height:h
+                x:pa.x + (pb.x - pa.x) * pp y:pa.y + (pb.y - pa.y) * pp z:pa.z + (pb.z - pa.z) * pp];
+            f.f3_left = f3Left;
+            f.f3_right = f3Right;
+        }
+    }
+    if (f.draw_hands) {
+        HHandIn *hi = &f.hand_in;
+        const McItemStack *ms = mc_inventory_item(inv, mc_inventory_selected_slot(inv));
+        const McItemStack *os = mc_inventory_item(inv, MC_INVENTORY_SLOT_OFFHAND);
+        double part = accumulator / 0.05;
+        float pt;
+        int hand, dur, shield, xbow;
+
+        if (part > 1.0) part = 1.0;
+        if (part < 0.0) part = 0.0;
+        pt = opt.has_tick ? opt.partial : (float)part;
+        memset(hi, 0, sizeof(*hi));
+        hi->right_main = !opt.left_handed;
+        hi->partial = pt;
+        hi->attack = hh_swing_value(&hands, pt);
+        hi->attack_hand = hands.sw_hand;
+        for (hand = 0; hand < 2; hand++) {
+            const McItemStack *st = hand == 0 ? ms : os;
+
+            f.hand_item[hand] = hands.vis[hand];
+            hi->h[hand] = hands.h[hand];
+            hi->oh[hand] = hands.oh[hand];
+            hi->swap_scale[hand] = 1.0f;
+            hi->sel[hand] = 1;
+            (void)st;
+            dur = 0; shield = 0; xbow = 0;
+            (void)hh_classify_item(f.hand_item[hand] > 0 ? mc_item_key(f.hand_item[hand]) : NULL, 0, &dur, &shield, &xbow);
+            hi->kind[hand] = f.hand_item[hand] <= 0 ? HK_EMPTY : (xbow ? HK_CROSSBOW : HK_ITEM);
+            hi->shield[hand] = shield;
+            hi->charge_dur[hand] = 25;
+        }
+        hi->view_x = pitch;
+        hi->view_y = yaw;
+        hi->x_bob = xBobO + (xBob - xBobO) * pt;
+        hi->y_bob = yBobO + (yBob - yBobO) * pt;
+        if (hands.use_on) {
+            hi->using_item = 1;
+            hi->use_hand = 0;
+            hi->use_remaining = hands.use_remaining;
+            hi->use_dur[0] = hands.use_dur;
+            hi->anim[0] = hands.use_anim;
+        }
+        if (opt.has_tick) {
+            /* a pinned frame: the swing, or the use animation of --use, at tick N + partial */
+            hi->view_x = hi->x_bob = pitch;
+            hi->view_y = hi->y_bob = yaw;
+            hi->h[0] = hi->oh[0] = 1.0f;
+            hi->attack = 0.0f;
+            hi->using_item = 0;
+            if (opt.use_pose != NULL) {
+                static const struct { const char *n; int a, d; } poses[] = {
+                    {"eat", HUA_EAT, 32}, {"drink", HUA_DRINK, 32}, {"bow", HUA_BOW, 72000},
+                    {"block", HUA_BLOCK, 72000}, {"brush", HUA_BRUSH, 200}, {"trident", HUA_TRIDENT, 72000},
+                    {"crossbow", HUA_CROSSBOW, 72000}
+                };
+                size_t k;
+
+                for (k = 0; k < sizeof(poses) / sizeof(poses[0]); k++) {
+                    if (strcmp(poses[k].n, opt.use_pose) == 0) {
+                        hi->using_item = 1;
+                        hi->use_hand = 0;
+                        hi->use_dur[0] = poses[k].d;
+                        hi->use_remaining = poses[k].d - (int)opt.tick;
+                        hi->anim[0] = poses[k].a;
+                    }
+                }
+            } else {
+                float a0 = (float)opt.tick / 6.0f, a1 = (float)(opt.tick + 1) / 6.0f;
+
+                if (a0 > 1.0f) a0 = 1.0f;
+                if (a1 > 1.0f) a1 = 1.0f;
+                hi->attack = a0 + opt.partial * (a1 - a0);
+                hi->attack_hand = 0;
+            }
+        }
+        {
+            McWorld *hw = mc_session_world(session);
+            int32_t sky = 15, blk = 0;
+            float l, v, g;
+
+            if (hw != NULL) {
+                (void)mc_world_light(hw, (int32_t)floor(curState.x), (int32_t)floor(curState.y + 1.62),
+                    (int32_t)floor(curState.z), &sky, &blk);
+            }
+            l = (float)(sky > blk ? sky : blk) / 15.0f;
+            v = l / (4.0f - 3.0f * l);
+            g = 1.0f - powf(1.0f - v, 4.0f);
+            f.hand_view.light = v + 0.5f * (g - v);
+            f.hand_view.warm = (float)(blk - sky) / 15.0f * 2.0f;
+            if (f.hand_view.warm < 0.0f) f.hand_view.warm = 0.0f;
+            if (f.hand_view.warm > 1.0f) f.hand_view.warm = 1.0f;
+        }
+        hh_light_dirs(yaw, pitch, f.hand_view.dir);
+        f.hand_view.skin = "steve";
+        f.hand_view.slim = 0;
+        if (opt.skin != NULL) {
+            static char skinName[64];
+            char *colon;
+
+            snprintf(skinName, sizeof(skinName), "%s", opt.skin);
+            colon = strchr(skinName, ':');
+            if (colon != NULL) { *colon = '\0'; f.hand_view.slim = 1; }
+            f.hand_view.skin = skinName;
+        }
+    }
+    if (pthread_mutex_trylock(&mesher->lock) != 0) { free(f3Left); free(f3Right); return; }
+    if (!crumbleReady) {
+        for (i = 0; i < 10; i++) {
+            char name[64];
+            int layer;
+
+            snprintf(name, sizeof(name), "block/destroy_stage_%d", i);
+            hm_sprite(mesher, name, &crumbleUV[i][0], &crumbleUV[i][1], &crumbleUV[i][2],
+                &crumbleUV[i][3], &layer);
+        }
+        crumbleReady = YES;
+    }
+    hudMain.n = 0;
+    hudCross.n = 0;
+    hud_build(mesher, &hudMain, &hudCross, &f, &hudRes);
+    pthread_mutex_unlock(&mesher->lock);
+    free(f3Left);
+    free(f3Right);
+}
+
+- (void)selectHotbar:(int)slot
+{
+    McError err;
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+
+    if (inv == NULL || slot < 0 || slot > 8) return;
+    mc_error_clear(&err);
+    (void)mc_inventory_select_hotbar(inv, slot, &err);
+}
+
+- (void)scroll:(float)dy
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    int steps, cur;
+
+    if (inv == NULL || guiOpen) return;
+    scrollAcc += dy;
+    steps = (int)scrollAcc;
+    if (steps == 0) return;
+    scrollAcc -= (float)steps;
+    cur = mc_inventory_selected_slot(inv);
+    /* Inventory.swapPaint: scrolling up selects the previous slot */
+    cur = ((cur - steps) % 9 + 9) % 9;
+    [self selectHotbar:cur];
+}
+
+/* A click in a container screen (AbstractContainerScreen.mouseClicked). */
+- (void)guiClick:(int)button shift:(BOOL)shift
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    McError err;
+    int hit, input = MC_CONTAINER_INPUT_PICKUP;
+    double now = now_seconds();
+
+    if (inv == NULL || !hudRes.screen_active || !hudRes.layout.valid) return;
+    hit = hud_screen_hit(&hudRes.layout, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
+    if (hit == -1) return;
+    mc_error_clear(&err);
+    if (hit >= 0 && shift) input = MC_CONTAINER_INPUT_QUICK_MOVE;
+    else if (hit >= 0 && button == 0 && lastClickSlot == hit && now - lastClickTime < 0.3) {
+        input = MC_CONTAINER_INPUT_PICKUP_ALL;
+    }
+    lastClickSlot = hit;
+    lastClickTime = now;
+    if (!mc_inventory_click(inv, hudRes.container_id, hit, button, input, NULL, NULL, &err)) {
+        fprintf(stderr, "render: click refused (error %d)\n", (int)err.code);
+    }
+}
+
+- (void)guiKey:(NSEvent *)e
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    McError err;
+    int hit = -1, k;
+    static const int digit[9] = {18, 19, 20, 21, 23, 22, 26, 28, 25};
+
+    if (inv == NULL || e.isARepeat) return;
+    if (e.keyCode == 53 || e.keyCode == 14) { [self closeScreen]; return; }
+    if (hudRes.layout.valid) {
+        hit = hud_screen_hit(&hudRes.layout, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
+    }
+    if (hit < 0) return;
+    mc_error_clear(&err);
+    for (k = 0; k < 9; k++) {
+        if (e.keyCode == digit[k]) {
+            (void)mc_inventory_click(inv, hudRes.container_id, hit, k, MC_CONTAINER_INPUT_SWAP, NULL, NULL, &err);
+            return;
+        }
+    }
+    if (e.keyCode == 3) {
+        (void)mc_inventory_click(inv, hudRes.container_id, hit, MC_SWAP_BUTTON_OFFHAND,
+            MC_CONTAINER_INPUT_SWAP, NULL, NULL, &err);
+    } else if (e.keyCode == 12) {
+        BOOL ctrl = (e.modifierFlags & NSEventModifierFlagControl) != 0;
+
+        (void)mc_inventory_click(inv, hudRes.container_id, hit, ctrl ? 1 : 0, MC_CONTAINER_INPUT_THROW,
+            NULL, NULL, &err);
+    }
+}
+
+/* The hand keys with no screen open (Minecraft.handleKeybinds). */
+- (void)playKey:(NSEvent *)e
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    McError err;
+    int k;
+    static const int digit[9] = {18, 19, 20, 21, 23, 22, 26, 28, 25};
+
+    if (inv == NULL || e.isARepeat) return;
+    mc_error_clear(&err);
+    for (k = 0; k < 9; k++) if (e.keyCode == digit[k]) { [self selectHotbar:k]; return; }
+    if (e.keyCode == 14) { screenRequested = YES; return; }
+    if (!captured) return;
+    if (e.keyCode == 12) {
+        (void)mc_inventory_drop(inv, (e.modifierFlags & NSEventModifierFlagControl) != 0, NULL, NULL, &err);
+    } else if (e.keyCode == 3) {
+        (void)mc_inventory_swap_offhand(inv, NULL, NULL, &err);
+    }
 }
 
 /* One frame: game step, section scheduling, GPU work. Returns the encoded
@@ -4596,6 +7118,16 @@ static int cmp_far_first(const void *a, const void *b)
         }
         [self dispatchSnapshots];
     }
+    if (opt.fake_menu != NULL && gotPosition && ticks > 60 && !fakeDone) {
+        fakeDone = YES;
+        [self injectFakeMenu];
+    }
+    if (opt.hotbar >= 1 && opt.hotbar <= 9 && gotPosition && !hotbarApplied) {
+        [self selectHotbar:opt.hotbar - 1];
+        hotbarApplied = YES;
+    }
+    [self updateGui];
+    [self buildHudWidth:w height:h];
     cb = [queue commandBuffer];
     [self uploadAtlas:cb];
     [self installResults];
@@ -4690,7 +7222,8 @@ static int cmp_far_first(const void *a, const void *b)
         mipmapped:NO];
     id<MTLTexture> color, depth;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    double deadline = now_seconds() + 90.0, settled = 0.0;
+    double runStart = now_seconds();
+    double deadline = now_seconds() + 90.0 + (double)opt.wait, settled = 0.0;
     int rendered = 0;
     uint8_t *pixels;
     size_t i;
@@ -4742,7 +7275,7 @@ static int cmp_far_first(const void *a, const void *b)
             [resultLock lock];
             pending += (int)results.count;
             [resultLock unlock];
-            if (gotPosition && pending == 0 && ticks > 40) {
+            if (gotPosition && pending == 0 && ticks > 40 && now_seconds() - runStart >= (double)opt.wait) {
                 if (settled == 0.0) settled = now_seconds();
             } else {
                 settled = 0.0;
@@ -4781,6 +7314,25 @@ static int cmp_far_first(const void *a, const void *b)
     if (rc != 0) {
         fprintf(stderr, "render: cannot write %s\n", opt.screenshot);
         return 1;
+    }
+    {
+        McPlayerVitals vv;
+
+        mc_local_player_vitals(mc_session_player(session), &vv);
+        McBreakState bsd;
+        McBlockTarget tg;
+        McError er;
+
+        memset(&bsd, 0, sizeof(bsd));
+        memset(&tg, 0, sizeof(tg));
+        mc_error_clear(&er);
+        (void)mc_inventory_break_state(mc_session_inventory(session), &bsd);
+        (void)mc_local_player_pick(mc_session_player(session), &tg, &er);
+        fprintf(stderr, "render: break destroying %d at %d %d %d progress %.3f; target hit %d at %d %d %d face %d\n",
+            bsd.destroying, bsd.x, bsd.y, bsd.z, (double)bsd.progress, tg.hit, tg.x, tg.y, tg.z, tg.face);
+        fprintf(stderr, "render: vitals health %.1f/%.1f absorption %.1f food %d sat %.1f air %d xp %d lvl %d %.2f game mode %d effects %#x\n",
+            (double)vv.health, (double)vv.max_health, (double)vv.absorption, vv.food, (double)vv.saturation,
+            vv.air_supply, vv.xp_total, vv.xp_level, (double)vv.xp_progress, vv.game_mode, vv.effects);
     }
     fprintf(stderr, "render: wrote %s (%lux%lu, %d frames, %lu sections, player %.2f %.2f %.2f yaw %.1f pitch %.1f)\n",
         opt.screenshot, (unsigned long)w, (unsigned long)h, rendered, (unsigned long)sections.count,
@@ -4864,9 +7416,6 @@ static int cmp_far_first(const void *a, const void *b)
     }
     [sections removeAllObjects];
     hm_mesh_free(&workMesh);
-    hfont_free(&hudFont);
-    free(hudBuf.v);
-    hudBuf.v = NULL;
     free(cands);
     cands = NULL;
     if (mesher != NULL) { hm_destroy(mesher); mesher = NULL; }
@@ -4894,12 +7443,14 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     HighEngine *en = self.engine;
 
+    if (en->guiOpen) { [en guiKey:e]; return; }
     if (e.keyCode == 53) { [en releaseMouse]; return; }   /* Esc */
     if (e.keyCode == 99) {                                /* F3: the debug screen, also with the mouse free */
         if (!e.isARepeat) en->showDebug = !en->showDebug;
         return;
     }
     if (e.keyCode < 256) en->keys[e.keyCode] = YES;
+    [en playKey:e];
 }
 
 - (void)keyUp:(NSEvent *)e
@@ -4920,10 +7471,28 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     en->keys[62] = NO;
 }
 
+- (void)track:(NSEvent *)e
+{
+    HighEngine *en = self.engine;
+    NSPoint p = [self convertPointToBacking:[self convertPoint:e.locationInWindow fromView:nil]];
+
+    en->mouseX = (float)p.x;
+    en->mouseY = (float)(self.drawableSize.height - p.y);
+}
+
+- (void)scrollWheel:(NSEvent *)e
+{
+    CGFloat dy = e.scrollingDeltaY;
+
+    if (e.hasPreciseScrollingDeltas) dy *= 0.1;
+    [self.engine scroll:(float)dy];
+}
+
 - (void)look:(NSEvent *)e
 {
     HighEngine *en = self.engine;
 
+    [self track:e];
     if (!en->captured) return;
     en->yaw += (float)e.deltaX * 0.15f;
     en->pitch += (float)e.deltaY * 0.15f;
@@ -4941,13 +7510,22 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     HighEngine *en = self.engine;
 
-    (void)e;
+    [self track:e];
+    if (en->guiOpen) { [en guiClick:0 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0]; return; }
     if (!en->captured) { [en captureMouse]; return; }
     en->mouseLeft = YES;
 }
 
 - (void)mouseUp:(NSEvent *)e { (void)e; self.engine->mouseLeft = NO; }
-- (void)rightMouseDown:(NSEvent *)e { (void)e; if (self.engine->captured) self.engine->mouseRight = YES; }
+- (void)rightMouseDown:(NSEvent *)e
+{
+    [self track:e];
+    if (self.engine->guiOpen) {
+        [self.engine guiClick:1 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0];
+    } else if (self.engine->captured) {
+        self.engine->mouseRight = YES;
+    }
+}
 - (void)rightMouseUp:(NSEvent *)e { (void)e; self.engine->mouseRight = NO; }
 
 @end
@@ -4959,7 +7537,9 @@ static void usage(const char *prog)
     fprintf(stderr,
         "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
-        "          [--yaw DEG] [--pitch DEG] [--hold wasdjkc]  (dev: keys held for the run)\n"
+        "          [--yaw DEG] [--pitch DEG] [--hold wasdjkclr]  (dev: keys held for the run)\n"
+        "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
+        "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
         "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
@@ -5001,6 +7581,21 @@ int main(int argc, char **argv)
         } else if (strcmp(a, "--hold") == 0 && more) opt.hold = argv[++i];
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
         else if (strcmp(a, "--f3") == 0 || strcmp(a, "--debug") == 0) opt.f3 = 1;
+        else if (strcmp(a, "--no-hud") == 0) opt.no_hud = 1;
+        else if (strcmp(a, "--skin") == 0 && more) opt.skin = argv[++i];
+        else if (strcmp(a, "--left-handed") == 0) opt.left_handed = 1;
+        else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];
+        else if (strcmp(a, "--fake-menu") == 0 && more) opt.fake_menu = argv[++i];
+        else if (strcmp(a, "--wait") == 0 && more) opt.wait = (float)atof(argv[++i]);
+        else if (strcmp(a, "--inventory") == 0) opt.inventory = 1;
+        else if (strcmp(a, "--hotbar") == 0 && more) opt.hotbar = atoi(argv[++i]);
+        else if (strcmp(a, "--fov") == 0 && more) opt.fov = (float)atof(argv[++i]);
+        else if (strcmp(a, "--tick") == 0 && more) { opt.tick = atol(argv[++i]); opt.has_tick = 1; }
+        else if (strcmp(a, "--partial") == 0 && more) { opt.partial = (float)atof(argv[++i]); opt.has_tick = 1; }
+        else if (strcmp(a, "--mouse") == 0 && more) {
+            if (sscanf(argv[++i], "%f,%f", &opt.mouse_x, &opt.mouse_y) != 2) { usage(argv[0]); return 2; }
+            opt.has_mouse = 1;
+        }
         else { usage(argv[0]); return 2; }
     }
     if (opt.host == NULL || opt.host[0] == '\0' || opt.port <= 0 || opt.port > 65535) {

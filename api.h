@@ -2930,6 +2930,25 @@ bool mc_local_player_tick_move(McLocalPlayer *player,
     const McPlayerMoveInput *input, McError *error);
 void mc_local_player_state(const McLocalPlayer *player, McPlayerState *state);
 
+/* HUD read-outs of the local player (presentation state the physics does not
+ * read): health and absorption in half-heart units as the server sent them,
+ * food and saturation (FoodData), air supply ticks (DATA_AIR_SUPPLY_ID, 300
+ * at full), experience (set_experience), ticks frozen, the GameType id,
+ * hardcore flag of the login packet, and a mask of the active mob effects by
+ * MOB_EFFECT registry id (bit n for ids below 32: 9 regeneration, 16 hunger,
+ * 18 poison, 19 wither, 21 absorption). */
+typedef struct {
+    float health, max_health, absorption, saturation, xp_progress;
+    int32_t food, air_supply, max_air, xp_level, xp_total, ticks_frozen, game_mode;
+    uint32_t effects;
+    bool hardcore;
+} McPlayerVitals;
+void mc_local_player_vitals(const McLocalPlayer *player, McPlayerVitals *vitals);
+
+/* The registry key of an item id ("minecraft:stone"), or NULL when out of
+ * range. The string is static. */
+const char *mc_item_key(int32_t item_id);
+
 /* Session: an McClient on protocol 777 that feeds every PLAY packet to its
  * world, local player and inventory (mc_session_inventory) and sends what
  * they produce. Return values follow the LOW client: connect returns 0 or
