@@ -56,6 +56,7 @@ downloaded (`rc.py fetch`, sha1 checked) into the git-ignored
 | key | meaning |
 |---|---|
 | `description` | one line |
+| `floor` | feet level of the scene (default -60, the flat world; the world bottom is -64, so deep pits raise it, e.g. -40: the patch is filled up with dirt) |
 | `time`, `weather`, `difficulty` | `time set`, `weather ... 1000000`, `difficulty` (default 6000, clear, peaceful) |
 | `setup` | server console commands for the world; `{x}`, `{y}`, `{z}`, `{x+3}`, `{z-2}` are relative to the scene origin (feet level on grass) |
 | `player` | `pos` [dx,dy,dz], `yaw`, `pitch`, `gamemode`, `health`, `food`, `xp_level` |

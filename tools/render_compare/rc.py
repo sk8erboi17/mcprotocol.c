@@ -236,7 +236,7 @@ def load_scenes(names: list[str]) -> list[dict]:
 
 
 def origin_of(scene: dict, index: int) -> tuple[int, int, int]:
-    return 600 * (index + 1), FLOOR, 8
+    return 600 * (index + 1), scene.get("floor", FLOOR), 8
 
 
 def expand(command: str, origin: tuple[int, int, int]) -> str:
@@ -266,7 +266,7 @@ class Console:
         text = self.server.read_log(offset)[:match.start()]
         text = text[:text.rfind("\n") + 1] if "\n" in text else ""
         if check:
-            for error in local_server.LocalServer.COMMAND_ERRORS:
+            for error in local_server.LocalServer.COMMAND_ERRORS + ("out of this world",):
                 if any(error in line for line in text.splitlines()):
                     raise local_server.ServerError(f"{command!r}: {text.strip()}")
         return text
@@ -304,7 +304,7 @@ def prepare_world(con: Console, scene: dict, origin: tuple[int, int, int]) -> No
         if time.monotonic() > deadline:
             raise TimeoutError("forced chunks never loaded")
         time.sleep(0.5)
-    con.run(f"fill {x - r} {y - 8} {z - r} {x + r} {y - 2} {z + r} dirt")
+    con.run(f"fill {x - r} -62 {z - r} {x + r} {y - 2} {z + r} dirt")
     con.run(f"fill {x - r} {y - 1} {z - r} {x + r} {y - 1} {z + r} grass_block")
     con.run(f"fill {x - r} {y} {z - r} {x + r} {y + 12} {z + r} air")
     con.run(f"kill @e[type=!player,x={x},y={y},z={z},distance=..64]", check=False)
