@@ -286,13 +286,29 @@ static void test_refusals(void)
     Fixture f;
     McError error;
     check(fixture_open(&f, true), "fixture");
-    /* TntBlock.playerWillDestroy is not modelled */
-    const int32_t door = 3834; /* tnt: TntBlock.playerWillDestroy */
+    /* TntBlock.playerWillDestroy is not modelled: the break is sent and not predicted, the
+     * server's block updates apply it */
+    const int32_t tnt = 3834; /* tnt: TntBlock.playerWillDestroy */
     mc_error_clear(&error);
-    check(mc_world_set_block(f.world, 0, 64, 0, door, &error), "door");
+    check(mc_world_set_block(f.world, 0, 64, 0, tnt, &error), "tnt");
+    sent_count = 0U;
+    check(tick(&f, true), "breaking an unsafe class is sent, not refused");
+    check(count_sent(41) == 1U, "the destroy packet is sent");
+    check(mc_world_get_block(f.world, 0, 64, 0) == tnt, "nothing is predicted for an unmodelled class");
+    /* a game master block (command block) needs permissions the player has not: refused */
+    int32_t command = -1;
+    for (int32_t sid = 1; sid < MC777_BLOCK_STATE_COUNT && command < 0; sid++) {
+        const Mc777BlockPhys *phys = mc777_block_phys(sid);
+        if (phys != NULL && strcmp(mc777_gen_block_names[phys->block_id], "minecraft:command_block") == 0) {
+            command = sid;
+        }
+    }
+    fixture_close(&f);
+    check(fixture_open(&f, false), "survival fixture");
+    check(command > 0 && mc_world_set_block(f.world, 0, 64, 0, command, &error), "command block");
     sent_count = 0U;
     check(!tick(&f, true) && last_error.code == MC_ERROR_INVALID_STATE,
-        "breaking an unsafe class is refused with MC_ERROR_INVALID_STATE");
+        "breaking a game master block is refused with MC_ERROR_INVALID_STATE");
     check(count_sent(41) == 0U, "no packet before the refusal");
     fixture_close(&f);
 }

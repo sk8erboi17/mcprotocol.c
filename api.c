@@ -104302,12 +104302,19 @@ static bool mc777_wi_class_refused(McInventory *inventory, Mc777BlockPos pos,
         mc777_world_get_block_state(inventory->player->world, pos));
     if (phys == NULL || (phys->flags & MC777_BP_AIR) != 0U) return false;
     /* GameMasterBlock needs Player.canUseGameMasterBlocks (permission level) */
-    if ((mc777_wi_block_flags(phys)
-            & (MC777_WI_FLAG_GAME_MASTER | MC777_WI_FLAG_UNSAFE)) != 0U) {
+    if ((mc777_wi_block_flags(phys) & MC777_WI_FLAG_GAME_MASTER) != 0U) {
         mc777_set_error(error, MC_ERROR_INVALID_STATE);
         return true;
     }
     return false;
+}
+
+/* the block's attack/playerWillDestroy changes other blocks or entities (a double plant's other
+ * half, a bed, a door, fire, a hive, a shulker box, a lit ore...): the server does it and sends
+ * the updates, so the break is sent without being predicted */
+static bool mc777_wi_destroy_unmodelled(const Mc777BlockPhys *phys)
+{
+    return phys != NULL && (mc777_wi_block_flags(phys) & MC777_WI_FLAG_UNSAFE) != 0U;
 }
 
 /* true when a neighbour of pos reacts to the block at pos being replaced (a plant above, a
@@ -104461,7 +104468,7 @@ static bool mc777_wi_destroy_block(McInventory *inventory, Mc777BlockPos pos,
     if ((phys->flags & MC777_BP_AIR) != 0U) return true;
     if (mc777_wi_break_refused(inventory, pos, error)) return false;
     /* the neighbours' reaction is the server's to send: nothing is predicted */
-    if (mc777_wi_neighbour_reacts(inventory, pos)) return true;
+    if (mc777_wi_destroy_unmodelled(phys) || mc777_wi_neighbour_reacts(inventory, pos)) return true;
     *changed = mc777_wi_set_block(player, pos, mc777_wi_legacy_block(old_state), error);
     return error == NULL || error->code == MC_ERROR_NONE;
 }

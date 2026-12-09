@@ -7602,6 +7602,8 @@ typedef struct {
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
     int perspective;     /* 0 first person, 1 third person back, 2 third person front (F5 cycles) */
     int no_hud;          /* --no-hud */
+    int vsync;           /* --vsync: keep the display's frame cap */
+    int fullscreen;      /* --fullscreen: start in native full screen */
     const char *record;  /* --record PREFIX: write PREFIXnnn.png for every frame after the scene settles */
     float record_step;   /* --record-step DEG: yaw added after every recorded frame */
     int record_count;    /* --record-count N */
@@ -10372,6 +10374,8 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
         else if (strcmp(a, "--f3") == 0 || strcmp(a, "--debug") == 0) opt.f3 = 1;
         else if (strcmp(a, "--no-hud") == 0) opt.no_hud = 1;
+        else if (strcmp(a, "--vsync") == 0) opt.vsync = 1;
+        else if (strcmp(a, "--fullscreen") == 0) opt.fullscreen = 1;
         else if (strcmp(a, "--record") == 0 && more) opt.record = argv[++i];
         else if (strcmp(a, "--record-step") == 0 && more) opt.record_step = (float)atof(argv[++i]);
         else if (strcmp(a, "--record-count") == 0 && more) opt.record_count = atoi(argv[++i]);
@@ -10441,6 +10445,22 @@ int main(int argc, char **argv)
             view.clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
             view.delegate = engine;
             view.preferredFramesPerSecond = 120;
+            if (!opt.vsync) {
+                /* no frame cap: the display link stops at the refresh rate, so draw from a 0.5 ms
+                 * timer with the layer's display sync off. Windowed the compositor still paces the
+                 * layer at the refresh rate (120); native full screen (green button, Ctrl+Cmd+F or
+                 * --fullscreen) runs free (400+ fps measured) */
+                static dispatch_source_t drawTimer;
+
+                ((CAMetalLayer *)view.layer).displaySyncEnabled = NO;
+                view.paused = YES;
+                view.enableSetNeedsDisplay = NO;
+                drawTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                    dispatch_get_main_queue());
+                dispatch_source_set_timer(drawTimer, DISPATCH_TIME_NOW, 500 * NSEC_PER_USEC, 0);
+                dispatch_source_set_event_handler(drawTimer, ^{ [view draw]; });
+                dispatch_resume(drawTimer);
+            }
             engine->view = view;
             engine->window = [[NSWindow alloc] initWithContentRect:frame
                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -10453,6 +10473,7 @@ int main(int argc, char **argv)
             engine->window.contentView = view;
             [engine->window center];
             [engine->window makeKeyAndOrderFront:nil];
+            if (opt.fullscreen) [engine->window toggleFullScreen:nil];
             [engine->window makeFirstResponder:view];
             [app setDelegate:engine];
             {
