@@ -55535,6 +55535,22 @@ static bool mc777_ent_state(const McWorld *world, int32_t entity_id, McEntitySta
     state->baby = entity->is_baby;
     state->alive = mc777_ent_is_alive(world, index);
     state->interpolating = world->chunks->extras[index].step_count > 0U;
+    /* Entity.onGround as the world reports it: a block collision right under the feet */
+    {
+        Mc777ShapeList shapes;
+        Mc777Aabb below = entity->bb;
+        const Mc777CollisionContext context = mc777_collision_context_empty();
+
+        memset(&shapes, 0, sizeof(shapes));
+        below.max_y = entity->bb.min_y;
+        below.min_y = entity->bb.min_y - 0.001;
+        below.min_x += 0.001; below.max_x -= 0.001;
+        below.min_z += 0.001; below.max_z -= 0.001;
+        if (mc777_world_get_block_collisions(world, &context, below, &shapes)) {
+            state->on_ground = shapes.count > 0U;
+        }
+        mc777_shape_list_free(&shapes);
+    }
     return true;
 }
 
@@ -55568,6 +55584,19 @@ float mc_local_player_attack_strength(McLocalPlayer *player, float partial)
 {
     if (player == NULL) return 0.0F;
     return mc777_ent_attack_strength(player, partial);
+}
+
+float mc_local_player_item_swap_scale(McLocalPlayer *player, float partial)
+{
+    if (player == NULL) return 1.0F;
+    return mc777_mth_clampf(((float)player->local.ent.item_swap_ticker + partial)
+        / mc777_ent_attack_delay(player), 0.0F, 1.0F);
+}
+
+float mc_local_player_attack_delay(McLocalPlayer *player)
+{
+    if (player == NULL) return 0.0F;
+    return mc777_ent_attack_delay(player);
 }
 
 int32_t mc_local_player_swing_count(const McLocalPlayer *player)

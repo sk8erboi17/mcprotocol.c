@@ -2862,6 +2862,13 @@ bool mc_local_player_pick_entity(McLocalPlayer *player, McEntityTarget *target,
  * the ticks since the last attack and the ATTACK_SPEED attribute. */
 float mc_local_player_attack_strength(McLocalPlayer *player, float partial);
 
+/* Player.getItemSwapScale(partial): the ticks since the held item changed over the attack delay,
+ * 0..1; it drives the lowering of the item in the first person hand (an attack does not reset it). */
+float mc_local_player_item_swap_scale(McLocalPlayer *player, float partial);
+
+/* Player.getCurrentItemAttackStrengthDelay: 1 / ATTACK_SPEED * 20 ticks. */
+float mc_local_player_attack_delay(McLocalPlayer *player);
+
 /* Number of times the client swung its arm because of an attack or a
  * predicted interaction (LocalPlayer.swing calls). */
 int32_t mc_local_player_swing_count(const McLocalPlayer *player);
@@ -2885,6 +2892,7 @@ typedef struct {
     bool baby;
     bool alive;
     bool interpolating;              /* a stepped interpolation is in progress */
+    bool on_ground;                  /* a block collision right under the feet (Entity.onGround) */
 } McEntityState;
 
 bool mc_world_entity_state(const McWorld *world, int32_t entity_id,

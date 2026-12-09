@@ -184,6 +184,8 @@ mc_item_stack_write
 mc_item_key
 mc_local_player_add_effect
 mc_local_player_attack_strength
+mc_local_player_item_swap_scale
+mc_local_player_attack_delay
 mc_local_player_clip_visual
 mc_local_player_apply_packet
 mc_local_player_create

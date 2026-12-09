@@ -5239,6 +5239,8 @@ typedef struct {
     int hand_item[2];
     HHandsView hand_view;
     const HF3Lines *f3_left, *f3_right;   /* the F3 screen, NULL when off */
+    float attack_scale;      /* Player.getAttackStrengthScale(0) */
+    int attack_full;         /* the full indicator: a living target in reach and the charge complete */
 } HudFrame;
 
 typedef struct {
@@ -5587,6 +5589,22 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
         int k;
 
         hud_sprite_at("gui/sprites/hud/crosshair", (float)((gw - 15) / 2), (float)((gh - 15) / 2));
+        if (f->show_hud && f->vit.game_mode != MC_GAME_MODE_SPECTATOR) {
+            /* Hud.extractCrosshair: the attack indicator under the crosshair (AttackIndicatorStatus.CROSSHAIR) */
+            float ix = (float)(gw / 2 - 8), iy = (float)(gh / 2 - 7 + 16);
+
+            if (f->attack_full) {
+                hud_sprite_at("gui/sprites/hud/crosshair_attack_indicator_full", ix, iy);
+            } else if (f->attack_scale < 1.0f) {
+                float progress = (float)(int)(f->attack_scale * 17.0f);
+
+                hud_sprite_at("gui/sprites/hud/crosshair_attack_indicator_background", ix, iy);
+                if (progress > 0.0f) {
+                    hud_blit_sub("gui/sprites/hud/crosshair_attack_indicator_progress", ix, iy, progress, 4.0f, 0.0f, 0.0f,
+                        progress, 4.0f, 0xFFFFFFFFU);
+                }
+            }
+        }
         for (k = (int)n0; k < (int)cross->n; k++) {
             cross->v[k].x *= (float)r->scale;
             cross->v[k].y *= (float)r->scale;
@@ -10222,7 +10240,7 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
         if (e->swell >= 30) e->swell = 30;
     } else if (e->type == EMT_CHICKEN) {
         /* Chicken.aiStep: the flap of the wings; on the ground when it does not fall */
-        int onGround = fabs(es->delta_y) < 0.003;
+        int onGround = es->on_ground ? 1 : 0;
 
         e->flapO = e->flap;
         e->flapSpeedO = e->flapSpeed;
@@ -12059,7 +12077,7 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
         mc_local_player_vitals(mc_session_player(session), &hv);
         if (hands.swing_seen == 0 && ticks == 0) hands.swing_seen = -1;
         if (ht.item[0] != lastMainItem) { handsSince = 0; lastMainItem = ht.item[0]; } else if (handsSince < 100) handsSince++;
-        ht.swap_scale = handsSince <= 12 ? mc_local_player_attack_strength(mc_session_player(session), 1.0f) : 1.0f;
+        ht.swap_scale = mc_local_player_item_swap_scale(mc_session_player(session), 1.0f);   /* Player.getItemSwapScale(1) */
         ht.swing_count = mc_local_player_swing_count(mc_session_player(session));
         ht.use_key = in.use && gotPosition;
         ht.use_anim = ht.item[0] > 0 ? hh_classify_item(mc_item_key(ht.item[0]), hv.food, &dur, &shield, &xbow) : HUA_NONE;
@@ -13246,6 +13264,21 @@ static int item_id_by_name(const char *name)
     f.inv = inv;
     f.flags = curState.flags;
     mc_local_player_vitals(mc_session_player(session), &f.vit);
+    f.attack_scale = mc_local_player_attack_strength(mc_session_player(session), 0.0f);
+    {
+        McEntityTarget iet;
+        McEntityState ies;
+        McError ierr;
+
+        memset(&iet, 0, sizeof(iet));
+        mc_error_clear(&ierr);
+        if (f.attack_scale >= 1.0f && mc_local_player_attack_delay(mc_session_player(session)) > 5.0f &&
+                mc_local_player_pick_entity(mc_session_player(session), &iet, &ierr) && iet.hit &&
+                mc_world_entity_state(mc_session_world(session), iet.entity_id, &ies) && ies.alive && ies.health > 0.0f) {
+            f.attack_full = 1;
+        }
+        mc_error_clear(&ierr);
+    }
     f.draw_hands = f.show_hud && f.vit.game_mode != MC_GAME_MODE_SPECTATOR && pm.perspective == 0;
     if (showDebug) {
         McPlayerState pa = gotPosition ? prevState : curState, pb = curState;
