@@ -1046,6 +1046,10 @@ tools read a reference tree next to the checkout,
 | Block physics table (`schema/derived/777-block-physics.json` and the `GENERATED-777` region of `api.c`) | `tools/physics_extractor/run.sh` | `make generate-check` |
 | O1 traces (`tests/fixtures/physics/o1/`) | `tools/physics_oracle/run.sh [names]`; `--check` runs everything twice and compares with the committed files | `make test-medium-traces` |
 | O2 traces (`tests/fixtures/physics/o2/`) | `python3 tools/physics_recorder/recorder.py fetch`, then `build`, then `record [names]`. This needs a desktop session, because the real client opens a window. | `make test-medium-traces` |
+| Item and light data (`schema/derived/777-items-light.json` and the `GENERATED-777-ITEMS` and `GENERATED-777-LIGHT` regions of `api.c`) | `tools/medium_extractor/run.sh`; `--check` compares the Mojang values that `tests/medium_itemdata_test.c` expects | `make generate-check` |
+| Inventory and light oracle traces (`tests/fixtures/{inventory,light}/oracle/`) | `tools/inventory_oracle/run.sh`: Mojang menus and light engine run headless, twice; the traces are written only when both runs agree byte for byte | `make test-medium-inventory-traces` |
+| Inventory and light client traces (`tests/fixtures/{inventory,light}/client/`) | `python3 tools/physics_recorder/recorder.py inv-record [names]` (real client, local server on port 25568; needs a desktop session) | `make test-medium-inventory-traces` |
+| Expected values of the MEDIUM unit tests (the regions between the GENERATED markers of `tests/medium_menus_test.c`, `medium_menus_b_test.c`, `medium_hash_test.c`, `medium_light_test.c`, `medium_gamemode_test.c`) | `tools/unit_oracle/<menus_a, menus_b, hash, light, gamemode>/run.sh`; `--check` compares byte for byte, `--write` rewrites the region | `make test-medium-inventory` |
 | Live check | `make live-physics`, or `make live-physics LIVE_ARGS="--only ice,sprint_key"` | — |
 | Live inventory and light check | `make live-inventory`, or `make live-inventory LIVE_ARGS="--only chest_shift_click,light_torch_mid"` | — |
 
@@ -1060,7 +1064,7 @@ own work directory.
 `make live-inventory` builds `tools/live/inventory_live.c`, also a bot on
 `McSession`, and starts its own fresh server (port 25568, work directory
 `tools/live/.work/inventory-live`, so it can run next to `live-physics`).
-It replays the 45 real-client recordings of the inventory catalog
+It replays the 48 real-client recordings of the inventory catalog
 (`tests/fixtures/inventory/client/`) at their recorded coordinates: the
 recording's setup commands go to the server console, the bot sends the
 recorded `use_item_on` or `interact` that opens the menu, and every click,
@@ -1121,8 +1125,8 @@ fails instead of skipping. `test-medium-traces` replays the 61 O1/O2
 physics traces bit for bit. `test-medium-fp-contract` checks that a build
 that contracts into FMA is refused. `test-medium-inventory` runs the unit
 tests of item data, component hashes, inventory, menus, the hand keys and
-light. `test-medium-inventory-traces` replays the 109 inventory traces
-(64 from Mojang menus run headless, 45 from the real client) and the 20
+light. `test-medium-inventory-traces` replays the 112 inventory traces
+(64 from Mojang menus run headless, 48 from the real client) and the 20
 light traces (10 + 10). `make test-sanitize` also runs, under ASan and
 UBSan, the physics, inventory and light unit tests and the physics,
 inventory and light trace replays. It fails on any SKIP and when a replay
