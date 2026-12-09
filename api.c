@@ -66360,12 +66360,6 @@ static const char *const mc777_gen_inv_item_keys[MC777_GEN_INV_ITEM_COUNT] = {
     "minecraft:vault", "minecraft:ominous_bottle"
 };
 
-const char *mc_item_key(int32_t item_id)
-{
-    if (item_id < 0 || item_id >= MC777_GEN_INV_ITEM_COUNT) return NULL;
-    return mc777_gen_inv_item_keys[item_id];
-}
-
 /* item ids in strcmp order of their keys (mc777_item_by_key) */
 static const uint16_t mc777_gen_inv_item_by_key[MC777_GEN_INV_ITEM_COUNT] = {
     1253,983,862,984,893,421,936,1119,219,167,67,879,81,377,1106,345,519,915,207,948,
@@ -89928,6 +89922,12 @@ static int32_t mc777_mb_count(const McItemStack *stack)
 static int32_t mc777_mb_item_id(const McItemStack *stack)
 {
     return stack == NULL || mc777_stack_is_empty(stack) ? 0 : stack->item_id;
+}
+
+/* the registry key of an item id ("minecraft:stone"), NULL out of range (HUD item lookup) */
+const char *mc_item_key(int32_t item_id)
+{
+    return mc777_item_key(item_id);
 }
 
 /* BuiltInRegistries.ITEM id of a vanilla item (-2, never an item, when unknown) */
