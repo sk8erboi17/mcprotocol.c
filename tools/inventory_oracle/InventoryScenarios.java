@@ -1105,4 +1105,111 @@ final class InventoryScenarios {
         t.creative(36, s(Items.STONE, 64));
         t.finish();
     }
+    /* run after HashScenarios: the scenarios added later must not change
+     * the identity hash codes the earlier traces were written with */
+    static void late(final InventoryOracle o) throws Exception {
+        genericRows(o, "generic_9x2_rows", MenuType.GENERIC_9x2, 2);
+        genericRows(o, "generic_9x4_rows", MenuType.GENERIC_9x4, 4);
+        genericRows(o, "generic_9x5_rows", MenuType.GENERIC_9x5, 5);
+        crafterSlotState(o);
+    }
+
+    // --------------------------------------------- the other generic rows
+
+    /* a chest-like menu of rows * 9 slots (no vanilla block opens 9x2, 9x4
+     * or 9x5; plugins and servers do): shift clicks both ways, drags over
+     * several rows, number keys, Q and a double click */
+    static void genericRows(final InventoryOracle o, final String name, final MenuType<?> type, final int rows) throws Exception {
+        int size = rows * 9;
+        int last = size - 1;
+        int lastRow = size - 9;
+        InventoryOracle.Trace t = o.trace(name);
+        t.gamemode(GameType.SURVIVAL);
+        t.inv(0, s(Items.STONE, 40));
+        t.inv(4, s(Items.STONE, 64));
+        t.inv(8, s(Items.GLASS, 3));
+        t.inv(13, s(Items.BONE, 20));
+        t.inv(35, s(Items.STONE, 1));
+        t.open(1, type);
+        t.content(1, slots(0, s(Items.STONE, 30), 9, s(Items.APPLE, 5), 10, s(Items.BONE, 7), lastRow + 2, s(Items.BONE, 30),
+            last - 4, s(Items.GLASS, 64), last, s(Items.IRON_INGOT, 12)));
+        t.begin();
+        t.comment("container to inventory: the stone fills the partial stacks backwards");
+        t.quickMove(0);
+        t.comment("inventory to container: the full glass stack is skipped, the first empty slot takes the 3 glass");
+        t.quickMove(t.menuSlot(8));
+        t.comment("the last slot of the last row to the inventory");
+        t.quickMove(last);
+        t.comment("left drag of 64 stone over three rows, then a right drag of what is left");
+        t.pickup(t.menuSlot(4), 0);
+        t.drag(0, 1, 11, lastRow + 1, last);
+        t.drag(1, 2, lastRow);
+        t.pickup(t.menuSlot(4), 0);
+        t.comment("number key 1 over the last row and number key 3 over the apples");
+        t.click(1, lastRow + 3, 0, ContainerInput.SWAP);
+        t.click(1, 9, 2, ContainerInput.SWAP);
+        t.comment("Q and ctrl+Q over container slots");
+        t.click(1, 1, 0, ContainerInput.THROW);
+        t.click(1, last - 4, 1, ContainerInput.THROW);
+        t.comment("double click with the bones of the main inventory gathers the container's bones");
+        t.pickup(t.menuSlot(13), 0);
+        t.click(1, t.menuSlot(13), 0, ContainerInput.PICKUP_ALL);
+        t.pickup(-999, 0);
+        t.close();
+        t.finish();
+    }
+
+    // ------------------------------------------------------------ crafter
+
+    /* CrafterScreen.slotClicked on an empty CrafterSlot: PICKUP on a disabled
+     * slot enables it, PICKUP with nothing carried on an enabled one
+     * disables it, SWAP with a hotbar item on a disabled one enables it;
+     * each slot_state comes before the container_click of the same click */
+    static void crafterSlotState(final InventoryOracle o) throws Exception {
+        InventoryOracle.Trace t = o.trace("crafter_slot_state");
+        t.gamemode(GameType.SURVIVAL);
+        t.inv(0, s(Items.OAK_PLANKS, 10));
+        t.inv(1, s(Items.STICK, 4));
+        t.inv(2, s(Items.REDSTONE, 5));
+        t.inv(9, s(Items.COBBLESTONE, 64));
+        t.inv(10, s(Items.DIRT, 3));
+        t.open(1, MenuType.CRAFTER_3x3);
+        t.content(1, slots(0, s(Items.OAK_PLANKS, 2), 4, s(Items.IRON_INGOT, 1)));
+        t.comment("AbstractContainerMenu.sendAllDataToRemote: the ten data slots (slot 2 and 6 disabled, not powered)");
+        for (int i = 0; i < 10; i++) {
+            t.data(1, i, i == 2 || i == 6 ? 1 : 0);
+        }
+        t.begin();
+        t.comment("PICKUP with nothing carried on the empty enabled slot 3: disable it, then the click");
+        t.slotState(3, false);
+        t.pickup(3, 0);
+        t.comment("shift click planks and cobblestone into the grid: merges into slot 0, then the first enabled empty slot");
+        t.quickMove(t.menuSlot(0));
+        t.quickMove(t.menuSlot(9));
+        t.comment("pick the sticks up, PICKUP on the disabled slot 2: enable it, then the click places them");
+        t.pickup(t.menuSlot(1), 0);
+        t.slotState(2, true);
+        t.pickup(2, 0);
+        t.comment("number key 3 (redstone) over the disabled slot 3: enable it, then the swap");
+        t.slotState(3, true);
+        t.click(1, 3, 2, ContainerInput.SWAP);
+        t.comment("number key 9 (empty hotbar slot) over the disabled slot 6: stays disabled, the swap does nothing");
+        t.click(1, 6, 8, ContainerInput.SWAP);
+        t.comment("the server sends a result: the NonInteractiveResultSlot takes no click");
+        t.slot(1, 3, 45, s(Items.OAK_BUTTON, 1));
+        t.pickup(45, 0);
+        t.quickMove(45);
+        t.click(1, 45, 0, ContainerInput.THROW);
+        t.pickup(t.menuSlot(10), 0);
+        t.pickup(45, 0);
+        t.pickup(t.menuSlot(10), 0);
+        t.comment("the server disables slot 7 and powers the crafter; a shift click skips the disabled slots");
+        t.data(1, 7, 1);
+        t.data(1, 9, 1);
+        t.quickMove(t.menuSlot(10));
+        t.comment("out of the grid: to the inventory, hotbar end first");
+        t.quickMove(0);
+        t.close();
+        t.finish();
+    }
 }

@@ -1167,6 +1167,8 @@ public final class InventoryOracle {
         InventoryOracle oracle = new InventoryOracle(env, Path.of(args[0]));
         InventoryScenarios.all(oracle);
         HashScenarios.all(oracle);
+        // last, so the identity hash codes the earlier traces depend on stay the same
+        InventoryScenarios.late(oracle);
         System.err.println("inventory oracle: " + oracle.written.size() + " traces");
         System.exit(0);
     }
