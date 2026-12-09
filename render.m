@@ -7221,6 +7221,1045 @@ static void pm_emit_player(HVertexBuf *buf, PmCtx *pm, PmEnt *e, float partial, 
 }
 
 /* ===== PLAYER MODEL END ===== */
+/* ===== SKY BEGIN ===== */
+
+/* The day and night cycle and everything that follows from it, a port of the 26.3 client:
+ * ClientClockManager (the clocks the update_time packet sets and the client ticks), the overworld
+ * and moon Timelines (keyframe tracks, EasingType, KeyframeTrackSampler), the layers of the
+ * EnvironmentAttributeSystem (dimension, timelines, weather: WeatherAttributes), the Lightmap
+ * shader (computed on the CPU into a 16x16 table), the AtmosphericFogEnvironment and
+ * FogRenderer colours, the SkyRenderer geometry (sky disc, sunrise fan, sun, moon, stars) and the
+ * CloudRenderer meshes. The numbers are checked against the real classes by tools/sky_oracle
+ * (tests/fixtures/sky/sky.txt, tests/high_sky_test.c).
+ *
+ * Not modelled: the biome layer of the attributes (every biome is plains: the sky, fog and water
+ * colours of desert, swamp, ... differ), the end flash, the boss bar world darkening, night
+ * vision and darkness lightmap terms (no mob effects here). */
+
+typedef struct { int t; int32_t c; float f; } SkKey;     /* keyframe: tick, ARGB colour or float */
+typedef struct { const SkKey *k; int n; int period; int ease; } SkTrack;
+enum { SK_EASE_LINEAR, SK_EASE_CONSTANT, SK_EASE_SKY };
+
+#define SK_DEG2RAD 0.017453292f                          /* (float)(Math.PI / 180.0) */
+
+static float sk_f8(int channel) { return (float)channel / 255.0f; }
+/* ARGB.as8BitChannel */
+static int sk_as8(float v) { return (int)floorf(v * 255.0f); }
+static void sk_rgb24(int32_t argb, float o[3])
+{
+    uint32_t u = (uint32_t)argb;
+
+    o[0] = sk_f8((int)((u >> 16) & 255U)); o[1] = sk_f8((int)((u >> 8) & 255U)); o[2] = sk_f8((int)(u & 255U));
+}
+static void sk_argb32(int32_t argb, float o[4])
+{
+    sk_rgb24(argb, o);
+    o[3] = sk_f8((int)(((uint32_t)argb >> 24) & 255U));
+}
+static int32_t sk_color_f(float a, float r, float g, float b)    /* ARGB.colorFromFloat */
+{
+    return (int32_t)(((uint32_t)sk_as8(a) & 255U) << 24 | ((uint32_t)sk_as8(r) & 255U) << 16 |
+        ((uint32_t)sk_as8(g) & 255U) << 8 | ((uint32_t)sk_as8(b) & 255U));
+}
+static float sk_lerp(float a, float p0, float p1) { return p0 + a * (p1 - p0); }
+static float sk_clampf(float v, float lo, float hi) { return v < lo ? lo : (v < hi ? v : hi); }
+static float sk_sin(float x) { return hh_sin(x); }
+
+/* EasingType.CubicBezier (symmetricCubicBezier(0.362, 0.241)) */
+static float sk_bez(float a, float b, float c, float t) { return ((a * t + b) * t + c) * t; }
+static float sk_bez_grad(float a, float b, float c, float t) { return (3.0f * a * t + 2.0f * b) * t + c; }
+
+static float sk_ease(int ease, float x)
+{
+    const float x1 = 0.362f, y1 = 0.241f, x2 = 1.0f - 0.362f, y2 = 1.0f - 0.241f;
+    float xa, xb, xc, ya, yb, yc, t, t0, t1;
+    int i;
+
+    if (ease == SK_EASE_CONSTANT) return 0.0f;
+    if (ease == SK_EASE_LINEAR) return x;
+    xa = 3.0f * x1 - 3.0f * x2 + 1.0f; xb = -6.0f * x1 + 3.0f * x2; xc = 3.0f * x1;
+    ya = 3.0f * y1 - 3.0f * y2 + 1.0f; yb = -6.0f * y1 + 3.0f * y2; yc = 3.0f * y1;
+    t = x;
+    for (i = 0; i < 4; i++) {
+        float error = sk_bez(xa, xb, xc, t) - x, gradient;
+
+        if (fabsf(error) < 1.0E-5f) return sk_bez(ya, yb, yc, t);
+        gradient = sk_bez_grad(xa, xb, xc, t);
+        if (gradient < 1.0E-5f) break;
+        t -= sk_clampf(error / gradient, -0.25f, 0.25f);
+    }
+    t0 = 0.0f; t1 = 1.0f;
+    for (; t0 < t1; t = (t1 + t0) / 2.0f) {
+        float error = sk_bez(xa, xb, xc, t) - x;
+
+        if (fabsf(error) < 1.0E-5f) return sk_bez(ya, yb, yc, t);
+        if (error < 0.0f) t0 = t; else t1 = t;
+    }
+    return sk_bez(ya, yb, yc, t);
+}
+
+/* KeyframeTrackSampler.sample: the keyframes a and b the tick lies between and the eased blend
+ * between them (0: the value of a). With a period the track wraps from the last keyframe to the
+ * first one. */
+static void sk_locate(const SkTrack *tr, int64_t ticks, int *ia, int *ib, float *alpha)
+{
+    int64_t loop = ticks;
+    int segs, s, n = tr->n;
+
+    if (n == 1) { *ia = *ib = 0; *alpha = 0.0f; return; }
+    if (tr->period > 0) {
+        loop = ticks % tr->period;
+        if (loop < 0) loop += tr->period;
+    }
+    segs = tr->period > 0 ? n + 1 : n - 1;
+    for (s = 0; s < segs; s++) {
+        int fa, fb;
+        long from, to;
+
+        if (tr->period > 0) {
+            if (s == 0) { fa = n - 1; fb = 0; from = tr->k[n - 1].t - tr->period; to = tr->k[0].t; }
+            else if (s == n) { fa = n - 1; fb = 0; from = tr->k[n - 1].t; to = tr->k[0].t + tr->period; }
+            else { fa = s - 1; fb = s; from = tr->k[s - 1].t; to = tr->k[s].t; }
+        } else {
+            fa = s; fb = s + 1; from = tr->k[s].t; to = tr->k[s + 1].t;
+        }
+        if (loop < to || s == segs - 1) {
+            *ia = fa; *ib = fb;
+            if (loop <= from) *alpha = 0.0f;
+            else if (loop >= to) *alpha = 1.0f;
+            else *alpha = sk_ease(tr->ease, (float)(loop - from) / (float)(to - from));
+            return;
+        }
+    }
+}
+
+static float sk_track_f(const SkTrack *tr, int64_t ticks)
+{
+    int a, b;
+    float al;
+
+    sk_locate(tr, ticks, &a, &b, &al);
+    if (al == 0.0f) return tr->k[a].f;
+    if (al == 1.0f) return tr->k[b].f;
+    return sk_lerp(al, tr->k[a].f, tr->k[b].f);
+}
+
+static void sk_track_c(const SkTrack *tr, int64_t ticks, float o[4])
+{
+    int a, b, i;
+    float al, ca[4], cb[4];
+
+    sk_locate(tr, ticks, &a, &b, &al);
+    sk_argb32(tr->k[a].c, ca);
+    if (al == 0.0f) { memcpy(o, ca, sizeof(ca)); return; }
+    sk_argb32(tr->k[b].c, cb);
+    if (al == 1.0f) { memcpy(o, cb, sizeof(cb)); return; }
+    for (i = 0; i < 4; i++) o[i] = sk_lerp(al, ca[i], cb[i]);
+}
+
+/* Timelines.OVERWORLD_DAY (period 24000) */
+#define SK_NIGHT_SKY_LIGHT_COLOR_F 0.48f, 0.48f, 1.0f
+static const SkKey sk_k_angle_sun[] = {{6000, 0, 360.0f}, {6000, 0, 0.0f}};
+static const SkKey sk_k_angle_moon[] = {{6000, 0, 540.0f}, {6000, 0, 180.0f}};
+static const SkKey sk_k_fog_mul[] = {{133, -1, 0}, {11867, -1, 0}, {13670, 0x0F0F16, 0}, {22330, 0x0F0F16, 0}};
+static const SkKey sk_k_sky_mul[] = {{133, -1, 0}, {11867, -1, 0}, {13670, -16777216, 0}, {22330, -16777216, 0}};
+/* SKY_LIGHT_COLOR multiplies by colorFromFloat(1, 0.48, 0.48, 1.0) = 0xFF7A7AFF at night */
+static const SkKey sk_k_skylight_color[] = {{730, -1, 0}, {11270, -1, 0}, {13140, (int32_t)0xFF7A7AFFu, 0},
+    {22860, (int32_t)0xFF7A7AFFu, 0}};
+static const SkKey sk_k_skylight_factor[] = {{730, 0, 1.0f}, {11270, 0, 1.0f}, {13140, 0, 0.24f}, {22860, 0, 0.24f}};
+static const SkKey sk_k_skylight_level[] = {{133, 0, 1.0f}, {11867, 0, 1.0f}, {13670, 0, 0.26666668f},
+    {22330, 0, 0.26666668f}};
+static const SkKey sk_k_sunrise[] = {
+    {71, 1609540403, 0}, {310, 703969843, 0}, {565, 117167155, 0}, {730, 16770355, 0}, {11270, 16770355, 0},
+    {11397, 83679283, 0}, {11522, 268028723, 0}, {11690, 703969843, 0}, {11929, 1609540403, 0},
+    {12243, -1310226637, 0}, {12358, -857440717, 0}, {12512, -371166669, 0}, {12613, -153261261, 0},
+    {12732, -19242189, 0}, {12841, -19440589, 0}, {13035, -321760973, 0}, {13252, -1043577037, 0},
+    {13775, 918435635, 0}, {13888, 532362547, 0}, {14039, 163001139, 0}, {14192, 11744051, 0},
+    {21807, 11678515, 0}, {21961, 163001139, 0}, {22112, 532362547, 0}, {22225, 918435635, 0},
+    {22748, -1043577037, 0}, {22965, -321760973, 0}, {23159, -19440589, 0}, {23272, -19242189, 0},
+    {23488, -371166669, 0}, {23642, -857440717, 0}, {23757, -1310226637, 0}};
+static const SkKey sk_k_stars[] = {
+    {92, 0, 0.037f}, {627, 0, 0.0f}, {11373, 0, 0.0f}, {11732, 0, 0.016f}, {11959, 0, 0.044f},
+    {12399, 0, 0.143f}, {12729, 0, 0.258f}, {13228, 0, 0.5f}, {22772, 0, 0.5f}, {23032, 0, 0.364f},
+    {23356, 0, 0.225f}, {23758, 0, 0.101f}};
+static const SkKey sk_k_cloud_mul[] = {{133, -1, 0}, {11867, -1, 0}, {13670, (int32_t)0xFF191926u, 0},
+    {22330, (int32_t)0xFF191926u, 0}};
+#define SK_TR(a, e) {(a), (int)(sizeof(a) / sizeof((a)[0])), 24000, (e)}
+
+/* the clocks of ClientClockManager: 0 the overworld clock, 1 the end clock (registry order) */
+typedef struct { int64_t total; float partial; float rate; } SkClock;
+typedef struct {
+    int dim;                   /* 0 overworld, 1 nether, 2 end */
+    int flat;                  /* the login/respawn isFlat */
+    int64_t gameTime;          /* ClientLevelData.gameTime */
+    int64_t lastTick;          /* ClientClockManager.lastTickGameTime */
+    SkClock clock[2];
+    float rain, thunder;       /* Level.rainLevel and the raw thunderLevel (getThunderLevel = thunder * rain) */
+    int gotTime;
+} SkWorld;
+
+static void sk_world_init(SkWorld *w)
+{
+    memset(w, 0, sizeof(*w));
+    w->clock[0].rate = 1.0f; w->clock[1].rate = 1.0f;
+}
+
+/* ClientClockManager.tick */
+static void sk_clock_tick(SkWorld *w, int64_t gameTime)
+{
+    int64_t delta = gameTime - w->lastTick;
+    int i;
+
+    w->lastTick = gameTime;
+    for (i = 0; i < 2; i++) {
+        double np = (double)w->clock[i].partial + (double)delta * (double)w->clock[i].rate;
+        int64_t full = (int64_t)floor(np);
+
+        w->clock[i].partial = (float)(np - (double)full);
+        w->clock[i].total += full;
+    }
+}
+
+/* ClientLevel.tickTime */
+static void sk_world_tick(SkWorld *w)
+{
+    w->gameTime++;
+    sk_clock_tick(w, w->gameTime);
+}
+
+/* handleSetTime: ClientLevel.setTimeFromServer, then ClientClockManager.handleUpdates */
+static void sk_world_set_time(SkWorld *w, int64_t gameTime, int n, const int *ids, const int64_t *total,
+    const float *partial, const float *rate)
+{
+    int i;
+
+    w->gameTime = gameTime;
+    sk_clock_tick(w, gameTime);
+    for (i = 0; i < n; i++) {
+        if (ids[i] < 0 || ids[i] > 1) continue;
+        w->clock[ids[i]].total = total[i];
+        w->clock[ids[i]].partial = partial[i];
+        w->clock[ids[i]].rate = rate[i];
+    }
+    w->gotTime = 1;
+}
+
+/* the packet readers of the sky state */
+typedef struct { const uint8_t *p, *end; int bad; } SkR;
+static int sk_r_u8(SkR *r) { if (r->end - r->p < 1) { r->bad = 1; return 0; } return *r->p++; }
+static uint32_t sk_r_u32(SkR *r)
+{
+    uint32_t v;
+
+    if (r->end - r->p < 4) { r->bad = 1; return 0; }
+    v = ((uint32_t)r->p[0] << 24) | ((uint32_t)r->p[1] << 16) | ((uint32_t)r->p[2] << 8) | r->p[3];
+    r->p += 4;
+    return v;
+}
+static uint64_t sk_r_u64(SkR *r) { uint64_t h = sk_r_u32(r); return (h << 32) | sk_r_u32(r); }
+static float sk_r_f32(SkR *r) { uint32_t u = sk_r_u32(r); float f; memcpy(&f, &u, 4); return f; }
+static uint64_t sk_r_varlong(SkR *r)
+{
+    uint64_t v = 0;
+    int shift = 0;
+
+    for (;;) {
+        int b;
+
+        if (shift > 63) { r->bad = 1; return 0; }
+        b = sk_r_u8(r);
+        if (r->bad) return 0;
+        v |= (uint64_t)(b & 0x7F) << shift;
+        if ((b & 0x80) == 0) break;
+        shift += 7;
+    }
+    return v;
+}
+static int32_t sk_r_varint(SkR *r) { return (int32_t)(uint32_t)sk_r_varlong(r); }
+static int sk_r_string(SkR *r, char *out, size_t cap)    /* varint length, then the bytes (kept up to cap - 1) */
+{
+    int32_t n = sk_r_varint(r);
+
+    if (r->bad || n < 0 || r->end - r->p < n) { r->bad = 1; return 0; }
+    if (out != NULL && cap > 0) {
+        size_t c = (size_t)n < cap - 1 ? (size_t)n : cap - 1;
+
+        memcpy(out, r->p, c);
+        out[c] = '\0';
+    }
+    r->p += n;
+    return 1;
+}
+
+/* CommonPlayerSpawnInfo: the dimension (the level key) and isFlat */
+static void sk_read_spawn_info(SkWorld *w, SkR *r)
+{
+    char key[96];
+    int dim;
+
+    (void)sk_r_varint(r);
+    if (!sk_r_string(r, key, sizeof(key))) return;
+    (void)sk_r_u64(r);
+    (void)sk_r_u8(r);
+    { int prev = sk_r_u8(r); (void)prev; }
+    (void)sk_r_u8(r);
+    { int flat = sk_r_u8(r); if (!r->bad) w->flat = flat != 0; }
+    if (r->bad) return;
+    dim = strstr(key, "the_nether") != NULL ? 1 : (strstr(key, "the_end") != NULL ? 2 : 0);
+    w->dim = dim;
+}
+
+#define SK_PKT_GAME_EVENT 39
+#define SK_PKT_LOGIN 50
+#define SK_PKT_RESPAWN 84
+#define SK_PKT_UPDATE_TIME 115
+
+/* the play packets of the sky: login and respawn (the dimension), game_event (rain and thunder),
+ * update_time (the clocks) */
+static void sk_on_packet(SkWorld *w, int32_t id, const uint8_t *payload, size_t size)
+{
+    SkR r = {payload, payload + size, 0};
+
+    switch (id) {
+    case SK_PKT_LOGIN: {
+        int32_t n, i;
+
+        (void)sk_r_u32(&r); (void)sk_r_u8(&r);
+        n = sk_r_varint(&r);
+        for (i = 0; i < n && !r.bad; i++) (void)sk_r_string(&r, NULL, 0);
+        (void)sk_r_varint(&r); (void)sk_r_varint(&r); (void)sk_r_varint(&r);
+        (void)sk_r_u8(&r); (void)sk_r_u8(&r); (void)sk_r_u8(&r);
+        if (!r.bad) {
+            SkWorld keep = *w;
+
+            sk_read_spawn_info(w, &r);
+            if (r.bad) *w = keep;
+            w->rain = 0.0f; w->thunder = 0.0f;
+        }
+        break;
+    }
+    case SK_PKT_RESPAWN: {
+        SkWorld keep = *w;
+
+        sk_read_spawn_info(w, &r);
+        if (r.bad) *w = keep;
+        break;
+    }
+    case SK_PKT_GAME_EVENT: {
+        int ev = sk_r_u8(&r);
+        float v = sk_r_f32(&r);
+
+        if (r.bad) break;
+        /* ClientPacketListener.handleGameEvent: START_RAINING 1, STOP_RAINING 2, RAIN_LEVEL_CHANGE 7,
+         * THUNDER_LEVEL_CHANGE 8; Level.setRainLevel / setThunderLevel clamp to 0..1 */
+        if (ev == 1) w->rain = 0.0f;
+        else if (ev == 2) w->rain = 1.0f;
+        else if (ev == 7) w->rain = sk_clampf(v, 0.0f, 1.0f);
+        else if (ev == 8) w->thunder = sk_clampf(v, 0.0f, 1.0f);
+        break;
+    }
+    case SK_PKT_UPDATE_TIME: {
+        int64_t gameTime = (int64_t)sk_r_u64(&r);
+        int32_t n = sk_r_varint(&r), i, ids[2], m = 0;
+        int64_t total[2];
+        float partial[2], rate[2];
+
+        if (r.bad || n < 0 || n > 64) break;
+        for (i = 0; i < n && !r.bad; i++) {
+            int32_t cid = sk_r_varint(&r);
+            int64_t t = (int64_t)sk_r_varlong(&r);
+            float p = sk_r_f32(&r), rt = sk_r_f32(&r);
+
+            if (r.bad) break;
+            if (m < 2) { ids[m] = cid; total[m] = t; partial[m] = p; rate[m] = rt; m++; }
+        }
+        if (!r.bad) sk_world_set_time(w, gameTime, m, ids, total, partial, rate);
+        break;
+    }
+    default: break;
+    }
+}
+
+/* Level.getRainLevel(1) and getThunderLevel(1) */
+static float sk_rain_level(const SkWorld *w) { return w->rain; }
+static float sk_thunder_level(const SkWorld *w) { return w->thunder * w->rain; }
+/* Level.canHaveWeather for the vanilla dimensions: skylight, no ceiling, not the end */
+static int sk_can_have_weather(const SkWorld *w) { return w->dim == 0; }
+
+typedef struct {
+    float sunAngle, moonAngle, starAngle;       /* degrees */
+    int moonPhase;                              /* MoonPhase.index */
+    float starBrightness;
+    float skyColor[3], fogColor[3], cloudColor[4], sunrise[4];
+    float skyLightColor[3], skyLightFactor, skyLightLevel;
+    float ambient[3], blockTint[3], nightVision[3];
+    float cloudHeight, fogStart, fogEnd, skyFogEnd, cloudFogEnd;
+    float waterFogColor[3], waterFogStart, waterFogEnd;
+} SkEnv;
+
+static void sk_lerp3(float a, const float *p0, const float *p1, float *o)
+{
+    o[0] = p0[0] + (p1[0] - p0[0]) * a; o[1] = p0[1] + (p1[1] - p0[1]) * a; o[2] = p0[2] + (p1[2] - p0[2]) * a;
+}
+static void sk_lerp4(float a, const float *p0, const float *p1, float *o)
+{
+    sk_lerp3(a, p0, p1, o);
+    o[3] = p0[3] + (p1[3] - p0[3]) * a;
+}
+
+/* OverworldBiomes.calculateSkyColor (Mth.hsvToRgb) */
+static void sk_calc_sky_color(float temperature, float o[3])
+{
+    float temp = temperature / 3.0f, hue, sat, f, p, q, t, v = 1.0f, r, g, b;
+    int h;
+
+    temp = sk_clampf(temp, -1.0f, 1.0f);
+    hue = 0.62222224f - temp * 0.05f;
+    sat = 0.5f + temp * 0.1f;
+    h = (int)(hue * 6.0f) % 6;
+    f = hue * 6.0f - (float)h;
+    p = v * (1.0f - sat); q = v * (1.0f - f * sat); t = v * (1.0f - (1.0f - f) * sat);
+    switch (h) {
+    case 0: r = v; g = t; b = p; break;
+    case 1: r = q; g = v; b = p; break;
+    case 2: r = p; g = v; b = t; break;
+    case 3: r = p; g = q; b = v; break;
+    case 4: r = t; g = p; b = v; break;
+    default: r = v; g = p; b = q; break;
+    }
+    {
+        int ri = (int)(r * 255.0f), gi = (int)(g * 255.0f), bi = (int)(b * 255.0f);
+
+        if (ri > 255) ri = 255; if (gi > 255) gi = 255; if (bi > 255) bi = 255;
+        o[0] = sk_f8(ri); o[1] = sk_f8(gi); o[2] = sk_f8(bi);
+    }
+}
+
+/* ColorModifier.BLEND_TO_GRAY (RGB and ARGB): srgbLerp(factor, c, greyscale(c) * brightness) */
+static void sk_blend_gray(float c[4], int has_alpha, float brightness, float factor)
+{
+    float g = c[0] * 0.3f + c[1] * 0.59f + c[2] * 0.11f, gs, o[4], grey[4];
+
+    gs = sk_clampf(g * brightness, 0.0f, 1.0f);
+    grey[0] = grey[1] = grey[2] = gs;
+    grey[3] = c[3];
+    if (has_alpha) sk_lerp4(factor, c, grey, o); else { sk_lerp3(factor, c, grey, o); o[3] = c[3]; }
+    memcpy(c, o, sizeof(float) * (has_alpha ? 4 : 3));
+}
+
+/* The weather layer of one attribute (WeatherAttributes.addLayer): the rain entry with the rain
+ * level minus the thunder level, then the thunder entry with the thunder level. */
+typedef enum { SK_W_SKY, SK_W_FOG, SK_W_CLOUD, SK_W_LEVEL, SK_W_LIGHT_COLOR, SK_W_LIGHT_FACTOR,
+    SK_W_STARS, SK_W_SUNRISE } SkWAttr;
+
+static void sk_weather_apply(SkWAttr which, int kind /* 0 rain, 1 thunder */, float level, float *v /* up to 4 */)
+{
+    float val[4];
+
+    if (level <= 0.0f) return;
+    memcpy(val, v, sizeof(val));
+    switch (which) {
+    case SK_W_SKY:
+        sk_blend_gray(val, 0, kind == 0 ? 0.6f : 0.24f, kind == 0 ? 0.75f : 0.94f);
+        sk_lerp3(level, v, val, v);
+        break;
+    case SK_W_FOG: {
+        float m[3];
+
+        if (kind == 0) sk_rgb24(sk_color_f(1.0f, 0.5f, 0.5f, 0.6f), m);
+        else sk_rgb24(sk_color_f(1.0f, 0.25f, 0.25f, 0.3f), m);
+        val[0] *= m[0]; val[1] *= m[1]; val[2] *= m[2];
+        sk_lerp3(level, v, val, v);
+        break;
+    }
+    case SK_W_CLOUD:
+        sk_blend_gray(val, 1, kind == 0 ? 0.24f : 0.095f, kind == 0 ? 0.5f : 0.94f);
+        sk_lerp4(level, v, val, v);
+        break;
+    case SK_W_LEVEL:
+        val[0] = sk_lerp(kind == 0 ? 0.3125f : 0.52734375f, v[0], 4.0f);
+        v[0] = sk_lerp(level, v[0], val[0]);
+        break;
+    case SK_W_LIGHT_FACTOR:
+        val[0] = sk_lerp(kind == 0 ? 0.3125f : 0.52734375f, v[0], 0.24f);
+        v[0] = sk_lerp(level, v[0], val[0]);
+        break;
+    case SK_W_LIGHT_COLOR: {
+        /* ALPHA_BLEND_RGB with ARGB.color(alpha, NIGHT_SKY_LIGHT_COLOR): the alpha is a floored byte */
+        float src[4];
+        int32_t col = (int32_t)((uint32_t)(((uint32_t)sk_as8(kind == 0 ? 0.3125f : 0.52734375f) << 24) | 0x7A7AFFU));
+
+        sk_argb32(col, src);
+        if (src[3] != 0.0f) sk_lerp3(src[3], v, src, val); else memcpy(val, v, sizeof(float) * 3);
+        sk_lerp3(level, v, val, v);
+        break;
+    }
+    case SK_W_STARS:
+        v[0] = sk_lerp(level, v[0], 0.0f);
+        break;
+    case SK_W_SUNRISE: {
+        float m[4];
+
+        if (kind == 0) sk_argb32(sk_color_f(1.0f, 0.5f, 0.5f, 0.6f), m);
+        else sk_argb32(sk_color_f(1.0f, 0.25f, 0.25f, 0.3f), m);
+        val[0] *= m[0]; val[1] *= m[1]; val[2] *= m[2]; val[3] *= m[3];
+        sk_lerp4(level, v, val, v);
+        break;
+    }
+    }
+}
+
+static void sk_weather(SkWAttr which, float rain, float thunder, float *v)
+{
+    sk_weather_apply(which, 0, rain - thunder, v);
+    sk_weather_apply(which, 1, thunder, v);
+}
+
+/* The environment attribute values at one moment: dimension constants, then the overworld day and
+ * moon timelines, then the weather layer; dayTicks is the total ticks of the dimension's clock. */
+static void sk_env_compute(int dim, int64_t dayTicks, float rain, float thunder, int weather, SkEnv *e)
+{
+    SkEnv z;
+    float base[4], arg[4];
+
+    memset(&z, 0, sizeof(z));
+    z.moonPhase = 0;
+    sk_rgb24(0, z.fogColor);
+    z.fogStart = 0.0f; z.fogEnd = 1024.0f; z.skyFogEnd = 512.0f; z.cloudFogEnd = 2048.0f;
+    sk_rgb24((int32_t)0xFF050533u, z.waterFogColor);
+    z.waterFogStart = -8.0f; z.waterFogEnd = 96.0f;
+    z.cloudHeight = 192.33f;
+    sk_rgb24(-1, z.skyLightColor);
+    z.skyLightFactor = 1.0f; z.skyLightLevel = 15.0f;
+    sk_rgb24(-10100, z.blockTint);
+    sk_rgb24(-6710887, z.nightVision);
+    sk_rgb24(-16777216, z.ambient);
+    if (dim == 0) {
+        SkTrack ts = SK_TR(sk_k_angle_sun, SK_EASE_SKY), tm = SK_TR(sk_k_angle_moon, SK_EASE_SKY);
+        SkTrack tfm = SK_TR(sk_k_fog_mul, SK_EASE_LINEAR), tsm = SK_TR(sk_k_sky_mul, SK_EASE_LINEAR);
+        SkTrack tlc = SK_TR(sk_k_skylight_color, SK_EASE_LINEAR), tlf = SK_TR(sk_k_skylight_factor, SK_EASE_LINEAR);
+        SkTrack tll = SK_TR(sk_k_skylight_level, SK_EASE_LINEAR), tsr = SK_TR(sk_k_sunrise, SK_EASE_LINEAR);
+        SkTrack tst = SK_TR(sk_k_stars, SK_EASE_LINEAR), tcm = SK_TR(sk_k_cloud_mul, SK_EASE_LINEAR);
+
+        /* dimension layer */
+        sk_rgb24(-4138753, z.fogColor);
+        sk_calc_sky_color(0.8f, z.skyColor);
+        sk_rgb24(-16119286, z.ambient);
+        sk_argb32(sk_color_f(0.8f, 1.0f, 1.0f, 1.0f), z.cloudColor);
+        z.cloudColor[3] = sk_f8(sk_as8(0.8f));
+        z.cloudHeight = 192.33f;
+        /* timelines */
+        z.sunAngle = sk_track_f(&ts, dayTicks);
+        z.moonAngle = sk_track_f(&tm, dayTicks);
+        z.starAngle = sk_track_f(&ts, dayTicks);
+        { int64_t m = dayTicks % 192000; if (m < 0) m += 192000; z.moonPhase = (int)(m / 24000); }
+        sk_track_c(&tfm, dayTicks, arg);
+        z.fogColor[0] *= arg[0]; z.fogColor[1] *= arg[1]; z.fogColor[2] *= arg[2];
+        sk_track_c(&tsm, dayTicks, arg);
+        z.skyColor[0] *= arg[0]; z.skyColor[1] *= arg[1]; z.skyColor[2] *= arg[2];
+        sk_track_c(&tlc, dayTicks, arg);
+        z.skyLightColor[0] *= arg[0]; z.skyLightColor[1] *= arg[1]; z.skyLightColor[2] *= arg[2];
+        z.skyLightFactor *= sk_track_f(&tlf, dayTicks);
+        z.skyLightLevel *= sk_track_f(&tll, dayTicks);
+        sk_track_c(&tsr, dayTicks, z.sunrise);
+        { float sb = sk_track_f(&tst, dayTicks); z.starBrightness = z.starBrightness > sb ? z.starBrightness : sb; }
+        sk_track_c(&tcm, dayTicks, arg);
+        z.cloudColor[0] *= arg[0]; z.cloudColor[1] *= arg[1]; z.cloudColor[2] *= arg[2]; z.cloudColor[3] *= arg[3];
+        /* weather */
+        if (weather) {
+            memcpy(base, z.skyColor, sizeof(float) * 3); sk_weather(SK_W_SKY, rain, thunder, base); memcpy(z.skyColor, base, sizeof(float) * 3);
+            memcpy(base, z.fogColor, sizeof(float) * 3); sk_weather(SK_W_FOG, rain, thunder, base); memcpy(z.fogColor, base, sizeof(float) * 3);
+            sk_weather(SK_W_CLOUD, rain, thunder, z.cloudColor);
+            sk_weather(SK_W_LEVEL, rain, thunder, &z.skyLightLevel);
+            memcpy(base, z.skyLightColor, sizeof(float) * 3); sk_weather(SK_W_LIGHT_COLOR, rain, thunder, base); memcpy(z.skyLightColor, base, sizeof(float) * 3);
+            sk_weather(SK_W_LIGHT_FACTOR, rain, thunder, &z.skyLightFactor);
+            sk_weather(SK_W_STARS, rain, thunder, &z.starBrightness);
+            sk_weather(SK_W_SUNRISE, rain, thunder, z.sunrise);
+        }
+    } else if (dim == 1) {
+        z.fogStart = 10.0f; z.fogEnd = 96.0f;
+        sk_rgb24((int32_t)sk_color_f(1.0f, 0.48f, 0.48f, 1.0f), z.skyLightColor);
+        z.skyLightLevel = 4.0f; z.skyLightFactor = 0.0f;
+        sk_rgb24(-13621215, z.ambient);
+        sk_rgb24(-13432824, z.fogColor);            /* nether_wastes (the biome layer) */
+    } else {
+        sk_rgb24(-15199464, z.fogColor);
+        sk_rgb24(-5480243, z.skyLightColor);
+        sk_rgb24(-16777216, z.skyColor);
+        z.skyLightFactor = 0.0f;
+        sk_rgb24(-12630209, z.ambient);
+    }
+    *e = z;
+}
+
+/* EnvironmentAttributeProbe.ValueProbe.get: the value of the last tick lerped to the value of this
+ * tick with the partial tick; the angles use LerpFunction.ofDegrees(90), the moon phase the new one. */
+static float sk_lerp_degrees(float a, float from, float to)
+{
+    float d = fmodf(to - from, 360.0f);
+
+    if (d >= 180.0f) d -= 360.0f;
+    if (d < -180.0f) d += 360.0f;
+    return fabsf(d) >= 90.0f ? to : from + a * d;
+}
+
+static void sk_env_lerp(float a, const SkEnv *p, const SkEnv *c, SkEnv *o)
+{
+    *o = *c;
+    o->sunAngle = sk_lerp_degrees(a, p->sunAngle, c->sunAngle);
+    o->moonAngle = sk_lerp_degrees(a, p->moonAngle, c->moonAngle);
+    o->starAngle = sk_lerp_degrees(a, p->starAngle, c->starAngle);
+    o->starBrightness = sk_lerp(a, p->starBrightness, c->starBrightness);
+    sk_lerp3(a, p->skyColor, c->skyColor, o->skyColor);
+    sk_lerp3(a, p->fogColor, c->fogColor, o->fogColor);
+    sk_lerp4(a, p->cloudColor, c->cloudColor, o->cloudColor);
+    sk_lerp4(a, p->sunrise, c->sunrise, o->sunrise);
+    sk_lerp3(a, p->skyLightColor, c->skyLightColor, o->skyLightColor);
+    o->skyLightFactor = sk_lerp(a, p->skyLightFactor, c->skyLightFactor);
+    o->skyLightLevel = sk_lerp(a, p->skyLightLevel, c->skyLightLevel);
+    sk_lerp3(a, p->ambient, c->ambient, o->ambient);
+    o->cloudHeight = sk_lerp(a, p->cloudHeight, c->cloudHeight);
+}
+
+/* ---- the lightmap (lightmap.fsh) ---- */
+
+typedef struct {
+    float skyFactor, blockFactor, brightness;
+    float blockTint[3], skyColor[3], ambient[3];
+    float nightVision[3], nightVisionFactor;
+    float darkness;                                  /* darknessEffectScale */
+} SkLightIn;
+
+static void sk_light_in(const SkEnv *e, float blockFlicker, SkLightIn *in)
+{
+    memset(in, 0, sizeof(*in));
+    in->skyFactor = e->skyLightFactor;
+    in->blockFactor = blockFlicker + 1.4f;
+    in->brightness = 0.5f;                           /* Options.gamma default */
+    memcpy(in->blockTint, e->blockTint, sizeof(in->blockTint));
+    memcpy(in->skyColor, e->skyLightColor, sizeof(in->skyColor));
+    memcpy(in->ambient, e->ambient, sizeof(in->ambient));
+    memcpy(in->nightVision, e->nightVision, sizeof(in->nightVision));
+}
+
+static float sk_get_brightness(float level) { return level / (4.0f - 3.0f * level); }
+
+/* One texel of the lightmap as floats (before the RGBA8 conversion): block level, sky level 0..15 */
+static void sk_lightmap_texel(const SkLightIn *in, int block, int sky, float out[3])
+{
+    float bl = (float)block / 15.0f, sl = (float)sky / 15.0f;
+    float bb = sk_get_brightness(bl) * in->blockFactor, sb = sk_get_brightness(sl) * in->skyFactor;
+    float par = (2.0f * bl - 1.0f) * (2.0f * bl - 1.0f), c[3], mx, notg;
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        float nv = in->nightVision[i] * in->nightVisionFactor;
+        float blockColor = in->blockTint[i] + (1.0f - in->blockTint[i]) * (0.9f * par);
+
+        c[i] = in->ambient[i] > nv ? in->ambient[i] : nv;
+        c[i] += in->skyColor[i] * sb;
+        c[i] += blockColor * bb;
+        c[i] = c[i] - in->darkness;
+        c[i] = sk_clampf(c[i], 0.0f, 1.0f);
+    }
+    mx = c[0] > c[1] ? c[0] : c[1];
+    if (c[2] > mx) mx = c[2];
+    if (mx > 0.0f) {
+        float inv = 1.0f - mx;
+
+        notg = 1.0f - inv * inv * inv * inv;
+        for (i = 0; i < 3; i++) {
+            float ng = c[i] * (notg / mx);
+
+            out[i] = c[i] + (ng - c[i]) * in->brightness;
+        }
+    } else {
+        out[0] = out[1] = out[2] = 0.0f;
+    }
+}
+
+/* the 16 x 16 RGBA8 texture: row = sky level, column = block level */
+static void sk_lightmap_build(const SkLightIn *in, uint8_t *rgba)
+{
+    int sky, block, i;
+
+    for (sky = 0; sky < 16; sky++) {
+        for (block = 0; block < 16; block++) {
+            float c[3];
+            uint8_t *px = rgba + ((size_t)sky * 16U + (size_t)block) * 4U;
+
+            sk_lightmap_texel(in, block, sky, c);
+            for (i = 0; i < 3; i++) px[i] = (uint8_t)(sk_clampf(c[i], 0.0f, 1.0f) * 255.0f + 0.5f);
+            px[3] = 255;
+        }
+    }
+}
+
+/* LightmapRenderStateExtractor.tick: the block light flicker random walk (an unseeded RandomSource
+ * in the game; a fixed seed here so that two runs agree) */
+typedef struct { uint64_t seed; float flicker; } SkFlicker;
+
+static float sk_rand_float(SkFlicker *f)
+{
+    f->seed = (f->seed * 25214903917ULL + 11ULL) & 281474976710655ULL;
+    return (float)(int)(f->seed >> 24) * 5.9604645E-8f;
+}
+
+static void sk_flicker_tick(SkFlicker *f)
+{
+    float a, b, c, d;
+
+    if (f->seed == 0) f->seed = (0x5DEECE66DULL ^ 25214903917ULL) & 281474976710655ULL;
+    a = sk_rand_float(f); b = sk_rand_float(f); c = sk_rand_float(f); d = sk_rand_float(f);
+    f->flicker = f->flicker + (a - b) * c * d * 0.1f;
+    f->flicker *= 0.9f;
+}
+
+/* ---- fog (AtmosphericFogEnvironment, WaterFogEnvironment, FogRenderer) ---- */
+
+typedef struct {
+    float color[4];
+    float envStart, envEnd, rdStart, rdEnd, skyEnd, cloudEnd;
+} SkFog;
+
+static float sk_clamped_lerp(float f, float lo, float hi)
+{
+    if (f < 0.0f) return lo;
+    return f > 1.0f ? hi : sk_lerp(f, lo, hi);
+}
+
+/* AtmosphericFogEnvironment.getBaseColor; fwd is the world space look vector */
+static void sk_fog_base_color(const SkEnv *e, const float fwd[3], int renderDistance, float rain, float thunder,
+    float out[3])
+{
+    float fog[3], sky[3], mix, skyFogEnd, f;
+
+    memcpy(fog, e->fogColor, sizeof(fog));
+    if (renderDistance >= 4) {
+        float sunAngle = e->sunAngle * SK_DEG2RAD;
+        float sunX = sk_sin(sunAngle) > 0.0f ? -1.0f : 1.0f;
+        float look = fwd[0] * sunX + fwd[1] * 0.0f + fwd[2] * 0.0f;
+
+        if (look > 0.0f && e->sunrise[3] > 0.0f) sk_lerp3(look * e->sunrise[3], fog, e->sunrise, fog);
+    }
+    memcpy(sky, e->skyColor, sizeof(sky));
+    if (rain > 0.0f) {
+        float rm = 1.0f - rain * 0.5f, bm = 1.0f - rain * 0.4f;
+
+        sky[0] = sk_clampf(sky[0] * rm, 0.0f, 1.0f); sky[1] = sk_clampf(sky[1] * rm, 0.0f, 1.0f);
+        sky[2] = sk_clampf(sky[2] * bm, 0.0f, 1.0f);
+    }
+    if (thunder > 0.0f) {
+        float tm = 1.0f - thunder * 0.5f;
+
+        sky[0] = sk_clampf(sky[0] * tm, 0.0f, 1.0f); sky[1] = sk_clampf(sky[1] * tm, 0.0f, 1.0f);
+        sky[2] = sk_clampf(sky[2] * tm, 0.0f, 1.0f);
+    }
+    skyFogEnd = e->skyFogEnd / 16.0f;
+    if ((float)renderDistance < skyFogEnd) skyFogEnd = (float)renderDistance;
+    f = sk_clamped_lerp(skyFogEnd / 32.0f, 0.25f, 1.0f);
+    mix = 1.0f - (float)pow((double)f, 0.25);
+    sk_lerp3(mix, fog, sky, out);
+}
+
+/* FogRenderer.computeFogColor after the base colour: void darkness, boss darkening, brightening */
+static void sk_fog_finish(float rgb[3], int fogIsLavaOrSnow, float voidDarkness, float darkenWorld, float brighten)
+{
+    if (voidDarkness > 0.0f && !fogIsLavaOrSnow) {
+        float b = (1.0f - voidDarkness) * (1.0f - voidDarkness);
+
+        rgb[0] *= b; rgb[1] *= b; rgb[2] *= b;
+    }
+    if (darkenWorld > 0.0f) {
+        rgb[0] = sk_lerp(darkenWorld, rgb[0], rgb[0] * 0.7f);
+        rgb[1] = sk_lerp(darkenWorld, rgb[1], rgb[1] * 0.6f);
+        rgb[2] = sk_lerp(darkenWorld, rgb[2], rgb[2] * 0.6f);
+    }
+    if (rgb[0] != 0.0f && rgb[1] != 0.0f && rgb[2] != 0.0f) {
+        float mx = rgb[0] > rgb[1] ? rgb[0] : rgb[1], s;
+
+        if (rgb[2] > mx) mx = rgb[2];
+        s = 1.0f / mx;
+        rgb[0] = sk_lerp(brighten, rgb[0], rgb[0] * s);
+        rgb[1] = sk_lerp(brighten, rgb[1], rgb[1] * s);
+        rgb[2] = sk_lerp(brighten, rgb[2], rgb[2] * s);
+    }
+}
+
+/* LocalPlayer.getWaterVision (the eye is in water) */
+static float sk_water_vision(int eyeInWater, int waterVisionTime)
+{
+    float a, b;
+
+    if (!eyeInWater) return 0.0f;
+    if (waterVisionTime >= 600) return 1.0f;
+    a = sk_clampf((float)waterVisionTime / 100.0f, 0.0f, 1.0f);
+    b = waterVisionTime < 100 ? 0.0f : sk_clampf(((float)waterVisionTime - 100.0f) / 500.0f, 0.0f, 1.0f);
+    return a * 0.6f + b * 0.39999998f;
+}
+
+/* FogRenderer.setupFog for the atmosphere or the water; rainFogMultiplier is the smoothed state of
+ * AtmosphericFogEnvironment.updateRainFogState */
+static void sk_fog_setup(const SkEnv *e, int inWater, float waterVision, float rainFogMultiplier, int renderDistanceChunks,
+    SkFog *f)
+{
+    float rd = (float)(renderDistanceChunks * 16), span;
+
+    if (inWater) {
+        f->envStart = e->waterFogStart;
+        f->envEnd = e->waterFogEnd * (waterVision > 0.25f ? waterVision : 0.25f);
+        f->skyEnd = f->envEnd;
+        f->cloudEnd = f->envEnd;
+    } else {
+        float minRain;
+
+        f->envStart = e->fogStart + -160.0f * rainFogMultiplier;
+        f->envEnd = e->fogEnd;
+        minRain = f->envEnd < 96.0f ? f->envEnd : 96.0f;
+        f->envEnd = f->envEnd + -256.0f * rainFogMultiplier;
+        if (f->envEnd < minRain) f->envEnd = minRain;
+        f->skyEnd = rd < e->skyFogEnd ? rd : e->skyFogEnd;
+        {
+            float cr = (float)(128 * 16);
+
+            f->cloudEnd = cr < e->cloudFogEnd ? cr : e->cloudFogEnd;
+        }
+    }
+    span = sk_clampf(rd / 10.0f, 4.0f, 64.0f);
+    f->rdStart = rd - span;
+    f->rdEnd = rd;
+}
+
+/* fog.glsl */
+static float sk_linear_fog(float d, float start, float end)
+{
+    if (d <= start) return 0.0f;
+    if (d >= end) return 1.0f;
+    return (d - start) / (end - start);
+}
+
+/* ---- the sky geometry (SkyRenderer) ---- */
+
+typedef struct { float p[3]; float uv[2]; float c[4]; } SkVert;
+
+#define SK_STAR_COUNT 1500
+#define SK_STAR_VERTS (SK_STAR_COUNT * 6)
+
+/* the sky disc: TRIANGLE_FAN of buildSkyDisc as triangles (8 of them) */
+static int sk_build_disc(SkVert *out, float yy)
+{
+    float x = (yy > 0.0f ? 1.0f : (yy < 0.0f ? -1.0f : 0.0f)) * 512.0f;
+    float ring[9][3];
+    int i, n = 0;
+
+    for (i = -180; i <= 180; i += 45) {
+        int k = (i + 180) / 45;
+        float a = (float)i * 0.017453292f;
+
+        ring[k][0] = x * hh_cos(a); ring[k][1] = yy; ring[k][2] = 512.0f * hh_sin(a);
+    }
+    for (i = 0; i < 8; i++) {
+        memset(&out[n], 0, sizeof(SkVert) * 3);
+        out[n].p[1] = yy;
+        memcpy(out[n + 1].p, ring[i], sizeof(float) * 3);
+        memcpy(out[n + 2].p, ring[i + 1], sizeof(float) * 3);
+        out[n].c[0] = out[n].c[1] = out[n].c[2] = out[n].c[3] = 1.0f;
+        out[n + 1].c[0] = out[n + 1].c[1] = out[n + 1].c[2] = out[n + 1].c[3] = 1.0f;
+        out[n + 2].c[0] = out[n + 2].c[1] = out[n + 2].c[2] = out[n + 2].c[3] = 1.0f;
+        n += 3;
+    }
+    return n;
+}
+
+/* buildSunriseFan: center white, 17 ring vertices white with alpha 0 (a fan of 16 triangles) */
+static int sk_build_sunrise(SkVert *out)
+{
+    float ring[17][3];
+    int i, n = 0;
+
+    for (i = 0; i <= 16; i++) {
+        float angle = (float)i * 6.2831855f / 16.0f, s = hh_sin(angle), c = hh_cos(angle);
+
+        ring[i][0] = s * 120.0f; ring[i][1] = c * 120.0f; ring[i][2] = -c * 40.0f;
+    }
+    for (i = 0; i < 16; i++) {
+        int k;
+
+        memset(&out[n], 0, sizeof(SkVert) * 3);
+        out[n].p[1] = 100.0f;
+        memcpy(out[n + 1].p, ring[i], sizeof(float) * 3);
+        memcpy(out[n + 2].p, ring[i + 1], sizeof(float) * 3);
+        for (k = 0; k < 3; k++) { out[n + k].c[0] = out[n + k].c[1] = out[n + k].c[2] = 1.0f; }
+        out[n].c[3] = 1.0f; out[n + 1].c[3] = 0.0f; out[n + 2].c[3] = 0.0f;
+        n += 3;
+    }
+    return n;
+}
+
+/* buildCelestialQuad (sun) and buildMoonPhases (the moon textures are flipped): 6 vertices */
+static void sk_build_quad(SkVert *out, int moon)
+{
+    static const float cx[4] = {-1, 1, 1, -1}, cz[4] = {-1, -1, 1, 1};
+    float uv[4][2];
+    int i;
+    static const int tri[6] = {0, 1, 2, 0, 2, 3};
+
+    if (!moon) {
+        uv[0][0] = 0; uv[0][1] = 0; uv[1][0] = 1; uv[1][1] = 0; uv[2][0] = 1; uv[2][1] = 1; uv[3][0] = 0; uv[3][1] = 1;
+    } else {
+        uv[0][0] = 1; uv[0][1] = 1; uv[1][0] = 0; uv[1][1] = 1; uv[2][0] = 0; uv[2][1] = 0; uv[3][0] = 1; uv[3][1] = 0;
+    }
+    for (i = 0; i < 6; i++) {
+        int k = tri[i];
+
+        memset(&out[i], 0, sizeof(SkVert));
+        out[i].p[0] = cx[k]; out[i].p[2] = cz[k];
+        out[i].uv[0] = uv[k][0]; out[i].uv[1] = uv[k][1];
+        out[i].c[0] = out[i].c[1] = out[i].c[2] = out[i].c[3] = 1.0f;
+    }
+}
+
+/* buildStars: RandomSource.createThreadLocalInstance(10842L), 1500 candidate stars, each a square
+ * facing the origin turned by a random roll; returns the number of vertices (6 per star) */
+static int sk_build_stars(SkVert *out)
+{
+    uint64_t seed = (10842ULL ^ 25214903917ULL) & 281474976710655ULL;
+    int i, n = 0;
+    #define SK_NEXT(bits) (seed = (seed * 25214903917ULL + 11ULL) & 281474976710655ULL, (int32_t)(seed >> (48 - (bits))))
+    for (i = 0; i < SK_STAR_COUNT; i++) {
+        float x = (float)SK_NEXT(24) * 5.9604645E-8f * 2.0f - 1.0f;
+        float y = (float)SK_NEXT(24) * 5.9604645E-8f * 2.0f - 1.0f;
+        float z = (float)SK_NEXT(24) * 5.9604645E-8f * 2.0f - 1.0f;
+        float size = 0.15f + (float)SK_NEXT(24) * 5.9604645E-8f * 0.1f;
+        float len2 = x * x + y * y + z * z;
+
+        if (len2 <= 0.010000001f || len2 >= 1.0f) continue;
+        {
+            int32_t up = SK_NEXT(26), lo = SK_NEXT(27);
+            int64_t comb = ((int64_t)up << 27) + lo;
+            double rnd = (double)((float)comb * 1.110223E-16f);
+            float zrot = (float)(rnd * (double)3.14159274f * 2.0), len = sqrtf(len2), c[3], dir[3], left[3], upn[3], il;
+            float cz_ = cosf(-zrot), sz_ = sinf(-zrot);
+            float ax[3], ay[3], q[4][2] = {{size, -size}, {size, size}, {-size, size}, {-size, -size}};
+            int k, a;
+            static const int tri[6] = {0, 1, 2, 0, 2, 3};
+            float pos[4][3];
+
+            c[0] = x / len * 100.0f; c[1] = y / len * 100.0f; c[2] = z / len * 100.0f;
+            /* Matrix3f.rotateTowards(-center, up) then rotateZ(-roll) */
+            dir[0] = -c[0]; dir[1] = -c[1]; dir[2] = -c[2];
+            il = 1.0f / sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+            dir[0] *= il; dir[1] *= il; dir[2] *= il;
+            /* left = up x dir with up = (0, 1, 0) */
+            left[0] = dir[2];
+            left[1] = 0.0f * dir[0] - 0.0f * dir[2];
+            left[2] = 0.0f * dir[1] - 1.0f * dir[0];
+            il = 1.0f / sqrtf(left[0] * left[0] + left[1] * left[1] + left[2] * left[2]);
+            left[0] *= il; left[1] *= il; left[2] *= il;
+            upn[0] = dir[1] * left[2] - dir[2] * left[1];
+            upn[1] = dir[2] * left[0] - dir[0] * left[2];
+            upn[2] = dir[0] * left[1] - dir[1] * left[0];
+            for (a = 0; a < 3; a++) {
+                ax[a] = left[a] * cz_ + upn[a] * sz_;        /* R * Rz(-roll) column 0 */
+                ay[a] = -left[a] * sz_ + upn[a] * cz_;       /* column 1 */
+            }
+            for (k = 0; k < 4; k++) {
+                for (a = 0; a < 3; a++) pos[k][a] = q[k][0] * ax[a] + q[k][1] * ay[a] + c[a];
+            }
+            for (k = 0; k < 6; k++) {
+                memset(&out[n], 0, sizeof(SkVert));
+                memcpy(out[n].p, pos[tri[k]], sizeof(float) * 3);
+                out[n].c[0] = out[n].c[1] = out[n].c[2] = out[n].c[3] = 1.0f;
+                n++;
+            }
+        }
+    }
+    #undef SK_NEXT
+    return n;
+}
+
+/* ---- clouds (CloudRenderer) ---- */
+
+#define SK_CLOUD_CELL 12.0f
+enum { SK_CLOUD_ABOVE, SK_CLOUD_INSIDE, SK_CLOUD_BELOW };
+
+typedef struct {
+    uint8_t *solid;                 /* width * height: 1 = a cloud cell (alpha >= 10) */
+    int width, height;
+} SkCloudTex;
+
+typedef struct { float p[3]; uint8_t c[4]; } SkCloudVert;
+
+/* CloudRenderer.buildMesh: appends quads (4 vertices each, in cell units relative to the centre
+ * cell) to *out; returns the quad count. extrude = fancy clouds. */
+static const int32_t SK_PACKED_X = 0xF03CC3, SK_PACKED_Y = 0x6666F0, SK_PACKED_Z = 0xC3F066;
+
+static void sk_cloud_face(SkCloudVert *out, int relx, int relz, int direction, int inside, int useTop)
+{
+    static const float face_shade[6] = {0.7f, 1.0f, 0.8f, 0.8f, 0.9f, 0.9f};
+    float shade = useTop ? 1.0f : face_shade[direction];
+    uint8_t g = (uint8_t)(shade * 255.0f + 0.5f);
+    int q;
+
+    for (q = 0; q < 4; q++) {
+        int idx = direction * 4 + (inside ? 3 - q : q);
+
+        out[q].p[0] = (float)((SK_PACKED_X >> idx) & 1) + (float)relx;
+        out[q].p[1] = (float)((SK_PACKED_Y >> idx) & 1);
+        out[q].p[2] = (float)((SK_PACKED_Z >> idx) & 1) + (float)relz;
+        out[q].c[0] = out[q].c[1] = out[q].c[2] = g;
+        out[q].c[3] = 255;
+    }
+}
+
+static size_t sk_cloud_mesh(const SkCloudTex *tex, int relativePos, int centerX, int centerZ, int extrude,
+    int radiusCells, SkCloudVert *out, size_t cap)
+{
+    size_t nq = 0;
+    int ring, rx;
+
+    if (tex == NULL || tex->solid == NULL) return 0;
+    for (ring = 0; ring <= 2 * radiusCells; ring++) {
+        for (rx = -ring; rx <= ring; rx++) {
+            int rz = ring - (rx < 0 ? -rx : rx), pass;
+
+            if (rz < 0 || rz > radiusCells || rx * rx + rz * rz > radiusCells * radiusCells) continue;
+            for (pass = 0; pass < 2; pass++) {
+                int z = pass == 0 ? -rz : rz, ix, iy, d;
+                int north, east, south, west;
+
+                if (pass == 0 && rz == 0) continue;
+                ix = ((centerX + rx) % tex->width + tex->width) % tex->width;
+                iy = ((centerZ + z) % tex->height + tex->height) % tex->height;
+                if (!tex->solid[ix + iy * tex->width]) continue;
+                if (!extrude) {
+                    if (nq + 1 > cap) return nq;
+                    sk_cloud_face(out + nq * 4U, rx, z, 0, 0, 1);
+                    nq++;
+                    continue;
+                }
+                /* the neighbours: the vanilla code wraps x + 1 with the texture height (a square texture) */
+                north = !tex->solid[ix + (((iy - 1) % tex->height + tex->height) % tex->height) * tex->width];
+                east = !tex->solid[((ix + 1) % tex->height) + iy * tex->width];
+                south = !tex->solid[ix + ((iy + 1) % tex->height) * tex->width];
+                west = !tex->solid[(((ix - 1) % tex->height + tex->height) % tex->height) + iy * tex->width];
+                if (nq + 14 > cap) return nq;
+                if (relativePos != SK_CLOUD_BELOW) { sk_cloud_face(out + nq * 4U, rx, z, 1, 0, 0); nq++; }
+                if (relativePos != SK_CLOUD_ABOVE) { sk_cloud_face(out + nq * 4U, rx, z, 0, 0, 0); nq++; }
+                if (north && z > 0) { sk_cloud_face(out + nq * 4U, rx, z, 2, 0, 0); nq++; }
+                if (south && z < 0) { sk_cloud_face(out + nq * 4U, rx, z, 3, 0, 0); nq++; }
+                if (west && rx > 0) { sk_cloud_face(out + nq * 4U, rx, z, 4, 0, 0); nq++; }
+                if (east && rx < 0) { sk_cloud_face(out + nq * 4U, rx, z, 5, 0, 0); nq++; }
+                if (abs(rx) <= 1 && abs(z) <= 1) {
+                    for (d = 0; d < 6; d++) { sk_cloud_face(out + nq * 4U, rx, z, d, 1, 0); nq++; }
+                }
+            }
+        }
+    }
+    return nq;
+}
+
+/* ===== SKY END ===== */
 
 /* END PURE C */
 
