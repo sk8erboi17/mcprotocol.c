@@ -955,6 +955,25 @@ static const int DV[6][3] = {
 static const int OPP[6] = {1, 0, 3, 2, 5, 4};
 static const int AXIS_OF[6] = {1, 1, 2, 2, 0, 0};
 static const float DIR_SHADE[6] = {0.5f, 1.0f, 0.8f, 0.8f, 0.6f, 0.6f};
+
+/* Brightness of a light value l (0..1 for light level 0..15) as the vertex
+ * shader computes it: the vanilla lightmap curve (gamma blends the linear
+ * level/(4 - 3 level) with its eased form), on top of an ambient floor, so a
+ * face at light 0 is dim but never pure black. The Metal source below repeats
+ * this formula: keep the two in step. */
+#define HM_LIGHT_FLOOR 0.05f
+
+static float hm_light_brightness(float l, float gamma)
+{
+    float v, g, b;
+
+    if (l < 0.0f) l = 0.0f;
+    if (l > 1.0f) l = 1.0f;
+    v = l / (4.0f - 3.0f * l);
+    g = 1.0f - powf(1.0f - v, 4.0f);
+    b = v + (g - v) * gamma;
+    return HM_LIGHT_FLOOR + (1.0f - HM_LIGHT_FLOOR) * b;
+}
 static const char *const DIR_NAME[6] = {"down", "up", "north", "south", "west", "east"};
 /* Vanilla FaceInfo vertex order: 0 selects the element "from", 1 its "to". */
 static const int FACE_CORNER[6][4][3] = {
@@ -1858,6 +1877,7 @@ typedef struct {
     int16_t st[CN * CN * CN];
     uint8_t sky[CN * CN * CN];
     uint8_t blk[CN * CN * CN];
+    uint32_t light_hash;   /* of every sky and block light value of the cells above */
 } Cache;
 
 static void vbuf_push(HVertexBuf *b, const HVertex *quad4)
@@ -1927,7 +1947,7 @@ static int cell_opaque(HMesher *m, const Cache *c, int idx)
     int st = c->st[idx];
     BakedState *bs;
 
-    if (st < 0) return 1;
+    if (st < 0) return 0;   /* not loaded: open air, as the client treats it */
     bs = state_get(m, st);
     return bs != NULL && bs->occ == 63;
 }
@@ -1948,7 +1968,7 @@ static void corner_light(HMesher *m, const Cache *c, int cx, int cy, int cz, int
     e2[t2] = s2;
     fx = cx + d[0]; fy = cy + d[1]; fz = cz + d[2];
     base = CI(fx, fy, fz);
-    if (cell_opaque(m, c, base)) base = CI(cx, cy, cz);
+    if (c->st[base] < 0 || cell_opaque(m, c, base)) base = CI(cx, cy, cz);
     idx[0] = CI(fx, fy, fz);
     idx[1] = CI(fx + e1[0], fy + e1[1], fz + e1[2]);
     idx[2] = CI(fx + e2[0], fy + e2[1], fz + e2[2]);
@@ -1956,7 +1976,8 @@ static void corner_light(HMesher *m, const Cache *c, int cx, int cy, int cz, int
     for (i = 0; i < 4; i++) op[i] = cell_opaque(m, c, idx[i]);
     if (op[1] && op[2]) { idx[3] = idx[1]; op[3] = op[1]; }
     for (i = 0; i < 4; i++) {
-        int use = op[i] ? base : idx[i];
+        /* an opaque or not loaded cell has no light of its own: borrow the face's */
+        int use = (op[i] || c->st[idx[i]] < 0) ? base : idx[i];
 
         ls += (float)c->sky[use];
         lb += (float)c->blk[use];
@@ -2003,8 +2024,9 @@ static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, i
                 int ni = CI(cx + DV[q->cull][0], cy + DV[q->cull][1], cz + DV[q->cull][2]);
                 int nst = c->st[ni];
 
-                if (nst < 0) continue;
-                {
+                /* a neighbour that is not loaded is air: the face shows (the section is
+                 * meshed again when that chunk arrives) */
+                if (nst >= 0) {
                     BakedState *nb = state_get(m, nst);
 
                     if (nb != NULL && (nb->occ & (1 << OPP[q->cull])) != 0) continue;
@@ -2084,11 +2106,10 @@ static void emit_fluid(HMesher *m, HMesh *out, const Cache *c, int st, int fluid
         BakedState *nb;
         float uv[4];
 
-        if (nst < 0) continue;
-        nb = state_get(m, nst);
-        if (nb == NULL) continue;
-        if (nb->fluid == fluid) continue;
-        if ((nb->occ & (1 << OPP[d])) != 0) continue;
+        nb = nst >= 0 ? state_get(m, nst) : NULL;
+        if (nst >= 0 && nb == NULL) continue;
+        if (nb != NULL && nb->fluid == fluid) continue;
+        if (nb != NULL && (nb->occ & (1 << OPP[d])) != 0) continue;
         if (d == D_UP || d == D_DOWN) {
             fluid_quad(m, out, still, d, from, to, uv_full, rgb, layer, sky, blk, wx, wy, wz);
         } else {
@@ -2096,6 +2117,46 @@ static void emit_fluid(HMesher *m, HMesh *out, const Cache *c, int st, int fluid
             fluid_quad(m, out, flow, d, from, to, uv, rgb, layer, sky, blk, wx, wy, wz);
         }
     }
+}
+
+/* Light of one cell as the mesher reads it: the client light engine's value, or
+ * full sky light above the build limit and none elsewhere when it has none. */
+static void hm_light_at(const McWorld *world, int x, int y, int z, int32_t *sky, int32_t *blk)
+{
+    *sky = 0;
+    *blk = 0;
+    if (!mc_world_light(world, x, y, z, sky, blk)) {
+        *sky = y >= WORLD_MAX_Y ? 15 : 0;
+        *blk = 0;
+    }
+}
+
+static uint32_t hm_light_hash_step(uint32_t h, int32_t sky, int32_t blk)
+{
+    return (h ^ (uint32_t)(sky | (blk << 4))) * 16777619U;
+}
+
+/* Hash of the light a snapshot of the section would hold (its 18x18x18 cells,
+ * the one cell border included, so light that changes next to the section
+ * counts). The client light engine runs after the packets that feed it and
+ * tells nothing, so the renderer compares this hash with the one of the mesh
+ * it drew and meshes the section again when they differ. */
+static uint32_t hm_section_light_hash(const McWorld *world, int sx, int sy, int sz)
+{
+    uint32_t h = 2166136261U;
+    int x, y, z;
+
+    for (y = 0; y < CN; y++) {
+        for (z = 0; z < CN; z++) {
+            for (x = 0; x < CN; x++) {
+                int32_t sky, blk;
+
+                hm_light_at(world, sx * 16 + x - 1, sy * 16 + y - 1, sz * 16 + z - 1, &sky, &blk);
+                h = hm_light_hash_step(h, sky, blk);
+            }
+        }
+    }
+    return h;
 }
 
 /* The part that reads the world: must run on the thread that owns it. NULL
@@ -2123,20 +2184,17 @@ static Cache *hm_snapshot(const McWorld *world, int sx, int sy, int sz, int *emp
         }
     }
     if (!solid) { free(c); *empty = 1; return NULL; }
+    c->light_hash = 2166136261U;
     for (y = 0; y < CN; y++) {
         for (z = 0; z < CN; z++) {
             for (x = 0; x < CN; x++) {
                 int idx = CI(x, y, z);
-                int wy = y0 + y - 1;
-                int32_t sky = 0, blk = 0;
+                int32_t sky, blk;
 
-                if (c->st[idx] >= 0 &&
-                        !mc_world_light(world, x0 + x - 1, wy, z0 + z - 1, &sky, &blk)) {
-                    sky = wy >= WORLD_MAX_Y ? 15 : 0;
-                    blk = 0;
-                }
+                hm_light_at(world, x0 + x - 1, y0 + y - 1, z0 + z - 1, &sky, &blk);
                 c->sky[idx] = (uint8_t)sky;
                 c->blk[idx] = (uint8_t)blk;
+                c->light_hash = hm_light_hash_step(c->light_hash, sky, blk);
             }
         }
     }
@@ -2302,8 +2360,65 @@ static int hm_state_occlusion(HMesher *m, int state)
 static uint32_t hm_grass_color(const HMesher *m) { return m->grass; }
 static uint32_t hm_foliage_color(const HMesher *m) { return m->foliage; }
 
+/* Entity boxes. The renderer has no entity models: it draws the bounding box of
+ * the entities a player would see and skips the ones vanilla draws nothing for.
+ * The ids are BuiltInRegistries.ENTITY_TYPE of 26.3 (schema/derived/777-entity.json). */
+enum {
+    HM_ET_AREA_EFFECT_CLOUD = 3, HM_ET_BLOCK_DISPLAY = 15, HM_ET_EXPERIENCE_ORB = 50,
+    HM_ET_INTERACTION = 70, HM_ET_ITEM = 72, HM_ET_ITEM_DISPLAY = 73,
+    HM_ET_LIGHTNING_BOLT = 78, HM_ET_MARKER = 85, HM_ET_OMINOUS_ITEM_SPAWNER = 93,
+    HM_ET_TEXT_DISPLAY = 135, HM_ET_PLAYER = 159
+};
+
+/* Whether an entity type gets a box: markers, interaction boxes, displays,
+ * clouds, lightning and spawners have no body of their own. */
+static int hm_entity_boxed(int type_id)
+{
+    switch (type_id) {
+    case HM_ET_AREA_EFFECT_CLOUD: case HM_ET_BLOCK_DISPLAY: case HM_ET_INTERACTION:
+    case HM_ET_ITEM_DISPLAY: case HM_ET_LIGHTNING_BOLT: case HM_ET_MARKER:
+    case HM_ET_OMINOUS_ITEM_SPAWNER: case HM_ET_TEXT_DISPLAY:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* Box of an entity from its bounding box (min xyz, max xyz), except that an
+ * experience orb (half a block) is a small cube. */
+static void hm_entity_box(int type_id, const double bb[6], double out[6])
+{
+    int i;
+
+    for (i = 0; i < 6; i++) out[i] = bb[i];
+    if (type_id == HM_ET_EXPERIENCE_ORB) {
+        double h = 0.125;
+
+        for (i = 0; i < 3; i++) {
+            double mid = (bb[i] + bb[i + 3]) * 0.5;
+
+            out[i] = mid - h;
+            out[i + 3] = mid + h;
+        }
+    }
+}
+
+static void hm_entity_color(int type_id, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    uint32_t h = (uint32_t)type_id * 2654435761U;
+
+    if (type_id == HM_ET_ITEM) { *r = 232; *g = 196; *b = 84; return; }
+    if (type_id == HM_ET_EXPERIENCE_ORB) { *r = 130; *g = 230; *b = 50; return; }
+    if (type_id == HM_ET_PLAYER) { *r = 70; *g = 120; *b = 220; return; }
+    *r = (uint8_t)(110U + ((h >> 16) & 95U));
+    *g = (uint8_t)(90U + ((h >> 8) & 95U));
+    *b = (uint8_t)(70U + (h & 95U));
+}
+
+/* sky and block light are 0..15 */
 static void hm_emit_box(HMesher *m, HVertexBuf *buf, double x0, double y0, double z0,
-    double x1, double y1, double z1, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    double x1, double y1, double z1, uint8_t r, uint8_t g, uint8_t b, uint8_t a, int sky,
+    int blk)
 {
     float u, v;
     int d, i, c;
@@ -2319,7 +2434,7 @@ static void hm_emit_box(HMesher *m, HVertexBuf *buf, double x0, double y0, doubl
 
             for (c = 0; c < 3; c++) pc[c] = FACE_CORNER[d][i][c] ? hi[c] : lo[c];
             hv_set(buf, &vt[i], pc[0], pc[1], pc[2], u, v, (float)r * shade,
-                (float)g * shade, (float)b * shade, a, 255.0f, 255.0f);
+                (float)g * shade, (float)b * shade, a, (float)sky * 17.0f, (float)blk * 17.0f);
         }
         vbuf_push(buf, vt);
     }
@@ -2344,7 +2459,7 @@ static void hm_emit_outline(HMesher *m, HVertexBuf *buf, double x0, double y0, d
                 e[a1] = i ? hi[a1] : lo[a1] + 2.0 * t;
                 b[a2] = j ? hi[a2] - 2.0 * t : lo[a2];
                 e[a2] = j ? hi[a2] : lo[a2] + 2.0 * t;
-                hm_emit_box(m, buf, b[0], b[1], b[2], e[0], e[1], e[2], 0, 0, 0, 255);
+                hm_emit_box(m, buf, b[0], b[1], b[2], e[0], e[1], e[2], 0, 0, 0, 255, 15, 15);
             }
         }
     }
@@ -2402,9 +2517,10 @@ static const char *const kShaderSource =
     constant int kPass [[function_constant(0)]];
 
     float lightCurve(float l, float gamma) {
+        /* hm_light_brightness in the mesher: the curve above an ambient floor */
         float v = l / (4.0 - 3.0 * l);
         float g = 1.0 - pow(1.0 - v, 4.0);
-        return mix(v, g, gamma);
+        return 0.05 + 0.95 * mix(v, g, gamma);
     }
 
     vertex VOut vs_main(VIn in [[stage_in]], constant Frame &f [[buffer(1)]],
@@ -2544,6 +2660,9 @@ static void samples_report(Samples *s, double *avg, double *p95)
     BOOL queued;
     BOOL inDraw;
     BOOL removed;
+    uint32_t lightHash;  /* of the light the mesh was built from (hm_section_light_hash) */
+    int lightChecks;     /* comparisons with the light engine left (see watchLight) */
+    double nextCheck;
 }
 @end
 @implementation SectionGPU
@@ -2557,6 +2676,7 @@ static void samples_report(Samples *s, double *avg, double *p95)
     NSUInteger offset[HM_LAYERS];
     uint32_t quads[HM_LAYERS];
     unsigned atlasVersion;
+    uint32_t lightHash;
 }
 @end
 @implementation MeshResult
@@ -2643,6 +2763,8 @@ static int32_t pr_int(PReader *r)
 
 #define MIN_SECTION (-4)
 #define MAX_SECTION 20
+#define LIGHT_CHECKS 8          /* comparisons with the light engine after a change */
+#define LIGHT_CHECK_GAP 0.3     /* seconds between two of them */
 
 /* ---- command line ---- */
 
@@ -2755,11 +2877,11 @@ static const char *assets_find(const char *arg)
 
     int32_t entityIds[4096];
     int entityCount;
+    struct { double prev[3], cur[3]; long tick; } entTrack[4096];   /* parallel to entityIds */
 
     Samples cpuSamples, gpuSamples, meshSamples, snapSamples, meshAll, snapAll;
     double lastFrameTime;
-    struct { double t; int cx, cz; } refresh[256];
-    int nrefresh;
+    int lightCursor;
     NSLock *statsLock;
     double statsStart;
     size_t statVertices;
@@ -3032,8 +3154,55 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     SectionGPU *s = sections[@(section_key(sx, sy, sz))];
 
-    if (s != nil) s->dirty = YES;
+    if (s != nil) { s->dirty = YES; s->lightChecks = LIGHT_CHECKS; s->nextCheck = 0.0; }
     needScan = YES;
+}
+
+/* The light engine of the client runs after the packet that feeds it and says
+ * nothing when it is done: every mesh built from a column and its neighbours
+ * is compared with the light a few times (watchLight), and meshed again when
+ * the light differs, instead of guessing when the engine has caught up. */
+- (void)watchColumn:(int)cx z:(int)cz
+{
+    int dx, dz, sy;
+
+    for (dx = -1; dx <= 1; dx++) {
+        for (dz = -1; dz <= 1; dz++) {
+            for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
+                SectionGPU *s = sections[@(section_key(cx + dx, sy, cz + dz))];
+
+                if (s != nil) { s->lightChecks = LIGHT_CHECKS; s->nextCheck = 0.0; }
+            }
+        }
+    }
+}
+
+/* Compares the light of meshed sections that are being watched with the light
+ * they were built from; a section whose light changed is marked dirty. Bounded
+ * work per frame. */
+- (void)watchLight
+{
+    McWorld *world = mc_session_world(session);
+    NSUInteger n = drawList.count, seen;
+    double now = now_seconds(), stop = now + 0.0015;
+
+    if (world == NULL || n == 0U) return;
+    for (seen = 0; seen < n; seen++) {
+        SectionGPU *s;
+
+        if (lightCursor < 0 || (NSUInteger)lightCursor >= n) lightCursor = 0;
+        s = drawList[(NSUInteger)lightCursor++];
+        if (s->lightChecks <= 0 || s->queued || s->dirty || s->removed || now < s->nextCheck) continue;
+        s->lightChecks--;
+        s->nextCheck = now + LIGHT_CHECK_GAP;
+        if (hm_section_light_hash(world, s->sx, s->sy, s->sz) != s->lightHash) {
+            s->dirty = YES;
+            s->lightChecks = LIGHT_CHECKS;
+            needScan = YES;
+        }
+        now = now_seconds();
+        if (now >= stop) break;
+    }
 }
 
 - (void)markAround:(int)sx y:(int)sy z:(int)sz
@@ -3063,12 +3232,6 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         int dx, dz;
 
         if (r.bad) break;
-        /* light data is applied by the client light engine after the chunk: remesh the
-         * column again shortly, the light engine sends no change notice */
-        if (nrefresh + 2 <= 256) {
-            refresh[nrefresh].t = now_seconds() + 0.6; refresh[nrefresh].cx = cx; refresh[nrefresh].cz = cz; nrefresh++;
-            refresh[nrefresh].t = now_seconds() + 2.5; refresh[nrefresh].cx = cx; refresh[nrefresh].cz = cz; nrefresh++;
-        }
         for (dx = -1; dx <= 1; dx++) {
             for (dz = -1; dz <= 1; dz++) {
                 for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
@@ -3084,6 +3247,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         if (r.bad) break;
         [self markAround:(int)(pos >> 38 >> 4) y:(int)((pos << 52 >> 52) >> 4)
                        z:(int)((pos << 26 >> 38) >> 4)];
+        [self watchColumn:(int)(pos >> 38 >> 4) z:(int)((pos << 26 >> 38) >> 4)];
         break;
     }
     case PKT_SECTION_BLOCKS_UPDATE: {
@@ -3091,35 +3255,24 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
         if (r.bad) break;
         [self markAround:(int)(pos >> 42) y:(int)(pos << 44 >> 44) z:(int)(pos << 22 >> 42)];
+        [self watchColumn:(int)(pos >> 42) z:(int)(pos << 22 >> 42)];
         break;
     }
     case PKT_LIGHT_UPDATE: {
         int32_t cx = pr_varint(&r), cz = pr_varint(&r);
-        int mask, k;
 
-        for (mask = 0; mask < 2 && !r.bad; mask++) {
-            int32_t longs = pr_varint(&r);
-
-            for (k = 0; k < longs && !r.bad; k++) {
-                int64_t bits = pr_long(&r);
-                int b;
-
-                for (b = 0; b < 64 && k < 1; b++) {
-                    if (((uint64_t)bits >> b) & 1U) {
-                        [self markAround:cx y:b - 1 + MIN_SECTION z:cz];
-                    }
-                }
-            }
-        }
-        if (r.bad) {
-            for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) [self markAround:cx y:sy z:cz];
-        }
+        /* light changes spread to the neighbours: compare all of them with the engine */
+        if (!r.bad) [self watchColumn:cx z:cz];
         break;
     }
     case PKT_ADD_ENTITY: {
         int32_t eid = pr_varint(&r);
 
-        if (!r.bad && entityCount < 4096) entityIds[entityCount++] = eid;
+        if (!r.bad && entityCount < 4096) {
+            memset(&entTrack[entityCount], 0, sizeof(entTrack[0]));
+            entTrack[entityCount].tick = -1;
+            entityIds[entityCount++] = eid;
+        }
         break;
     }
     case PKT_REMOVE_ENTITIES: {
@@ -3130,7 +3283,11 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             int k;
 
             for (k = 0; k < entityCount; k++) {
-                if (entityIds[k] == eid) { entityIds[k] = entityIds[--entityCount]; break; }
+                if (entityIds[k] == eid) {
+                    entityIds[k] = entityIds[--entityCount];
+                    entTrack[k] = entTrack[entityCount];
+                    break;
+                }
             }
         }
         break;
@@ -3296,6 +3453,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         atomic_fetch_add(&inflight, 1);
         {
             int sx = c.sx, sy = c.sy, sz = c.sz;
+            uint32_t lightHash = cache->light_hash;
             HMesher *m = mesher;
             id<MTLDevice> dev = device;
 
@@ -3310,6 +3468,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 for (l = 0; l < HM_LAYERS; l++) total += self->workMesh.layer[l].count * sizeof(HVertex);
                 res->key = key;
                 res->sx = sx; res->sy = sy; res->sz = sz;
+                res->lightHash = lightHash;
                 if (total > 0U) {
                     res->buffer = [dev newBufferWithLength:total options:MTLResourceStorageModeShared];
                     for (l = 0; l < HM_LAYERS; l++) {
@@ -3360,6 +3519,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         memcpy(s->offset, r->offset, sizeof(s->offset));
         memcpy(s->quads, r->quads, sizeof(s->quads));
         s->queued = NO;
+        s->lightHash = r->lightHash;
+        if (s->lightChecks < LIGHT_CHECKS / 2) s->lightChecks = LIGHT_CHECKS / 2;
+        s->nextCheck = 0.0;
         if (!s->inDraw && s->buffer != nil) { s->inDraw = YES; [drawList addObject:s]; }
     }
     [held removeAllObjects];
@@ -3427,15 +3589,6 @@ static int cmp_far_first(const void *a, const void *b)
     float x = ((const VisibleSection *)a)->d2, y = ((const VisibleSection *)b)->d2;
 
     return x > y ? -1 : (x < y ? 1 : 0);
-}
-
-static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
-{
-    uint32_t h = (uint32_t)type * 2654435761U;
-
-    *r = (uint8_t)(90U + ((h >> 16) & 127U));
-    *g = (uint8_t)(90U + ((h >> 8) & 127U));
-    *b = (uint8_t)(90U + (h & 127U));
 }
 
 - (void)renderToPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
@@ -3535,18 +3688,47 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
         for (i = 0; i < entityCount; i++) {
             McEntityState es;
             uint8_t r, g, bl;
+            double bb[6], box[6], d[3];
+            int32_t sky = 15, blk = 0;
+            int k;
 
             if (!mc_world_entity_state(world, entityIds[i], &es)) {
-                entityIds[i--] = entityIds[--entityCount];
+                entityIds[i] = entityIds[--entityCount];
+                entTrack[i] = entTrack[entityCount];
+                i--;
                 continue;
             }
-            if (!es.alive || fabs(es.x - ex) > 60.0 || fabs(es.z - ez) > 60.0 ||
-                    fabs(es.y - ey) > 60.0) {
+            /* the state is the one of the last tick: move the box from the position of the
+             * tick before to this one by the partial tick, as the entity renderer does */
+            if (entTrack[i].tick < 0) {
+                entTrack[i].cur[0] = es.x; entTrack[i].cur[1] = es.y; entTrack[i].cur[2] = es.z;
+                entTrack[i].prev[0] = es.x; entTrack[i].prev[1] = es.y; entTrack[i].prev[2] = es.z;
+                entTrack[i].tick = ticks;
+            } else if (entTrack[i].tick != ticks) {
+                for (k = 0; k < 3; k++) entTrack[i].prev[k] = entTrack[i].cur[k];
+                entTrack[i].cur[0] = es.x; entTrack[i].cur[1] = es.y; entTrack[i].cur[2] = es.z;
+                entTrack[i].tick = ticks;
+            }
+            for (k = 0; k < 3; k++) {
+                d[k] = entTrack[i].prev[k] + (entTrack[i].cur[k] - entTrack[i].prev[k]) * partial -
+                    entTrack[i].cur[k];
+            }
+            if (!es.alive || !hm_entity_boxed(es.type_id) || fabs(es.x - ex) > 60.0 ||
+                    fabs(es.z - ez) > 60.0 || fabs(es.y - ey) > 60.0) {
                 continue;
             }
-            entity_color(es.type_id, &r, &g, &bl);
-            hm_emit_box(mesher, &tmp, es.min_x, es.min_y, es.min_z, es.max_x, es.max_y,
-                es.max_z, r, g, bl, 255);
+            hm_entity_color(es.type_id, &r, &g, &bl);
+            bb[0] = es.min_x; bb[1] = es.min_y; bb[2] = es.min_z;
+            bb[3] = es.max_x; bb[4] = es.max_y; bb[5] = es.max_z;
+            hm_entity_box(es.type_id, bb, box);
+            /* lit like the block the box centre is in */
+            if (!mc_world_light(world, (int32_t)floor((box[0] + box[3]) * 0.5),
+                    (int32_t)floor((box[1] + box[4]) * 0.5),
+                    (int32_t)floor((box[2] + box[5]) * 0.5), &sky, &blk)) {
+                sky = 15; blk = 0;
+            }
+            hm_emit_box(mesher, &tmp, box[0] + d[0], box[1] + d[1], box[2] + d[2],
+                box[3] + d[0], box[4] + d[1], box[5] + d[2], r, g, bl, 255, sky, blk);
         }
         mc_error_clear(&err);
         if (gotPosition && mc_local_player_pick(mc_session_player(session), &target, &err) &&
@@ -3698,21 +3880,7 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     lastFrameTime = cpu0;
     frameSlot = (frameSlot + 1) % FRAMES_IN_FLIGHT;
     [self pumpGame];
-    for (int k = 0; k < nrefresh; k++) {
-        if (refresh[k].t <= cpu0) {
-            int dx, dz, sy;
-
-            for (dx = -1; dx <= 1; dx++) {
-                for (dz = -1; dz <= 1; dz++) {
-                    for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
-                        [self markSection:refresh[k].cx + dx y:sy z:refresh[k].cz + dz];
-                    }
-                }
-            }
-            refresh[k] = refresh[--nrefresh];
-            k--;
-        }
-    }
+    [self watchLight];
     ccx = (int)floor(curState.x / 16.0);
     ccz = (int)floor(curState.z / 16.0);
     if (ccx != lastChunkX || ccz != lastChunkZ) { needScan = YES; lastChunkX = ccx; lastChunkZ = ccz; }

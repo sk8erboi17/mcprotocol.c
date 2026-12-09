@@ -347,6 +347,165 @@ static void test_glass(void)
     check(hm_state_occlusion(mesher, glass) == 0, "glass does not occlude");
 }
 
+/* Meshes a hand-made snapshot of section (0, 4, 0): every cell air with full
+ * sky light, a stone at local (15, 8, 8), and the column of cells past +x
+ * set to "state" (-1 = chunk not loaded). Returns the quads in the solid
+ * layer; *top_min_r is the lowest red of the vertices of the top face. */
+static size_t mesh_edge_block(int east_state, int *top_min_r)
+{
+    static Cache c;
+    HMesh mesh;
+    int x, y, z, stone = S("stone", NULL);
+    size_t i, quads;
+
+    for (y = 0; y < CN; y++) for (z = 0; z < CN; z++) for (x = 0; x < CN; x++) {
+        c.st[CI(x, y, z)] = 0;
+        c.sky[CI(x, y, z)] = 15;
+        c.blk[CI(x, y, z)] = 0;
+        if (x == 17) c.st[CI(x, y, z)] = (int16_t)east_state;
+    }
+    c.st[CI(16, 9, 9)] = (int16_t)stone;
+    memset(&mesh, 0, sizeof(mesh));
+    hm_mesh_cache(mesher, &c, 0, 4, 0, &mesh);
+    quads = mesh.layer[HM_SOLID].count / 4U;
+    *top_min_r = 255;
+    for (i = 0; i + 3 < mesh.layer[HM_SOLID].count; i += 4) {
+        const HVertexBuf *lb = &mesh.layer[HM_SOLID];
+        int k, top = 1;
+
+        for (k = 0; k < 4; k++) if (hv_y(lb, &lb->v[i + (size_t)k]) < 4 * 16 + 8.99) top = 0;
+        for (k = 0; k < 4 && top; k++) if (lb->v[i + (size_t)k].r < *top_min_r) *top_min_r = lb->v[i + (size_t)k].r;
+    }
+    hm_mesh_free(&mesh);
+    return quads;
+}
+
+static void test_light_floor(void)
+{
+    float g;
+    int ok = 1;
+
+    for (g = 0.0f; g <= 1.001f; g += 0.5f) {
+        float prev = -1.0f, l;
+
+        check(hm_light_brightness(0.0f, g) >= 0.02f, "light 0 keeps an ambient floor");
+        check(hm_light_brightness(0.0f, g) <= 0.1f, "the floor is dim");
+        check(hm_light_brightness(1.0f, g) >= 0.99f, "full light is full brightness");
+        check(hm_light_brightness(1.0f, g) <= 1.0f, "brightness never exceeds 1");
+        for (l = 0.0f; l <= 1.001f; l += 1.0f / 15.0f) {
+            float b = hm_light_brightness(l, g);
+
+            if (b < prev) ok = 0;
+            prev = b;
+        }
+    }
+    check(ok, "brightness grows with the light level");
+    check(hm_light_brightness(-1.0f, 0.5f) == hm_light_brightness(0.0f, 0.5f), "light below 0 clamps");
+    check(hm_light_brightness(2.0f, 0.5f) == hm_light_brightness(1.0f, 0.5f), "light above 1 clamps");
+}
+
+static void test_unloaded_neighbour(void)
+{
+    int top_r = 0;
+
+    check(mesh_edge_block(-1, &top_r) == 6U, "a face towards an unloaded neighbour shows");
+    check(top_r == 255, "an unloaded neighbour does not darken the corner (no occlusion)");
+    check(mesh_edge_block(0, &top_r) == 6U, "a face towards an air neighbour shows");
+    check(mesh_edge_block(S("stone", NULL), &top_r) == 5U, "a face towards a loaded stone is culled");
+}
+
+static void test_empty_section(void)
+{
+    McError err;
+    HMesh part;
+    Cache *c;
+    int empty = 0;
+    int stone = S("stone", NULL);
+
+    memset(&part, 0, sizeof(part));
+    clear_area(0, 0);
+    mc_world_light_update(world, &err);
+    c = hm_snapshot(world, 0, 4, 0, &empty);
+    check(c == NULL && empty == 1, "a section of air only is empty and skipped");
+    put(0, 64, 0, stone);
+    mc_world_light_update(world, &err);
+    c = hm_snapshot(world, 0, 4, 0, &empty);
+    check(c != NULL && empty == 0, "a section with one block is not skipped");
+    free(c);
+    /* a block in the border of the next section does not make this one solid ... */
+    c = hm_snapshot(world, 0, 3, 0, &empty);
+    check(c == NULL && empty == 1, "the section below a lone block is empty");
+    /* ... but a block on its top layer does */
+    put(0, 63, 0, stone);
+    mc_world_light_update(world, &err);
+    c = hm_snapshot(world, 0, 3, 0, &empty);
+    check(c != NULL && empty == 0, "a block on the last layer of a section counts");
+    free(c);
+    check(hm_mesh_section(mesher, world, 0, 3, 0, &part) == 1 && part.layer[HM_SOLID].count == 20U,
+        "the section meshes its own faces (5 of the stone at y=63)");
+    hm_mesh_free(&part);
+    clear_area(0, 0);
+    mc_world_light_update(world, &err);
+}
+
+static void test_light_hash(void)
+{
+    McError err;
+    int empty = 0;
+    Cache *c;
+    uint32_t before, after;
+
+    clear_area(0, 0);
+    put(0, 64, 0, S("stone", NULL));
+    mc_world_light_update(world, &err);
+    c = hm_snapshot(world, 0, 4, 0, &empty);
+    check(c != NULL, "snapshot for the light hash");
+    if (c == NULL) return;
+    before = hm_section_light_hash(world, 0, 4, 0);
+    check(c->light_hash == before, "the snapshot hash is the one the watcher computes");
+    free(c);
+    put(2, 64, 0, S("torch", NULL));
+    check(hm_section_light_hash(world, 0, 4, 0) == before,
+        "the hash stays until the light engine ran (queued changes are not light yet)");
+    mc_world_light_update(world, &err);
+    after = hm_section_light_hash(world, 0, 4, 0);
+    check(after != before, "the hash changes when the light engine changes the light");
+    clear_area(0, 0);
+    mc_world_light_update(world, &err);
+}
+
+static void test_entity_boxes(void)
+{
+    double bb[6] = {1.0, 2.0, 3.0, 1.5, 2.5, 3.5}, box[6];
+    uint8_t r, g, b;
+
+    check(!hm_entity_boxed(HM_ET_MARKER) && !hm_entity_boxed(HM_ET_INTERACTION) &&
+        !hm_entity_boxed(HM_ET_ITEM_DISPLAY) && !hm_entity_boxed(HM_ET_TEXT_DISPLAY) &&
+        !hm_entity_boxed(HM_ET_BLOCK_DISPLAY) && !hm_entity_boxed(HM_ET_AREA_EFFECT_CLOUD),
+        "markers, interaction boxes, displays and clouds get no box");
+    check(hm_entity_boxed(HM_ET_ITEM) && hm_entity_boxed(HM_ET_PLAYER) && hm_entity_boxed(101),
+        "items, players and mobs get a box");
+    hm_entity_box(HM_ET_ITEM, bb, box);
+    check(box[0] == 1.0 && box[3] == 1.5, "an item keeps its own small box");
+    hm_entity_box(HM_ET_EXPERIENCE_ORB, bb, box);
+    check(fabs((box[3] - box[0]) - 0.25) < 1e-9 && fabs((box[0] + box[3]) * 0.5 - 1.25) < 1e-9,
+        "an experience orb is a 0.25 cube around its centre");
+    hm_entity_color(HM_ET_ITEM, &r, &g, &b);
+    check(r > 200 && b < 120, "items are yellow");
+    hm_entity_color(60, &r, &g, &b);
+    check(r >= 70 && g >= 70 && b >= 60, "mob colours are not near black");
+    {
+        HVertexBuf buf;
+        HMesher *m = mesher;
+
+        memset(&buf, 0, sizeof(buf));
+        hm_emit_box(m, &buf, 0, 0, 0, 1, 1, 1, 200, 200, 200, 255, 3, 7);
+        check(buf.count == 24U && buf.v[0].sky == 3 * 17 && buf.v[0].blk == 7 * 17,
+            "a box carries the light of its position");
+        free(buf.v);
+    }
+}
+
 int main(void)
 {
     const char *assets = find_assets();
@@ -375,6 +534,11 @@ int main(void)
     test_light();
     test_tint_and_fluid();
     test_glass();
+    test_light_floor();
+    test_unloaded_neighbour();
+    test_empty_section();
+    test_light_hash();
+    test_entity_boxes();
 
     mc_world_destroy(world);
     hm_destroy(mesher);
