@@ -49847,12 +49847,37 @@ static bool mc777_world_clip_block_shape(const McWorld *world,
         }
         return mc777_shape_move(&base, offset.x, offset.y, offset.z, out);
     }
-    case MC777_CLIP_BLOCK_VISUAL:
+    case MC777_CLIP_BLOCK_VISUAL: {
+        /* BlockBehaviour.getVisualShape: the collision shape unless the block overrides it.
+         * The overrides of 26.3 are by block class: TransparentBlock (glass, stained and
+         * tinted glass), IronBarsBlock (iron bars, glass panes, copper bars) and the copper
+         * grates are empty, FenceBlock and SnowLayerBlock use their outline shape, MudBlock
+         * and SoulSandBlock are full blocks, PowderSnowBlock is empty. */
+        const char *name = mc777_block_name(state_id);
         if (phys->kind == (uint8_t)MC777_BLOCK_KIND_POWDER_SNOW) {
             mc777_shape_empty(out);
             return true;
         }
+        if (name != NULL) {
+            const size_t length = strlen(name);
+            if (strcmp(name, "minecraft:glass") == 0 || strcmp(name, "minecraft:tinted_glass") == 0
+                || (length >= 13U && strcmp(name + length - 13U, "stained_glass") == 0)
+                || (length >= 10U && strcmp(name + length - 10U, "glass_pane") == 0)
+                || (length >= 5U && strcmp(name + length - 5U, "_bars") == 0)
+                || strstr(name, "copper_grate") != NULL) {
+                mc777_shape_empty(out);
+                return true;
+            }
+            if (strcmp(name, "minecraft:mud") == 0 || strcmp(name, "minecraft:soul_sand") == 0) {
+                mc777_shape_block(out);
+                return true;
+            }
+            if ((length >= 6U && strcmp(name + length - 6U, "_fence") == 0) || strcmp(name, "minecraft:snow") == 0) {
+                return mc777_world_shape(phys->outline_shape, out);
+            }
+        }
         return mc777_block_collision_shape(world, state_id, pos, &context->collision, out);
+    }
     case MC777_CLIP_BLOCK_FALLDAMAGE_RESETTING:
         if ((phys->flags & MC777_BP_TAG_FALL_DAMAGE_RESETTING) != 0U
             || (context->entity_is_player && context->collision.is_entity

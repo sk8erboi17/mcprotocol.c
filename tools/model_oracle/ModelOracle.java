@@ -246,6 +246,7 @@ public final class ModelOracle {
             e.setPose(Pose.values()[so.pose]);
             if (!Float.isNaN(so.head)) e.headTo(so.head);
             if (so.swing) e.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
+            e.commonTick(); // ClientLevel.tickNonPassenger: setOldPosAndRot and tickCount++ before tick()
             e.tick();
             e.calculateEntityAnimation(false);
             out.append("in ").append(t).append(' ').append(d(pos[0])).append(' ').append(d(pos[1])).append(' ').append(d(pos[2]))
@@ -488,6 +489,7 @@ public final class ModelOracle {
     /* -------------------------------------------------------------------- skin */
 
     private void skins() {
+        out.append("playertype ").append(BuiltInRegistries.ENTITY_TYPE.getId(BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.withDefaultNamespace("player")))).append('\n');
         out.append("# skin <uuid most> <uuid least> <index into DefaultPlayerSkin> <slim 0|1>\n");
         Random rnd = new Random(99L);
         for (int i = 0; i < 64; i++) {
