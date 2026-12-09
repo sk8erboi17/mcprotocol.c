@@ -153,6 +153,8 @@ The oracle builds the same arena with Mojang's `LevelLightEngine` (all columns o
 Every scenario has an oracle trace; those marked (c) also have a client recording.
 
 - Inventory and menus: `chest_pickup_place` (c), `chest_right_click_split`, `chest_shift_click` (c), `chest_drag_left` (c), `chest_drag_right`, `chest_drag_many_slots` (13+ changed slots: map rehash), `chest_double_click_collect` (c), `hotbar_number_swap` (c), `offhand_swap_in_menu` (SWAP button 40) (c), `offhand_swap_key` (player_action outside menus) (c), `throw_q` (c), `throw_ctrl_q`, `creative_clone` (c), `armor_shift_equip` (c), `shield_shift_to_offhand` (c), `dispenser_shift_click` (c), `dropper_place`, `hopper_shift`, `shulker_rejects_shulker`, `crafting_table_grid_place` (c), `furnace_shift_fuel_vs_smeltable` (c), `smoker_blast_furnace_filters`, `brewing_stand_slots`, `beacon_payment`, `anvil_place` (c), `enchanting_lapis_and_button` (c), `grindstone`, `stonecutter_button` (c), `loom_slots`, `smithing_template`, `cartography`, `lectern_buttons`, `merchant_select_trade` (c), `max_stack_size_component`, `container_set_data_furnace_progress` (c).
+- Menus no catalog block covered at first: `generic_9x2_rows`, `generic_9x4_rows`, `generic_9x5_rows` (oracle), `generic_9x2_injected`, `generic_9x4_injected`, `generic_9x5_injected` (client only: no vanilla block opens these menus, so the recorder injects `open_screen` and `container_set_content` into the real client and the server ignores the clicks), `crafter_slot_state` (oracle), `crafter_slot_toggle` (client: a real crafter, `container_slot_state_changed`, the server's result slot, a redstone trigger).
+- Mount menus (oracle only; the C side tracks the mount entity through `add_entity`, `set_entity_data` and `remove_entities`): `horse_mount_menu` (and a `mount_screen_open` for an entity the level does not hold), `donkey_chest_mount_menu`, `llama_mount_menu`, `nautilus_mount_menu`.
 - Hand keys and game mode: `hotbar_select_tick` (set_carried_item on the next tick) (c), `use_item_hand_order` (MAIN_HAND then OFF_HAND) (c), `release_use_item` (c), `drop_key` (c), `pick_block_packet` (c), `creative_set_slot` (c), `respawn_resets_inventory`.
 - HASH (oracle only, `expect_hash` lines plus one click carrying the stack), one per component family: `hash_enchantments`, `hash_custom_name`, `hash_lore`, `hash_damage`, `hash_potion_contents`, `hash_fireworks`, `hash_written_book_content`, `hash_banner_patterns`, `hash_dyed_color`, `hash_trim`, `hash_bundle_contents`, `hash_container`, `hash_attribute_modifiers`, and `hash_all_components` with at least one value of every other non-transient 26.3 component: custom_data, max_stack_size, max_damage, unbreakable, use_effects, minimum_attack_charge, damage_type, item_name, item_model, rarity, can_place_on, can_break, custom_model_data, tooltip_display, repair_cost, enchantment_glint_override, intangible_projectile, food, consumable, use_remainder, use_cooldown, damage_resistant, tool, weapon, attack_range, enchantable, equippable, repairable, glider, tooltip_style, death_protection, blocks_attacks, piercing_weapon, kinetic_weapon, attack_animation, interact_animation, block_transformer, villager_food, stored_enchantments, dye, map_id, map_decorations, charged_projectiles, potion_duration_scale, suspicious_stew_effects, writable_book_content, debug_stick_state, entity_data, bucket_entity_data, block_entity_data, instrument, provides_trim_material, ominous_bottle_amplifier, jukebox_playable, provides_banner_patterns, recipes, lodestone_tracker, firework_explosion, profile, note_block_sound, base_color, pot_decorations, block_state, bees, sulfur_cube_content, lock, container_loot, break_sound, compostable, cooking_fuel, brewing_fuel, mob_visibility, every entity variant component (villager/variant through cushion/color, ids 88-116 and 121), provides_pottery_pattern, sign_text_front, sign_text_back, waxed. The transient types (creative_slot_lock, additional_trade_cost, map_post_processing) have no codec and are covered by a HASH unit test instead.
 - Light: `torch_place_remove` (c), `glowstone_cluster`, `roof_open_close` (c), `cave_sky_dark`, `water_attenuation`, `leaves_glass`, `slab_stairs_occlusion`, `lava_light`, `cross_chunk_update` (c), `light_update_packet_apply` (c).
@@ -170,80 +172,80 @@ Every scenario has an oracle trace; those marked (c) also have a client recordin
 
 **Files:** `tools/inventory_extractor/` (Java + `run.sh`), `tools/inventory_gen.py`, `schema/derived/777-items.json`, the `GENERATED-777-ITEMS` slot, `tests/medium_itemdata_test.c`.
 
-- [ ] **Step 1:** Test first: sampled items (stone, diamond_sword, shield, elytra, potion, written_book, shulker_box, bundle, lapis_lazuli) against values printed by Mojang code: key, prototype bytes of max_stack_size/max_damage/equippable/cooking_fuel/brewing_fuel, required features; component type keys and transient flags; static registry keys (item, block, entity_type, mob_effect, potion, sound_event, attribute, …); vanilla enchantment definitions.
-- [ ] **Step 2:** Extractor: bootstrap, iterate `BuiltInRegistries.ITEM` (prototype components encoded with each type's 777 stream codec), `DATA_COMPONENT_TYPE`, every static registry a component codec references, the vanilla pack enchantments; generator into the slot; `make generate-check` coverage.
-- [ ] **Step 3:** `make test-medium-inventory generate-check test-amalgamation`; commit.
+- [x] **Step 1:** Test first: sampled items (stone, diamond_sword, shield, elytra, potion, written_book, shulker_box, bundle, lapis_lazuli) against values printed by Mojang code: key, prototype bytes of max_stack_size/max_damage/equippable/cooking_fuel/brewing_fuel, required features; component type keys and transient flags; static registry keys (item, block, entity_type, mob_effect, potion, sound_event, attribute, …); vanilla enchantment definitions.
+- [x] **Step 2:** Extractor: bootstrap, iterate `BuiltInRegistries.ITEM` (prototype components encoded with each type's 777 stream codec), `DATA_COMPONENT_TYPE`, every static registry a component codec references, the vanilla pack enchantments; generator into the slot; `make generate-check` coverage.
+- [x] **Step 3:** `make test-medium-inventory generate-check test-amalgamation`; commit.
 
 ### Task LIGHTDATA: light properties and GENERATED-777-LIGHT
 
 **Files:** extractor additions in `tools/inventory_extractor/`, `schema/derived/777-block-light.json`, the `GENERATED-777-LIGHT` slot, light-data cases in `tests/medium_light_test.c` (shared with LIGHT: LIGHTDATA adds a separate `light_data_checks` function; LIGHT owns the rest).
 
-- [ ] **Step 1:** Test first: torch, glowstone, water levels, leaves, glass, slabs (top/bottom/double), stairs, lava, snow layers, dirt_path: emission, dampening, flags and face shape ids; `faceShapeOccludes` over sampled pairs — values printed by Mojang code.
-- [ ] **Step 2:** For each of the 35723 states: `getLightEmission`, `getLightDampening`, `canOcclude`, `useShapeForLightOcclusion`, `propagatesSkylightDown`, `getFaceOcclusionShape(dir)` deduplicated into face shape ids (0 = empty, 1 = block); the full `Shapes.faceShapeOccludes` matrix over the ids, computed by Mojang code.
-- [ ] **Step 3:** Run the tests; commit.
+- [x] **Step 1:** Test first: torch, glowstone, water levels, leaves, glass, slabs (top/bottom/double), stairs, lava, snow layers, dirt_path: emission, dampening, flags and face shape ids; `faceShapeOccludes` over sampled pairs — values printed by Mojang code.
+- [x] **Step 2:** For each of the 35723 states: `getLightEmission`, `getLightDampening`, `canOcclude`, `useShapeForLightOcclusion`, `propagatesSkylightDown`, `getFaceOcclusionShape(dir)` deduplicated into face shape ids (0 = empty, 1 = block); the full `Shapes.faceShapeOccludes` matrix over the ids, computed by Mojang code.
+- [x] **Step 3:** Run the tests; commit.
 
 ### Task HASH: patches, component values, HashOps
 
 **Files:** the `HASH` slot, `tests/medium_hash_test.c`.
 
-- [ ] **Step 1:** Tests first: patch find/set/remove keep insertion order and prototype normalization; `mc777_component_equals` for map- and set-valued components in different orders; CRC32C HashOps encodings (empty, maps sorted by key hash then value hash, lists, every primitive tag) against hashes printed by Mojang code for each component family; HashedStack bytes; transient types fail.
-- [ ] **Step 2:** Implement the 777 value codec walk per component type (reuse the LOW component validators where they already cover 777), equality, the HashOps encoder with RegistryOps (holders by key via `mc777_inv_registry_key`, inline holders encoded in full).
-- [ ] **Step 3:** `make test-medium-inventory`; the `hash_*` traces pass once ORACLE produced them; commit.
+- [x] **Step 1:** Tests first: patch find/set/remove keep insertion order and prototype normalization; `mc777_component_equals` for map- and set-valued components in different orders; CRC32C HashOps encodings (empty, maps sorted by key hash then value hash, lists, every primitive tag) against hashes printed by Mojang code for each component family; HashedStack bytes; transient types fail.
+- [x] **Step 2:** Implement the 777 value codec walk per component type (reuse the LOW component validators where they already cover 777), equality, the HashOps encoder with RegistryOps (holders by key via `mc777_inv_registry_key`, inline holders encoded in full).
+- [x] **Step 3:** `make test-medium-inventory`; the `hash_*` traces pass once ORACLE produced them; commit.
 
 ### Task INVENTORY: ItemStack, Inventory, McInventory, packets
 
 **Files:** the `INVENTORY` slot, `tests/medium_inventory_test.c`.
 
-- [ ] **Step 1:** Tests first: ItemStack operations (split, copyWithCount, isSameItemSameComponents, getMaxStackSize with max_stack_size patches), `Inventory.setItem/removeFromSelected`, every clientbound packet (good and malformed), tags/recipes/registries/features, cooldowns, login/respawn reset, equipment projection.
-- [ ] **Step 2:** Implement; `ClientPacketListener.handleContainerContent/handleContainerSetSlot/handleContainerSetData/handleOpenScreen/handleHorseScreenOpen/handleContainerClose/handleSetCursorItem/handleSetPlayerInventory/handleSetHeldSlot/handleItemCooldown/handleMerchantOffers/handleUpdateRecipes/handleUpdateTags` and the configuration listener, dispatching to MENUS-A/GAMEMODE through the prototypes.
-- [ ] **Step 3:** `make test-medium-inventory`; commit.
+- [x] **Step 1:** Tests first: ItemStack operations (split, copyWithCount, isSameItemSameComponents, getMaxStackSize with max_stack_size patches), `Inventory.setItem/removeFromSelected`, every clientbound packet (good and malformed), tags/recipes/registries/features, cooldowns, login/respawn reset, equipment projection.
+- [x] **Step 2:** Implement; `ClientPacketListener.handleContainerContent/handleContainerSetSlot/handleContainerSetData/handleOpenScreen/handleHorseScreenOpen/handleContainerClose/handleSetCursorItem/handleSetPlayerInventory/handleSetHeldSlot/handleItemCooldown/handleMerchantOffers/handleUpdateRecipes/handleUpdateTags` and the configuration listener, dispatching to MENUS-A/GAMEMODE through the prototypes.
+- [x] **Step 3:** `make test-medium-inventory`; commit.
 
 ### Task MENUS-A: AbstractContainerMenu and the storage menus
 
 **Files:** the `MENUS-A` slot, `tests/medium_menus_test.c` (MENUS-A writes `menus_a_*` cases; MENUS-B adds `menus_b_*` cases in separate functions).
 
-- [ ] **Step 1:** Tests first: every ContainerInput on a chest (PICKUP left/right, outside, QUICK_MOVE, SWAP 0-8 and 40, CLONE with and without infinite materials, THROW, QUICK_CRAFT all three types, PICKUP_ALL), moveItemStackTo, InventoryMenu armor/offhand rules, dispenser/dropper, hopper, shulker box, crafting grid, crafter slot states, furnace fuel/input/result rules.
-- [ ] **Step 2:** Implement `AbstractContainerMenu.clicked/doClick`, `Slot` and the A subclasses, constructors and `quickMoveStack` of the A menus, `setItem`/`initializeContents`/`setData`/`setCarried`/`removed`, and the dispatchers to MENUS-B.
-- [ ] **Step 3:** `make test-medium-inventory`; A-menu traces pass once ORACLE produced them; commit.
+- [x] **Step 1:** Tests first: every ContainerInput on a chest (PICKUP left/right, outside, QUICK_MOVE, SWAP 0-8 and 40, CLONE with and without infinite materials, THROW, QUICK_CRAFT all three types, PICKUP_ALL), moveItemStackTo, InventoryMenu armor/offhand rules, dispenser/dropper, hopper, shulker box, crafting grid, crafter slot states, furnace fuel/input/result rules.
+- [x] **Step 2:** Implement `AbstractContainerMenu.clicked/doClick`, `Slot` and the A subclasses, constructors and `quickMoveStack` of the A menus, `setItem`/`initializeContents`/`setData`/`setCarried`/`removed`, and the dispatchers to MENUS-B.
+- [x] **Step 3:** `make test-medium-inventory`; A-menu traces pass once ORACLE produced them; commit.
 
 ### Task MENUS-B: workstation menus
 
 **Files:** the `MENUS-B` slot, the `menus_b_*` cases in `tests/medium_menus_test.c`.
 
-- [ ] **Step 1:** Tests first: slot rules and quickMoveStack of anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone, lectern, loom, merchant, smithing, stonecutter; client-side results (AnvilMenu.createResult, GrindstoneMenu.createResult, LoomMenu.setupResultSlot, CartographyTableMenu.setupResultSlot, MerchantContainer.updateSellItem, StonecutterMenu.setupResultSlot); menu buttons; select_trade (tryMoveItems); rename.
-- [ ] **Step 2:** Implement; anvil and grindstone need the enchantment definitions (ITEMDATA) and tags (INVENTORY).
-- [ ] **Step 3:** `make test-medium-inventory`; B-menu traces pass; commit.
+- [x] **Step 1:** Tests first: slot rules and quickMoveStack of anvil, beacon, brewing_stand, cartography_table, enchantment, grindstone, lectern, loom, merchant, smithing, stonecutter; client-side results (AnvilMenu.createResult, GrindstoneMenu.createResult, LoomMenu.setupResultSlot, CartographyTableMenu.setupResultSlot, MerchantContainer.updateSellItem, StonecutterMenu.setupResultSlot); menu buttons; select_trade (tryMoveItems); rename.
+- [x] **Step 2:** Implement; anvil and grindstone need the enchantment definitions (ITEMDATA) and tags (INVENTORY).
+- [x] **Step 3:** `make test-medium-inventory`; B-menu traces pass; commit.
 
 ### Task GAMEMODE: MultiPlayerGameMode, screens, hand keys
 
 **Files:** the `GAMEMODE` slot, `tests/medium_gamemode_test.c`.
 
-- [ ] **Step 1:** Tests first: `mc777_gm_changed_slot_order` against orders printed by fastutil for random slot sets (sizes 0-128, so several rehashes); container_click bytes for a pickup, a drag, a shift-click; set_carried_item only on change; drop/swap/release/use packets (player_action ordinals of 26.3); use order MAIN_HAND then OFF_HAND with `ItemStack.use` for the modelled items (food, potions, shields, bows, crossbows, tridents, spyglass, goat horn, buckets without a target are PASS/CONSUME as vanilla; document every item class not modelled); creative set slot (needs infinite materials and enabled features); screen actions.
-- [ ] **Step 2:** Implement, including `BlockStatePredictionHandler` sequence numbers for use_item.
-- [ ] **Step 3:** `make test-medium-inventory`; commit.
+- [x] **Step 1:** Tests first: `mc777_gm_changed_slot_order` against orders printed by fastutil for random slot sets (sizes 0-128, so several rehashes); container_click bytes for a pickup, a drag, a shift-click; set_carried_item only on change; drop/swap/release/use packets (player_action ordinals of 26.3); use order MAIN_HAND then OFF_HAND with `ItemStack.use` for the modelled items (food, potions, shields, bows, crossbows, tridents, spyglass, goat horn, buckets without a target are PASS/CONSUME as vanilla; document every item class not modelled); creative set slot (needs infinite materials and enabled features); screen actions.
+- [x] **Step 2:** Implement, including `BlockStatePredictionHandler` sequence numbers for use_item.
+- [x] **Step 3:** `make test-medium-inventory`; commit.
 
 ### Task LIGHT: client light engine
 
 **Files:** the `LIGHT` slot, `tests/medium_light_test.c` (except LIGHTDATA's function).
 
-- [ ] **Step 1:** Tests first with a fake `Mc777LightChunkGetter`: torch placement and removal, sky under a roof, occlusion by slabs and stairs, attenuation in water and leaves, a change across a chunk border, section emptiness changes, light data from packets (`queueSectionData`, trust edges), `pollLightUpdates` batching, unloading.
-- [ ] **Step 2:** Implement `LevelLightEngine`, `BlockLightEngine`, `SkyLightEngine`, `LayerLightSectionStorage`/`BlockLightSectionStorage`/`SkyLightSectionStorage`, `DataLayer`, `ChunkSkyLightSources`, the ClientLevel queue and the packet light parts; the per-world side registry until INV-INT.
-- [ ] **Step 3:** `make test-medium-inventory`; light traces pass once ORACLE produced them; commit.
+- [x] **Step 1:** Tests first with a fake `Mc777LightChunkGetter`: torch placement and removal, sky under a roof, occlusion by slabs and stairs, attenuation in water and leaves, a change across a chunk border, section emptiness changes, light data from packets (`queueSectionData`, trust edges), `pollLightUpdates` batching, unloading.
+- [x] **Step 2:** Implement `LevelLightEngine`, `BlockLightEngine`, `SkyLightEngine`, `LayerLightSectionStorage`/`BlockLightSectionStorage`/`SkyLightSectionStorage`, `DataLayer`, `ChunkSkyLightSources`, the ClientLevel queue and the packet light parts; the per-world side registry until INV-INT.
+- [x] **Step 3:** `make test-medium-inventory`; light traces pass once ORACLE produced them; commit.
 
 ### Task ORACLE: headless Mojang traces
 
 **Files:** `tools/inventory_oracle/` (Java + `run.sh` + scenario definitions), `tests/fixtures/inventory/oracle/*.trace`, `tests/fixtures/light/oracle/*.trace`.
 
-- [ ] **Step 1:** Build menus with a real `Inventory` on a client-side `Player` (`isClientSide() == true` level, registries from bootstrap plus the vanilla pack), apply the setup through the Mojang packet handlers' menu calls, run the click through `AbstractContainerMenu.clicked` and build `container_click` exactly as `MultiPlayerGameMode.handleContainerInput` (copy, `ItemStack.matches`, `Int2ObjectOpenHashMap`, `HashedStack.create` with `RegistryOps(HashOps.CRC32C_INSTANCE)`), encode with the packet's `STREAM_CODEC`.
-- [ ] **Step 2:** Light: `LevelLightEngine` over a `LightChunkGetter` of the arena; HASH: `expect_hash` values from `TypedDataComponent.encodeValue`.
-- [ ] **Step 3:** Determinism self-check (two runs, identical bytes); generate every catalog trace; commit.
+- [x] **Step 1:** Build menus with a real `Inventory` on a client-side `Player` (`isClientSide() == true` level, registries from bootstrap plus the vanilla pack), apply the setup through the Mojang packet handlers' menu calls, run the click through `AbstractContainerMenu.clicked` and build `container_click` exactly as `MultiPlayerGameMode.handleContainerInput` (copy, `ItemStack.matches`, `Int2ObjectOpenHashMap`, `HashedStack.create` with `RegistryOps(HashOps.CRC32C_INSTANCE)`), encode with the packet's `STREAM_CODEC`.
+- [x] **Step 2:** Light: `LevelLightEngine` over a `LightChunkGetter` of the arena; HASH: `expect_hash` values from `TypedDataComponent.encodeValue`.
+- [x] **Step 3:** Determinism self-check (two runs, identical bytes); generate every catalog trace; commit.
 
 ### Task CLIENT: real client recordings
 
 **Files:** `tools/physics_recorder/` (extended, not forked), `tools/live/local_server.py` (a work-directory option next to the existing port override; this workflow runs on port 25568), `tests/fixtures/inventory/client/*.trace`, `tests/fixtures/light/client/*.trace`.
 
-- [ ] **Step 1:** Recorder: open containers placed through the console, drive slot clicks, keys and screen buttons through the screen code paths, record clientbound packets and every serverbound packet, read light from `ClientLevel` after frames.
-- [ ] **Step 2:** Record every (c) scenario; commit tools and fixtures.
+- [x] **Step 1:** Recorder: open containers placed through the console, drive slot clicks, keys and screen buttons through the screen code paths, record clientbound packets and every serverbound packet, read light from `ClientLevel` after frames.
+- [x] **Step 2:** Record every (c) scenario; commit tools and fixtures.
 
 ### Task INV-INT: integration, convergence and live check
 
