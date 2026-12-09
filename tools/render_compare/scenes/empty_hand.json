@@ -1,0 +1,19 @@
+{
+  "description": "Empty hand, a brick wall, glowstone, planks and cobblestone, sunny day",
+  "setup": [
+    "fill {x-4} {y} {z+5} {x+4} {y+3} {z+5} stone_bricks",
+    "setblock {x} {y+1} {z+4} glowstone",
+    "setblock {x+2} {y} {z+3} oak_planks",
+    "setblock {x-2} {y} {z+3} cobblestone"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": 5
+  },
+  "time": 6000
+}

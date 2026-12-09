@@ -1,0 +1,23 @@
+{
+  "description": "Midnight: same house, wall torch, torch in the main hand",
+  "time": 18000,
+  "setup": [
+    "fill {x-3} {y} {z+6} {x+3} {y+3} {z+10} oak_planks hollow",
+    "fill {x-1} {y} {z+6} {x} {y+1} {z+6} air",
+    "fill {x-4} {y+4} {z+5} {x+4} {y+4} {z+11} cobblestone_slab",
+    "fill {x+5} {y-1} {z+3} {x+9} {y-1} {z+7} water",
+    "setblock {x+2} {y+1} {z+5} wall_torch[facing=south]"
+  ],
+  "items": {
+    "weapon.mainhand": "torch"
+  },
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 20,
+    "pitch": 5
+  }
+}

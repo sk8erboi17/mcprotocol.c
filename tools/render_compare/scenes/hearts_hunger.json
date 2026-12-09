@@ -1,0 +1,20 @@
+{
+  "description": "Hearts and hunger partially empty (7 of 20 health, 9 of 20 food), 3 experience levels",
+  "difficulty": "easy",
+  "setup": [
+    "fill {x-4} {y} {z+5} {x+4} {y+3} {z+5} stone_bricks"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": 5,
+    "health": 7,
+    "food": 9,
+    "xp_level": 3
+  },
+  "time": 6000
+}
