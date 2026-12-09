@@ -763,7 +763,8 @@ typedef enum {
     STEP_USE_BLOCK,
     STEP_USE_ENTITY,
     STEP_SERVER,
-    STEP_INJECT
+    STEP_INJECT,
+    STEP_SNEAK
 } StepKind;
 
 typedef struct {
@@ -776,6 +777,7 @@ typedef struct {
     unsigned char *payload;     /* use_block / use_entity / inject: recorded payload */
     size_t payload_size;
     int32_t packet_id;          /* inject: the clientbound packet id */
+    bool sneak_down;            /* sneak: the key goes down (or up) */
     ExpectList expects;         /* the real client's state after the action */
 } Step;
 
@@ -1012,6 +1014,10 @@ static bool load_trace(Scenario *s, const char *directory, const char *name,
             injecting = false;
             if (strncmp(annotation, "client inject ", 14) == 0) {
                 injecting = true;
+            } else if (strcmp(annotation, "client sneak down") == 0
+                       || strcmp(annotation, "client sneak up") == 0) {
+                Step *step = scenario_step(s, STEP_SNEAK);
+                step->sneak_down = strcmp(annotation, "client sneak down") == 0;
             } else if (strncmp(annotation, "client use_block ", 17) == 0) {
                 pending_use = true;
                 pending_kind = STEP_USE_BLOCK;
@@ -1383,6 +1389,7 @@ typedef struct {
     int marker;
     int32_t sequence;           /* BlockStatePredictionHandler: last sequence used */
     bool hold_use;
+    bool sneak;                 /* the sneak key, released when a screen opens */
     bool fixed_rotation;
     float yaw, pitch;
     Entity *entities;
@@ -1722,13 +1729,22 @@ static bool bot_wait(Bot *bot)
     return !bot->disconnected;
 }
 
-/* one client tick: the keys are none but use (held for a shield), the
- * camera keeps the scenario's rotation or the player's */
+/* one client tick: the keys are none but use (held for a shield) and sneak
+ * (held for a mount's inventory), the camera keeps the scenario's rotation
+ * or the player's */
 static bool bot_tick(Bot *bot)
 {
     if (!bot_wait(bot)) return false;
     McPlayerInput input;
     memset(&input, 0, sizeof(input));
+    if (bot->sneak) {
+        /* Minecraft.setScreen: a screen that opens releases every key
+         * (KeyMapping.releaseAll), so the server stops seeing the sneak */
+        McMenuInfo menu;
+        mc_inventory_menu(bot->inv, &menu);
+        if (menu.container_id != 0) bot->sneak = false;
+    }
+    input.shift = bot->sneak;
     if (bot->fixed_rotation) {
         input.yaw = bot->yaw;
         input.pitch = bot->pitch;
@@ -1952,6 +1968,7 @@ static bool bot_reset(Bot *bot, char *error, size_t error_size)
         pkts_clear(&bot->sent);
     }
     bot->hold_use = false;
+    bot->sneak = false;
     bot->fixed_rotation = false;
     for (size_t i = 0; i < sizeof(RESET_COMMANDS) / sizeof(RESET_COMMANDS[0]); i++) {
         char command[256];
@@ -2512,6 +2529,12 @@ static void run_inventory(Bot *bot, Scenario *s, Result *r)
             break;
         case STEP_SERVER:
             if (!console_write(bot, step->text)) result_fail(r, "ERROR", "console write failed");
+            break;
+        case STEP_SNEAK:
+            /* the interact that opens a mount's inventory carries the
+             * sneak (usingSecondaryAction); player_input carries it too,
+             * and its release when the screen opens */
+            bot->sneak = step->sneak_down;
             break;
         case STEP_INJECT: {
             McError mc_error;
