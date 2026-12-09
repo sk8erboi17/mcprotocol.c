@@ -104310,13 +104310,12 @@ static bool mc777_wi_class_refused(McInventory *inventory, Mc777BlockPos pos,
     return false;
 }
 
-/* true when destroyBlock(pos) would change something this slot does not
- * model (a neighbour that reacts to the replacement); sets MC_ERROR_INVALID_STATE */
-static bool mc777_wi_break_refused(McInventory *inventory, Mc777BlockPos pos,
-    McError *error)
+/* true when a neighbour of pos reacts to the block at pos being replaced (a plant above, a
+ * torch beside it, flowing water): Level.setBlock would then run updateShape and neighbour
+ * updates this slot does not model */
+static bool mc777_wi_neighbour_reacts(McInventory *inventory, Mc777BlockPos pos)
 {
     McLocalPlayer *player = inventory->player;
-    if (mc777_wi_class_refused(inventory, pos, error)) return true;
     const int32_t old_state = mc777_world_get_block_state(player->world, pos);
     const Mc777BlockPhys *phys = mc777_block_phys(old_state);
     if (phys == NULL || (phys->flags & MC777_BP_AIR) != 0U) return false;
@@ -104327,12 +104326,19 @@ static bool mc777_wi_break_refused(McInventory *inventory, Mc777BlockPos pos,
         const uint32_t mask = mc777_wi_update_mask(
             mc777_world_get_block_state(player->world, neighbour));
         /* the measured bit is the direction from the neighbour to the broken block */
-        if ((mask & (1U << (category * 6 + (e ^ 1)))) != 0U) {
-            mc777_set_error(error, MC_ERROR_INVALID_STATE);
-            return true;
-        }
+        if ((mask & (1U << (category * 6 + (e ^ 1)))) != 0U) return true;
     }
     return false;
+}
+
+/* true when destroyBlock(pos) is a class this slot does not model; sets MC_ERROR_INVALID_STATE.
+ * A neighbour that reacts does not refuse: the break is sent and the server's block updates
+ * apply the reaction (mc777_wi_destroy_block predicts only the block itself then), so digging
+ * a block with a plant on it never sticks */
+static bool mc777_wi_break_refused(McInventory *inventory, Mc777BlockPos pos,
+    McError *error)
+{
+    return mc777_wi_class_refused(inventory, pos, error);
 }
 
 /* ClientLevel.setBlock(pos, state, 11) for a state the neighbours do not react to */
@@ -104454,6 +104460,8 @@ static bool mc777_wi_destroy_block(McInventory *inventory, Mc777BlockPos pos,
     }
     if ((phys->flags & MC777_BP_AIR) != 0U) return true;
     if (mc777_wi_break_refused(inventory, pos, error)) return false;
+    /* the neighbours' reaction is the server's to send: nothing is predicted */
+    if (mc777_wi_neighbour_reacts(inventory, pos)) return true;
     *changed = mc777_wi_set_block(player, pos, mc777_wi_legacy_block(old_state), error);
     return error == NULL || error->code == MC_ERROR_NONE;
 }

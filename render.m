@@ -8004,6 +8004,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     sampler = [device newSamplerStateWithDescriptor:sd];
     sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
     sd.lodMaxClamp = 0.0f;
+    /* the hands, the HUD and the text sample plain texels: no bilinear blur or colour fringes */
+    sd.minFilter = MTLSamplerMinMagFilterNearest;
+    sd.magFilter = MTLSamplerMinMagFilterNearest;
     samplerUI = [device newSamplerStateWithDescriptor:sd];
 
     /* one shared quad index buffer serves every draw */
