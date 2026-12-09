@@ -202,8 +202,28 @@ final class OracleLevel extends Level {
 
     @Override
     public ClockManager clockManager() {
-        return definition -> {
-            throw new UnsupportedOperationException("world clocks are not part of the physics oracle");
+        // A frozen clock at tick 0: the physics oracle never reads it, entities that ask (Villager
+        // schedules) get a stopped, unscaled day.
+        return definition -> new ClockInstance() {
+            @Override
+            public long totalTicks() {
+                return 0L;
+            }
+
+            @Override
+            public float partialTick() {
+                return 0.0F;
+            }
+
+            @Override
+            public float rate() {
+                return 1.0F;
+            }
+
+            @Override
+            public boolean isPaused() {
+                return true;
+            }
         };
     }
 
