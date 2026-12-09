@@ -2721,6 +2721,7 @@ typedef struct {
     int block;
     unsigned flags;
     int quads;
+    long count;          /* cells of this state in the world that was scanned (0 for the table) */
     char bad_tex[80];
 } HAuditRow;
 
@@ -2779,6 +2780,48 @@ static HAuditRow *hm_audit(HMesher *m, const int *list, int n)
     return rows;
 }
 
+/* The distinct states in the loaded chunks around chunk (cx, cz), with how many
+ * cells hold each. Returns the number of distinct states; *list and *counts are
+ * allocated (free them). Columns that are not loaded are skipped. */
+static int hm_world_states(const McWorld *world, int cx, int cz, int radius, int nstates,
+    int **list, long **counts)
+{
+    long *tally = calloc((size_t)nstates + 1U, sizeof(long));
+    int x, y, z, i, n = 0, chunks = 0;
+
+    *list = NULL;
+    *counts = NULL;
+    if (tally == NULL) return -1;
+    for (z = cz - radius; z <= cz + radius; z++) {
+        for (x = cx - radius; x <= cx + radius; x++) {
+            int bx, bz;
+
+            if (mc_world_get_block(world, x * 16, 0, z * 16) < 0) continue;
+            chunks++;
+            for (y = WORLD_MIN_Y; y < WORLD_MAX_Y; y++) {
+                for (bz = 0; bz < 16; bz++) {
+                    for (bx = 0; bx < 16; bx++) {
+                        int32_t st = mc_world_get_block(world, x * 16 + bx, y, z * 16 + bz);
+
+                        if (st >= 0 && st < nstates) tally[st]++;
+                    }
+                }
+            }
+        }
+    }
+    for (i = 0; i < nstates; i++) if (tally[i] > 0) n++;
+    *list = malloc((size_t)(n > 0 ? n : 1) * sizeof(int));
+    *counts = malloc((size_t)(n > 0 ? n : 1) * sizeof(long));
+    if (*list == NULL || *counts == NULL) { free(*list); free(*counts); free(tally); return -1; }
+    n = 0;
+    for (i = 0; i < nstates; i++) {
+        if (tally[i] > 0) { (*list)[n] = i; (*counts)[n] = tally[i]; n++; }
+    }
+    free(tally);
+    (void)chunks;
+    return n;
+}
+
 static int hm_audit_problems(const HAuditRow *rows, int n)
 {
     int i, bad = 0;
@@ -2808,6 +2851,7 @@ typedef struct {
     unsigned flags;       /* union over the states */
     unsigned all;         /* intersection over the states */
     int qmin, qmax;
+    long cells;           /* occurrences in the scanned world */
     int example;          /* first state with a problem (or the first state) */
     unsigned example_flags;
     char bad_tex[80];
@@ -2881,6 +2925,7 @@ static int hm_audit_report(HMesher *m, const HAuditRow *rows, int n, FILE *out, 
             b->example_flags = r->flags;
         }
         b->states++;
+        b->cells += r->count;
         b->flags |= r->flags;
         b->all &= r->flags;
         if (r->quads < b->qmin) b->qmin = r->quads;
@@ -2909,9 +2954,11 @@ static int hm_audit_report(HMesher *m, const HAuditRow *rows, int n, FILE *out, 
         if (b->severity >= 7 || (!full && b->severity >= 5)) continue;
         audit_flag_names(b->flags & ~(unsigned)HA_ANIMATED, names, sizeof(names));
         hm_state_props(hb, b->example, props, sizeof(props));
-        fprintf(out, "%-5d %-34s %6d %4d-%-4d  %s  e.g. [%s]%s%s\n", b->severity, strip_ns(nm),
+        fprintf(out, "%-5d %-34s %6d %4d-%-4d  %s  e.g. [%s]%s%s", b->severity, strip_ns(nm),
             b->states, b->qmin, b->qmax, names, props, b->bad_tex[0] != '\0' ? "  bad: " : "",
             b->bad_tex);
+        if (b->cells > 0) fprintf(out, "  (%ld cells in the world)", b->cells);
+        fprintf(out, "\n");
     }
     if (!full) {
         static const char *const title[2] = {"stand-ins (block entity in vanilla)",
@@ -2930,6 +2977,20 @@ static int hm_audit_report(HMesher *m, const HAuditRow *rows, int n, FILE *out, 
                 col += fprintf(out, "%s ", nm);
             }
             fprintf(out, "\n");
+        }
+    }
+    if (full) {
+        long total = 0;
+
+        for (k = 0; k < nb; k++) total += bl[k].cells;
+        if (total > 0) {
+            fprintf(out, "\nblocks that draw normally (cells in the world):\n");
+            for (k = 0; k < nb; k++) {
+                if (bl[k].severity < 7) continue;
+                fprintf(out, "  %-34s %9ld  %d state(s), %d-%d quads%s\n",
+                    strip_ns(hb->blocks[bl[k].block].name), bl[k].cells, bl[k].states, bl[k].qmin,
+                    bl[k].qmax, bl[k].severity == 7 ? ", animated texture" : "");
+            }
         }
     }
     fprintf(out, "\nanimated textures drawn as their first frame (cropped to the frame size):\n");
@@ -3361,6 +3422,7 @@ typedef struct {
     const char *name;
     const char *assets;
     const char *screenshot;
+    const char *audit;   /* --audit REPORT.txt: write the block audit of the loaded world */
     int frames;
     int stats;
     int distance;
@@ -3488,6 +3550,7 @@ static const char *assets_find(const char *arg)
 - (void)renderToPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
              drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb;
 - (int)runScreenshot;
+- (int)runAudit;
 @end
 
 static void engine_on_packet(void *userdata, McState state, int32_t id,
@@ -4664,6 +4727,75 @@ static int cmp_far_first(const void *a, const void *b)
     return 0;
 }
 
+/* ---- block audit of the loaded world ---- */
+
+/* Waits for the chunks around the player to arrive (the count of loaded columns
+ * stops changing), then audits every distinct block state they hold and writes the
+ * report to opt.audit. The exit code is 0 when no state has a problem. */
+- (int)runAudit
+{
+    McWorld *world;
+    double deadline = now_seconds() + 90.0, stable = 0.0;
+    int last = -1, R = opt.distance, n, rc, i;
+    int *list = NULL;
+    long *counts = NULL;
+    HAuditRow *rows;
+    FILE *f;
+
+    for (;;) {
+        int ccx, ccz, loaded = 0, x, z;
+
+        [self pumpGame];
+        if (disconnected) {
+            fprintf(stderr, "audit: %s\n", disconnectReason);
+            return 1;
+        }
+        if (now_seconds() > deadline) {
+            fprintf(stderr, "audit: no world after 90 s\n");
+            return 1;
+        }
+        world = mc_session_world(session);
+        if (world != NULL && gotPosition && ticks > 20) {
+            ccx = (int)floor(curState.x / 16.0);
+            ccz = (int)floor(curState.z / 16.0);
+            for (z = ccz - R; z <= ccz + R; z++) {
+                for (x = ccx - R; x <= ccx + R; x++) {
+                    if (mc_world_get_block(world, x * 16, 0, z * 16) >= 0) loaded++;
+                }
+            }
+            if (loaded > 0 && loaded == last) {
+                if (stable == 0.0) stable = now_seconds();
+                if (now_seconds() - stable > 2.0) break;
+            } else {
+                stable = 0.0;
+            }
+            last = loaded;
+        }
+        usleep(20000);
+    }
+    n = hm_world_states(world, (int)floor(curState.x / 16.0), (int)floor(curState.z / 16.0), R,
+        hb_state_count(blocks), &list, &counts);
+    if (n < 0) return 1;
+    rows = hm_audit(mesher, list, n);
+    if (rows == NULL) return 1;
+    for (i = 0; i < n; i++) rows[i].count = counts[i];
+    f = fopen(opt.audit, "w");
+    if (f == NULL) {
+        fprintf(stderr, "audit: cannot write %s\n", opt.audit);
+        return 1;
+    }
+    fprintf(f, "world around %.1f %.1f %.1f, %d chunks radius, %d chunk columns loaded\n", curState.x,
+        curState.y, curState.z, R, last);
+    rc = hm_audit_report(mesher, rows, n, f, 1);
+    fclose(f);
+    fprintf(stderr, "audit: %d distinct block states in the loaded world, %d with a problem, "
+        "report in %s\n", n, rc, opt.audit);
+    free(rows);
+    free(list);
+    free(counts);
+    return rc == 0 ? 0 : 3;
+}
+
 /* ---- window ---- */
 
 - (void)captureMouse
@@ -4827,11 +4959,12 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
         "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
+        "       %s --connect HOST:PORT --audit REPORT.txt [--distance CHUNKS]  (block audit of the world)\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkc]  (dev: keys held for the run)\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
         "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
-        "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog);
+        "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog, prog);
 }
 
 int main(int argc, char **argv)
@@ -4860,6 +4993,7 @@ int main(int argc, char **argv)
         } else if (strcmp(a, "--name") == 0 && more) opt.name = argv[++i];
         else if (strcmp(a, "--assets") == 0 && more) opt.assets = argv[++i];
         else if (strcmp(a, "--screenshot") == 0 && more) opt.screenshot = argv[++i];
+        else if (strcmp(a, "--audit") == 0 && more) opt.audit = argv[++i];
         else if (strcmp(a, "--frames") == 0 && more) opt.frames = atoi(argv[++i]);
         else if (strcmp(a, "--distance") == 0 && more) opt.distance = atoi(argv[++i]);
         else if (strcmp(a, "--yaw") == 0 && more) { opt.yaw = (float)atof(argv[++i]); opt.has_yaw = 1; }
@@ -4884,6 +5018,12 @@ int main(int argc, char **argv)
         if (![engine setup] || ![engine connectToServer]) {
             [engine shutdown];
             return 1;
+        }
+        if (opt.audit != NULL) {
+            int rc = [engine runAudit];
+
+            [engine shutdown];
+            return rc;
         }
         if (opt.screenshot != NULL) {
             int rc = [engine runScreenshot];
