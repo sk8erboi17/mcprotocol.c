@@ -2758,6 +2758,7 @@ static int32_t pr_int(PReader *r)
 #define PKT_LIGHT_UPDATE 49
 #define PKT_LOGIN 50
 #define PKT_PLAYER_POSITION 73
+#define PKT_SET_HEALTH 106
 #define PKT_REMOVE_ENTITIES 78
 #define PKT_SECTION_BLOCKS_UPDATE 86
 
@@ -2852,6 +2853,8 @@ static const char *assets_find(const char *arg)
     int joined, gotPosition, disconnected;
     char disconnectReason[256];
     McPlayerState prevState, curState;
+    int deadTicks;           /* ticks spent with health <= 0 (respawn is requested after 30) */
+    float lastHealth;        /* from the set_health packet */
     double accumulator;
     double lastTime;
     float yaw, pitch;
@@ -3221,8 +3224,15 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
     if (state != MC_STATE_PLAY) return;
     switch (id) {
-    case PKT_LOGIN: joined = 1; break;
+    case PKT_LOGIN: joined = 1; lastHealth = 20.0f; deadTicks = 0; break;
     case PKT_PLAYER_POSITION: gotPosition = 1; break;
+    case PKT_SET_HEALTH: {
+        int32_t bits = pr_int(&r);
+        float h;
+
+        if (!r.bad) { memcpy(&h, &bits, sizeof(h)); lastHealth = h; }
+        break;
+    }
     case PKT_DISCONNECT:
         disconnected = 1;
         snprintf(disconnectReason, sizeof(disconnectReason), "the server closed the connection");
@@ -3323,6 +3333,21 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         tickWarned = YES;
     }
     mc_local_player_state(mc_session_player(session), &curState);
+    /* A dead player gets no more chunks from the server until it requests a respawn; there is
+     * no death screen yet, so ask after 1.5 s like the vanilla Respawn button would. */
+    if (lastHealth <= 0.0f && joined) {
+        if (++deadTicks == 30) {
+            char rerror[256];
+
+            rerror[0] = '\0';
+            fprintf(stderr, "render: you died; requesting respawn\n");
+            if (mc_client_request_respawn(mc_session_client(session), rerror, sizeof(rerror)) != 0) {
+                fprintf(stderr, "render: respawn failed: %s\n", rerror);
+            }
+        }
+    } else {
+        deadTicks = 0;
+    }
     ticks++;
 }
 
