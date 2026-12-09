@@ -60,7 +60,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
-	test-medium test-medium-traces test-medium-fp-contract live-physics \
+	test-medium test-medium-traces test-medium-fp-contract live-physics render-compare \
 	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity live-place place-oracle-check live-state state-oracle-check \
 	fuzz-build fuzz-smoke check high high-data test-high
 
@@ -260,6 +260,21 @@ live-physics: build/physics_live
 	$(PYTHON) tools/live/local_server.py start --fresh
 	@./build/physics_live $(LIVE_ARGS); status=$$?; \
 		$(PYTHON) tools/live/local_server.py stop; exit $$status
+
+# Real 26.3 client vs the Metal renderer: for every scene in
+# tools/render_compare/scenes the real client (Fabric capture mod, window at
+# the image size) and build/high save a screenshot of the same server state,
+# then tools/render_compare/compare.py reports MAE, PSNR and SSIM per region
+# and writes side-by-side PNGs to tools/render_compare/out. macOS only (Metal
+# and a desktop session, because the real client opens a window); not part of
+# `test`. Examples: make render-compare RC_ARGS="night daylight"
+#                   make render-compare RC_ARGS="--keep-client --max-mae 25"
+RC_ARGS ?=
+
+render-compare: build/high
+	@if [ "$$(uname -s)" != Darwin ]; then \
+		echo "make render-compare needs macOS (Metal and a desktop session)" >&2; exit 1; fi
+	$(PYTHON) tools/render_compare/rc.py run $(RC_ARGS)
 
 # Live MEDIUM inventory check: a bot on McSession replays the client
 # recordings of the inventory catalog (chests, dispenser, furnace, villager,

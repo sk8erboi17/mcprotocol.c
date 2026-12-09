@@ -60,7 +60,21 @@ CONTROL_PORT = int(os.environ.get("RC_CONTROL_PORT", "25603"))
 NAME = "RcBot"
 SERVER_DIR = local_server.WORK / "render-compare"
 FLOOR = -60          # feet level on the flat world (grass block at -61)
-ASSETS = os.environ.get("RC_ASSETS") or str(ROOT / "assets")
+
+
+def find_assets() -> str:
+    """The extracted client assets (git-ignored): this checkout, else the main one."""
+    if os.environ.get("RC_ASSETS"):
+        return os.environ["RC_ASSETS"]
+    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=ROOT,
+                            capture_output=True, text=True).stdout.strip()
+    for base in (ROOT, Path(common).resolve().parent if common else ROOT):
+        if (base / "assets" / "reports" / "blocks.json").is_file():
+            return str(base / "assets")
+    return str(ROOT / "assets")
+
+
+ASSETS = find_assets()
 HIGH = os.environ.get("RC_HIGH") or str(ROOT / "build" / "high")
 DEFAULT_THRESHOLDS = {"max_mae": 40.0, "min_ssim": 0.2, "min_psnr": None}
 
@@ -343,6 +357,9 @@ def lower_food(con: Console, target: int) -> None:
 
 # ---------------------------------------------------------------- real client
 
+wait_port_closed = recorder.wait_port_closed
+
+
 def ensure_client(ctx: dict) -> "recorder.ModClient":
     """Starts the client when needed; waits for the control socket and the world."""
     if ctx.get("mod") is None:
@@ -370,16 +387,21 @@ def ensure_client(ctx: dict) -> "recorder.ModClient":
     if (status["fbWidth"], status["fbHeight"]) != size and not ctx.get("resized"):
         fw, fh = status["fbWidth"], status["fbHeight"]
         log(f"framebuffer is {fw}x{fh}, wanted {size[0]}x{size[1]}")
-        if fw % size[0] != 0 or fh % size[1] != 0:
-            # window sized in points: the content scale decides the framebuffer
-            scale = fw / ctx["win"][0]
-            ctx["win"] = (round(size[0] / scale), round(size[1] / scale))
-            ctx["resized"] = True
-            log(f"content scale {scale:g}: relaunching with window {ctx['win']}")
-            mod.request("quit", timeout=5)
-            time.sleep(6)
-            ctx["mod"] = None
-            return ensure_client(ctx)
+        # the window is sized in points and a Retina display doubles it: relaunch
+        # once with the window that gives a 1:1 framebuffer (GUI scale then
+        # matches the renderer); the mod downscales by an integer factor if the
+        # window manager still does not give the exact size
+        scale = fw / ctx["win"][0]
+        ctx["win"] = (round(size[0] / scale), round(size[1] / scale))
+        ctx["resized"] = True
+        log(f"content scale {scale:g}: relaunching with window {ctx['win']}")
+        mod.request("quit", timeout=5)
+        if ctx.get("client") is not None:
+            ctx["client"].wait(timeout=60)
+        else:
+            wait_port_closed(CONTROL_PORT)
+        ctx["mod"] = None
+        return ensure_client(ctx)
     return mod
 
 
