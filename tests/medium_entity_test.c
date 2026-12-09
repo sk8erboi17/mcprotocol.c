@@ -1,0 +1,571 @@
+/* MEDIUM entity layer tests, sub-project 4 phase 3 (entities, interaction, attacks).
+ *
+ * Replays tests/fixtures/world/entity.trace, produced by tools/entity_oracle
+ * from Mojang's 26.3 code (ProjectileUtil.getEntityHitResult, the stepped
+ * interpolation of LivingEntity, Player.getAttackStrengthScale, Entity.push,
+ * EntitySelector.pushableBy, Player.interactOn), and checks behaviour that
+ * needs no oracle (the packets sent for attack and interact, team and
+ * player_info handling).
+ *
+ * The test includes api.c to reach the static internals (single translation
+ * unit, see the Makefile). */
+#include "api.c"
+
+#include <stdio.h>
+
+#if !MC_MEDIUM_AVAILABLE
+
+int main(void)
+{
+    puts("SKIP medium entity (MEDIUM unavailable on this target)");
+    return 0;
+}
+
+#else
+
+#define TEST_CB_ADD_ENTITY 1
+
+static int failures = 0;
+static int checks = 0;
+
+static void check(bool condition, const char *what)
+{
+    checks++;
+    if (!condition) {
+        fprintf(stderr, "FAIL medium entity: %s\n", what);
+        failures++;
+    }
+}
+
+typedef struct {
+    int32_t id;
+    unsigned char data[64];
+    size_t size;
+} SentPacket;
+
+static SentPacket sent[64];
+static size_t sent_count = 0U;
+
+static void capture(void *userdata, int32_t packet_id,
+    const unsigned char *payload, size_t size)
+{
+    (void)userdata;
+    if (sent_count < sizeof(sent) / sizeof(sent[0])) {
+        SentPacket *packet = &sent[sent_count];
+        packet->id = packet_id;
+        packet->size = size < sizeof(packet->data) ? size : sizeof(packet->data);
+        if (packet->size != 0U) memcpy(packet->data, payload, packet->size);
+    }
+    sent_count++;
+}
+
+static size_t count_sent(int32_t packet_id)
+{
+    size_t n = 0U;
+    for (size_t i = 0U; i < sent_count && i < sizeof(sent) / sizeof(sent[0]); i++) {
+        if (sent[i].id == packet_id) n++;
+    }
+    return n;
+}
+
+static const SentPacket *nth_sent(int32_t packet_id, size_t nth)
+{
+    for (size_t i = 0U; i < sent_count && i < sizeof(sent) / sizeof(sent[0]); i++) {
+        if (sent[i].id == packet_id && nth-- == 0U) return &sent[i];
+    }
+    return NULL;
+}
+
+typedef struct {
+    McWorld *world;
+    McLocalPlayer *player;
+    McInventory *inventory;
+} Fixture;
+
+/* a stone floor at y = 64 under a player standing on it at (0.5, 65, 0.5), looking along +z */
+static bool fixture_open(Fixture *f, bool creative)
+{
+    McError error;
+    mc_error_clear(&error);
+    memset(f, 0, sizeof(*f));
+    f->world = mc_world_create(-64, 384, &error);
+    if (f->world == NULL) return false;
+    f->player = mc_local_player_create(f->world, &error);
+    if (f->player == NULL) return false;
+    f->inventory = mc_inventory_create(f->player, &error);
+    if (f->inventory == NULL) return false;
+    for (int x = -6; x <= 6; x++) {
+        for (int z = -6; z <= 6; z++) {
+            if (!mc_world_set_block(f->world, x, 64, z, 1, &error)) return false;
+        }
+    }
+    McPlayerState state;
+    memset(&state, 0, sizeof(state));
+    state.x = 0.5;
+    state.y = 65.0;
+    state.z = 0.5;
+    state.yaw = 0.0F;
+    state.pitch = 0.0F;
+    state.flags = MC_PLAYER_FLAG_ON_GROUND;
+    mc_local_player_reset(f->player, &state);
+    f->player->player.game_mode = creative ? MC_GAME_MODE_CREATIVE : MC_GAME_MODE_SURVIVAL;
+    f->player->player.abilities.instabuild = creative;
+    f->player->local.has_client_loaded = true;
+    f->inventory->enabled_features = MC777_FEATURE_VANILLA;
+    sent_count = 0U;
+    return true;
+}
+
+static void fixture_close(Fixture *f)
+{
+    mc_inventory_destroy(f->inventory);
+    mc_local_player_destroy(f->player);
+    mc_world_destroy(f->world);
+}
+
+static McError last_error;
+
+static bool tick(Fixture *f, bool attack, bool use)
+{
+    McPlayerInput input;
+    McError *error = &last_error;
+    memset(&input, 0, sizeof(input));
+    mc_error_clear(error);
+    input.yaw = 0.0F;
+    input.pitch = 0.0F;
+    input.attack = attack;
+    input.use = use;
+    return mc_local_player_tick(f->player, &input, capture, NULL, error);
+}
+
+/* ---- helpers to put entities into the world (clientbound add_entity) ---- */
+
+static bool add_entity(McWorld *world, int32_t id, int32_t type, double x, double y, double z)
+{
+    unsigned char body[96];
+    McPacket packet;
+    McError error;
+    mc_error_clear(&error);
+    mc_packet_init(&packet, body, sizeof(body));
+    mc_packet_varint(&packet, id);
+    for (int i = 0; i < 16; i++) mc_packet_u8(&packet, (uint8_t)(0x10 + i));
+    mc_packet_varint(&packet, type);
+    mc_packet_double(&packet, x);
+    mc_packet_double(&packet, y);
+    mc_packet_double(&packet, z);
+    mc_packet_u8(&packet, 0U);  /* movement (LpVec3 zero) */
+    mc_packet_u8(&packet, 0U);
+    mc_packet_u8(&packet, 0U);
+    mc_packet_u8(&packet, 0U);
+    mc_packet_varint(&packet, 0);
+    return mc_world_apply_packet(world, TEST_CB_ADD_ENTITY, body, packet.length, &error);
+}
+
+static McWorld *bare_world(void)
+{
+    McError error;
+    mc_error_clear(&error);
+    return mc_world_create(-64, 384, &error);
+}
+
+/* BuiltInRegistries.ENTITY_TYPE ids (schema/derived/777-entity.json) */
+static int32_t type_id(const char *name)
+{
+    if (strcmp(name, "minecraft:pig") == 0) return 101;
+    if (strcmp(name, "minecraft:sheep") == 0) return 114;
+    if (strcmp(name, "minecraft:villager") == 0) return 143;
+    return -1;
+}
+
+/* ---- the oracle trace ---- */
+
+static double bits_double(const char *hex)
+{
+    uint64_t bits = strtoull(hex, NULL, 16);
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static float bits_float(const char *hex)
+{
+    uint32_t bits = (uint32_t)strtoul(hex, NULL, 16);
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static bool same_double(double a, double b)
+{
+    uint64_t x, y;
+    memcpy(&x, &a, sizeof(x));
+    memcpy(&y, &b, sizeof(y));
+    return x == y;
+}
+
+static bool same_float(float a, float b)
+{
+    uint32_t x, y;
+    memcpy(&x, &a, sizeof(x));
+    memcpy(&y, &b, sizeof(y));
+    return x == y;
+}
+
+typedef struct {
+    McWorld *world;
+    size_t index;
+    int32_t type;
+    int steps_left;
+} LerpState;
+
+static int replayed = 0;
+
+static void replay_hit(char *line)
+{
+    int type, baby;
+    char s[6][20], res[2][20], loc[3][20];
+    int hovered;
+    if (sscanf(line, "hit %d %d %19s %19s %19s %19s %19s %19s %d %19s %19s %19s", &type, &baby,
+            s[0], s[1], s[2], s[3], s[4], s[5], &hovered, loc[0], loc[1], loc[2]) != 12) {
+        check(false, "hit line parses");
+        return;
+    }
+    (void)res;
+    McWorld *world = bare_world();
+    check(world != NULL && add_entity(world, 7, type, 0.0, 64.0, 0.0), "hit: entity added");
+    if (world == NULL || world->entity_count == 0U) {
+        if (world != NULL) mc_world_destroy(world);
+        return;
+    }
+    if (baby != 0) {
+        world->entities[0].is_baby = true;
+        mc777_ent_refresh_dimensions(world, 0U);
+    }
+    const Mc777Vec3 from = mc777_vec3(bits_double(s[0]), bits_double(s[1]), bits_double(s[2]));
+    const Mc777Vec3 to = mc777_vec3(bits_double(s[3]), bits_double(s[4]), bits_double(s[5]));
+    const Mc777Aabb box = mc777_aabb_inflate_all(
+        mc777_aabb(mc777_java_min(from.x, to.x), mc777_java_min(from.y, to.y), mc777_java_min(from.z, to.z),
+            mc777_java_max(from.x, to.x), mc777_java_max(from.y, to.y), mc777_java_max(from.z, to.z)), 1.0);
+    Mc777Vec3 at = from;
+    bool oom = false;
+    const size_t hit = mc777_ent_entity_hit(world, from, to, box,
+        mc777_vec3_distance_to_sqr(from, to), &at, &oom);
+    check(!oom, "hit: no oom");
+    check((hit != SIZE_MAX) == (hovered != 0), "hit: hovered matches the oracle");
+    if (hit != SIZE_MAX && hovered != 0) {
+        check(same_double(at.x, bits_double(loc[0])) && same_double(at.y, bits_double(loc[1]))
+            && same_double(at.z, bits_double(loc[2])), "hit: location bits match the oracle");
+    }
+    replayed++;
+    mc_world_destroy(world);
+}
+
+static void replay_strength(char *line)
+{
+    char speed[20], partial[20], scale[20], delay[20];
+    int ticker;
+    if (sscanf(line, "strength %19s %d %19s %19s %19s", speed, &ticker, partial, scale, delay) != 5) {
+        check(false, "strength line parses");
+        return;
+    }
+    Fixture f;
+    check(fixture_open(&f, false), "fixture");
+    mc777_attribute_set_base(f.player, MC777_ATTR_ATTACK_SPEED, bits_double(speed));
+    f.player->local.ent.attack_strength_ticker = ticker;
+    check(same_float(mc777_ent_attack_delay(f.player), bits_float(delay)), "strength: delay bits");
+    check(same_float(mc777_ent_attack_strength(f.player, bits_float(partial)), bits_float(scale)),
+        "strength: scale bits");
+    replayed++;
+    fixture_close(&f);
+}
+
+static void replay_push(char *line)
+{
+    int type;
+    char ox[20], oz[20], px[20], pz[20], ex[20], ez[20];
+    if (sscanf(line, "push %d %19s %19s %19s %19s %19s %19s", &type, ox, oz, px, pz, ex, ez) != 7) {
+        check(false, "push line parses");
+        return;
+    }
+    Fixture f;
+    check(fixture_open(&f, false), "fixture");
+    f.player->entity.position = mc777_vec3(0.0, 64.0, 0.0);
+    f.player->entity.delta_movement = mc777_vec3(0.0, 0.0, 0.0);
+    check(add_entity(f.world, 7, type, bits_double(ox), 64.0, bits_double(oz)), "push: entity");
+    mc777_ent_push_pair(f.world, 0U, f.player);
+    check(same_double(f.player->entity.delta_movement.x, bits_double(px))
+        && same_double(f.player->entity.delta_movement.z, bits_double(pz)), "push: player delta bits");
+    check(same_double(f.world->entities[0].delta_movement.x, bits_double(ex))
+        && same_double(f.world->entities[0].delta_movement.z, bits_double(ez)), "push: entity delta bits");
+    replayed++;
+    fixture_close(&f);
+}
+
+static void replay_team(char *line)
+{
+    char own[8], theirs[8];
+    int same, expected;
+    if (sscanf(line, "team %7s %7s %d %d", own, theirs, &same, &expected) != 4) {
+        check(false, "team line parses");
+        return;
+    }
+    Fixture f;
+    check(fixture_open(&f, false), "fixture");
+    check(mc_local_player_set_name(f.player, "PhysBot1"), "team: name");
+    check(add_entity(f.world, 7, type_id("minecraft:pig"), 0.5, 65.0, 0.5), "team: pig");
+    Mc777EntWorld *state = mc777_ent_world(f.world);
+    check(state != NULL, "team: state");
+    if (state != NULL) {
+        char entity_name[40];
+        mc777_ent_uuid_string(f.world->entities[0].uuid, entity_name);
+        const bool has_own = own[0] != '-', has_theirs = theirs[0] != '-';
+        if (has_own) {
+            snprintf(state->teams[0].name, sizeof(state->teams[0].name), "oracleA");
+            state->teams[0].used = true;
+            state->teams[0].collision_rule = (uint8_t)atoi(own);
+            mc777_ent_add_member(state, entity_name, 0);
+        }
+        if (has_theirs) {
+            int team = 0;
+            if (same == 0) {
+                team = 1;
+                snprintf(state->teams[1].name, sizeof(state->teams[1].name), "oracleB");
+                state->teams[1].used = true;
+                state->teams[1].collision_rule = (uint8_t)atoi(theirs);
+            }
+            mc777_ent_add_member(state, "PhysBot1", team);
+        }
+        check(mc777_ent_pushable_by(f.world, 0U, f.player) == (expected != 0),
+            "team: pushableBy matches the oracle");
+    }
+    replayed++;
+    fixture_close(&f);
+}
+
+static void replay_interact(char *line)
+{
+    int type, baby, sneak, item, code;
+    if (sscanf(line, "interact %d %d %d %d %d", &type, &baby, &sneak, &item, &code) != 5) {
+        check(false, "interact line parses");
+        return;
+    }
+    const uint8_t mine = mc777_ent_interact_code(type, baby, sneak, item);
+    if (mine == 0xFFU || (mine & (MC777_ENT_INTERACT_UNMODELLED | MC777_ENT_INTERACT_ORACLE_FAILED)) != 0U) {
+        return;  /* refused by MEDIUM: nothing to compare */
+    }
+    const int expected = code & (int)(MC777_ENT_INTERACT_RESULT_MASK | MC777_ENT_INTERACT_SHRINK);
+    check((int)(mine & (MC777_ENT_INTERACT_RESULT_MASK | MC777_ENT_INTERACT_SHRINK)) == expected,
+        "interact: code matches the oracle");
+    replayed++;
+}
+
+/* lerp: a script of moves and ticks on one entity */
+static void replay_lerp(FILE *file, char *first)
+{
+    int type;
+    char kind[32];
+    if (sscanf(first, "lerp %d %31s", &type, kind) != 2) {
+        check(false, "lerp header parses");
+        return;
+    }
+    McWorld *world = bare_world();
+    check(world != NULL && add_entity(world, 7, type, 0.0, 64.0, 0.0), "lerp: entity added");
+    if (world == NULL || world->entity_count == 0U) {
+        if (world != NULL) mc_world_destroy(world);
+        return;
+    }
+    world->chunks->extras[0].ticking = true;
+    world->entities[0].position = mc777_vec3(0.0, 64.0, 0.0);
+    char line[1024];
+    int tick_no = 0;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        if (strncmp(line, "end", 3) == 0) break;
+        if (strncmp(line, "move ", 5) == 0) {
+            char x[20], y[20], z[20], yr[20], xr[20];
+            int has_rot;
+            if (sscanf(line, "move %19s %19s %19s %19s %19s %d", x, y, z, yr, xr, &has_rot) != 6) {
+                check(false, "lerp: move parses");
+                break;
+            }
+            const Mc777Vec3 end = mc777_vec3(bits_double(x), bits_double(y), bits_double(z));
+            world->move_path.count = 0U;
+            mc777_world_entity_move_or_interpolate_to(world, 0U, &end, bits_float(yr), bits_float(xr),
+                has_rot != 0);
+        } else if (strncmp(line, "steps ", 6) == 0) {
+            char yr[20], xr[20];
+            int n = 0, consumed = 0;
+            if (sscanf(line, "steps %19s %19s %d%n", yr, xr, &n, &consumed) != 3 || n < 1 || n > 32) {
+                check(false, "lerp: steps parses");
+                break;
+            }
+            const char *cursor = line + consumed;
+            Mc777Vec3 end = mc777_vec3(0.0, 0.0, 0.0);
+            world->move_path.count = 0U;
+            for (int i = 0; i < n; i++) {
+                char x[20], y[20], z[20];
+                int ticks = 0, used = 0;
+                if (sscanf(cursor, " %19s %19s %19s %d%n", x, y, z, &ticks, &used) != 4) {
+                    check(false, "lerp: step parses");
+                    break;
+                }
+                cursor += used;
+                end = mc777_vec3(bits_double(x), bits_double(y), bits_double(z));
+                world->move_path.position[world->move_path.count] = end;
+                world->move_path.ticks[world->move_path.count] = ticks;
+                world->move_path.count++;
+            }
+            mc777_world_entity_move_or_interpolate_to(world, 0U, &end, bits_float(yr), bits_float(xr), true);
+            world->move_path.count = 0U;
+        } else if (strncmp(line, "tick ", 5) == 0) {
+            char x[20], y[20], z[20], yr[20], xr[20];
+            if (sscanf(line, "tick %19s %19s %19s %19s %19s", x, y, z, yr, xr) != 5) {
+                check(false, "lerp: tick parses");
+                break;
+            }
+            mc777_world_tick(world);
+            tick_no++;
+            const Mc777TrackedEntity *entity = &world->entities[0];
+            const bool position_ok = same_double(entity->position.x, bits_double(x))
+                && same_double(entity->position.y, bits_double(y))
+                && same_double(entity->position.z, bits_double(z));
+            const bool rotation_ok = same_float(entity->y_rot, bits_float(yr))
+                && same_float(entity->x_rot, bits_float(xr));
+            if (!position_ok || !rotation_ok) {
+                fprintf(stderr, "  lerp type %d (%s) tick %d: got %.17g %.17g %.17g %.9g %.9g\n", type,
+                    kind, tick_no, entity->position.x, entity->position.y, entity->position.z,
+                    (double)entity->y_rot, (double)entity->x_rot);
+            }
+            check(position_ok, "lerp: position bits match the oracle");
+            check(rotation_ok, "lerp: rotation bits match the oracle");
+            replayed++;
+        }
+    }
+    mc_world_destroy(world);
+}
+
+static void test_oracle_trace(void)
+{
+    FILE *file = fopen("tests/fixtures/world/entity.trace", "r");
+    check(file != NULL, "tests/fixtures/world/entity.trace is present");
+    if (file == NULL) return;
+    char line[1024];
+    int hits = 0, lerp_ticks = 0, strengths = 0, pushes = 0, teams = 0, interacts = 0;
+    while (fgets(line, sizeof(line), file) != NULL) {
+        const int before = replayed;
+        if (strncmp(line, "hit ", 4) == 0) {
+            replay_hit(line);
+            hits += replayed - before;
+        } else if (strncmp(line, "lerp ", 5) == 0) {
+            replay_lerp(file, line);
+            lerp_ticks += replayed - before;
+        } else if (strncmp(line, "strength ", 9) == 0) {
+            replay_strength(line);
+            strengths += replayed - before;
+        } else if (strncmp(line, "push ", 5) == 0) {
+            replay_push(line);
+            pushes += replayed - before;
+        } else if (strncmp(line, "team ", 5) == 0) {
+            replay_team(line);
+            teams += replayed - before;
+        } else if (strncmp(line, "interact ", 9) == 0) {
+            replay_interact(line);
+            interacts += replayed - before;
+        }
+    }
+    fclose(file);
+    check(hits >= 60, "hit cases replayed");
+    check(lerp_ticks >= 100, "lerp ticks replayed");
+    check(strengths >= 100, "strength cases replayed");
+    check(pushes >= 20, "push cases replayed");
+    check(teams >= 25, "team cases replayed");
+    check(interacts >= 200, "interact cases compared");
+    printf("medium entity oracle: %d hit, %d lerp ticks, %d strength, %d push, %d team, %d interact\n",
+        hits, lerp_ticks, strengths, pushes, teams, interacts);
+}
+
+/* ---- behaviour: aim, attack, interact ---- */
+
+static void test_aim_and_attack(void)
+{
+    Fixture f;
+    McEntityTarget target;
+    McError error;
+    mc_error_clear(&error);
+    check(fixture_open(&f, false), "fixture");
+    /* a villager (tall enough for the eye height) 2.5 blocks ahead, south (+z) */
+    check(add_entity(f.world, 21, type_id("minecraft:villager"), 0.5, 65.0, 3.0), "villager added");
+    check(mc_local_player_pick_entity(f.player, &target, &error), "pick entity");
+    check(target.hit && target.entity_id == 21, "the villager is under the crosshair");
+    /* the cooldown starts full after login ticks */
+    for (int i = 0; i < 25; i++) check(tick(&f, false, false), "idle tick");
+    check(mc_local_player_attack_strength(f.player, 0.0F) == 1.0F, "cooldown is full");
+    sent_count = 0U;
+    check(tick(&f, true, false), "attack tick");
+    check(count_sent(MC777_ENT_SB_ATTACK) == 1U, "one attack packet");
+    const SentPacket *attack = nth_sent(MC777_ENT_SB_ATTACK, 0U);
+    check(attack != NULL && attack->size == 1U && attack->data[0] == 21U, "attack packet carries the entity id");
+    check(count_sent(MC777_WI_SB_PUNCH) >= 1U, "the arm swings (punch packet)");
+    check(mc_local_player_attack_strength(f.player, 0.0F) < 0.25F, "cooldown reset by the attack (one Player.tick later)");
+    check(mc_local_player_swing_count(f.player) >= 1, "swing counted");
+    fixture_close(&f);
+    /* a miss resets the cooldown too */
+    check(fixture_open(&f, false), "fixture");
+    for (int i = 0; i < 25; i++) check(tick(&f, false, false), "idle tick");
+    sent_count = 0U;
+    check(tick(&f, true, false), "miss tick");
+    check(count_sent(MC777_ENT_SB_ATTACK) == 0U, "no attack packet on a miss");
+    check(mc_local_player_attack_strength(f.player, 0.0F) < 0.25F, "a miss resets the cooldown");
+    fixture_close(&f);
+}
+
+static void test_interact(void)
+{
+    Fixture f;
+    McError error;
+    mc_error_clear(&error);
+    check(fixture_open(&f, false), "fixture");
+    check(add_entity(f.world, 31, type_id("minecraft:villager"), 0.5, 65.0, 2.5), "villager added");
+    sent_count = 0U;
+    /* an empty hand on a villager: the interact packet goes out */
+    check(tick(&f, false, true), "use tick");
+    check(count_sent(MC777_ENT_SB_INTERACT) >= 1U, "interact packet sent");
+    const SentPacket *interact = nth_sent(MC777_ENT_SB_INTERACT, 0U);
+    check(interact != NULL && interact->data[0] == 31U, "interact packet entity id");
+    fixture_close(&f);
+    /* a cat can be tamed: the client state is not tracked, refused before any packet */
+    check(fixture_open(&f, false), "fixture");
+    check(add_entity(f.world, 32, 21, 0.5, 66.2, 2.5), "cat added");
+    sent_count = 0U;
+    check(!tick(&f, false, true) && last_error.code == MC_ERROR_INVALID_STATE, "a cat interaction is refused");
+    check(count_sent(MC777_ENT_SB_INTERACT) == 0U, "no packet before the refusal");
+    fixture_close(&f);
+}
+
+static void test_push(void)
+{
+    Fixture f;
+    check(fixture_open(&f, false), "fixture");
+    /* a pig overlapping the player pushes it (ClientLevel.getPushableEntities) */
+    check(add_entity(f.world, 41, type_id("minecraft:pig"), 0.8, 65.0, 0.5), "pig added");
+    f.world->chunks->extras[0].ticking = true;
+    check(tick(&f, false, false), "tick");
+    check(f.player->entity.delta_movement.x != 0.0 || f.player->entity.position.x != 0.5,
+        "the player was pushed away from the pig");
+    fixture_close(&f);
+}
+
+int main(void)
+{
+    test_oracle_trace();
+    test_aim_and_attack();
+    test_interact();
+    test_push();
+    if (failures != 0) {
+        fprintf(stderr, "FAIL medium entity: %d of %d checks failed\n", failures, checks);
+        return 1;
+    }
+    printf("medium entity: %d checks passed\n", checks);
+    return 0;
+}
+
+#endif

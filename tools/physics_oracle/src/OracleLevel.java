@@ -103,6 +103,10 @@ final class OracleLevel extends Level {
         this.entities.add(entity);
     }
 
+    void clearEntities() {
+        this.entities.clear();
+    }
+
     @Override
     public WorldBorder getWorldBorder() {
         return this.worldBorder;
@@ -326,6 +330,10 @@ final class OracleLevel extends Level {
 
         void add(final Entity entity) {
             this.list.add(entity);
+        }
+
+        void clear() {
+            this.list.clear();
         }
 
         @Override
