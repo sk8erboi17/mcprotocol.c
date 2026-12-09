@@ -1,0 +1,11 @@
+{
+  "description": "Midnight: stars, moon, dark clouds",
+  "time": 18000,
+  "weather": "clear",
+  "setup": [],
+  "player": {
+    "pos": [0, 0, 0],
+    "yaw": 20,
+    "pitch": -40
+  }
+}

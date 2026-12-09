@@ -1,0 +1,11 @@
+{
+  "description": "Sky at noon: sun, clouds, fog",
+  "time": 6000,
+  "weather": "clear",
+  "setup": [],
+  "player": {
+    "pos": [0, 0, 0],
+    "yaw": 20,
+    "pitch": -25
+  }
+}

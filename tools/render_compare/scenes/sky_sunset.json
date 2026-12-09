@@ -1,0 +1,11 @@
+{
+  "description": "Sunset: sunrise glow fan, sun at the horizon",
+  "time": 12600,
+  "weather": "clear",
+  "setup": [],
+  "player": {
+    "pos": [0, 0, 0],
+    "yaw": 90,
+    "pitch": 5
+  }
+}
