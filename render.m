@@ -14,6 +14,7 @@
 #include "api.h"
 
 #include <math.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -101,6 +102,9 @@ static int hex4(const char *s, unsigned *out)
 
 static size_t put_utf8(char *out, unsigned cp)
 {
+    /* U+0000 is written as the two bytes C0 80 (modified UTF-8) so that a
+     * string holding it (the font grids do) is not cut at the NUL */
+    if (cp == 0U) { out[0] = (char)0xC0; out[1] = (char)0x80; return 2; }
     if (cp < 0x80U) { out[0] = (char)cp; return 1; }
     if (cp < 0x800U) {
         out[0] = (char)(0xC0U | (cp >> 6));
@@ -2345,6 +2349,490 @@ static void hm_emit_outline(HMesher *m, HVertexBuf *buf, double x0, double y0, d
                 b[a2] = j ? hi[a2] - 2.0 * t : lo[a2];
                 e[a2] = j ? hi[a2] : lo[a2] + 2.0 * t;
                 hm_emit_box(m, buf, b[0], b[1], b[2], e[0], e[1], e[2], 0, 0, 0, 255);
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * HUD: the vanilla bitmap font, text and rectangles as quads, and the lines
+ * of the F3 debug screen. Pure C: the Metal side only uploads the texture and
+ * draws the vertices.
+ * ---------------------------------------------------------------------- */
+
+#define HFONT_MAX_GLYPHS 256
+
+typedef struct {
+    int n;
+    int cp[HFONT_MAX_GLYPHS];
+    int cx[HFONT_MAX_GLYPHS], cy[HFONT_MAX_GLYPHS];  /* top-left texel of the glyph cell */
+    uint8_t gw[HFONT_MAX_GLYPHS];    /* visible width in texels, trailing empty columns removed */
+    uint8_t adv[HFONT_MAX_GLYPHS];   /* advance in GUI pixels: gw + 1 (a space glyph: its own) */
+    int ascii[128];                  /* glyph of a code point below 128, -1 when none */
+    int cellW, cellH;                /* one cell of the font page, in texels */
+    int height, ascent;              /* the provider's "height" (8) and "ascent" (7) */
+    int texW, texH;                  /* the font page plus 8 rows holding a solid white block */
+    uint8_t *rgba;                   /* texW * texH * 4, malloc'd */
+    int solidX, solidY;              /* first texel of the solid 8x8 block */
+    int fallback;                    /* glyph drawn for an unknown character: '?' */
+} HFont;
+
+/* The next code point of a UTF-8 string and the pointer past it (a bad
+ * sequence gives U+FFFD and skips one byte). The caller stops at the NUL. */
+static int hfont_next_cp(const unsigned char **p)
+{
+    const unsigned char *s = *p;
+    int cp, n, i;
+
+    if (s[0] < 0x80U) { *p = s + 1; return s[0]; }
+    if ((s[0] & 0xE0U) == 0xC0U) { cp = s[0] & 0x1F; n = 1; }
+    else if ((s[0] & 0xF0U) == 0xE0U) { cp = s[0] & 0x0F; n = 2; }
+    else if ((s[0] & 0xF8U) == 0xF0U) { cp = s[0] & 0x07; n = 3; }
+    else { *p = s + 1; return 0xFFFD; }
+    for (i = 1; i <= n; i++) {
+        if ((s[i] & 0xC0U) != 0x80U) { *p = s + i; return 0xFFFD; }
+        cp = (cp << 6) | (int)(s[i] & 0x3FU);
+    }
+    *p = s + n + 1;
+    return cp;
+}
+
+static void hfont_free(HFont *f)
+{
+    free(f->rgba);
+    memset(f, 0, sizeof(*f));
+}
+
+static int hfont_add(HFont *f, int cp, int cx, int cy, int gw, int adv)
+{
+    int i;
+
+    for (i = 0; i < f->n; i++) {
+        if (f->cp[i] == cp) break;
+    }
+    if (i == f->n) {
+        if (f->n >= HFONT_MAX_GLYPHS) return -1;
+        f->n++;
+    }
+    f->cp[i] = cp;
+    f->cx[i] = cx;
+    f->cy[i] = cy;
+    f->gw[i] = (uint8_t)gw;
+    f->adv[i] = (uint8_t)adv;
+    if (cp >= 0 && cp < 128) f->ascii[cp] = i;
+    return i;
+}
+
+static int hfont_find(const HFont *f, int cp)
+{
+    int i;
+
+    if (cp >= 0 && cp < 128) {
+        if (f->ascii[cp] >= 0) return f->ascii[cp];
+    } else {
+        for (i = 0; i < f->n; i++) {
+            if (f->cp[i] == cp) return i;
+        }
+    }
+    return f->fallback;
+}
+
+/* Loads the ASCII bitmap page of the default font from the assets:
+ * minecraft/font/include/default.json names the provider (file, chars grid,
+ * height, ascent), minecraft/font/include/space.json the space advances and
+ * minecraft/textures/<file> is the page. Glyph widths are computed like the
+ * vanilla BitmapProvider: the last texel column holding a visible pixel, plus
+ * one pixel of spacing. Returns 0 on success. */
+static int hfont_load(HFont *f, const char *assets_root)
+{
+    char path[1100];
+    size_t n = 0, row, col;
+    char *data;
+    HJson *defs = NULL, *space = NULL;
+    const HJson *providers, *prov = NULL, *chars;
+    const char *file = NULL;
+    HImage img;
+    int rows, cols = 0, i, y, x;
+
+    memset(f, 0, sizeof(*f));
+    memset(&img, 0, sizeof(img));
+    for (i = 0; i < 128; i++) f->ascii[i] = -1;
+    f->fallback = -1;
+    snprintf(path, sizeof(path), "%s/minecraft/font/include/default.json", assets_root);
+    data = read_file(path, &n);
+    if (data == NULL) return -1;
+    defs = hjson_parse(data, n);
+    free(data);
+    providers = hjson_get(defs, "providers");
+    for (i = 0; (prov = hjson_at(providers, (size_t)i)) != NULL; i++) {
+        const char *type = hjson_str(hjson_get(prov, "type"), "");
+        const char *name = hjson_str(hjson_get(prov, "file"), "");
+        size_t len = strlen(name);
+
+        if (strcmp(type, "bitmap") == 0 && len >= 14U &&
+                strcmp(name + len - 14U, "font/ascii.png") == 0) {
+            file = name;
+            break;
+        }
+    }
+    if (file == NULL) { hjson_free(defs); return -1; }
+    chars = hjson_get(prov, "chars");
+    f->height = (int)hjson_num(hjson_get(prov, "height"), 8.0);
+    f->ascent = (int)hjson_num(hjson_get(prov, "ascent"), 7.0);
+    snprintf(path, sizeof(path), "%s/minecraft/textures/%s", assets_root, strip_ns(file));
+    data = read_file(path, &n);
+    if (data == NULL || hpng_decode((const uint8_t *)data, n, &img) != 0) {
+        free(data);
+        hjson_free(defs);
+        return -1;
+    }
+    free(data);
+    rows = chars != NULL ? (int)chars->count : 0;
+    if (rows > 0) {
+        const unsigned char *p = (const unsigned char *)hjson_str(hjson_at(chars, 0), "");
+
+        while (*p != 0U) { (void)hfont_next_cp(&p); cols++; }
+    }
+    if (rows <= 0 || cols <= 0 || img.width % cols != 0 || img.height % rows != 0 ||
+            f->height <= 0) {
+        free(img.rgba);
+        hjson_free(defs);
+        return -1;
+    }
+    f->cellW = img.width / cols;
+    f->cellH = img.height / rows;
+    f->texW = img.width;
+    f->texH = img.height + 8;
+    f->rgba = calloc((size_t)f->texW * (size_t)f->texH * 4U, 1);
+    if (f->rgba == NULL) { free(img.rgba); hjson_free(defs); return -1; }
+    memcpy(f->rgba, img.rgba, (size_t)img.width * (size_t)img.height * 4U);
+    f->solidX = 0;
+    f->solidY = img.height;
+    memset(f->rgba + (size_t)f->solidY * (size_t)f->texW * 4U, 255,
+        (size_t)8 * (size_t)f->texW * 4U);
+    for (row = 0; row < (size_t)rows; row++) {
+        const unsigned char *p = (const unsigned char *)hjson_str(hjson_at(chars, row), "");
+
+        for (col = 0; *p != 0U && col < (size_t)cols; col++) {
+            int cp = hfont_next_cp(&p), gw = 0;
+            int ox = (int)col * f->cellW, oy = (int)row * f->cellH;
+
+            if (cp == 0) continue;   /* an unused cell */
+            for (x = f->cellW - 1; x >= 0 && gw == 0; x--) {
+                for (y = 0; y < f->cellH; y++) {
+                    if (img.rgba[((size_t)(oy + y) * (size_t)img.width + (size_t)(ox + x)) * 4U + 3U] != 0U) {
+                        gw = x + 1;
+                        break;
+                    }
+                }
+            }
+            if (hfont_add(f, cp, ox, oy, gw,
+                    (int)(0.5 + (double)gw * (double)f->height / (double)f->cellH) + 1) < 0) {
+                break;
+            }
+        }
+    }
+    free(img.rgba);
+    /* the space provider: advances without a glyph; it comes first in the
+     * font, so it wins over the page */
+    snprintf(path, sizeof(path), "%s/minecraft/font/include/space.json", assets_root);
+    data = read_file(path, &n);
+    space = data != NULL ? hjson_parse(data, n) : NULL;
+    free(data);
+    {
+        const HJson *sp = hjson_at(hjson_get(space, "providers"), 0);
+        const HJson *adv = hjson_get(sp, "advances");
+        size_t k;
+
+        for (k = 0; adv != NULL && adv->type == HJ_OBJ && k < adv->count; k++) {
+            const unsigned char *key = (const unsigned char *)adv->keys[k];
+            int cp = hfont_next_cp(&key);
+
+            hfont_add(f, cp, 0, 0, 0, (int)hjson_num(adv->items[k], 0.0));
+        }
+    }
+    hjson_free(space);
+    hjson_free(defs);
+    f->fallback = f->ascii[(int)'?'];
+    if (f->fallback < 0 || f->ascii[(int)' '] < 0) { hfont_free(f); return -1; }
+    return 0;
+}
+
+/* Width in GUI pixels of a UTF-8 string. */
+static int hfont_text_width(const HFont *f, const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    int w = 0;
+
+    while (*p != 0U) w += f->adv[hfont_find(f, hfont_next_cp(&p))];
+    return w;
+}
+
+typedef struct {
+    float x, y;       /* GUI pixels, origin top left */
+    float u, v;
+    uint8_t r, g, b, a;
+} HUiVertex;
+
+typedef struct {
+    HUiVertex *v;
+    size_t count, cap;
+} HUiBuf;
+
+static int hui_reserve(HUiBuf *b, size_t extra)
+{
+    if (b->count + extra > b->cap) {
+        size_t cap = b->cap != 0U ? b->cap : 4096U;
+        HUiVertex *grown;
+
+        while (cap < b->count + extra) cap *= 2U;
+        grown = realloc(b->v, cap * sizeof(*grown));
+        if (grown == NULL) return 0;
+        b->v = grown;
+        b->cap = cap;
+    }
+    return 1;
+}
+
+static void hui_quad(HUiBuf *b, float x0, float y0, float x1, float y1, float u0, float v0,
+    float u1, float v1, uint32_t argb)
+{
+    HUiVertex *q;
+    uint8_t r = (uint8_t)(argb >> 16), g = (uint8_t)(argb >> 8), bl = (uint8_t)argb;
+    uint8_t a = (uint8_t)(argb >> 24);
+
+    if (!hui_reserve(b, 4U)) return;
+    q = b->v + b->count;
+    q[0] = (HUiVertex){x0, y0, u0, v0, r, g, bl, a};
+    q[1] = (HUiVertex){x1, y0, u1, v0, r, g, bl, a};
+    q[2] = (HUiVertex){x1, y1, u1, v1, r, g, bl, a};
+    q[3] = (HUiVertex){x0, y1, u0, v1, r, g, bl, a};
+    b->count += 4U;
+}
+
+/* A filled rectangle (x0,y0)-(x1,y1) in GUI pixels, argb colour. */
+static void hui_rect(HUiBuf *b, const HFont *f, float x0, float y0, float x1, float y1,
+    uint32_t argb)
+{
+    float u = ((float)f->solidX + 4.0f) / (float)f->texW;
+    float v = ((float)f->solidY + 4.0f) / (float)f->texH;
+
+    hui_quad(b, x0, y0, x1, y1, u, v, u, v, argb);
+}
+
+static void hui_text_pass(HUiBuf *b, const HFont *f, float x, float y, const char *s,
+    uint32_t argb)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    float pen = x;
+
+    while (*p != 0U) {
+        int g = hfont_find(f, hfont_next_cp(&p));
+
+        if (f->gw[g] != 0U) {
+            float gy = y + (float)(7 - f->ascent);
+            float w = (float)f->gw[g] * (float)f->height / (float)f->cellH;
+
+            hui_quad(b, pen, gy, pen + w, gy + (float)f->height,
+                (float)f->cx[g] / (float)f->texW, (float)f->cy[g] / (float)f->texH,
+                (float)(f->cx[g] + f->gw[g]) / (float)f->texW,
+                (float)(f->cy[g] + f->cellH) / (float)f->texH, argb);
+        }
+        pen += (float)f->adv[g];
+    }
+}
+
+/* Draws a string at (x,y), the top left of its 8 pixel line, and returns its
+ * width. With a shadow the whole string is drawn first one pixel right and
+ * down in the vanilla shadow colour (each channel a quarter, alpha kept). */
+static int hui_text(HUiBuf *b, const HFont *f, float x, float y, const char *s, uint32_t argb,
+    bool shadow)
+{
+    if (shadow) {
+        hui_text_pass(b, f, x + 1.0f, y + 1.0f, s,
+            (argb & 0xFF000000U) | ((argb & 0xFCFCFCU) >> 2));
+    }
+    hui_text_pass(b, f, x, y, s, argb);
+    return hfont_text_width(f, s);
+}
+
+/* The GUI scale of vanilla's "auto": the largest integer such that the GUI
+ * is still 320x240, at least 1. */
+static int hui_gui_scale(int width, int height)
+{
+    int sx = width / 320, sy = height / 240, s = sx < sy ? sx : sy;
+
+    return s < 1 ? 1 : s;
+}
+
+/* ---- the F3 screen ---- */
+
+#define HF3_MAX_LINES 64
+#define HF3_LINE_LEN 160
+#define HF3_TEXT_COLOR 0xFFE0E0E0U
+#define HF3_BACKGROUND 0x90505050U
+
+typedef struct {
+    int n;
+    char text[HF3_MAX_LINES][HF3_LINE_LEN];
+} HF3Lines;
+
+typedef struct {
+    int fps;
+    int sectionsDrawn, sectionsMeshed;
+    int entitiesDrawn, entitiesTotal;
+    double x, y, z;               /* the player's feet */
+    float yaw, pitch;
+    bool haveLight;
+    int sky, block;
+    bool haveBlock;               /* the targeted block */
+    int blockX, blockY, blockZ, blockState;
+    const HBlocks *blocks;
+    bool haveEntity;
+    int entityId, entityType;
+    const char *gpu, *cpu;
+    int displayW, displayH, guiScale;
+    bool haveFrameTimes;
+    double cpuMs, gpuMs;
+    double residentMB, physicalMB;   /* 0 when unknown */
+    size_t vertices;
+    int draws, queued;
+} HF3Info;
+
+static void hf3_add(HF3Lines *l, const char *fmt, ...)
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    ;
+
+static void hf3_add(HF3Lines *l, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (l->n >= HF3_MAX_LINES) return;
+    va_start(ap, fmt);
+    vsnprintf(l->text[l->n], HF3_LINE_LEN, fmt, ap);
+    va_end(ap);
+    l->n++;
+}
+
+/* Mth.wrapDegrees */
+static float hf3_wrap_degrees(float d)
+{
+    d = fmodf(d, 360.0f);
+    if (d >= 180.0f) d -= 360.0f;
+    if (d < -180.0f) d += 360.0f;
+    return d;
+}
+
+/* Direction.fromYRot(yaw) as a name and the axis it looks along. */
+static const char *hf3_facing(float yaw, const char **towards)
+{
+    static const char *const names[4] = {"south", "west", "north", "east"};
+    static const char *const axes[4] = {"positive Z", "negative X", "negative Z", "positive X"};
+    int i = (int)floor((double)yaw / 90.0 + 0.5) & 3;
+
+    *towards = axes[i];
+    return names[i];
+}
+
+static void hf3_left(HF3Lines *l, const HF3Info *in)
+{
+    int bx = (int)floor(in->x), by = (int)floor(in->y), bz = (int)floor(in->z);
+    const char *towards;
+    const char *facing = hf3_facing(in->yaw, &towards);
+
+    memset(l, 0, sizeof(*l));
+    hf3_add(l, "Minecraft 26.3 (mcprotocol render prototype)");
+    hf3_add(l, "%d fps", in->fps);
+    hf3_add(l, "C: %d/%d sections", in->sectionsDrawn, in->sectionsMeshed);
+    hf3_add(l, "E: %d/%d", in->entitiesDrawn, in->entitiesTotal);
+    hf3_add(l, "");
+    hf3_add(l, "XYZ: %.3f / %.5f / %.3f", in->x, in->y, in->z);
+    hf3_add(l, "Block: %d %d %d", bx, by, bz);
+    hf3_add(l, "Chunk: %d %d %d in %d %d %d", bx & 15, by & 15, bz & 15, bx >> 4, by >> 4,
+        bz >> 4);
+    hf3_add(l, "Facing: %s (Towards %s) (%.1f / %.1f)", facing, towards,
+        (double)hf3_wrap_degrees(in->yaw), (double)hf3_wrap_degrees(in->pitch));
+    if (in->haveLight) {
+        hf3_add(l, "Client Light: %d (%d sky, %d block)",
+            in->sky > in->block ? in->sky : in->block, in->sky, in->block);
+    }
+    if (in->haveBlock) {
+        int k, np = hb_prop_count(in->blocks, in->blockState);
+        const char *name = hb_name(in->blocks, in->blockState);
+
+        hf3_add(l, "");
+        hf3_add(l, "Targeted Block: %d, %d, %d", in->blockX, in->blockY, in->blockZ);
+        hf3_add(l, "%s", name != NULL ? name : "unknown block");
+        for (k = 0; k < np; k++) {
+            const char *key, *value;
+
+            if (hb_prop_at(in->blocks, in->blockState, k, &key, &value)) {
+                hf3_add(l, "%s: %s", key, value);
+            }
+        }
+    }
+    if (in->haveEntity) {
+        if (!in->haveBlock) hf3_add(l, "");
+        hf3_add(l, "Targeted Entity: type %d, id %d", in->entityType, in->entityId);
+    }
+}
+
+static void hf3_right(HF3Lines *l, const HF3Info *in)
+{
+    memset(l, 0, sizeof(*l));
+    if (in->gpu != NULL && in->gpu[0] != '\0') hf3_add(l, "Metal: %s", in->gpu);
+    if (in->cpu != NULL && in->cpu[0] != '\0') hf3_add(l, "CPU: %s", in->cpu);
+    if (in->residentMB > 0.0 && in->physicalMB > 0.0) {
+        hf3_add(l, "Memory: %.0f MB resident of %.0f MB", in->residentMB, in->physicalMB);
+    }
+    hf3_add(l, "");
+    hf3_add(l, "Display: %dx%d (GUI scale %d)", in->displayW, in->displayH, in->guiScale);
+    hf3_add(l, "");
+    if (in->haveFrameTimes) {
+        hf3_add(l, "Frame: CPU %.2f ms / GPU %.2f ms", in->cpuMs, in->gpuMs);
+    }
+    hf3_add(l, "Sections: %d drawn of %d meshed", in->sectionsDrawn, in->sectionsMeshed);
+    hf3_add(l, "Vertices: %zu (%.1f MB)", in->vertices,
+        (double)in->vertices * (double)sizeof(HVertex) / 1048576.0);
+    hf3_add(l, "Draws: %d", in->draws);
+    hf3_add(l, "Mesh queue: %d", in->queued);
+}
+
+/* The vanilla layout of DebugScreenOverlay.renderLines: lines 9 pixels apart
+ * from y = 2, the text at x = 2 (right column: 2 from the right edge), a
+ * translucent grey strip one pixel around each non-empty line. All strips go
+ * first so that a strip never covers the shadow of a neighbouring line. */
+static void hf3_draw(HUiBuf *b, const HFont *f, const HF3Lines *left, const HF3Lines *right,
+    int hudWidth, bool shadow)
+{
+    int pass, i;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < left->n; i++) {
+            int y = 2 + 9 * i, w;
+
+            if (left->text[i][0] == '\0') continue;
+            w = hfont_text_width(f, left->text[i]);
+            if (pass == 0) {
+                hui_rect(b, f, 1.0f, (float)(y - 1), (float)(2 + w + 1), (float)(y + 8),
+                    HF3_BACKGROUND);
+            } else {
+                hui_text(b, f, 2.0f, (float)y, left->text[i], HF3_TEXT_COLOR, shadow);
+            }
+        }
+        for (i = 0; i < right->n; i++) {
+            int y = 2 + 9 * i, w, x;
+
+            if (right->text[i][0] == '\0') continue;
+            w = hfont_text_width(f, right->text[i]);
+            x = hudWidth - 2 - w;
+            if (pass == 0) {
+                hui_rect(b, f, (float)(x - 1), (float)(y - 1), (float)(x + w + 1), (float)(y + 8),
+                    HF3_BACKGROUND);
+            } else {
+                hui_text(b, f, (float)x, (float)y, right->text[i], HF3_TEXT_COLOR, shadow);
             }
         }
     }
