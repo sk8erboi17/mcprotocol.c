@@ -1226,10 +1226,13 @@ static Sprite *sprite_add(HMesher *m, const char *name, const uint8_t *rgba, int
             }
         }
     }
-    s->u0 = (float)s->x / (float)ATLAS_SIZE;
-    s->v0 = (float)s->y / (float)ATLAS_SIZE;
-    s->u1 = (float)(s->x + w) / (float)ATLAS_SIZE;
-    s->v1 = (float)(s->y + h) / (float)ATLAS_SIZE;
+    /* the rect is pulled in by 3% of a texel: a UV on the very edge of a tile, or the coarse
+     * mips of a far quad, otherwise read the next tile of the atlas (stray magenta dots of the
+     * missing texture next to the grass top) */
+    s->u0 = ((float)s->x + 0.03f) / (float)ATLAS_SIZE;
+    s->v0 = ((float)s->y + 0.03f) / (float)ATLAS_SIZE;
+    s->u1 = ((float)(s->x + w) - 0.03f) / (float)ATLAS_SIZE;
+    s->v1 = ((float)(s->y + h) - 0.03f) / (float)ATLAS_SIZE;
     m->version++;
     if (s->y + ch * 16 > m->used_height) m->used_height = s->y + ch * 16;
     return s;
@@ -6003,6 +6006,9 @@ typedef struct {
     float yaw, pitch;
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
     int no_hud;          /* --no-hud */
+    const char *record;  /* --record PREFIX: write PREFIXnnn.png for every frame after the scene settles */
+    float record_step;   /* --record-step DEG: yaw added after every recorded frame */
+    int record_count;    /* --record-count N */
     int inventory;       /* --inventory: open the player inventory screen */
     int hotbar;          /* --hotbar N: select hotbar slot N (1-9) */
     int has_mouse;       /* --mouse X,Y: cursor position in pixels */
@@ -6377,7 +6383,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     sd = [[MTLSamplerDescriptor alloc] init];
     sd.minFilter = MTLSamplerMinMagFilterNearest;
     sd.magFilter = MTLSamplerMinMagFilterNearest;
-    sd.mipFilter = MTLSamplerMipFilterNearest;
+    sd.mipFilter = MTLSamplerMipFilterLinear;   /* GL_NEAREST_MIPMAP_LINEAR: levels blend, no LOD bands */
     sd.lodMaxClamp = 4.0f;
     sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -8161,6 +8167,30 @@ static int item_id_by_name(const char *name)
             cb = [self frameWithPass:pass width:w height:h drawable:nil];
             [cb commit];
             lastCb = cb;
+            if (measuring && opt.record != NULL) {
+                /* dev: every frame is read back and written, the yaw turning by --record-step */
+                uint8_t *fp = malloc(w * h * 4U);
+                char rpath[1200];
+                size_t pi;
+
+                [cb waitUntilCompleted];
+                if (fp == NULL) return 1;
+                [color getBytes:fp bytesPerRow:w * 4U fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+                for (pi = 0; pi < w * h; pi++) {
+                    uint8_t t = fp[pi * 4U];
+
+                    fp[pi * 4U] = fp[pi * 4U + 2U];
+                    fp[pi * 4U + 2U] = t;
+                    fp[pi * 4U + 3U] = 255;
+                }
+                snprintf(rpath, sizeof(rpath), "%s%03d.png", opt.record, rendered);
+                (void)hpng_write(rpath, fp, (int)w, (int)h);
+                free(fp);
+                rendered++;
+                yaw += opt.record_step;
+                if (rendered >= (opt.record_count > 0 ? opt.record_count : opt.frames)) break;
+                continue;
+            }
             if (measuring) {
                 /* pipelined, as the window runs: the semaphore bounds the frames in flight */
                 rendered++;
@@ -8550,6 +8580,9 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
         else if (strcmp(a, "--f3") == 0 || strcmp(a, "--debug") == 0) opt.f3 = 1;
         else if (strcmp(a, "--no-hud") == 0) opt.no_hud = 1;
+        else if (strcmp(a, "--record") == 0 && more) opt.record = argv[++i];
+        else if (strcmp(a, "--record-step") == 0 && more) opt.record_step = (float)atof(argv[++i]);
+        else if (strcmp(a, "--record-count") == 0 && more) opt.record_count = atoi(argv[++i]);
         else if (strcmp(a, "--skin") == 0 && more) opt.skin = argv[++i];
         else if (strcmp(a, "--left-handed") == 0) opt.left_handed = 1;
         else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];
