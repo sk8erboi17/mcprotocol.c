@@ -61,7 +61,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics \
-	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity live-place place-oracle-check \
+	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity live-place place-oracle-check live-state state-oracle-check \
 	fuzz-build fuzz-smoke check
 
 all: libmcprotocol.a
@@ -347,6 +347,31 @@ live-place: build/place_live
 # in `test`).
 place-oracle-check:
 	sh tools/place_oracle/run.sh --check
+
+# Live check of the client state (chat, commands, tab list, scoreboard, teams,
+# boss bars, titles, advancements, statistics, maps) against a local vanilla
+# 26.3 server with two bots (tools/live/state_live.c). Own port and work
+# directory. Not part of `test`.
+STATE_LIVE_PORT ?= 25572
+STATE_LIVE_DIR ?= tools/live/.work/state-live
+
+build/state_live: tools/live/state_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/state_live.c api.c -lz -lm -o $@
+
+live-state: build/state_live
+	$(PYTHON) tools/live/local_server.py --port $(STATE_LIVE_PORT) --dir $(STATE_LIVE_DIR) start --fresh
+	@./build/state_live --port $(STATE_LIVE_PORT) --server-dir $(STATE_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(STATE_LIVE_PORT) --dir $(STATE_LIVE_DIR) stop; \
+		exit $$status
+
+# Regenerates the state fixtures (tests/fixtures/state) from Mojang's code and
+# compares them with the committed ones (needs Java and the 26.3 classpath;
+# not in `test`).
+state-oracle-check:
+	sh tools/state_oracle/run.sh --check
 
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py

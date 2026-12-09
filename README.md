@@ -1189,6 +1189,82 @@ on a local vanilla server (port 25570) and checks the server console for
 `moved wrongly`, exceptions and kicks. No O2 (real client) recording exists
 for placement: the recorder needs a desktop session.
 
+### Client state: chat, tab list, scoreboard, boss bars, advancements, recipes, maps (MEDIUM)
+
+`McClientState` holds the non-physical state the vanilla 26.3 client keeps. The
+session owns one (`mc_session_state`) and feeds it every CONFIGURATION and PLAY
+packet; a standalone state is fed with `mc_client_state_apply_packet` (the
+trace tests do that). It is read through plain getters (`mc_client_state_*`)
+and acts through the same `McPacketOutFn` sink as the other layers. The clock
+of the time dependent parts is injected (`mc_client_state_set_time_ms`; the
+session uses its monotonic clock), and `mc_session_tick` runs `Hud.tick`.
+
+| Area | What is kept and done |
+| --- | --- |
+| Chat | system chat (overlay goes to the action bar), player chat and profileless chat as lines of `ChatComponent` (the last 100), decorated by the chat type of `registry_data`; the message signature cache (128 entries), the last-seen tracker (20 entries, offset, checksum, `chat_ack` once more than 64 are pending), `delete_chat`, `reset_chat`; sending messages (`chat`), commands (`chat_command`, or `chat_command_signed` with no argument signatures when the command has a message argument) and the chat box input (`mc_client_state_send_chat_input`, `mc_session_send_chat`) |
+| Commands | `declare_commands` tree (all 62 argument parsers' payloads), a Brigadier-like walk that decides valid and signable (`mc_client_state_command_parse`), `tab_complete` and its `command_suggestions` reply, `custom_chat_completions` |
+| Hud | action bar (60 ticks), title, subtitle and timing (10 / 70 / 20 defaults), `clear_titles` |
+| Player list | `player_info_update` / `player_info_remove`, game mode, latency, listed, display name, hat, list order; header and footer; the rows in `PlayerTabOverlay` order (list order, spectators last, team name, name ignoring case, at most 80) with the team prefix and suffix in the shown name |
+| Scoreboard | objectives (render type, number formats), scores (display, number format), `reset_score`, display slots 0 to 18; teams are the entity layer's (`mc_client_state_team_*` reads `McWorld`, which now also keeps display name, prefix, suffix, colour, visibility and options) |
+| Boss bars | all operations; `mc_client_state_boss_bar_progress` is `LerpingBossEvent.getProgress` (100 ms lerp) at the injected clock |
+| Advancements | `update_advancements` (tree, reset, removal with children, progress), the done state, `select_advancement_tab`, and the `seen_advancements` send (`mc_client_state_open_advancement_tab`) |
+| Recipes, statistics | `recipe_book_add` / `remove` / `settings`, `update_recipes` (property sets, stonecutter option count), `recipe_book` and `recipe_book_seen` sends; `award_stats` and `client_command` REQUEST_STATS |
+| Maps | `map_item_data` patches, decorations, scale and locked, with the vanilla rule that only the first packet of a map sets scale and locked |
+| Server links, resource packs | `server_links` (invalid URLs dropped), `resource_pack_push` / `pop`, a pending list, and `mc_client_state_resource_pack_respond` |
+
+Explicit refusals (an error with `MC_ERROR_INVALID_STATE` and a readable reason
+in `mc_client_state_refusal`, nothing sent):
+
+- **Signing.** The library holds no Mojang profile key, so it sends what the
+  vanilla client sends without one: chat messages with no signature, and
+  signed commands with an empty argument signature list. Received signed
+  chat is shown unsigned, as a client without a key does (`ACCEPT_UNSIGNED`):
+  the signatures are never kept, so the last-seen bit set stays empty and only
+  its offset moves.
+- **Secure chat.** When the login packet says the server enforces secure chat,
+  `chat` and every command with a message argument are refused. (Commands
+  without a signable argument still go out.)
+- **Resource packs.** The library downloads nothing. The application answers
+  `ACCEPTED`, `DOWNLOADED` and `SUCCESSFULLY_LOADED` only for a pack it really
+  loaded; a push with a URL that is not http or https is answered with
+  `INVALID_URL` by the state itself.
+
+Not modelled: translating language keys beyond the vanilla chat types and a
+short built-in list (an unknown key prints as the key), component styles and
+click or hover events, `direct` chat types in the registry holder, the
+advancement and recipe icons beyond the item id, the recipe book search trees,
+collections and categories, recipe displays beyond their raw encoded form,
+the stonecutter option contents, map textures and the map item's own state,
+toast, narration and sound output, `Hud` rendering and the boss bar overlay
+drawing. `declare_commands` parsing is an approximation of Brigadier: the
+argument parsers decide only what the signable test needs (word, phrase and
+greedy strings, numbers, booleans, coordinates, the four game modes, entity
+selectors as one token, braces and brackets balanced); a command the real
+parsers would reject for a reason this walk does not see is treated as valid.
+The client's own permission level is not known to the layer: entity selectors
+are accepted as an operator's client does.
+
+Checks: `tools/state_oracle` runs Mojang's 26.3 classes headless (the real
+packet codecs, `ChatListener`-less chat handling, the scoreboard, advancement
+tree and progress, `ClientRecipeBook`, `StatsCounter`, `MapItemSavedData`, the
+real server command tree of an operator) and writes twelve traces
+(`tests/fixtures/state/*.trace`, format `mcstate 1`, documented in
+`tools/state_oracle/README.md`). `tests/medium_state_test.c` replays them
+through the public API and compares every dump line and every packet the
+actions send; it also checks the hud timers and the boss bar lerp by hand.
+The oracle's resource pack list is its own model (the real class needs a
+`Minecraft` instance), and `ClientAdvancements.update` is re-implemented there
+on the real `AdvancementTree` and `AdvancementProgress`.
+`make live-state` runs two bots against a local vanilla server (port 25572)
+and checks chat, commands, tab completion, the tab list, scoreboard, teams,
+boss bars, titles, advancements, statistics and a map through console
+commands, and that `console.log` has no exception, kick or `moved wrongly`.
+Server links and resource pack prompts cannot be provoked on a vanilla server
+without a plugin: they are covered by the traces only. Known limit found by
+the live run: the LOW `entity_equipment` decoder fails on a filled map in
+another player's hand, so an observer bot is disconnected by the entity
+layer; the bot therefore disconnects the observer before the map scenario.
+
 ### Regenerating data and traces
 
 Nothing from Minecraft is committed, neither jars nor decompiled code. The
@@ -1216,6 +1292,8 @@ tools read a reference tree next to the checkout,
 | Placement data (`schema/derived/777-place.json` and the `GENERATED-777-PLACE` region of `api.c`: families, properties, item classes, use results, neighbour reaction masks) | `tools/place_extractor/run.sh` (several minutes) | `make generate-check` |
 | Placement oracle (`tests/fixtures/world/place.trace`, `mcworld 1` kind `place`) | `tools/place_oracle/run.sh`; `make place-oracle-check` runs it twice and compares (needs Java) | `make test-medium` (`tests/medium_place_test.c`) |
 | Live placement check | `make live-place` (local vanilla server, port 25570) | — |
+| State oracle (`tests/fixtures/state/*.trace`, `mcstate 1`: chat, tab list, scoreboard, teams, boss bars, advancements, recipes, stats, maps, commands) | `tools/state_oracle/run.sh`; `make state-oracle-check` compares (needs Java) | `make test-medium` (`tests/medium_state_test.c`) |
+| Live state check | `make live-state` (local vanilla server, port 25572, two bots) | — |
 
 `make live-physics` builds `tools/live/physics_live.c`, a bot on
 `McSession`. It starts a fresh local vanilla 26.3 server with
