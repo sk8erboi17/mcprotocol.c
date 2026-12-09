@@ -1,0 +1,32 @@
+{
+  "description": "Model mobs: pig cow sheep chicken creeper zombie skeleton villager spider, babies, a red sheep",
+  "setup": [
+    "difficulty easy",
+    "summon pig {x-5}.5 {y} {z+4}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon cow {x-3}.5 {y} {z+4}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon sheep {x-1}.5 {y} {z+4}.5 {Color:14b,NoAI:1b,Rotation:[180f,0f]}",
+    "summon chicken {x+1}.5 {y} {z+4}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon creeper {x+3}.5 {y} {z+4}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon zombie {x+5}.5 {y} {z+4}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon skeleton {x-5}.5 {y} {z+7}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon villager {x-3}.5 {y} {z+7}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon spider {x-1}.5 {y} {z+7}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon pig {x+1}.5 {y} {z+7}.5 {Age:-24000,NoAI:1b,Rotation:[180f,0f]}",
+    "summon sheep {x+3}.5 {y} {z+7}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon zombie {x+5}.5 {y} {z+7}.5 {IsBaby:1b,NoAI:1b,Rotation:[180f,0f]}"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": 10
+  },
+  "time": 18000,
+  "thresholds": {
+    "max_mae": 60,
+    "min_ssim": 0.2
+  }
+}

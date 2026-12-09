@@ -1,0 +1,14 @@
+# case layer modelClass renderStateClass   (model classes relative to net.minecraft.client.model., states to ...renderer.entity.state.)
+pig minecraft:pig#main animal.pig.PigModel LivingEntityRenderState
+pig_baby minecraft:pig_baby#main animal.pig.BabyPigModel LivingEntityRenderState
+cow minecraft:cow#main animal.cow.CowModel LivingEntityRenderState
+cow_baby minecraft:cow_baby#main animal.cow.BabyCowModel LivingEntityRenderState
+sheep minecraft:sheep#main animal.sheep.SheepModel SheepRenderState
+sheep_baby minecraft:sheep_baby#main animal.sheep.BabySheepModel SheepRenderState
+sheep_wool minecraft:sheep#wool animal.sheep.SheepFurModel SheepRenderState
+chicken minecraft:chicken#main animal.chicken.AdultChickenModel ChickenRenderState
+chicken_baby minecraft:chicken_baby#main animal.chicken.BabyChickenModel ChickenRenderState
+creeper minecraft:creeper#main monster.creeper.CreeperModel CreeperRenderState
+spider minecraft:spider#main monster.spider.SpiderModel LivingEntityRenderState
+villager minecraft:villager#main npc.VillagerModel VillagerRenderState
+villager_baby minecraft:villager_baby#main npc.BabyVillagerModel VillagerRenderState
