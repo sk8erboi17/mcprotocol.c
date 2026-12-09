@@ -1,8 +1,11 @@
-/* MEDIUM menus tests. Placeholder until the owning task (MENUS-A and MENUS-B)
- * fills it in; the slot contracts it starts from are checked here (see
- * docs/superpowers/plans/medium-inventory-slot-ownership.md).
+/* MEDIUM menus tests: the MENUS-A menus (AbstractContainerMenu, Slot, the
+ * storage menus, InventoryMenu, crafting, crafter, furnaces, brewing stand,
+ * beacon, mount menus) against Mojang's 26.3 menu classes: menu layouts,
+ * containers, data slots, BundleContents' Fraction arithmetic and the click
+ * scenarios below. The workstation menus (MENUS-B) have their own test,
+ * tests/medium_menus_b_test.c.
  *
- * Slot under test: MENUS-A and MENUS-B (AbstractContainerMenu, Slot, every menu type).
+ * Slot under test: MENUS-A (AbstractContainerMenu, Slot, the A menu types).
  * The test includes api.c to reach the static internals and is not linked
  * with a second copy (Makefile), so it needs no shadow defines. */
 #include "api.c"
@@ -20,9 +23,11 @@ int main(void)
 #else
 
 static int failures = 0;
+static int checks = 0;
 
 static void check(bool condition, const char *what)
 {
+    checks++;
     if (!condition) {
         fprintf(stderr, "FAIL medium menus: %s\n", what);
         failures++;
@@ -2458,7 +2463,8 @@ static bool menus_a_compare(MenusAEnv *env, const MenusAScenario *scenario,
     return actual != NULL && mc777_stack_is_empty(actual);
 }
 
-/* runs one scenario; *skipped when it needs a dependency that is still a stub */
+/* runs one scenario; *skipped when the creative scenarios find
+ * Player.isCreative (the physics LOCAL-PLAYER slot) still a stub */
 static bool menus_a_run(const MenusAScenario *scenario, bool *skipped)
 {
     MenusAEnv env;
@@ -2718,17 +2724,21 @@ static void menus_a_scenario_checks(void)
 {
     const char *require = getenv("MC_MENUS_REQUIRE_INVENTORY");
     const bool required = require != NULL && strcmp(require, "1") == 0;
+    const size_t total = sizeof(menus_a_scenarios) / sizeof(menus_a_scenarios[0]);
     size_t passed = 0, skipped = 0;
     if (!menus_a_dependencies_live()) {
         check(!required, "MENUS-A scenarios need the INVENTORY, HASH, ITEMDATA and MATH slots");
         printf("SKIP medium menus: %zu MENUS-A click scenarios (INVENTORY, HASH, ITEMDATA or MATH is a stub)\n",
-            sizeof(menus_a_scenarios) / sizeof(menus_a_scenarios[0]));
+            total);
         return;
     }
-    for (size_t i = 0; i < sizeof(menus_a_scenarios) / sizeof(menus_a_scenarios[0]); i++) {
+    for (size_t i = 0; i < total; i++) {
         bool skip = false;
         const bool ok = menus_a_run(&menus_a_scenarios[i], &skip);
         if (skip) {
+            printf("SKIP medium menus scenario: %s (Player.isCreative is a stub)\n",
+                menus_a_scenarios[i].name);
+            check(!required, "MENUS-A creative scenarios need Player.isCreative");
             skipped++;
             continue;
         }
@@ -2736,8 +2746,12 @@ static void menus_a_scenario_checks(void)
         check(ok, "MENUS-A click scenario");
         if (ok) passed++;
     }
-    printf("medium menus: %zu MENUS-A click scenarios passed, %zu skipped (Player.isCreative stub)\n",
-        passed, skipped);
+    printf("medium menus: %zu of %zu MENUS-A click scenarios passed (Mojang menu classes)\n",
+        passed, total);
+    if (skipped != 0) {
+        printf("SKIP medium menus: %zu creative scenarios (Player.isCreative is a stub)\n",
+            skipped);
+    }
 }
 
 /* MENUS-A owns the menus_a_* functions (AbstractContainerMenu, storage
@@ -2760,7 +2774,7 @@ static void menus_a_checks(void)
     menus_a_scenario_checks();
 }
 
-/* MENUS-B owns the menus_b_* functions (workstation menus). */
+/* the workstation menu ids (tests/medium_menus_b_test.c runs those menus) */
 static void menus_b_checks(void)
 {
     check(MC_MENU_MERCHANT == 19 && MC_MENU_STONECUTTER == 24,
@@ -2771,8 +2785,11 @@ int main(void)
 {
     menus_a_checks();
     menus_b_checks();
-    if (failures != 0) return 1;
-    printf("PASS medium menus (placeholder, 6 contract checks)\n");
+    if (failures != 0) {
+        fprintf(stderr, "FAIL medium menus (%d of %d checks)\n", failures, checks);
+        return 1;
+    }
+    printf("PASS medium menus (%d checks)\n", checks);
     return 0;
 }
 
