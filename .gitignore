@@ -18,4 +18,5 @@ benchmark/node_modules/
 tests/connect_profile_test
 tests/player_projection_test
 tests/scoreboard_test
+tests/item_component_test
 tests/medium_*_test

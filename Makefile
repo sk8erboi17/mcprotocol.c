@@ -54,7 +54,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 .PHONY: all clean shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
-	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
+	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics \
 	test-medium-inventory test-medium-inventory-traces live-inventory \
@@ -127,7 +127,7 @@ generate-check:
 		printf '%s\n' "minecraft-data unavailable: embedded-region integrity checked; full regeneration skipped"; \
 	fi
 
-test: test-unit test-codec test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-stream test-generated test-schema test-medium test-medium-traces test-medium-fp-contract test-medium-inventory test-medium-inventory-traces
+test: test-unit test-codec test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-stream test-generated test-schema test-medium test-medium-traces test-medium-fp-contract test-medium-inventory test-medium-inventory-traces
 
 test-unit: tests/api_test
 	./tests/api_test
@@ -137,6 +137,9 @@ test-codec: tests/codec_test
 
 test-packets: tests/typed_packet_test
 	./tests/typed_packet_test
+
+test-item-components: tests/item_component_test
+	./tests/item_component_test
 
 test-scoreboard: tests/scoreboard_test
 	./tests/scoreboard_test
@@ -318,6 +321,10 @@ tests/typed_packet_test: tests/typed_packet_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/typed_packet_test.c api.c -lz -o $@
 
+tests/item_component_test: tests/item_component_test.c api.c api.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+		-I. tests/item_component_test.c api.c -lz -o $@
+
 tests/scoreboard_test: tests/scoreboard_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/scoreboard_test.c api.c -lz -o $@
@@ -367,7 +374,7 @@ build/fuzz/%: tests/fuzz/%_fuzz.c tests/fuzz/fuzz_common.h api.c api.h
 clean:
 	rm -f api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
-		tests/scoreboard_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
+		tests/scoreboard_test tests/item_component_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \
 		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
 		tests/medium_fp_contract_test tests/medium_fp_contract_fast_test \

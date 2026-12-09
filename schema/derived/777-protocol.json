@@ -9529,7 +9529,7 @@
            "name": "bypassedBy",
            "type": [
             "option",
-            "string"
+            "IDSet"
            ]
           },
           {
@@ -9690,26 +9690,8 @@
           ]
          }
         ],
-        "chicken/sound_variant": [
-         "registryEntryHolder",
-         {
-          "baseName": "variantId",
-          "otherwise": {
-           "name": "variantData",
-           "type": "string"
-          }
-         }
-        ],
-        "chicken/variant": [
-         "registryEntryHolder",
-         {
-          "baseName": "variantId",
-          "otherwise": {
-           "name": "variantData",
-           "type": "string"
-          }
-         }
-        ],
+        "chicken/sound_variant": "varint",
+        "chicken/variant": "varint",
         "compostable": [
          "container",
          [
@@ -9885,38 +9867,8 @@
         ],
         "custom_name": "anonymousNbt",
         "damage": "varint",
-        "damage_resistant": "string",
-        "damage_type": [
-         "container",
-         [
-          {
-           "name": "hasHolder",
-           "type": "bool"
-          },
-          {
-           "name": "damageType",
-           "type": [
-            "switch",
-            {
-             "compareTo": "hasHolder",
-             "fields": {
-              "false": "string",
-              "true": [
-               "registryEntryHolder",
-               {
-                "baseName": "damageTypeId",
-                "otherwise": {
-                 "name": "data",
-                 "type": "DamageTypeData"
-                }
-               }
-              ]
-             }
-            }
-           ]
-          }
-         ]
-        ],
+        "damage_resistant": "IDSet",
+        "damage_type": "varint",
         "death_protection": [
          "container",
          [
@@ -10351,7 +10303,7 @@
         ],
         "potion_duration_scale": "f32",
         "profile": "ResolvableProfile",
-        "provides_banner_patterns": "string",
+        "provides_banner_patterns": "IDSet",
         "provides_pottery_pattern": "varint",
         "provides_trim_material": [
          "registryEntryHolder",
@@ -10863,16 +10815,7 @@
           }
          ]
         ],
-        "zombie_nautilus/variant": [
-         "registryEntryHolder",
-         {
-          "baseName": "variantId",
-          "otherwise": {
-           "name": "variantData",
-           "type": "string"
-          }
-         }
-        ]
+        "zombie_nautilus/variant": "varint"
        }
       }
      ]
