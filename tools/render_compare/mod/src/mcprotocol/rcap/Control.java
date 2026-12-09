@@ -19,7 +19,7 @@ import net.minecraft.core.Direction;
  * Line-delimited JSON control channel on 127.0.0.1. Every request gets one reply
  * line {"reply":op,...}; "shot" replies later, when the file is written.
  * Ops: ping, look {yaw,pitch}, swing, break {x,y,z,face}, stopbreak, inventory,
- * close, use_block {x,y,z}, disconnect, connect {host,port}, shot {path,after_ticks,width,height}, quit.
+ * close, seq {prefix,count,yaw,pitch,dyaw,dpitch,dx,dz,hold,warm,width,height}, use_block {x,y,z}, disconnect, connect {host,port}, shot {path,after_ticks,width,height}, quit.
  */
 public final class Control {
     private static PrintWriter out;
@@ -93,6 +93,23 @@ public final class Control {
                         deferred = true;
                     } else {
                         reply.addProperty("error", "a shot is already pending");
+                    }
+                }
+                case "seq" -> {
+                    boolean ok = mc.submit(() -> RCap.requestSeq(request.get("prefix").getAsString(),
+                        request.get("count").getAsInt(), request.get("yaw").getAsFloat(),
+                        request.get("pitch").getAsFloat(),
+                        request.has("dyaw") ? request.get("dyaw").getAsFloat() : 0f,
+                        request.has("dpitch") ? request.get("dpitch").getAsFloat() : 0f,
+                        request.has("dx") ? request.get("dx").getAsDouble() : 0.0,
+                        request.has("dz") ? request.get("dz").getAsDouble() : 0.0,
+                        request.has("hold") ? request.get("hold").getAsInt() : 3,
+                        request.has("warm") ? request.get("warm").getAsInt() : 10,
+                        request.get("width").getAsInt(), request.get("height").getAsInt())).join();
+                    if (ok) {
+                        deferred = true;
+                    } else {
+                        reply.addProperty("error", "a shot or sequence is already pending");
                     }
                 }
                 case "disconnect" -> mc.submit(RCap::disconnect).join();

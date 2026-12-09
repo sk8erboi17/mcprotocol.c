@@ -86,3 +86,27 @@ fractions of the image: `hud` is the bottom 14% (hotbar, hearts, hunger, xp),
 - The renderer joins after the real client left, so anything that only exists
   while another player is connected (break progress shown to others, the
   open container) is not reproduced for it.
+
+## Temporal stability (flicker) of plants
+
+`flicker.py` measures how stable the picture is from frame to frame, with the real
+client as the oracle. It builds a flat world with stripes of short_grass,
+tall_grass, fern, poppy, dandelion, cornflower, oak_leaves, sweet_berry_bush and
+wheat from 3 to 44 blocks in front of the player (own server, port 25601, own
+directory `tools/live/.work/flicker-server`), then captures numbered frame
+sequences of one camera path from both clients (day, clear, FOV 70, HUD hidden):
+
+    python3 tools/render_compare/flicker.py capture --out DIR [--only pan005 ...] [--no-real]
+    cc -O2 -o /tmp/fm tools/render_compare/flicker_metrics.c -lz -lm
+    /tmp/fm DIR/pan005/vanilla_ 60 8     # prefix, frame count, pitch
+
+Sequences: `static` (no motion: any change is noise), `pan02` / `pan005` (yaw step 0.2
+and 0.05 degrees per frame, the second one sub-pixel), `walk` and `walkside` (camera
+moved 0.05 blocks per frame). The capture mod op `seq` renders every frame with the
+pinned view for 3 frames before it reads the framebuffer; our side uses
+`build/high --record PREFIX --record-step DEG --record-count N --record-walk DX,DZ`.
+`flicker_metrics` prints per screen band (near/mid/far ground distance, plus above the
+horizon) the A-B-A blip rate, the share of pixels that changed, the mean frame
+change and the second difference of the plant-coloured coverage; run it on both
+sequences and compare the rows (the real client shimmers too at distance, so the
+target is its numbers, not zero).
