@@ -12,3 +12,15 @@ creeper minecraft:creeper#main monster.creeper.CreeperModel CreeperRenderState
 spider minecraft:spider#main monster.spider.SpiderModel LivingEntityRenderState
 villager minecraft:villager#main npc.VillagerModel VillagerRenderState
 villager_baby minecraft:villager_baby#main npc.BabyVillagerModel VillagerRenderState
+cod minecraft:cod#main animal.fish.CodModel LivingEntityRenderState
+salmon minecraft:salmon#main animal.fish.SalmonModel SalmonRenderState
+tropical_large minecraft:tropical_fish_large#main animal.fish.TropicalFishLargeModel TropicalFishRenderState
+tropical_small minecraft:tropical_fish_small#main animal.fish.TropicalFishSmallModel TropicalFishRenderState
+puffer_big minecraft:pufferfish_big#main animal.fish.PufferfishBigModel EntityRenderState
+puffer_mid minecraft:pufferfish_medium#main animal.fish.PufferfishMidModel EntityRenderState
+puffer_small minecraft:pufferfish_small#main animal.fish.PufferfishSmallModel EntityRenderState
+squid minecraft:squid#main animal.squid.SquidModel SquidRenderState
+dolphin minecraft:dolphin#main animal.dolphin.DolphinModel DolphinRenderState
+turtle minecraft:turtle#main animal.turtle.AdultTurtleModel TurtleRenderState
+turtle_baby minecraft:turtle_baby#main animal.turtle.BabyTurtleModel TurtleRenderState
+tadpole minecraft:tadpole#main animal.frog.TadpoleModel LivingEntityRenderState

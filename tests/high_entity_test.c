@@ -87,6 +87,12 @@ static void set_state(EmState *s, const char *name, const char *val)
     else if (strcmp(name, "flapSpeed") == 0) s->flapSpeed = f;
     else if (strcmp(name, "swelling") == 0) s->swelling = f;
     else if (strcmp(name, "isUnhappy") == 0) s->isUnhappy = i;
+    else if (strcmp(name, "isInWater") == 0) s->isInWater = i;
+    else if (strcmp(name, "isMoving") == 0) s->isMoving = i;
+    else if (strcmp(name, "isOnLand") == 0) s->isOnLand = i;
+    else if (strcmp(name, "isLayingEgg") == 0) s->isLayingEgg = i;
+    else if (strcmp(name, "hasEgg") == 0) s->hasEgg = i;
+    else if (strcmp(name, "tentacleAngle") == 0) s->tentacleAngle = f;
 }
 
 /* the index of the Mojang accessor named like the oracle's meta line */
