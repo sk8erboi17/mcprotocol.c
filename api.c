@@ -104764,6 +104764,45 @@ bool mc_local_player_pick(McLocalPlayer *player, McBlockTarget *target,
     return mc777_public_result(true, error);
 }
 
+/* Camera.getMaxZoom's level.clip: ClipContext.Block.VISUAL, Fluid.NONE, with
+ * the local player as the context entity. *hit is the clip result (hit false:
+ * a miss, x/y/z is the end of the ray). Fails with MC_ERROR_INVALID_STATE for
+ * a block shape this build does not model. */
+bool mc_local_player_clip_visual(McLocalPlayer *player, const double from[3],
+    const double to[3], McBlockTarget *hit, McError *error)
+{
+    mc_error_clear(error);
+    if (player == NULL || from == NULL || to == NULL || hit == NULL
+        || player->world == NULL) {
+        mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    Mc777ClipContext context;
+    memset(&context, 0, sizeof(context));
+    context.from = mc777_vec3(from[0], from[1], from[2]);
+    context.to = mc777_vec3(to[0], to[1], to[2]);
+    context.block = (uint8_t)MC777_CLIP_BLOCK_VISUAL;
+    context.fluid = (uint8_t)MC777_CLIP_FLUID_NONE;
+    context.entity_is_player = true;
+    context.collision = mc777_collision_context_of(player);
+    Mc777BlockHitResult result;
+    memset(hit, 0, sizeof(*hit));
+    if (!mc777_world_clip(player->world, &context, &result)) {
+        mc777_set_error(error, MC_ERROR_INVALID_STATE);
+        return mc777_public_result(false, error);
+    }
+    hit->hit = !result.miss;
+    hit->x = result.pos.x;
+    hit->y = result.pos.y;
+    hit->z = result.pos.z;
+    hit->face = (int32_t)result.direction;
+    hit->hit_x = result.location.x;
+    hit->hit_y = result.location.y;
+    hit->hit_z = result.location.z;
+    hit->inside = result.inside;
+    return mc777_public_result(true, error);
+}
+
 bool mc_inventory_break_state(const McInventory *inventory, McBreakState *state)
 {
     if (inventory == NULL || state == NULL) return false;
