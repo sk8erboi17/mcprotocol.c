@@ -57,7 +57,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics \
-	test-medium-inventory test-medium-inventory-traces \
+	test-medium-inventory test-medium-inventory-traces live-inventory \
 	fuzz-build fuzz-smoke check
 
 all: libmcprotocol.a
@@ -230,6 +230,27 @@ live-physics: build/physics_live
 	$(PYTHON) tools/live/local_server.py start --fresh
 	@./build/physics_live $(LIVE_ARGS); status=$$?; \
 		$(PYTHON) tools/live/local_server.py stop; exit $$status
+
+# Live MEDIUM inventory check: a bot on McSession replays the client
+# recordings of the inventory catalog (chests, dispenser, furnace, villager,
+# offhand, drop, use) through the MEDIUM API and checks that the server never
+# corrects the predicted state; then compares mc_world_light with the
+# server's light data after torches are placed and broken. Own port and
+# work directory, so it can run next to live-physics. Not part of `test`.
+INV_LIVE_PORT ?= 25568
+INV_LIVE_DIR ?= tools/live/.work/inventory-live
+
+build/inventory_live: tools/live/inventory_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/inventory_live.c api.c -lz -lm -o $@
+
+live-inventory: build/inventory_live
+	$(PYTHON) tools/live/local_server.py --port $(INV_LIVE_PORT) --dir $(INV_LIVE_DIR) start --fresh
+	@./build/inventory_live --port $(INV_LIVE_PORT) --server-dir $(INV_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(INV_LIVE_PORT) --dir $(INV_LIVE_DIR) stop; \
+		exit $$status
 
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py

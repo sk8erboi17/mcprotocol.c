@@ -826,6 +826,65 @@ it. `mc_session_client` returns the underlying `McClient` for anything
 else, such as `mc_client_send_client_information` to ask for a larger view
 distance than LOW's default of 2 chunks.
 
+### Inventory, containers, offhand and light
+
+`mc_session_inventory` returns the session player's `McInventory`. The
+session feeds it every packet, so it always holds the player's 43
+`Inventory` slots (hotbar, main, armor, offhand, body, saddle), the open
+menu and the carried stack. Its actions do locally what the vanilla client
+does and send the same packets; with `out == NULL` they go through the
+session client. Call them between two `mc_session_tick` calls, where the
+vanilla client handles the mouse and the keys.
+
+```c
+McInventory *inventory = mc_session_inventory(session);
+McError error;
+McMenuInfo menu;
+mc_inventory_menu(inventory, &menu);
+if (menu.menu_type == MC_MENU_GENERIC_3X3) {           /* a dispenser is open */
+    /* shift click dispenser slot 0 into the player's inventory */
+    mc_inventory_click(inventory, menu.container_id, 0, 0,
+        MC_CONTAINER_INPUT_QUICK_MOVE, NULL, NULL, &error);
+    /* the swap-offhand key over dispenser slot 4 */
+    mc_inventory_click(inventory, menu.container_id, 4,
+        MC_SWAP_BUTTON_OFFHAND, MC_CONTAINER_INPUT_SWAP, NULL, NULL, &error);
+    mc_inventory_close(inventory, NULL, NULL, &error);
+} else if (menu.container_id == 0) {                   /* no menu open */
+    mc_inventory_swap_offhand(inventory, NULL, NULL, &error);  /* the F key */
+}
+const McItemStack *offhand =
+    mc_inventory_item(inventory, MC_INVENTORY_SLOT_OFFHAND);
+int32_t sky = 0, block = 0;
+mc_world_light(mc_session_world(session), 0, -60, 0, &sky, &block);
+```
+
+A click runs the menu's own logic (`AbstractContainerMenu.clicked`, the
+`quickMoveStack` of each of the 25 menus) and sends one `container_click`
+with the slots it changed and the carried stack as `HashedStack`s, the same
+bytes as the vanilla client. The server checks those values and resends a
+slot only where the client predicted wrong, so a correct client gets back
+only what the server computes itself: a crafting or anvil result, a smelted
+item, the book taken from a lectern. `mc_inventory_click_button`, `_close`,
+`_select_trade`, `_rename_item`, `_set_beacon` and `_set_slot_state` are the
+screen buttons; `_select_hotbar`, `_swap_offhand`, `_drop`, `_use_item`,
+`_release_use_item`, `_pick_block` and `_pick_entity` are the keys.
+
+A menu opens when the server sends `open_screen`. MEDIUM does not aim at
+blocks or entities yet, so the application sends the `use_item_on` on a
+chest, furnace or dispenser (`mc_client_place_block` on
+`mc_session_client(session)`) or the `interact` on a villager itself. A
+`use_item_on` carries a prediction sequence: pass the one it used to
+`mc_world_set_prediction_sequence`, so the next `use_item` carries the
+following one.
+
+`mc_session_tick` ends with the client light update, so after each tick
+`mc_world_light` returns the sky and block light the vanilla client has at
+that position, including the light the client recomputes itself after a
+block change.
+
+`make live-inventory` checks all of this against a vanilla 26.3 server
+(see [Regenerating data and traces](#regenerating-data-and-traces)).
+
 ### Simulating without a server
 
 `McWorld` and `McLocalPlayer` also work without a network. This is how the
@@ -949,6 +1008,7 @@ tools read a reference tree next to the checkout,
 | O1 traces (`tests/fixtures/physics/o1/`) | `tools/physics_oracle/run.sh [names]`; `--check` runs everything twice and compares with the committed files | `make test-medium-traces` |
 | O2 traces (`tests/fixtures/physics/o2/`) | `python3 tools/physics_recorder/recorder.py fetch`, then `build`, then `record [names]`. This needs a desktop session, because the real client opens a window. | `make test-medium-traces` |
 | Live check | `make live-physics`, or `make live-physics LIVE_ARGS="--only ice,sprint_key"` | — |
+| Live inventory and light check | `make live-inventory`, or `make live-inventory LIVE_ARGS="--only chest_shift_click,light_torch_mid"` | — |
 
 `make live-physics` builds `tools/live/physics_live.c`, a bot on
 `McSession`. It starts a fresh local vanilla 26.3 server with
@@ -957,6 +1017,33 @@ O2 scenario at the coordinates where it was recorded and every O1 scenario
 on its own arena, then stops the server. Running the vanilla server means
 accepting the Minecraft EULA; `local_server.py` writes `eula=true` into its
 own work directory.
+
+`make live-inventory` builds `tools/live/inventory_live.c`, also a bot on
+`McSession`, and starts its own fresh server (port 25568, work directory
+`tools/live/.work/inventory-live`, so it can run next to `live-physics`).
+It replays the 41 real-client recordings of the inventory catalog
+(`tests/fixtures/inventory/client/`) at their recorded coordinates: the
+recording's setup commands go to the server console, the bot sends the
+recorded `use_item_on` or `interact` that opens the menu, and every click,
+button and key goes through the MEDIUM API on the recorded tick. A scenario
+passes when:
+
+- every `container_set_content`, `container_set_slot`, `set_cursor_item`
+  and `set_player_inventory` the server sends after the menu opened is one
+  the real client also received (a server-computed result), never a
+  correction of the bot's prediction;
+- the bot is not kicked and every action returns what it returned in the
+  recording;
+- the swap-offhand key and the SWAP click with button 40 really swap the
+  item with the offhand.
+
+It also reports whether each action sent the real client's packets and left
+the real client's state. Then it places and breaks torches (once under a
+roof) and compares `mc_world_light` over a 31x31x16 box with the light
+arrays of the chunks the server sends to a second connection.
+`--self-check` sends every `container_click` with a wrong state id: the
+server must then resync after each click, and every scenario that clicks
+must fail.
 
 ## Verification
 
@@ -973,16 +1060,21 @@ make coverage
 make benchmark-codec
 make check
 make live-physics      # MEDIUM on a local vanilla 26.3 server; not in `make test`
+make live-inventory    # MEDIUM inventory and light on a local server; not in `make test`
 ```
 
-`make test` includes three groups of MEDIUM checks. `test-medium` runs the
+`make test` includes five groups of MEDIUM checks. `test-medium` runs the
 per-area unit tests: math, world, block data, movement, fluids and the local
 player. Every MEDIUM slot is implemented, so `test-medium` sets the
 `MC_*_REQUIRE_PHYSICS` switches and a test that finds a slot still a stub
 fails instead of skipping. `test-medium-traces` replays the 61 O1/O2
 physics traces bit for bit. `test-medium-fp-contract` checks that a build
-that contracts into FMA is refused. `make test-sanitize` runs the MEDIUM
-unit tests and the trace replay too, under ASan and UBSan.
+that contracts into FMA is refused. `test-medium-inventory` runs the unit
+tests of item data, component hashes, inventory, menus, the hand keys and
+light. `test-medium-inventory-traces` replays the 97 inventory traces
+(Mojang menus run headless, and the real client) and the 20 light traces.
+`make test-sanitize` runs the physics unit tests and the physics trace
+replay too, under ASan and UBSan.
 
 The amalgamation test copies only `api.c` and `api.h` to an isolated temporary
 directory and compiles a consumer with zlib. The export test compares every
