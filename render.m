@@ -5600,52 +5600,310 @@ static int hud_item_by_key(const char *key)
     return cached_id;
 }
 
-/* A dropped item (ItemEntityRenderer): bobbing and spinning, the model with its "ground"
- * display transform. world position of the entity (feet), age in ticks + partial, the
- * per-entity bob phase. Quads go into buf with the world lights of Lighting.java. */
-static void hud_emit_item_entity(HVertexBuf *buf, const HItemMesh *mesh, double x, double y, double z,
-    float age, float phase)
-{
-    float bob = sinf(age / 10.0f + phase) * 0.1f + 0.1f;
-    float spin = age / 20.0f + phase, cs = cosf(spin), sn = sinf(spin);
-    int pi, qi, k, c;
+/* ---- dropped items: ItemEntityRenderer, ItemClusterRenderState, ItemEntity ---- */
 
+/* Mth.sin: the 65536 entry table of floats the client indexes with a fixed point angle */
+static float hud_mth_sin(double x)
+{
+    static float table[65536];
+    static int ready;
+
+    if (!ready) {
+        int i;
+
+        for (i = 0; i < 65536; i++) table[i] = (float)sin((double)i / 10430.378350470453);
+        ready = 1;
+    }
+    return table[(int)((uint64_t)(int64_t)(x * 10430.378350470453) & 65535U)];
+}
+
+/* java.util.Random as LegacyRandomSource (RandomSource.create(seed)): the 48 bit LCG */
+typedef struct { uint64_t seed; } HJRand;
+
+static void hjr_set_seed(HJRand *r, int64_t seed)
+{
+    r->seed = ((uint64_t)seed ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1ULL);
+}
+
+static int32_t hjr_next(HJRand *r, int bits)
+{
+    r->seed = (r->seed * 0x5DEECE66DULL + 11ULL) & ((1ULL << 48) - 1ULL);
+    return (int32_t)(r->seed >> (48 - bits));
+}
+
+/* BitRandomSource.nextFloat */
+static float hjr_next_float(HJRand *r)
+{
+    return (float)hjr_next(r, 24) * 5.9604645E-8f;
+}
+
+/* ItemEntity.bobOffs: the client random of a new entity (Entity.random, a unique seed in
+ * the real client: here the entity id mixed, so that a screenshot repeats) */
+static float hud_item_bob_offset(int32_t entity_id)
+{
+    HJRand r;
+
+    hjr_set_seed(&r, (int64_t)((uint64_t)(int64_t)entity_id * 0x9E3779B97F4A7C15ULL + 0x2545F4914F6CDD1DULL));
+    return hjr_next_float(&r) * 3.14159274101257324f * 2.0f;
+}
+
+/* ItemClusterRenderState.getRenderedAmount */
+static int hud_item_rendered_amount(int count)
+{
+    if (count <= 1) return 1;
+    if (count <= 16) return 2;
+    if (count <= 32) return 3;
+    return count <= 48 ? 4 : 5;
+}
+
+/* ItemStackRenderState.getModelBoundingBox: the extent of the model vertices after the
+ * "ground" display transform (all zero for an empty model) */
+static void hud_item_bbox(const HItemMesh *mesh, float mn[3], float mx[3])
+{
+    int pi, qi, k, c, any = 0;
+
+    for (c = 0; c < 3; c++) { mn[c] = 0.0f; mx[c] = 0.0f; }
     for (pi = 0; pi < mesh->np; pi++) {
         const HItemPart *part = &mesh->part[pi];
-        const HDisp *d = &part->disp[HD_GROUND];
-        float lift = bob + 0.25f * (d->present ? d->sc[1] : 1.0f);
 
         for (qi = 0; qi < part->nq; qi++) {
-            const Quad *q = &part->q[qi];
-            float w[4][3], e1[3], e2[3], n[3], len, shade;
-            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
-            HVertex vt[4];
-
             for (k = 0; k < 4; k++) {
                 float t[3];
 
-                hud_display_point(d, q->p[k], t);
-                /* Axis.YP rotation, then the lift */
-                w[k][0] = t[0] * cs + t[2] * sn;
-                w[k][1] = t[1] + lift;
-                w[k][2] = -t[0] * sn + t[2] * cs;
+                hud_display_point(&part->disp[HD_GROUND], part->q[qi].p[k], t);
+                for (c = 0; c < 3; c++) {
+                    if (!any || t[c] < mn[c]) mn[c] = t[c];
+                    if (!any || t[c] > mx[c]) mx[c] = t[c];
+                }
+                any = 1;
             }
-            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
-            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
-            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
-            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
-            len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-            if (len < 1e-8f) continue;
-            for (c = 0; c < 3; c++) n[c] /= len;
-            shade = hud_diffuse(n, HUD_LIGHT_ITEMS_3D[0], HUD_LIGHT_ITEMS_3D[1]);
-            for (k = 0; k < 4; k++) {
-                hv_set(buf, &vt[k], x + (double)w[k][0], y + (double)w[k][1], z + (double)w[k][2], q->uv[k][0],
-                    q->uv[k][1], (float)((tint >> 16) & 255U) * shade, (float)((tint >> 8) & 255U) * shade,
-                    (float)(tint & 255U) * shade, 255, 255.0f, 0.0f);
-            }
-            vbuf_push(buf, vt);
         }
     }
+}
+
+typedef struct {
+    int n;               /* copies submitted: the rendered amount */
+    float off[5][3];     /* the translation of every copy, in the spun frame of the entity */
+} HItemCluster;
+
+/* ItemEntityRenderer.submitMultipleFromCount: the offsets of the copies of a stack. The
+ * random is seeded with the item id (+ damage) so a stack looks the same every frame; a
+ * model deeper than 1/16 gets random 3D offsets, a flat one is laid out along z. */
+static void hud_item_cluster(float model_depth, int count, int seed, HItemCluster *cl)
+{
+    HJRand r;
+    int amount = hud_item_rendered_amount(count), i;
+
+    memset(cl, 0, sizeof(*cl));
+    cl->n = amount;
+    hjr_set_seed(&r, (int64_t)seed);
+    if (model_depth > 0.0625f) {
+        for (i = 1; i < amount; i++) {
+            float xo = (hjr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
+            float yo = (hjr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
+            float zo = (hjr_next_float(&r) * 2.0f - 1.0f) * 0.15f;
+
+            cl->off[i][0] = xo; cl->off[i][1] = yo; cl->off[i][2] = zo;
+        }
+    } else {
+        float offset_z = model_depth * 1.5f;
+        float z = -(offset_z * (float)(amount - 1) / 2.0f);
+
+        cl->off[0][2] = z;
+        z += offset_z;
+        for (i = 1; i < amount; i++) {
+            float xo = (hjr_next_float(&r) * 2.0f - 1.0f) * 0.15f * 0.5f;
+            float yo = (hjr_next_float(&r) * 2.0f - 1.0f) * 0.15f * 0.5f;
+
+            cl->off[i][0] = xo; cl->off[i][1] = yo; cl->off[i][2] = z;
+            z += offset_z;
+        }
+    }
+}
+
+/* The pose of a model point of a dropped item: the display transform, the copy offset, the
+ * spin about Y (Axis.YP) and the lift (bob + minOffsetY). */
+static void hud_item_point(const HDisp *d, const float p[3], const float copy[3], float spin, float lift,
+    float out[3])
+{
+    float t[3], cs = cosf(spin), sn = sinf(spin);
+    int c;
+
+    hud_display_point(d, p, t);
+    for (c = 0; c < 3; c++) t[c] += copy[c];
+    out[0] = t[0] * cs + t[2] * sn;
+    out[1] = t[1] + lift;
+    out[2] = -t[0] * sn + t[2] * cs;
+}
+
+/* ItemEntityRenderer.submit before the copies: the lift (bob + minOffsetY, the model's lowest point
+ * resting 1/16 above the feet), the spin (ItemEntity.getSpin) and the depth of the model box */
+static void hud_item_frame(const HItemMesh *mesh, float age, float bob_offs, float *lift, float *spin, float *depth)
+{
+    float mn[3], mx[3], min_offset_y, bob, swing;
+
+    hud_item_bbox(mesh, mn, mx);
+    min_offset_y = -mn[1] + 0.0625f;
+    swing = hud_mth_sin((double)(age / 10.0f + bob_offs)) * 0.1f;   /* two statements: no fused multiply-add */
+    bob = swing + 0.1f;
+    *spin = age / 20.0f + bob_offs;
+    *lift = bob + min_offset_y;
+    *depth = mx[2] - mn[2];
+}
+
+/* ItemEntityRenderer.submit: the cluster of copies of a dropped item at the world position
+ * of the entity (feet). age is ageInTicks (tickCount + partial), bob_offs the per-entity
+ * ItemEntity.bobOffs, count the stack size, seed the ItemClusterRenderState seed, sky and
+ * blk the light (0..15) at the entity. Quads go into buf. */
+static void hud_emit_item_entity(HVertexBuf *buf, const HItemMesh *mesh, double x, double y, double z,
+    float age, float bob_offs, int count, int seed, int sky, int blk)
+{
+    float spin, lift, depth;
+    HItemCluster cl;
+    int ci, pi, qi, k, c;
+
+    hud_item_frame(mesh, age, bob_offs, &lift, &spin, &depth);
+    hud_item_cluster(depth, count, seed, &cl);
+
+    for (ci = 0; ci < cl.n; ci++) {
+        for (pi = 0; pi < mesh->np; pi++) {
+            const HItemPart *part = &mesh->part[pi];
+            const HDisp *d = &part->disp[HD_GROUND];
+
+            for (qi = 0; qi < part->nq; qi++) {
+                const Quad *q = &part->q[qi];
+                float w[4][3], e1[3], e2[3], n[3], len, shade;
+                uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+                HVertex vt[4];
+
+                for (k = 0; k < 4; k++) hud_item_point(d, q->p[k], cl.off[ci], spin, lift, w[k]);
+                for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+                n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+                n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+                n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+                len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                if (len < 1e-8f) continue;
+                for (c = 0; c < 3; c++) n[c] /= len;
+                shade = hud_diffuse(n, HUD_LIGHT_ITEMS_3D[0], HUD_LIGHT_ITEMS_3D[1]);
+                for (k = 0; k < 4; k++) {
+                    hv_set(buf, &vt[k], x + (double)w[k][0], y + (double)w[k][1], z + (double)w[k][2],
+                        q->uv[k][0], q->uv[k][1], (float)((tint >> 16) & 255U) * shade,
+                        (float)((tint >> 8) & 255U) * shade, (float)(tint & 255U) * shade, 255,
+                        (float)sky * 17.0f, (float)blk * 17.0f);
+                }
+                vbuf_push(buf, vt);
+            }
+        }
+    }
+}
+
+/* ShadowFeatureRenderer.prepare: the blob shadow of one piece (the top of the block below
+ * the entity) as a quad of the shadow texture (uv = the sprite u0 v0 u1 v1 in the atlas).
+ * rx, ry, rz is the piece corner relative to the entity, [x0,x1] x [z0,z1] its extent (the
+ * block, here clipped to the shadow square, which is clear outside it), radius the shadow
+ * radius, alpha 0..1. The quad is lifted a little off the block top (the view offset
+ * layering of the real render type). */
+static void hud_emit_shadow_piece(HVertexBuf *buf, double ex, double ey, double ez, float rx0, float rx1,
+    float ry, float rz0, float rz1, float radius, float alpha, const float uv[4])
+{
+    float cx0 = rx0 < -radius ? -radius : rx0, cx1 = rx1 > radius ? radius : rx1;
+    float cz0 = rz0 < -radius ? -radius : rz0, cz1 = rz1 > radius ? radius : rz1;
+    float xs[4], zs[4], u[4], v[4];
+    HVertex vt[4];
+    int k;
+
+    if (cx1 <= cx0 || cz1 <= cz0 || alpha <= 0.0f) return;
+    xs[0] = cx0; zs[0] = cz0; xs[1] = cx0; zs[1] = cz1; xs[2] = cx1; zs[2] = cz1; xs[3] = cx1; zs[3] = cz0;
+    for (k = 0; k < 4; k++) {
+        /* -x / 2 / radius + 0.5 (the texture is mirrored by the sign) */
+        u[k] = uv[0] + (-xs[k] / 2.0f / radius + 0.5f) * (uv[2] - uv[0]);
+        v[k] = uv[1] + (-zs[k] / 2.0f / radius + 0.5f) * (uv[3] - uv[1]);
+        hv_set(buf, &vt[k], ex + (double)xs[k], ey + (double)ry + 0.002, ez + (double)zs[k], u[k], v[k], 255.0f,
+            255.0f, 255.0f, (int)(alpha * 255.0f + 0.5f), 255.0f, 255.0f);
+    }
+    vbuf_push(buf, vt);
+}
+
+/* One piece of an entity shadow (EntityRenderState.ShadowPiece), relative to the entity: the top
+ * of a block below it, its x and z extent, its y, and the alpha. */
+typedef struct { float x0, x1, y, z0, z1, alpha; } HShadowPiece;
+
+/* the eye height of a dropped item entity (EntityDimensions 0.25 x 0.25: 0.25 * 0.85): the point
+ * whose block gives the light of the item (Entity.getLightProbePosition is the eye position) */
+#define ITEM_EYE_HEIGHT 0.2125
+
+/* Player.getEyeHeight of a pose (EntityDimensions of the player poses) */
+static double hud_player_eye(int32_t pose)
+{
+    switch (pose) {
+    case MC_POSE_CROUCHING: return 1.27;
+    case MC_POSE_FALL_FLYING: case MC_POSE_SWIMMING: case MC_POSE_SPIN_ATTACK: return 0.4;
+    case MC_POSE_SLEEPING: case MC_POSE_DYING: return 0.2;
+    default: return 1.62;
+    }
+}
+
+/* The eye height of a collector that is not the local player: a player by its box (0.6 x 1.8 stands,
+ * 1.5 crouches), else the default of EntityDimensions, 0.85 of the height */
+static double hud_entity_eye(const McEntityState *e)
+{
+    if (fabs((double)e->width - 0.6) < 1e-3 && fabs((double)e->height - 1.8) < 1e-3) return hud_player_eye(e->pose);
+    if (fabs((double)e->width - 0.6) < 1e-3 && fabs((double)e->height - 1.5) < 1e-3) return 1.27;
+    return (double)e->height * 0.85;
+}
+
+/* EntityRenderer.getPackedLightCoords: the sky and block light at a point (15 and 0 outside the
+ * light data) */
+static void hud_entity_light(const McWorld *world, double x, double y, double z, int *sky, int *blk)
+{
+    int32_t s = 15, b = 0;
+
+    if (!mc_world_light(world, (int32_t)floor(x), (int32_t)floor(y), (int32_t)floor(z), &s, &b)) { s = 15; b = 0; }
+    *sky = s; *blk = b;
+}
+
+/* EntityRenderer.extractShadow: the blob shadow pieces of an entity at (ex, ey, ez), dist_sq from
+ * the camera, shadowRadius and shadowStrength of its renderer. Overworld light curve, no sky
+ * darkening. A block below counts when it fills its cell and hides its neighbours (the
+ * collision shape test is the mesher's occlusion mask), a shape is the unit cube. */
+static int hud_shadow_pieces(HMesher *m, const McWorld *world, double ex, double ey, double ez, double dist_sq,
+    float radius, float strength, HShadowPiece *out, int max)
+{
+    float pow_ = (float)((1.0 - dist_sq / 256.0) * (double)strength), depth;
+    int x0, x1, z0, z1, y0, y1, x, y, z, n = 0;
+
+    if (radius <= 0.0f || pow_ <= 0.0f) return 0;
+    x0 = (int)floor(ex - (double)radius); x1 = (int)floor(ex + (double)radius);
+    z0 = (int)floor(ez - (double)radius); z1 = (int)floor(ez + (double)radius);
+    depth = pow_ / 0.5f - 1.0f;
+    if (depth > radius) depth = radius;
+    y0 = (int)floor(ey - (double)depth); y1 = (int)floor(ey);
+    for (z = z0; z <= z1; z++) {
+        for (x = x0; x <= x1; x++) {
+            for (y = y0; y <= y1; y++) {
+                float power = pow_ - (float)(ey - (double)y) * 0.5f, v, curved, alpha;
+                int32_t sky = 0, blk = 0;
+                int bright, below = mc_world_get_block(world, x, y - 1, z);
+
+                if (below < 0 || hm_state_quads(m, below) == 0) continue;
+                if (!mc_world_light(world, x, y, z, &sky, &blk)) continue;
+                bright = sky > blk ? sky : blk;
+                if (bright <= 3 || hm_state_occlusion(m, below) != 63) continue;
+                v = (float)bright / 15.0f;
+                curved = v / (4.0f - 3.0f * v);
+                alpha = power * 0.5f * curved;
+                alpha = alpha < 0.0f ? 0.0f : (alpha > 1.0f ? 1.0f : alpha);
+                if (n < max) {
+                    out[n].x0 = (float)((double)x - ex); out[n].x1 = out[n].x0 + 1.0f;
+                    out[n].y = (float)((double)y - ey);
+                    out[n].z0 = (float)((double)z - ez); out[n].z1 = out[n].z0 + 1.0f;
+                    out[n].alpha = alpha;
+                    n++;
+                }
+            }
+        }
+    }
+    return n;
 }
 
 /* ===== HUD END ===== */
@@ -7093,7 +7351,7 @@ typedef struct {
 
 #define FRAMES_IN_FLIGHT 3
 #define MAX_QUADS_PER_DRAW 65536U
-#define DYN_BUFFER_SIZE (512U * 1024U)
+#define DYN_BUFFER_SIZE (2048U * 1024U)
 #define HUD_BUFFER_SIZE (3U * 1024U * 1024U)
 
 /* ---- small math ---- */
@@ -7379,6 +7637,8 @@ static const char *assets_find(const char *arg)
     double lastClickTime;
     int lastClickSlot;
     float crumbleUV[10][4];
+    float shadowUV[4];     /* textures/misc/shadow.png in the atlas */
+    BOOL shadowReady;
     BOOL crumbleReady, hotbarApplied, fakeDone;
     id<MTLDepthStencilState> dsWrite, dsNoWrite, dsNone;
     id<MTLSamplerState> sampler;
@@ -7425,9 +7685,20 @@ static const char *assets_find(const char *arg)
 
     int32_t entityIds[4096];
     int32_t entityItem[4096];      /* the item id of a dropped item (0 until its entity data arrives) */
+    int32_t entityStack[4096];     /* the stack size of a dropped item (ItemStack.getCount; 0 = gone) */
+    float entityBob[4096];         /* ItemEntity.bobOffs */
+    long entityBorn[4096];         /* the client tick the entity was added: tickCount = ticks - born */
     int32_t localEntityId;         /* the entity id of the local player (Login) */
-    /* ItemPickupParticle: a picked-up item flies to its collector for 3 ticks */
-    struct { double x, y, z; float age0, phase; int32_t item, who; long start; } pickups[32];
+    /* ItemPickupParticle: a picked-up item flies to its collector for 3 ticks. The render state is
+     * frozen when the packet arrives (EntityRenderDispatcher.extractEntity at partial 1) */
+    struct {
+        double x, y, z;
+        float age, bob;
+        int32_t item, who, count;
+        int sky, blk, nshadow;           /* nshadow -1: the shadow is built on the first frame */
+        HShadowPiece shadow[8];
+        long start;
+    } pickups[32];
     int pickupCount;
     int entityCount;
     struct { double prev[3], cur[3]; long tick; } entTrack[4096];   /* parallel to entityIds */
@@ -7848,27 +8119,40 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         break;
     }
     case PKT_TAKE_ITEM_ENTITY: {
-        /* ClientPacketListener.handleTakeItemEntity: the item flies to the collector as an
-         * ItemPickupParticle, then the stack shrinks (the entity is removed by the session) */
-        int32_t item = pr_varint(&r), who = pr_varint(&r);
-        McEntityState es;
+        /* ClientPacketListener.handleTakeItemEntity: the render state of the item is extracted
+         * (partial 1) and flies to the collector as an ItemPickupParticle; then the stack of
+         * the item entity shrinks by the amount and the entity goes only when it is empty */
+        int32_t item = pr_varint(&r), who = pr_varint(&r), amount = pr_varint(&r);
+        McEntityState es, cs;
+        McWorld *world = mc_session_world(session);
         int k;
 
-        if (r.bad || pickupCount >= 32) break;
+        if (r.bad) break;
         for (k = 0; k < entityCount && entityIds[k] != item; k++) {}
-        if (k == entityCount || entityItem[k] <= 0) break;
-        if (mc_world_entity_state(mc_session_world(session), item, &es)) {
-            pickups[pickupCount].x = es.x; pickups[pickupCount].y = es.y; pickups[pickupCount].z = es.z;
-        } else {
-            pickups[pickupCount].x = entTrack[k].cur[0]; pickups[pickupCount].y = entTrack[k].cur[1];
-            pickups[pickupCount].z = entTrack[k].cur[2];
+        if (k == entityCount) break;
+        if (entityItem[k] > 0 && entityStack[k] > 0 && pickupCount < 32 &&
+                (who == localEntityId || mc_world_entity_state(world, who, &cs))) {
+            if (mc_world_entity_state(world, item, &es)) {
+                pickups[pickupCount].x = es.x; pickups[pickupCount].y = es.y; pickups[pickupCount].z = es.z;
+            } else {
+                pickups[pickupCount].x = entTrack[k].cur[0]; pickups[pickupCount].y = entTrack[k].cur[1];
+                pickups[pickupCount].z = entTrack[k].cur[2];
+            }
+            pickups[pickupCount].item = entityItem[k];
+            pickups[pickupCount].who = who;
+            pickups[pickupCount].count = entityStack[k];
+            pickups[pickupCount].bob = entityBob[k];
+            pickups[pickupCount].age = (float)(ticks - entityBorn[k]) + 1.0f;
+            pickups[pickupCount].start = ticks;
+            pickups[pickupCount].nshadow = -1;
+            hud_entity_light(world, pickups[pickupCount].x, pickups[pickupCount].y + ITEM_EYE_HEIGHT,
+                pickups[pickupCount].z, &pickups[pickupCount].sky, &pickups[pickupCount].blk);
+            pickupCount++;
         }
-        pickups[pickupCount].item = entityItem[k];
-        pickups[pickupCount].who = who;
-        pickups[pickupCount].phase = (float)(hud_hash((uint32_t)item) & 0xFFFFU) / 65536.0f * 6.2831853f;
-        pickups[pickupCount].age0 = (float)ticks;
-        pickups[pickupCount].start = ticks;
-        pickupCount++;
+        /* the stack shrinks; an emptied item entity is removed at once (the server sends its
+         * removal as well) */
+        if (entityStack[k] > 0) entityStack[k] -= amount > 0 ? amount : 0;
+        if (entityStack[k] < 0) entityStack[k] = 0;
         break;
     }
     case PKT_PLAYER_POSITION: gotPosition = 1; break;
@@ -7928,6 +8212,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             memset(&entTrack[entityCount], 0, sizeof(entTrack[0]));
             entTrack[entityCount].tick = -1;
             entityItem[entityCount] = 0;
+            entityStack[entityCount] = 1;
+            entityBob[entityCount] = hud_item_bob_offset(eid);
+            entityBorn[entityCount] = ticks;
             entityIds[entityCount++] = eid;
         }
         break;
@@ -7959,7 +8246,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 if (!mc_item_stack_read(&st, &rd, &e)) { mc_item_stack_clear(&st); break; }
                 r.p += r.n - mc_reader_remaining(&rd);
                 r.n = mc_reader_remaining(&rd);
-                if (idx == 8U) entityItem[k] = mc_item_stack_is_empty(&st) ? 0 : st.item_id;
+                if (idx == 8U) {
+                    entityItem[k] = mc_item_stack_is_empty(&st) ? 0 : st.item_id;
+                    entityStack[k] = mc_item_stack_is_empty(&st) ? 0 : st.count;
+                }
                 mc_item_stack_clear(&st);
             } else if (ser == 0 || ser == 8) {
                 if (r.n < 1U) break;
@@ -7991,6 +8281,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                     entityIds[k] = entityIds[--entityCount];
                     entTrack[k] = entTrack[entityCount];
                     entityItem[k] = entityItem[entityCount];
+                    entityStack[k] = entityStack[entityCount];
+                    entityBob[k] = entityBob[entityCount];
+                    entityBorn[k] = entityBorn[entityCount];
                     break;
                 }
             }
@@ -8477,7 +8770,8 @@ static int cmp_far_first(const void *a, const void *b)
     int draws = 0, i, entsDrawn = 0;
     HVertexBuf dyn;
     int camOrigin[3];
-    size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0;
+    size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0,
+        shadowStart = 0, shadowQuads = 0;
     double playerPos[3];
     size_t playerStart = 0;
 
@@ -8559,7 +8853,7 @@ static int cmp_far_first(const void *a, const void *b)
         HVertex *store = (HVertex *)dynRing[slot].contents;
         size_t capVerts = DYN_BUFFER_SIZE / sizeof(HVertex);
         McWorld *world = mc_session_world(session);
-        HVertexBuf tmp, itm;
+        HVertexBuf tmp, itm, shd;
         McBlockTarget target;
         int itemsLocked = 0;
         McError err;
@@ -8567,6 +8861,7 @@ static int cmp_far_first(const void *a, const void *b)
         memset(&tmp, 0, sizeof(tmp));
         tmp.origin[0] = camOrigin[0]; tmp.origin[1] = camOrigin[1]; tmp.origin[2] = camOrigin[2];
         itm = tmp;
+        shd = tmp;
         /* the item models come from the mesher cache (atlas, lock): skipped for a frame when it is busy */
         itemsLocked = pthread_mutex_trylock(&mesher->lock) == 0;
         if (itemsLocked) hud_mesher = mesher;
@@ -8581,6 +8876,9 @@ static int cmp_far_first(const void *a, const void *b)
                 entityIds[i] = entityIds[--entityCount];
                 entTrack[i] = entTrack[entityCount];
                 entityItem[i] = entityItem[entityCount];
+                entityStack[i] = entityStack[entityCount];
+                entityBob[i] = entityBob[entityCount];
+                entityBorn[i] = entityBorn[entityCount];
                 i--;
                 continue;
             }
@@ -8610,13 +8908,31 @@ static int cmp_far_first(const void *a, const void *b)
             }
             if (es.type_id == ENTITY_TYPE_ITEM && itemsLocked) {
                 /* a dropped item: its model, or a generic sprite while the stack is unknown;
-                 * the item entity is drawn at its interpolated position */
-                const HItemMesh *mesh = hud_item_cached(mesher, entityItem[i] > 0 ? entityItem[i] : hud_item_by_key("minecraft:paper"), HC_GROUND);
-                float phase = (float)(hud_hash((uint32_t)entityIds[i]) & 0xFFFFU) / 65536.0f * 6.2831853f;
+                 * ItemEntityRenderer at the interpolated position, with the stack's copies */
+                int known = entityItem[i] > 0;
+                int item = known ? entityItem[i] : hud_item_by_key("minecraft:paper");
+                const HItemMesh *mesh;
 
+                if (known && entityStack[i] <= 0) continue;   /* taken: the entity is gone */
+                mesh = hud_item_cached(mesher, item, HC_GROUND);
                 if (mesh != NULL) {
-                    hud_emit_item_entity(&itm, mesh, (float)(es.x + d[0]), (float)(es.y + d[1]),
-                        (float)(es.z + d[2]), (float)ticks + (float)partial, phase);
+                    double px = es.x + d[0], py = es.y + d[1], pz = es.z + d[2];
+                    float age = (float)(ticks - entityBorn[i]) + (float)partial;
+                    int isky, iblk;
+
+                    hud_entity_light(world, px, py + ITEM_EYE_HEIGHT, pz, &isky, &iblk);
+                    hud_emit_item_entity(&itm, mesh, px, py, pz, age, entityBob[i], known ? entityStack[i] : 1,
+                        item, isky, iblk);
+                    if (shadowReady) {
+                        HShadowPiece sp[16];
+                        int ns = hud_shadow_pieces(mesher, world, px, py, pz,
+                            (px - ex) * (px - ex) + (py - ey) * (py - ey) + (pz - ez) * (pz - ez), 0.15f, 0.75f, sp, 16), si;
+
+                        for (si = 0; si < ns; si++) {
+                            hud_emit_shadow_piece(&shd, px, py, pz, sp[si].x0, sp[si].x1, sp[si].y, sp[si].z0,
+                                sp[si].z1, 0.15f, sp[si].alpha, shadowUV);
+                        }
+                    }
                     entsDrawn++;
                     continue;
                 }
@@ -8636,11 +8952,12 @@ static int cmp_far_first(const void *a, const void *b)
             entsDrawn++;
         }
         if (itemsLocked) {
-            /* ItemPickupParticleGroup: lerp(time^2) from the item to (y + eyeY) / 2 of the collector */
+            /* ItemPickupParticleGroup: lerp(time^2) from the item to (y + eyeY) / 2 of the collector;
+             * the render state of the item (age, bob, stack, light, shadow) is the frozen one */
             for (i = 0; i < pickupCount; i++) {
                 long age = ticks - pickups[i].start;
                 float t;
-                double tx, ty, tz;
+                double tx, ty, tz, px, py, pz;
                 const HItemMesh *mesh;
 
                 if (age >= 3) { pickups[i] = pickups[--pickupCount]; i--; continue; }
@@ -8648,19 +8965,35 @@ static int cmp_far_first(const void *a, const void *b)
                 t *= t;
                 if (pickups[i].who == localEntityId) {
                     tx = prevState.x + (curState.x - prevState.x) * partial;
-                    ty = prevState.y + (curState.y - prevState.y) * partial + 0.81;
+                    ty = prevState.y + (curState.y - prevState.y) * partial;
                     tz = prevState.z + (curState.z - prevState.z) * partial;
+                    ty += hud_player_eye(curState.pose) * 0.5;
                 } else {
                     McEntityState cs;
 
                     if (!mc_world_entity_state(world, pickups[i].who, &cs)) { pickups[i].start = ticks - 3; continue; }
-                    tx = cs.x; ty = cs.y + 0.81; tz = cs.z;
+                    tx = cs.x; ty = cs.y + hud_entity_eye(&cs) * 0.5; tz = cs.z;
+                }
+                px = pickups[i].x + (tx - pickups[i].x) * (double)t;
+                py = pickups[i].y + (ty - pickups[i].y) * (double)t;
+                pz = pickups[i].z + (tz - pickups[i].z) * (double)t;
+                if (pickups[i].nshadow < 0) {
+                    pickups[i].nshadow = hud_shadow_pieces(mesher, world, pickups[i].x, pickups[i].y, pickups[i].z,
+                        (pickups[i].x - ex) * (pickups[i].x - ex) + (pickups[i].y - ey) * (pickups[i].y - ey) +
+                        (pickups[i].z - ez) * (pickups[i].z - ez), 0.15f, 0.75f, pickups[i].shadow, 8);
                 }
                 mesh = hud_item_cached(mesher, pickups[i].item, HC_GROUND);
                 if (mesh != NULL) {
-                    hud_emit_item_entity(&itm, mesh, pickups[i].x + (tx - pickups[i].x) * (double)t,
-                        pickups[i].y + (ty - pickups[i].y) * (double)t,
-                        pickups[i].z + (tz - pickups[i].z) * (double)t, pickups[i].age0, pickups[i].phase);
+                    int si;
+
+                    hud_emit_item_entity(&itm, mesh, px, py, pz, pickups[i].age, pickups[i].bob, pickups[i].count,
+                        pickups[i].item, pickups[i].sky, pickups[i].blk);
+                    for (si = 0; shadowReady && si < pickups[i].nshadow; si++) {
+                        const HShadowPiece *sp = &pickups[i].shadow[si];
+
+                        hud_emit_shadow_piece(&shd, px, py, pz, sp->x0, sp->x1, sp->y, sp->z0, sp->z1, 0.15f,
+                            sp->alpha, shadowUV);
+                    }
                 }
             }
         }
@@ -8719,14 +9052,23 @@ static int cmp_far_first(const void *a, const void *b)
                 crumbleStart = base / 4U;
                 crumbleQuads = (tmp.count - base) / 4U;
             }
-            if (itm.count > 0U && tmp.count + itm.count <= capVerts) {
-                size_t q;
+            if (itm.count > 0U) {
+                size_t q, room = capVerts > tmp.count + 4096U ? capVerts - tmp.count - 4096U : 0U;
 
+                /* what does not fit is dropped (the shadows keep a reserve) */
                 itemStart = tmp.count / 4U;
-                for (q = 0; q < itm.count; q += 4U) vbuf_push(&tmp, itm.v + q);
-                itemQuads = itm.count / 4U;
+                for (q = 0; q < itm.count && q + 4U <= room; q += 4U) vbuf_push(&tmp, itm.v + q);
+                itemQuads = q / 4U;
             }
             free(itm.v);
+            if (shd.count > 0U && tmp.count + shd.count <= capVerts) {
+                size_t q;
+
+                shadowStart = tmp.count / 4U;
+                for (q = 0; q < shd.count; q += 4U) vbuf_push(&tmp, shd.v + q);
+                shadowQuads = shd.count / 4U;
+            }
+            free(shd.v);
             if (tmp.count > capVerts) tmp.count = capVerts;
             if (tmp.count > 0U) memcpy(store, tmp.v, tmp.count * sizeof(HVertex));
             dyn = tmp;
@@ -8860,6 +9202,22 @@ static int cmp_far_first(const void *a, const void *b)
         }
     }
     free(vis);
+    if (shadowQuads > 0U) {
+        /* EntityRenderer shadows: translucent, no depth write, over the terrain */
+        float org[4];
+
+        org[0] = (float)((double)camOrigin[0] - ex);
+        org[1] = (float)((double)camOrigin[1] - ey);
+        org[2] = (float)((double)camOrigin[2] - ez);
+        org[3] = 0.0f;
+        [enc setRenderPipelineState:psTranslucent];
+        [enc setDepthStencilState:dsNoWrite];
+        [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+        [enc setVertexBuffer:dynRing[slot] offset:shadowStart * 4U * sizeof(HVertex) atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:shadowQuads * 6U
+            indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+        draws++;
+    }
     if (crumbleQuads > 0U) {
         float org[4];
 
@@ -9246,6 +9604,11 @@ static int item_id_by_name(const char *name)
                 &crumbleUV[i][3], &layer);
         }
         crumbleReady = YES;
+    }
+    if (!shadowReady) {
+        int layer;
+
+        shadowReady = hm_sprite(mesher, "misc/shadow", &shadowUV[0], &shadowUV[1], &shadowUV[2], &shadowUV[3], &layer) != 0;
     }
     hudMain.n = 0;
     hudCross.n = 0;

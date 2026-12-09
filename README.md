@@ -1413,6 +1413,17 @@ lightmap at the eye. The transforms are checked against Mojang's code:
 committed) for 42 scenarios into `tests/fixtures/hands/hands.txt`, and
 `tests/high_hud_test.c` compares every matrix within 2e-4.
 
+Dropped items (region `HUD` of `render.m`): `ItemEntityRenderer` ported 1:1: the
+bob and spin from a per-entity age (ticks since the entity was added) and
+`ItemEntity.bobOffs`, the lift `-modelBoundingBox.minY + 1/16`, the copies of a
+stack (`getRenderedAmount`: 1, 2, 3, 4 or 5 copies, the random seeded with the item
+id, the 3D offsets for a model deeper than 1/16 and the layout along z for a flat
+one), the light at the entity, the blob shadow (radius 0.15, strength 0.75) and
+`ItemPickupParticle` (3 ticks, time squared, the frozen render state), with the
+stack of the item entity shrinking by the amount of `take_item_entity`.
+`tools/item_oracle/run.sh` runs the real classes into `tests/fixtures/item/item.txt`
+and `tests/high_item_test.c` compares the numbers.
+
 Dev flags: `--size WxH`, `--fov DEG`, `--hotbar N`, `--inventory`,
 `--mouse X,Y` (hover and tooltip), `--hold wasdjkclr` (l/r hold attack/use),
 `--no-hud`, `--fake-menu chest|bigchest|furnace|crafting|dispenser|hopper`,
