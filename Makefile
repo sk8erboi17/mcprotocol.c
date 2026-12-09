@@ -30,13 +30,15 @@ FUZZ_BINARIES = $(addprefix build/fuzz/,$(FUZZ_TARGETS))
 FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 	-fsanitize=fuzzer,address,undefined -DMC_FUZZ_LIBFUZZER
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
-	medium_fluid medium_local_player medium_blockdata medium_world_interaction
+	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
+	medium_entity
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 # These tests `#include "api.c"` to reach its static internals. Each one is a
 # single translation unit: linking api.c again would define every public
 # symbol twice.
 MEDIUM_INTERNAL_TESTS = medium_math medium_world medium_move \
-	medium_fluid medium_local_player medium_blockdata medium_world_interaction
+	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
+	medium_entity
 MEDIUM_INTERNAL_BINARIES = \
 	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INTERNAL_TESTS)))
 MEDIUM_LINKED_BINARIES = \
@@ -57,7 +59,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test-packets test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics \
-	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check \
+	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity \
 	fuzz-build fuzz-smoke check
 
 all: libmcprotocol.a
@@ -104,6 +106,7 @@ generate:
 		--embedded-report "$(EMBEDDED_REPORT)"
 	$(PYTHON) tools/inventory_gen.py --api-source api.c
 	$(PYTHON) tools/world_gen.py --api-source api.c
+	$(PYTHON) tools/entity_gen.py --api-source api.c
 
 generate-check:
 	$(PYTHON) tools/schema_compiler.py \
@@ -114,6 +117,7 @@ generate-check:
 		--verify-embedded
 	$(PYTHON) tools/inventory_gen.py --api-source api.c --check
 	$(PYTHON) tools/world_gen.py --api-source api.c --check
+	$(PYTHON) tools/entity_gen.py --api-source api.c --check
 	@if [ -f "$(SCHEMA_PROTOCOL_JSON)" ]; then \
 		$(PYTHON) tools/schema_compiler.py \
 			--protocol-json "$(SCHEMA_PROTOCOL_JSON)" \
@@ -291,10 +295,31 @@ live-world: build/world_live
 		$(PYTHON) tools/live/local_server.py --port $(WORLD_LIVE_PORT) --dir $(WORLD_LIVE_DIR) stop; \
 		exit $$status
 
+# Live check of the entity layer against a local vanilla 26.3 server
+# (tools/live/entity_live.c). Own port and work directory. Not part of `test`.
+ENTITY_LIVE_PORT ?= 25571
+ENTITY_LIVE_DIR ?= tools/live/.work/entity-live
+
+build/entity_live: tools/live/entity_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/entity_live.c api.c -lz -lm -o $@
+
+live-entity: build/entity_live
+	$(PYTHON) tools/live/local_server.py --port $(ENTITY_LIVE_PORT) --dir $(ENTITY_LIVE_DIR) start --fresh
+	@./build/entity_live --port $(ENTITY_LIVE_PORT) --server-dir $(ENTITY_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(ENTITY_LIVE_PORT) --dir $(ENTITY_LIVE_DIR) stop; \
+		exit $$status
+
 # Regenerates the block-breaking oracle fixture from Mojang's code and compares
 # it with the committed one (needs Java and the 26.3 classpath; not in `test`).
 world-oracle-check:
 	sh tools/world_oracle/run.sh --check
+
+# Same for the entity oracle (tests/fixtures/world/entity.trace).
+entity-oracle-check:
+	sh tools/entity_oracle/run.sh --check
 
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py

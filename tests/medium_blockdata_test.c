@@ -793,6 +793,7 @@ static const Mc777AttributeDef expected_attributes[MC777_ATTR_COUNT] = {
     {"minecraft:block_break_speed", 7, 1.0, 0.0, 1024.0},
     {"minecraft:mining_efficiency", 24, 0.0, 0.0, 1024.0},
     {"minecraft:submerged_mining_speed", 34, 0.2, 0.0, 20.0},
+    {"minecraft:attack_speed", 5, 4.0, 0.0, 1024.0},
 };
 
 /* MobEffects.* in Mc777EffectId order: key, BuiltInRegistries.MOB_EFFECT id */

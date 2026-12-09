@@ -2831,6 +2831,54 @@ typedef struct {
 bool mc_local_player_pick(McLocalPlayer *player, McBlockTarget *target,
     McError *error);
 
+/* The entity under the crosshair (Minecraft.hitResult of type ENTITY, from
+ * LocalPlayer.raycastHitResult: ProjectileUtil.getEntityHitResult over the
+ * tracked entities with their bounding boxes, pick radius and block occlusion,
+ * filtered by the entity interaction range). hit is false when the target is a
+ * block or a miss; x/y/z is the hit point. Fails like mc_local_player_pick. */
+typedef struct {
+    bool hit;
+    int32_t entity_id;
+    int32_t type_id;                 /* BuiltInRegistries.ENTITY_TYPE id */
+    double x, y, z;
+} McEntityTarget;
+
+bool mc_local_player_pick_entity(McLocalPlayer *player, McEntityTarget *target,
+    McError *error);
+
+/* Player.getAttackStrengthScale(partial): the attack cooldown scale 0..1 from
+ * the ticks since the last attack and the ATTACK_SPEED attribute. */
+float mc_local_player_attack_strength(McLocalPlayer *player, float partial);
+
+/* Number of times the client swung its arm because of an attack or a
+ * predicted interaction (LocalPlayer.swing calls). */
+int32_t mc_local_player_swing_count(const McLocalPlayer *player);
+
+/* The Scoreboard name (GameProfile name) of the local player; the team
+ * collision rules of ClientboundSetPlayerTeamPacket look it up. Without a
+ * name the local player belongs to no team. name is at most 47 bytes. */
+bool mc_local_player_set_name(McLocalPlayer *player, const char *name);
+
+/* A client-side entity other than the local player, as the client holds it. */
+typedef struct {
+    int32_t entity_id;
+    int32_t type_id;                 /* BuiltInRegistries.ENTITY_TYPE id */
+    double x, y, z;                  /* Entity.position */
+    double delta_x, delta_y, delta_z;
+    float y_rot, x_rot;
+    double min_x, min_y, min_z, max_x, max_y, max_z; /* Entity.getBoundingBox */
+    float width, height;             /* EntityDimensions */
+    float health;                    /* LivingEntity DATA_HEALTH_ID */
+    uint8_t pose;                    /* Pose ordinal */
+    bool baby;
+    bool alive;
+    bool interpolating;              /* a stepped interpolation is in progress */
+} McEntityState;
+
+bool mc_world_entity_state(const McWorld *world, int32_t entity_id,
+    McEntityState *state);
+size_t mc_world_entity_count(const McWorld *world);
+
 /* True while a predicted block change at x/y/z waits for block_changed_ack
  * (BlockStatePredictionHandler.serverVerifiedStates). */
 bool mc_world_is_predicting_block(const McWorld *world, int32_t x, int32_t y,
