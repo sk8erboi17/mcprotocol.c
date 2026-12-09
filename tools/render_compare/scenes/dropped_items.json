@@ -1,0 +1,20 @@
+{
+  "description": "Dropped item entities (diamond, blocks, pickaxe, torch, apple) on the ground",
+  "setup": [
+    "summon item {x}.5 {y} {z+3}.5 {Item:{id:\"minecraft:diamond\",count:1},PickupDelay:32767s,Age:-32768s}",
+    "summon item {x+1}.5 {y} {z+4}.5 {Item:{id:\"minecraft:grass_block\",count:3},PickupDelay:32767s,Age:-32768s}",
+    "summon item {x-2}.5 {y} {z+4}.5 {Item:{id:\"minecraft:diamond_pickaxe\",count:1},PickupDelay:32767s,Age:-32768s}",
+    "summon item {x}.5 {y} {z+5}.5 {Item:{id:\"minecraft:torch\",count:1},PickupDelay:32767s,Age:-32768s}",
+    "summon item {x+3}.5 {y} {z+5}.5 {Item:{id:\"minecraft:apple\",count:1},PickupDelay:32767s,Age:-32768s}"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": 25
+  },
+  "time": 6000
+}

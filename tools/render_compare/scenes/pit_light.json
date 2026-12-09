@@ -1,0 +1,24 @@
+{
+  "floor": -40,
+  "description": "Looking down into a 7 deep pit with torch, lantern, glowstone, a dark side tunnel and lava",
+  "setup": [
+    "fill {x-3} {y-7} {z+1} {x+3} {y-1} {z+8} air",
+    "fill {x-3} {y-8} {z+1} {x+3} {y-8} {z+8} stone",
+    "fill {x-1} {y-5} {z+9} {x-1} {y-4} {z+14} air",
+    "fill {x+2} {y-7} {z+7} {x+3} {y-7} {z+8} lava",
+    "setblock {x-3} {y-3} {z+5} glowstone",
+    "setblock {x+3} {y-5} {z+4} lantern",
+    "setblock {x} {y-7} {z+3} torch",
+    "fill {x+1} {y} {z+1} {x+3} {y} {z+1} stone"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": 60
+  },
+  "time": 6000
+}

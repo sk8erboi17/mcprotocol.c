@@ -1,0 +1,12 @@
+{
+  "description": "Flat grass with a stone pillar, a pond and an oak tree; empty hand",
+  "time": 6000,
+  "setup": [
+    "fill {x+3} {y} {z+6} {x+4} {y+2} {z+7} stone",
+    "fill {x-6} {y-1} {z+5} {x-3} {y-1} {z+9} water",
+    "fill {x-6} {y-2} {z+5} {x-3} {y-2} {z+9} sand",
+    "fill {x} {y} {z+10} {x} {y+4} {z+10} oak_log",
+    "fill {x-2} {y+3} {z+8} {x+2} {y+5} {z+12} oak_leaves"
+  ],
+  "player": {"pos": [0, 0, 0], "yaw": 0, "pitch": 10}
+}
