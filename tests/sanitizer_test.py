@@ -18,6 +18,7 @@ LINKED_TESTS = (
     "stream_test",
     "typed_packet_test",
     "scoreboard_test",
+    "item_component_test",
     "player_projection_test",
     "envelope_test",
     "canonical_test",

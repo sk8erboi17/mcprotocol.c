@@ -554,9 +554,87 @@ static void test_push(void)
     fixture_close(&f);
 }
 
+/* ---- set_equipment of a player holding items with data components ---- */
+
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static int32_t entity_type_by_key(const char *key)
+{
+    for (int32_t i = 0; i < 161; i++) {
+        if (strcmp(mc777_gen_inv_reg_entity_type[i], key) == 0) return i;
+    }
+    return -1;
+}
+
+/* A player another client sees holds a filled map (map_id, and map_id with the
+ * post-processing flag), a damaged named sword and a damaged chestplate. The
+ * packets are what the vanilla 26.3 codecs write (tools/component_oracle); the
+ * session must apply them, not treat them as a decode error, and keep the item
+ * ids. */
+static void test_equipment_with_components(void)
+{
+    FILE *file = fopen("tests/fixtures/components/equipment.tsv", "r");
+    check(file != NULL, "equipment fixture present");
+    if (file == NULL) return;
+    McWorld *world = bare_world();
+    check(world != NULL, "equipment: world");
+    const int32_t player_type = entity_type_by_key("minecraft:player");
+    check(player_type >= 0, "equipment: player entity type");
+    check(world != NULL && add_entity(world, 5, player_type, 0.0, 64.0, 0.0),
+        "equipment: player added");
+    const int32_t map_item = mc777_item_by_key("minecraft:filled_map");
+    const int32_t sword_item = mc777_item_by_key("minecraft:diamond_sword");
+    const int32_t chest_item = mc777_item_by_key("minecraft:iron_chestplate");
+    check(map_item > 0 && sword_item > 0 && chest_item > 0, "equipment: item ids");
+    char line[4096];
+    int applied = 0;
+    while (world != NULL && fgets(line, sizeof(line), file) != NULL) {
+        if (line[0] == '#') continue;
+        char name[96];
+        char hex[3900];
+        int packet_id = 0;
+        if (sscanf(line, "%95s %d:%3899s", name, &packet_id, hex) != 3) {
+            check(false, "equipment: fixture line");
+            continue;
+        }
+        unsigned char body[1900];
+        size_t size = 0U;
+        for (const char *h = hex; h[0] != '\0' && h[1] != '\0' && size < sizeof(body); h += 2) {
+            body[size++] = (unsigned char)(hex_digit(h[0]) * 16 + hex_digit(h[1]));
+        }
+        McError error;
+        mc_error_clear(&error);
+        check(packet_id == MC777_ENT_CB_SET_EQUIPMENT, "equipment: packet id");
+        const bool ok = mc_world_apply_packet(world, packet_id, body, size, &error);
+        if (!ok) fprintf(stderr, "equipment %s: apply failed (error %d at %zu)\n", name, (int)error.code, error.offset);
+        check(ok, name);
+        applied++;
+        const size_t index = mc777_world_entity_find(world, 5);
+        check(index != SIZE_MAX, "equipment: player tracked");
+        if (index == SIZE_MAX) continue;
+        const int32_t *items = world->entities[index].equipment_item;
+        if (strcmp(name, "filled_map_mainhand") == 0) {
+            check(items[MC_EQUIPMENT_MAIN_HAND] == map_item, "equipment: filled map in the main hand");
+        } else {
+            check(items[MC_EQUIPMENT_MAIN_HAND] == sword_item, "equipment: sword in the main hand");
+            check(items[MC_EQUIPMENT_OFF_HAND] == map_item, "equipment: filled map in the off hand");
+            check(items[MC_EQUIPMENT_CHEST] == chest_item, "equipment: chestplate worn");
+        }
+    }
+    fclose(file);
+    check(applied == 2, "equipment: both packets applied");
+    mc_world_destroy(world);
+}
+
 int main(void)
 {
     test_oracle_trace();
+    test_equipment_with_components();
     test_aim_and_attack();
     test_interact();
     test_push();

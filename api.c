@@ -4798,22 +4798,19 @@ bool mc_reader_plain_item(McReader *reader, int protocol,
         *count = encoded_count;
         return true;
     }
-    int32_t encoded_count = -1;
-    if (!mc_reader_varint(reader, &encoded_count)
-        || encoded_count < 0 || encoded_count > 127) {
-        return plain_item_failure(reader);
+    /* 1.20.5+: id and count only. The data components (map_id, enchantments,
+     * damage, a custom name, trims...) are validated with the release's
+     * component codec and consumed, so a stack another player holds or wears
+     * never makes the whole packet undecodable; callers that want the
+     * components read the stack with mc_reader_item_stack. */
+    McItemStackView stack = {0};
+    if (!mc_reader_item_stack(reader, protocol, MC_ITEM_WIRE_FULL, &stack)) {
+        return false;
     }
-    if (encoded_count == 0) return true;
-    int32_t encoded_item = 0;
-    int32_t added = -1;
-    int32_t removed = -1;
-    if (!mc_reader_varint(reader, &encoded_item) || encoded_item <= 0
-        || !mc_reader_varint(reader, &added) || added != 0
-        || !mc_reader_varint(reader, &removed) || removed != 0) {
-        return plain_item_failure(reader);
+    if (stack.present) {
+        *item_id = stack.item_id;
+        *count = stack.count;
     }
-    *item_id = encoded_item;
-    *count = encoded_count;
     return true;
 }
 
@@ -21089,6 +21086,13 @@ static bool mc_generated_skip_slot_component_type(McReader *reader,
  * (5 trident, 11 spear); the minecraft-data 26.1 base still had the older
  * 11-value list. Re-verified against ViaVersion 5.12.3 and PacketEvents
  * 2.15.0.
+ * Checked component by component against the real 26.3 codecs
+ * (tests/item_component_test.c, fixture from tools/component_oracle): the
+ * 26.1 base had damage_resistant and provides_banner_patterns as a plain
+ * string (26.3: a HolderSet, VarInt n+1 with 0 = tag identifier),
+ * blocks_attacks.bypassedBy likewise, and damage_type, chicken/variant,
+ * chicken/sound_variant and zombie_nautilus/variant as an inline-able holder
+ * (26.3: a plain registry VarInt).
  * Regenerate with tools/schema_compiler.py ComponentValidatorCompiler(doc, 777)
  * and the mc_generated_777 -> mc_derived_777 prefix rename. */
 /* Complete bounded Slot component validator for protocol 777. */
@@ -21096,7 +21100,6 @@ static bool mc_derived_777_component_armor_trim_material26_3(McReader *reader, u
 static bool mc_derived_777_component_armor_trim_pattern(McReader *reader, unsigned int depth);
 static bool mc_derived_777_component_banner_pattern(McReader *reader, unsigned int depth);
 static bool mc_derived_777_component_banner_pattern_layer(McReader *reader, unsigned int depth);
-static bool mc_derived_777_component_damage_type_data(McReader *reader, unsigned int depth);
 static bool mc_derived_777_component_data_component_matchers(McReader *reader, unsigned int depth);
 static bool mc_derived_777_component_dye_color(McReader *reader, unsigned int depth);
 static bool mc_derived_777_component_entity_metadata_painting_variant(McReader *reader, unsigned int depth);
@@ -21181,37 +21184,6 @@ static bool mc_derived_777_component_banner_pattern_layer(McReader *reader, unsi
     }
     int32_t mc_color_id_2 = 0;
     if (!mc_reader_varint(reader, &mc_color_id_2)) return false;
-    return true;
-}
-
-static bool mc_derived_777_component_damage_type_data(McReader *reader, unsigned int depth)
-{
-    if (reader == NULL) return false;
-    if (depth > MC_MAX_NBT_DEPTH) {
-        return reader_fail(reader, MC_ERROR_NBT_DEPTH, reader->offset);
-    }
-    McBytes mc_msg_id_1;
-    if (!mc_reader_string(reader, &mc_msg_id_1)) return false;
-    int32_t mc_scaling_2 = 0;
-    if (!mc_reader_varint(reader, &mc_scaling_2)) return false;
-    if (mc_scaling_2 != 0 && mc_scaling_2 != 1 && mc_scaling_2 != 2) {
-        return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
-    }
-    float mc_exhaustion_3 = 0;
-    if (!mc_reader_float(reader, &mc_exhaustion_3)) return false;
-    if (!isfinite(mc_exhaustion_3)) {
-        return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
-    }
-    int32_t mc_effects_4 = 0;
-    if (!mc_reader_varint(reader, &mc_effects_4)) return false;
-    if (mc_effects_4 != 0 && mc_effects_4 != 1 && mc_effects_4 != 2 && mc_effects_4 != 3 && mc_effects_4 != 4 && mc_effects_4 != 5) {
-        return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
-    }
-    int32_t mc_death_message_type_5 = 0;
-    if (!mc_reader_varint(reader, &mc_death_message_type_5)) return false;
-    if (mc_death_message_type_5 != 0 && mc_death_message_type_5 != 1 && mc_death_message_type_5 != 2) {
-        return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
-    }
     return true;
 }
 
@@ -21904,396 +21876,382 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
         }
     }
     else if (mc_type_1 == 8) {
-        bool mc_has_holder_12 = false;
-        if (!mc_reader_bool(reader, &mc_has_holder_12)) return false;
-        if (mc_has_holder_12 == 0) {
-            McBytes mc_damage_type_branch_0_13;
-            if (!mc_reader_string(reader, &mc_damage_type_branch_0_13)) return false;
-        }
-        else if (mc_has_holder_12 == 1) {
-            int32_t mc_damage_type_branch_1_holder_14 = -1;
-            if (!mc_reader_varint(reader, &mc_damage_type_branch_1_holder_14) || mc_damage_type_branch_1_holder_14 < 0) {
-                return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
-            }
-            if (mc_damage_type_branch_1_holder_14 == 0) {
-                if (!mc_derived_777_component_damage_type_data(reader, depth + 1U)) return false;
-            }
-        }
+        int32_t mc_data_branch_8_12 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_8_12)) return false;
     }
     else if (mc_type_1 == 9) {
         if (!mc_reader_nbt(reader, false, NULL)) return false;
     }
     else if (mc_type_1 == 10) {
-        McBytes mc_data_branch_10_16;
-        if (!mc_reader_string(reader, &mc_data_branch_10_16)) return false;
+        McBytes mc_data_branch_10_14;
+        if (!mc_reader_string(reader, &mc_data_branch_10_14)) return false;
     }
     else if (mc_type_1 == 11) {
-        int32_t mc_data_branch_11_count_17 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_11_count_17)) return false;
-        if (mc_data_branch_11_count_17 < 0
-            || (uint64_t)mc_data_branch_11_count_17 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_data_branch_11_count_15 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_11_count_15)) return false;
+        if (mc_data_branch_11_count_15 < 0
+            || (uint64_t)mc_data_branch_11_count_15 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_data_branch_11_bounded_count_18 = (uint32_t)mc_data_branch_11_count_17;
-        for (uint32_t mc_data_branch_11_index_19 = 0U; mc_data_branch_11_index_19 < mc_data_branch_11_bounded_count_18; ++mc_data_branch_11_index_19) {
+        const uint32_t mc_data_branch_11_bounded_count_16 = (uint32_t)mc_data_branch_11_count_15;
+        for (uint32_t mc_data_branch_11_index_17 = 0U; mc_data_branch_11_index_17 < mc_data_branch_11_bounded_count_16; ++mc_data_branch_11_index_17) {
             if (!mc_reader_nbt(reader, false, NULL)) return false;
         }
     }
     else if (mc_type_1 == 12) {
-        int32_t mc_data_branch_12_21 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_12_21)) return false;
-        if (mc_data_branch_12_21 != 0 && mc_data_branch_12_21 != 1 && mc_data_branch_12_21 != 2 && mc_data_branch_12_21 != 3) {
+        int32_t mc_data_branch_12_19 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_12_19)) return false;
+        if (mc_data_branch_12_19 != 0 && mc_data_branch_12_19 != 1 && mc_data_branch_12_19 != 2 && mc_data_branch_12_19 != 3) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
     }
     else if (mc_type_1 == 13) {
-        int32_t mc_enchantments_count_22 = 0;
-        if (!mc_reader_varint(reader, &mc_enchantments_count_22)) return false;
-        if (mc_enchantments_count_22 < 0
-            || (uint64_t)mc_enchantments_count_22 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_enchantments_count_20 = 0;
+        if (!mc_reader_varint(reader, &mc_enchantments_count_20)) return false;
+        if (mc_enchantments_count_20 < 0
+            || (uint64_t)mc_enchantments_count_20 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_enchantments_bounded_count_23 = (uint32_t)mc_enchantments_count_22;
-        for (uint32_t mc_enchantments_index_24 = 0U; mc_enchantments_index_24 < mc_enchantments_bounded_count_23; ++mc_enchantments_index_24) {
-            int32_t mc_id_25 = 0;
-            if (!mc_reader_varint(reader, &mc_id_25)) return false;
-            int32_t mc_level_26 = 0;
-            if (!mc_reader_varint(reader, &mc_level_26)) return false;
+        const uint32_t mc_enchantments_bounded_count_21 = (uint32_t)mc_enchantments_count_20;
+        for (uint32_t mc_enchantments_index_22 = 0U; mc_enchantments_index_22 < mc_enchantments_bounded_count_21; ++mc_enchantments_index_22) {
+            int32_t mc_id_23 = 0;
+            if (!mc_reader_varint(reader, &mc_id_23)) return false;
+            int32_t mc_level_24 = 0;
+            if (!mc_reader_varint(reader, &mc_level_24)) return false;
         }
     }
     else if (mc_type_1 == 14) {
-        int32_t mc_predicates_count_27 = 0;
-        if (!mc_reader_varint(reader, &mc_predicates_count_27)) return false;
-        if (mc_predicates_count_27 < 0
-            || (uint64_t)mc_predicates_count_27 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_predicates_count_25 = 0;
+        if (!mc_reader_varint(reader, &mc_predicates_count_25)) return false;
+        if (mc_predicates_count_25 < 0
+            || (uint64_t)mc_predicates_count_25 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_predicates_bounded_count_28 = (uint32_t)mc_predicates_count_27;
-        for (uint32_t mc_predicates_index_29 = 0U; mc_predicates_index_29 < mc_predicates_bounded_count_28; ++mc_predicates_index_29) {
+        const uint32_t mc_predicates_bounded_count_26 = (uint32_t)mc_predicates_count_25;
+        for (uint32_t mc_predicates_index_27 = 0U; mc_predicates_index_27 < mc_predicates_bounded_count_26; ++mc_predicates_index_27) {
             if (!mc_derived_777_component_item_block_predicate(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 15) {
-        int32_t mc_predicates_count_30 = 0;
-        if (!mc_reader_varint(reader, &mc_predicates_count_30)) return false;
-        if (mc_predicates_count_30 < 0
-            || (uint64_t)mc_predicates_count_30 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_predicates_count_28 = 0;
+        if (!mc_reader_varint(reader, &mc_predicates_count_28)) return false;
+        if (mc_predicates_count_28 < 0
+            || (uint64_t)mc_predicates_count_28 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_predicates_bounded_count_31 = (uint32_t)mc_predicates_count_30;
-        for (uint32_t mc_predicates_index_32 = 0U; mc_predicates_index_32 < mc_predicates_bounded_count_31; ++mc_predicates_index_32) {
+        const uint32_t mc_predicates_bounded_count_29 = (uint32_t)mc_predicates_count_28;
+        for (uint32_t mc_predicates_index_30 = 0U; mc_predicates_index_30 < mc_predicates_bounded_count_29; ++mc_predicates_index_30) {
             if (!mc_derived_777_component_item_block_predicate(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 16) {
-        int32_t mc_data_branch_16_count_33 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_16_count_33)) return false;
-        if (mc_data_branch_16_count_33 < 0
-            || (uint64_t)mc_data_branch_16_count_33 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_data_branch_16_count_31 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_16_count_31)) return false;
+        if (mc_data_branch_16_count_31 < 0
+            || (uint64_t)mc_data_branch_16_count_31 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_data_branch_16_bounded_count_34 = (uint32_t)mc_data_branch_16_count_33;
-        for (uint32_t mc_data_branch_16_index_35 = 0U; mc_data_branch_16_index_35 < mc_data_branch_16_bounded_count_34; ++mc_data_branch_16_index_35) {
-            int32_t mc_type_id_36 = 0;
-            if (!mc_reader_varint(reader, &mc_type_id_36)) return false;
-            McBytes mc_name_37;
-            if (!mc_reader_string(reader, &mc_name_37)) return false;
-            double mc_value_38 = 0;
-            if (!mc_reader_double(reader, &mc_value_38)) return false;
-            if (!isfinite(mc_value_38)) {
+        const uint32_t mc_data_branch_16_bounded_count_32 = (uint32_t)mc_data_branch_16_count_31;
+        for (uint32_t mc_data_branch_16_index_33 = 0U; mc_data_branch_16_index_33 < mc_data_branch_16_bounded_count_32; ++mc_data_branch_16_index_33) {
+            int32_t mc_type_id_34 = 0;
+            if (!mc_reader_varint(reader, &mc_type_id_34)) return false;
+            McBytes mc_name_35;
+            if (!mc_reader_string(reader, &mc_name_35)) return false;
+            double mc_value_36 = 0;
+            if (!mc_reader_double(reader, &mc_value_36)) return false;
+            if (!isfinite(mc_value_36)) {
                 return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            int32_t mc_operation_39 = 0;
-            if (!mc_reader_varint(reader, &mc_operation_39)) return false;
-            if (mc_operation_39 != 0 && mc_operation_39 != 1 && mc_operation_39 != 2) {
+            int32_t mc_operation_37 = 0;
+            if (!mc_reader_varint(reader, &mc_operation_37)) return false;
+            if (mc_operation_37 != 0 && mc_operation_37 != 1 && mc_operation_37 != 2) {
                 return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            int32_t mc_slot_40 = 0;
-            if (!mc_reader_varint(reader, &mc_slot_40)) return false;
-            if (mc_slot_40 != 0 && mc_slot_40 != 1 && mc_slot_40 != 2 && mc_slot_40 != 3 && mc_slot_40 != 4 && mc_slot_40 != 5 && mc_slot_40 != 6 && mc_slot_40 != 7 && mc_slot_40 != 8 && mc_slot_40 != 9 && mc_slot_40 != 10) {
+            int32_t mc_slot_38 = 0;
+            if (!mc_reader_varint(reader, &mc_slot_38)) return false;
+            if (mc_slot_38 != 0 && mc_slot_38 != 1 && mc_slot_38 != 2 && mc_slot_38 != 3 && mc_slot_38 != 4 && mc_slot_38 != 5 && mc_slot_38 != 6 && mc_slot_38 != 7 && mc_slot_38 != 8 && mc_slot_38 != 9 && mc_slot_38 != 10) {
                 return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            int32_t mc_type_41 = 0;
-            if (!mc_reader_varint(reader, &mc_type_41)) return false;
-            if (mc_type_41 != 0 && mc_type_41 != 1 && mc_type_41 != 2) {
+            int32_t mc_type_39 = 0;
+            if (!mc_reader_varint(reader, &mc_type_39)) return false;
+            if (mc_type_39 != 0 && mc_type_39 != 1 && mc_type_39 != 2) {
                 return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            if (mc_type_41 == 2) {
+            if (mc_type_39 == 2) {
                 if (!mc_reader_nbt(reader, false, NULL)) return false;
             }
         }
     }
     else if (mc_type_1 == 17) {
-        int32_t mc_floats_count_43 = 0;
-        if (!mc_reader_varint(reader, &mc_floats_count_43)) return false;
-        if (mc_floats_count_43 < 0
-            || (uint64_t)mc_floats_count_43 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_floats_count_41 = 0;
+        if (!mc_reader_varint(reader, &mc_floats_count_41)) return false;
+        if (mc_floats_count_41 < 0
+            || (uint64_t)mc_floats_count_41 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_floats_bounded_count_44 = (uint32_t)mc_floats_count_43;
-        for (uint32_t mc_floats_index_45 = 0U; mc_floats_index_45 < mc_floats_bounded_count_44; ++mc_floats_index_45) {
-            float mc_floats_element_46 = 0;
-            if (!mc_reader_float(reader, &mc_floats_element_46)) return false;
-            if (!isfinite(mc_floats_element_46)) {
+        const uint32_t mc_floats_bounded_count_42 = (uint32_t)mc_floats_count_41;
+        for (uint32_t mc_floats_index_43 = 0U; mc_floats_index_43 < mc_floats_bounded_count_42; ++mc_floats_index_43) {
+            float mc_floats_element_44 = 0;
+            if (!mc_reader_float(reader, &mc_floats_element_44)) return false;
+            if (!isfinite(mc_floats_element_44)) {
                 return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
         }
-        int32_t mc_flags_count_47 = 0;
-        if (!mc_reader_varint(reader, &mc_flags_count_47)) return false;
-        if (mc_flags_count_47 < 0
-            || (uint64_t)mc_flags_count_47 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_flags_count_45 = 0;
+        if (!mc_reader_varint(reader, &mc_flags_count_45)) return false;
+        if (mc_flags_count_45 < 0
+            || (uint64_t)mc_flags_count_45 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_flags_bounded_count_48 = (uint32_t)mc_flags_count_47;
-        for (uint32_t mc_flags_index_49 = 0U; mc_flags_index_49 < mc_flags_bounded_count_48; ++mc_flags_index_49) {
-            bool mc_flags_element_50 = false;
-            if (!mc_reader_bool(reader, &mc_flags_element_50)) return false;
+        const uint32_t mc_flags_bounded_count_46 = (uint32_t)mc_flags_count_45;
+        for (uint32_t mc_flags_index_47 = 0U; mc_flags_index_47 < mc_flags_bounded_count_46; ++mc_flags_index_47) {
+            bool mc_flags_element_48 = false;
+            if (!mc_reader_bool(reader, &mc_flags_element_48)) return false;
         }
-        int32_t mc_strings_count_51 = 0;
-        if (!mc_reader_varint(reader, &mc_strings_count_51)) return false;
-        if (mc_strings_count_51 < 0
-            || (uint64_t)mc_strings_count_51 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_strings_count_49 = 0;
+        if (!mc_reader_varint(reader, &mc_strings_count_49)) return false;
+        if (mc_strings_count_49 < 0
+            || (uint64_t)mc_strings_count_49 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_strings_bounded_count_52 = (uint32_t)mc_strings_count_51;
-        for (uint32_t mc_strings_index_53 = 0U; mc_strings_index_53 < mc_strings_bounded_count_52; ++mc_strings_index_53) {
-            McBytes mc_strings_element_54;
-            if (!mc_reader_string(reader, &mc_strings_element_54)) return false;
+        const uint32_t mc_strings_bounded_count_50 = (uint32_t)mc_strings_count_49;
+        for (uint32_t mc_strings_index_51 = 0U; mc_strings_index_51 < mc_strings_bounded_count_50; ++mc_strings_index_51) {
+            McBytes mc_strings_element_52;
+            if (!mc_reader_string(reader, &mc_strings_element_52)) return false;
         }
-        int32_t mc_colors_count_55 = 0;
-        if (!mc_reader_varint(reader, &mc_colors_count_55)) return false;
-        if (mc_colors_count_55 < 0
-            || (uint64_t)mc_colors_count_55 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_colors_count_53 = 0;
+        if (!mc_reader_varint(reader, &mc_colors_count_53)) return false;
+        if (mc_colors_count_53 < 0
+            || (uint64_t)mc_colors_count_53 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_colors_bounded_count_56 = (uint32_t)mc_colors_count_55;
-        for (uint32_t mc_colors_index_57 = 0U; mc_colors_index_57 < mc_colors_bounded_count_56; ++mc_colors_index_57) {
-            int32_t mc_colors_element_58 = 0;
-            if (!mc_reader_i32(reader, &mc_colors_element_58)) return false;
+        const uint32_t mc_colors_bounded_count_54 = (uint32_t)mc_colors_count_53;
+        for (uint32_t mc_colors_index_55 = 0U; mc_colors_index_55 < mc_colors_bounded_count_54; ++mc_colors_index_55) {
+            int32_t mc_colors_element_56 = 0;
+            if (!mc_reader_i32(reader, &mc_colors_element_56)) return false;
         }
     }
     else if (mc_type_1 == 18) {
-        bool mc_hide_tooltip_59 = false;
-        if (!mc_reader_bool(reader, &mc_hide_tooltip_59)) return false;
-        int32_t mc_hidden_components_count_60 = 0;
-        if (!mc_reader_varint(reader, &mc_hidden_components_count_60)) return false;
-        if (mc_hidden_components_count_60 < 0
-            || (uint64_t)mc_hidden_components_count_60 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        bool mc_hide_tooltip_57 = false;
+        if (!mc_reader_bool(reader, &mc_hide_tooltip_57)) return false;
+        int32_t mc_hidden_components_count_58 = 0;
+        if (!mc_reader_varint(reader, &mc_hidden_components_count_58)) return false;
+        if (mc_hidden_components_count_58 < 0
+            || (uint64_t)mc_hidden_components_count_58 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_hidden_components_bounded_count_61 = (uint32_t)mc_hidden_components_count_60;
-        for (uint32_t mc_hidden_components_index_62 = 0U; mc_hidden_components_index_62 < mc_hidden_components_bounded_count_61; ++mc_hidden_components_index_62) {
-            int32_t mc_hidden_components_element_63 = 0;
-            if (!mc_reader_varint(reader, &mc_hidden_components_element_63)) return false;
+        const uint32_t mc_hidden_components_bounded_count_59 = (uint32_t)mc_hidden_components_count_58;
+        for (uint32_t mc_hidden_components_index_60 = 0U; mc_hidden_components_index_60 < mc_hidden_components_bounded_count_59; ++mc_hidden_components_index_60) {
+            int32_t mc_hidden_components_element_61 = 0;
+            if (!mc_reader_varint(reader, &mc_hidden_components_element_61)) return false;
         }
     }
     else if (mc_type_1 == 19) {
-        int32_t mc_data_branch_19_64 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_19_64)) return false;
+        int32_t mc_data_branch_19_62 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_19_62)) return false;
     }
     else if (mc_type_1 == 20) {
     }
     else if (mc_type_1 == 21) {
-        bool mc_data_branch_21_66 = false;
-        if (!mc_reader_bool(reader, &mc_data_branch_21_66)) return false;
+        bool mc_data_branch_21_64 = false;
+        if (!mc_reader_bool(reader, &mc_data_branch_21_64)) return false;
     }
     else if (mc_type_1 == 22) {
         if (!mc_reader_nbt(reader, false, NULL)) return false;
     }
     else if (mc_type_1 == 23) {
-        int32_t mc_nutrition_68 = 0;
-        if (!mc_reader_varint(reader, &mc_nutrition_68)) return false;
-        float mc_saturation_modifier_69 = 0;
-        if (!mc_reader_float(reader, &mc_saturation_modifier_69)) return false;
-        if (!isfinite(mc_saturation_modifier_69)) {
+        int32_t mc_nutrition_66 = 0;
+        if (!mc_reader_varint(reader, &mc_nutrition_66)) return false;
+        float mc_saturation_modifier_67 = 0;
+        if (!mc_reader_float(reader, &mc_saturation_modifier_67)) return false;
+        if (!isfinite(mc_saturation_modifier_67)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        bool mc_can_always_eat_70 = false;
-        if (!mc_reader_bool(reader, &mc_can_always_eat_70)) return false;
+        bool mc_can_always_eat_68 = false;
+        if (!mc_reader_bool(reader, &mc_can_always_eat_68)) return false;
     }
     else if (mc_type_1 == 24) {
-        float mc_consume_seconds_71 = 0;
-        if (!mc_reader_float(reader, &mc_consume_seconds_71)) return false;
-        if (!isfinite(mc_consume_seconds_71)) {
+        float mc_consume_seconds_69 = 0;
+        if (!mc_reader_float(reader, &mc_consume_seconds_69)) return false;
+        if (!isfinite(mc_consume_seconds_69)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        int32_t mc_animation_72 = 0;
-        if (!mc_reader_varint(reader, &mc_animation_72)) return false;
-        if (mc_animation_72 != 0 && mc_animation_72 != 1 && mc_animation_72 != 2 && mc_animation_72 != 3 && mc_animation_72 != 4 && mc_animation_72 != 5 && mc_animation_72 != 6 && mc_animation_72 != 7 && mc_animation_72 != 8 && mc_animation_72 != 9 && mc_animation_72 != 10 && mc_animation_72 != 11) {
+        int32_t mc_animation_70 = 0;
+        if (!mc_reader_varint(reader, &mc_animation_70)) return false;
+        if (mc_animation_70 != 0 && mc_animation_70 != 1 && mc_animation_70 != 2 && mc_animation_70 != 3 && mc_animation_70 != 4 && mc_animation_70 != 5 && mc_animation_70 != 6 && mc_animation_70 != 7 && mc_animation_70 != 8 && mc_animation_70 != 9 && mc_animation_70 != 10 && mc_animation_70 != 11) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
         if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
-        bool mc_makes_particles_73 = false;
-        if (!mc_reader_bool(reader, &mc_makes_particles_73)) return false;
-        int32_t mc_effects_count_74 = 0;
-        if (!mc_reader_varint(reader, &mc_effects_count_74)) return false;
-        if (mc_effects_count_74 < 0
-            || (uint64_t)mc_effects_count_74 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        bool mc_makes_particles_71 = false;
+        if (!mc_reader_bool(reader, &mc_makes_particles_71)) return false;
+        int32_t mc_effects_count_72 = 0;
+        if (!mc_reader_varint(reader, &mc_effects_count_72)) return false;
+        if (mc_effects_count_72 < 0
+            || (uint64_t)mc_effects_count_72 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_effects_bounded_count_75 = (uint32_t)mc_effects_count_74;
-        for (uint32_t mc_effects_index_76 = 0U; mc_effects_index_76 < mc_effects_bounded_count_75; ++mc_effects_index_76) {
+        const uint32_t mc_effects_bounded_count_73 = (uint32_t)mc_effects_count_72;
+        for (uint32_t mc_effects_index_74 = 0U; mc_effects_index_74 < mc_effects_bounded_count_73; ++mc_effects_index_74) {
             if (!mc_derived_777_component_item_consume_effect26_3(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 25) {
-        int32_t mc_item_id_77 = 0;
-        if (!mc_reader_varint(reader, &mc_item_id_77)) return false;
-        int32_t mc_item_count_78 = 0;
-        if (!mc_reader_varint(reader, &mc_item_count_78)) return false;
-        int32_t mc_added_component_count_79 = 0;
-        if (!mc_reader_varint(reader, &mc_added_component_count_79)) return false;
-        int32_t mc_removed_component_count_80 = 0;
-        if (!mc_reader_varint(reader, &mc_removed_component_count_80)) return false;
-        if (mc_added_component_count_79 < 0
-            || (uint64_t)mc_added_component_count_79 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_item_id_75 = 0;
+        if (!mc_reader_varint(reader, &mc_item_id_75)) return false;
+        int32_t mc_item_count_76 = 0;
+        if (!mc_reader_varint(reader, &mc_item_count_76)) return false;
+        int32_t mc_added_component_count_77 = 0;
+        if (!mc_reader_varint(reader, &mc_added_component_count_77)) return false;
+        int32_t mc_removed_component_count_78 = 0;
+        if (!mc_reader_varint(reader, &mc_removed_component_count_78)) return false;
+        if (mc_added_component_count_77 < 0
+            || (uint64_t)mc_added_component_count_77 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_components_bounded_count_81 = (uint32_t)mc_added_component_count_79;
-        for (uint32_t mc_components_index_82 = 0U; mc_components_index_82 < mc_components_bounded_count_81; ++mc_components_index_82) {
+        const uint32_t mc_components_bounded_count_79 = (uint32_t)mc_added_component_count_77;
+        for (uint32_t mc_components_index_80 = 0U; mc_components_index_80 < mc_components_bounded_count_79; ++mc_components_index_80) {
             if (!mc_derived_777_component_slot_component(reader, depth + 1U)) return false;
         }
-        if (mc_removed_component_count_80 < 0
-            || (uint64_t)mc_removed_component_count_80 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        if (mc_removed_component_count_78 < 0
+            || (uint64_t)mc_removed_component_count_78 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_remove_components_bounded_count_83 = (uint32_t)mc_removed_component_count_80;
-        for (uint32_t mc_remove_components_index_84 = 0U; mc_remove_components_index_84 < mc_remove_components_bounded_count_83; ++mc_remove_components_index_84) {
+        const uint32_t mc_remove_components_bounded_count_81 = (uint32_t)mc_removed_component_count_78;
+        for (uint32_t mc_remove_components_index_82 = 0U; mc_remove_components_index_82 < mc_remove_components_bounded_count_81; ++mc_remove_components_index_82) {
             if (!mc_derived_777_component_slot_component_type(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 26) {
-        float mc_seconds_85 = 0;
-        if (!mc_reader_float(reader, &mc_seconds_85)) return false;
-        if (!isfinite(mc_seconds_85)) {
+        float mc_seconds_83 = 0;
+        if (!mc_reader_float(reader, &mc_seconds_83)) return false;
+        if (!isfinite(mc_seconds_83)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        bool mc_cooldown_group_present_86 = false;
-        if (!mc_reader_bool(reader, &mc_cooldown_group_present_86)) return false;
-        if (mc_cooldown_group_present_86) {
-            McBytes mc_cooldown_group_value_87;
-            if (!mc_reader_string(reader, &mc_cooldown_group_value_87)) return false;
+        bool mc_cooldown_group_present_84 = false;
+        if (!mc_reader_bool(reader, &mc_cooldown_group_present_84)) return false;
+        if (mc_cooldown_group_present_84) {
+            McBytes mc_cooldown_group_value_85;
+            if (!mc_reader_string(reader, &mc_cooldown_group_value_85)) return false;
         }
     }
     else if (mc_type_1 == 27) {
-        McBytes mc_data_branch_27_88;
-        if (!mc_reader_string(reader, &mc_data_branch_27_88)) return false;
+        if (!mc_derived_777_component_idset(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 28) {
-        int32_t mc_rules_count_89 = 0;
-        if (!mc_reader_varint(reader, &mc_rules_count_89)) return false;
-        if (mc_rules_count_89 < 0
-            || (uint64_t)mc_rules_count_89 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_rules_count_86 = 0;
+        if (!mc_reader_varint(reader, &mc_rules_count_86)) return false;
+        if (mc_rules_count_86 < 0
+            || (uint64_t)mc_rules_count_86 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_rules_bounded_count_90 = (uint32_t)mc_rules_count_89;
-        for (uint32_t mc_rules_index_91 = 0U; mc_rules_index_91 < mc_rules_bounded_count_90; ++mc_rules_index_91) {
+        const uint32_t mc_rules_bounded_count_87 = (uint32_t)mc_rules_count_86;
+        for (uint32_t mc_rules_index_88 = 0U; mc_rules_index_88 < mc_rules_bounded_count_87; ++mc_rules_index_88) {
             if (!mc_derived_777_component_idset(reader, depth + 1U)) return false;
-            bool mc_speed_present_92 = false;
-            if (!mc_reader_bool(reader, &mc_speed_present_92)) return false;
-            if (mc_speed_present_92) {
-                float mc_speed_value_93 = 0;
-                if (!mc_reader_float(reader, &mc_speed_value_93)) return false;
-                if (!isfinite(mc_speed_value_93)) {
+            bool mc_speed_present_89 = false;
+            if (!mc_reader_bool(reader, &mc_speed_present_89)) return false;
+            if (mc_speed_present_89) {
+                float mc_speed_value_90 = 0;
+                if (!mc_reader_float(reader, &mc_speed_value_90)) return false;
+                if (!isfinite(mc_speed_value_90)) {
                     return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
                 }
             }
-            bool mc_correct_drop_for_blocks_present_94 = false;
-            if (!mc_reader_bool(reader, &mc_correct_drop_for_blocks_present_94)) return false;
-            if (mc_correct_drop_for_blocks_present_94) {
-                bool mc_correct_drop_for_blocks_value_95 = false;
-                if (!mc_reader_bool(reader, &mc_correct_drop_for_blocks_value_95)) return false;
+            bool mc_correct_drop_for_blocks_present_91 = false;
+            if (!mc_reader_bool(reader, &mc_correct_drop_for_blocks_present_91)) return false;
+            if (mc_correct_drop_for_blocks_present_91) {
+                bool mc_correct_drop_for_blocks_value_92 = false;
+                if (!mc_reader_bool(reader, &mc_correct_drop_for_blocks_value_92)) return false;
             }
         }
-        float mc_default_mining_speed_96 = 0;
-        if (!mc_reader_float(reader, &mc_default_mining_speed_96)) return false;
-        if (!isfinite(mc_default_mining_speed_96)) {
+        float mc_default_mining_speed_93 = 0;
+        if (!mc_reader_float(reader, &mc_default_mining_speed_93)) return false;
+        if (!isfinite(mc_default_mining_speed_93)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        int32_t mc_damage_per_block_97 = 0;
-        if (!mc_reader_varint(reader, &mc_damage_per_block_97)) return false;
-        bool mc_can_destroy_blocks_in_creative_98 = false;
-        if (!mc_reader_bool(reader, &mc_can_destroy_blocks_in_creative_98)) return false;
+        int32_t mc_damage_per_block_94 = 0;
+        if (!mc_reader_varint(reader, &mc_damage_per_block_94)) return false;
+        bool mc_can_destroy_blocks_in_creative_95 = false;
+        if (!mc_reader_bool(reader, &mc_can_destroy_blocks_in_creative_95)) return false;
     }
     else if (mc_type_1 == 29) {
-        int32_t mc_item_damage_per_attack_99 = 0;
-        if (!mc_reader_varint(reader, &mc_item_damage_per_attack_99)) return false;
-        float mc_disable_blocking_for_seconds_100 = 0;
-        if (!mc_reader_float(reader, &mc_disable_blocking_for_seconds_100)) return false;
-        if (!isfinite(mc_disable_blocking_for_seconds_100)) {
+        int32_t mc_item_damage_per_attack_96 = 0;
+        if (!mc_reader_varint(reader, &mc_item_damage_per_attack_96)) return false;
+        float mc_disable_blocking_for_seconds_97 = 0;
+        if (!mc_reader_float(reader, &mc_disable_blocking_for_seconds_97)) return false;
+        if (!isfinite(mc_disable_blocking_for_seconds_97)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
     }
     else if (mc_type_1 == 30) {
-        float mc_min_range_101 = 0;
-        if (!mc_reader_float(reader, &mc_min_range_101)) return false;
-        if (!isfinite(mc_min_range_101)) {
+        float mc_min_range_98 = 0;
+        if (!mc_reader_float(reader, &mc_min_range_98)) return false;
+        if (!isfinite(mc_min_range_98)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_max_range_102 = 0;
-        if (!mc_reader_float(reader, &mc_max_range_102)) return false;
-        if (!isfinite(mc_max_range_102)) {
+        float mc_max_range_99 = 0;
+        if (!mc_reader_float(reader, &mc_max_range_99)) return false;
+        if (!isfinite(mc_max_range_99)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_min_creative_range_103 = 0;
-        if (!mc_reader_float(reader, &mc_min_creative_range_103)) return false;
-        if (!isfinite(mc_min_creative_range_103)) {
+        float mc_min_creative_range_100 = 0;
+        if (!mc_reader_float(reader, &mc_min_creative_range_100)) return false;
+        if (!isfinite(mc_min_creative_range_100)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_max_creative_range_104 = 0;
-        if (!mc_reader_float(reader, &mc_max_creative_range_104)) return false;
-        if (!isfinite(mc_max_creative_range_104)) {
+        float mc_max_creative_range_101 = 0;
+        if (!mc_reader_float(reader, &mc_max_creative_range_101)) return false;
+        if (!isfinite(mc_max_creative_range_101)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_hitbox_margin_105 = 0;
-        if (!mc_reader_float(reader, &mc_hitbox_margin_105)) return false;
-        if (!isfinite(mc_hitbox_margin_105)) {
+        float mc_hitbox_margin_102 = 0;
+        if (!mc_reader_float(reader, &mc_hitbox_margin_102)) return false;
+        if (!isfinite(mc_hitbox_margin_102)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_mob_factor_106 = 0;
-        if (!mc_reader_float(reader, &mc_mob_factor_106)) return false;
-        if (!isfinite(mc_mob_factor_106)) {
+        float mc_mob_factor_103 = 0;
+        if (!mc_reader_float(reader, &mc_mob_factor_103)) return false;
+        if (!isfinite(mc_mob_factor_103)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
     }
     else if (mc_type_1 == 31) {
-        int32_t mc_data_branch_31_107 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_31_107)) return false;
+        int32_t mc_data_branch_31_104 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_31_104)) return false;
     }
     else if (mc_type_1 == 32) {
-        int32_t mc_slot_108 = 0;
-        if (!mc_reader_varint(reader, &mc_slot_108)) return false;
-        if (mc_slot_108 != 0 && mc_slot_108 != 1 && mc_slot_108 != 2 && mc_slot_108 != 3 && mc_slot_108 != 4 && mc_slot_108 != 5 && mc_slot_108 != 6 && mc_slot_108 != 7) {
+        int32_t mc_slot_105 = 0;
+        if (!mc_reader_varint(reader, &mc_slot_105)) return false;
+        if (mc_slot_105 != 0 && mc_slot_105 != 1 && mc_slot_105 != 2 && mc_slot_105 != 3 && mc_slot_105 != 4 && mc_slot_105 != 5 && mc_slot_105 != 6 && mc_slot_105 != 7) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
         if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
-        bool mc_model_present_109 = false;
-        if (!mc_reader_bool(reader, &mc_model_present_109)) return false;
-        if (mc_model_present_109) {
-            McBytes mc_model_value_110;
-            if (!mc_reader_string(reader, &mc_model_value_110)) return false;
+        bool mc_model_present_106 = false;
+        if (!mc_reader_bool(reader, &mc_model_present_106)) return false;
+        if (mc_model_present_106) {
+            McBytes mc_model_value_107;
+            if (!mc_reader_string(reader, &mc_model_value_107)) return false;
         }
-        bool mc_camera_overlay_present_111 = false;
-        if (!mc_reader_bool(reader, &mc_camera_overlay_present_111)) return false;
-        if (mc_camera_overlay_present_111) {
-            McBytes mc_camera_overlay_value_112;
-            if (!mc_reader_string(reader, &mc_camera_overlay_value_112)) return false;
+        bool mc_camera_overlay_present_108 = false;
+        if (!mc_reader_bool(reader, &mc_camera_overlay_present_108)) return false;
+        if (mc_camera_overlay_present_108) {
+            McBytes mc_camera_overlay_value_109;
+            if (!mc_reader_string(reader, &mc_camera_overlay_value_109)) return false;
         }
-        bool mc_allowed_entities_present_113 = false;
-        if (!mc_reader_bool(reader, &mc_allowed_entities_present_113)) return false;
-        if (mc_allowed_entities_present_113) {
+        bool mc_allowed_entities_present_110 = false;
+        if (!mc_reader_bool(reader, &mc_allowed_entities_present_110)) return false;
+        if (mc_allowed_entities_present_110) {
             if (!mc_derived_777_component_idset(reader, depth + 1U)) return false;
         }
-        bool mc_dispensable_114 = false;
-        if (!mc_reader_bool(reader, &mc_dispensable_114)) return false;
-        bool mc_swappable_115 = false;
-        if (!mc_reader_bool(reader, &mc_swappable_115)) return false;
-        bool mc_damageable_116 = false;
-        if (!mc_reader_bool(reader, &mc_damageable_116)) return false;
-        bool mc_equip_on_interact_117 = false;
-        if (!mc_reader_bool(reader, &mc_equip_on_interact_117)) return false;
-        bool mc_shearable_118 = false;
-        if (!mc_reader_bool(reader, &mc_shearable_118)) return false;
+        bool mc_dispensable_111 = false;
+        if (!mc_reader_bool(reader, &mc_dispensable_111)) return false;
+        bool mc_swappable_112 = false;
+        if (!mc_reader_bool(reader, &mc_swappable_112)) return false;
+        bool mc_damageable_113 = false;
+        if (!mc_reader_bool(reader, &mc_damageable_113)) return false;
+        bool mc_equip_on_interact_114 = false;
+        if (!mc_reader_bool(reader, &mc_equip_on_interact_114)) return false;
+        bool mc_shearable_115 = false;
+        if (!mc_reader_bool(reader, &mc_shearable_115)) return false;
         if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 33) {
@@ -22302,386 +22260,385 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
     else if (mc_type_1 == 34) {
     }
     else if (mc_type_1 == 35) {
-        McBytes mc_data_branch_35_120;
-        if (!mc_reader_string(reader, &mc_data_branch_35_120)) return false;
+        McBytes mc_data_branch_35_117;
+        if (!mc_reader_string(reader, &mc_data_branch_35_117)) return false;
     }
     else if (mc_type_1 == 36) {
-        int32_t mc_effects_count_121 = 0;
-        if (!mc_reader_varint(reader, &mc_effects_count_121)) return false;
-        if (mc_effects_count_121 < 0
-            || (uint64_t)mc_effects_count_121 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_effects_count_118 = 0;
+        if (!mc_reader_varint(reader, &mc_effects_count_118)) return false;
+        if (mc_effects_count_118 < 0
+            || (uint64_t)mc_effects_count_118 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_effects_bounded_count_122 = (uint32_t)mc_effects_count_121;
-        for (uint32_t mc_effects_index_123 = 0U; mc_effects_index_123 < mc_effects_bounded_count_122; ++mc_effects_index_123) {
+        const uint32_t mc_effects_bounded_count_119 = (uint32_t)mc_effects_count_118;
+        for (uint32_t mc_effects_index_120 = 0U; mc_effects_index_120 < mc_effects_bounded_count_119; ++mc_effects_index_120) {
             if (!mc_derived_777_component_item_consume_effect26_3(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 37) {
-        float mc_block_delay_seconds_124 = 0;
-        if (!mc_reader_float(reader, &mc_block_delay_seconds_124)) return false;
-        if (!isfinite(mc_block_delay_seconds_124)) {
+        float mc_block_delay_seconds_121 = 0;
+        if (!mc_reader_float(reader, &mc_block_delay_seconds_121)) return false;
+        if (!isfinite(mc_block_delay_seconds_121)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_disable_cooldown_scale_125 = 0;
-        if (!mc_reader_float(reader, &mc_disable_cooldown_scale_125)) return false;
-        if (!isfinite(mc_disable_cooldown_scale_125)) {
+        float mc_disable_cooldown_scale_122 = 0;
+        if (!mc_reader_float(reader, &mc_disable_cooldown_scale_122)) return false;
+        if (!isfinite(mc_disable_cooldown_scale_122)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        int32_t mc_damage_reductions_count_126 = 0;
-        if (!mc_reader_varint(reader, &mc_damage_reductions_count_126)) return false;
-        if (mc_damage_reductions_count_126 < 0
-            || (uint64_t)mc_damage_reductions_count_126 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_damage_reductions_count_123 = 0;
+        if (!mc_reader_varint(reader, &mc_damage_reductions_count_123)) return false;
+        if (mc_damage_reductions_count_123 < 0
+            || (uint64_t)mc_damage_reductions_count_123 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_damage_reductions_bounded_count_127 = (uint32_t)mc_damage_reductions_count_126;
-        for (uint32_t mc_damage_reductions_index_128 = 0U; mc_damage_reductions_index_128 < mc_damage_reductions_bounded_count_127; ++mc_damage_reductions_index_128) {
-            float mc_horizontal_blocking_angle_129 = 0;
-            if (!mc_reader_float(reader, &mc_horizontal_blocking_angle_129)) return false;
-            if (!isfinite(mc_horizontal_blocking_angle_129)) {
+        const uint32_t mc_damage_reductions_bounded_count_124 = (uint32_t)mc_damage_reductions_count_123;
+        for (uint32_t mc_damage_reductions_index_125 = 0U; mc_damage_reductions_index_125 < mc_damage_reductions_bounded_count_124; ++mc_damage_reductions_index_125) {
+            float mc_horizontal_blocking_angle_126 = 0;
+            if (!mc_reader_float(reader, &mc_horizontal_blocking_angle_126)) return false;
+            if (!isfinite(mc_horizontal_blocking_angle_126)) {
                 return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            bool mc_type_present_130 = false;
-            if (!mc_reader_bool(reader, &mc_type_present_130)) return false;
-            if (mc_type_present_130) {
+            bool mc_type_present_127 = false;
+            if (!mc_reader_bool(reader, &mc_type_present_127)) return false;
+            if (mc_type_present_127) {
                 if (!mc_derived_777_component_idset(reader, depth + 1U)) return false;
             }
-            float mc_base_131 = 0;
-            if (!mc_reader_float(reader, &mc_base_131)) return false;
-            if (!isfinite(mc_base_131)) {
+            float mc_base_128 = 0;
+            if (!mc_reader_float(reader, &mc_base_128)) return false;
+            if (!isfinite(mc_base_128)) {
                 return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            float mc_factor_132 = 0;
-            if (!mc_reader_float(reader, &mc_factor_132)) return false;
-            if (!isfinite(mc_factor_132)) {
+            float mc_factor_129 = 0;
+            if (!mc_reader_float(reader, &mc_factor_129)) return false;
+            if (!isfinite(mc_factor_129)) {
                 return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
         }
-        float mc_threshold_133 = 0;
-        if (!mc_reader_float(reader, &mc_threshold_133)) return false;
-        if (!isfinite(mc_threshold_133)) {
+        float mc_threshold_130 = 0;
+        if (!mc_reader_float(reader, &mc_threshold_130)) return false;
+        if (!isfinite(mc_threshold_130)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_base_134 = 0;
-        if (!mc_reader_float(reader, &mc_base_134)) return false;
-        if (!isfinite(mc_base_134)) {
+        float mc_base_131 = 0;
+        if (!mc_reader_float(reader, &mc_base_131)) return false;
+        if (!isfinite(mc_base_131)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_factor_135 = 0;
-        if (!mc_reader_float(reader, &mc_factor_135)) return false;
-        if (!isfinite(mc_factor_135)) {
+        float mc_factor_132 = 0;
+        if (!mc_reader_float(reader, &mc_factor_132)) return false;
+        if (!isfinite(mc_factor_132)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        bool mc_bypassed_by_present_136 = false;
-        if (!mc_reader_bool(reader, &mc_bypassed_by_present_136)) return false;
-        if (mc_bypassed_by_present_136) {
-            McBytes mc_bypassed_by_value_137;
-            if (!mc_reader_string(reader, &mc_bypassed_by_value_137)) return false;
+        bool mc_bypassed_by_present_133 = false;
+        if (!mc_reader_bool(reader, &mc_bypassed_by_present_133)) return false;
+        if (mc_bypassed_by_present_133) {
+            if (!mc_derived_777_component_idset(reader, depth + 1U)) return false;
         }
-        bool mc_block_sound_present_138 = false;
-        if (!mc_reader_bool(reader, &mc_block_sound_present_138)) return false;
-        if (mc_block_sound_present_138) {
+        bool mc_block_sound_present_134 = false;
+        if (!mc_reader_bool(reader, &mc_block_sound_present_134)) return false;
+        if (mc_block_sound_present_134) {
             if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
         }
-        bool mc_disable_sound_present_139 = false;
-        if (!mc_reader_bool(reader, &mc_disable_sound_present_139)) return false;
-        if (mc_disable_sound_present_139) {
+        bool mc_disable_sound_present_135 = false;
+        if (!mc_reader_bool(reader, &mc_disable_sound_present_135)) return false;
+        if (mc_disable_sound_present_135) {
             if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 38) {
-        bool mc_deals_knockback_140 = false;
-        if (!mc_reader_bool(reader, &mc_deals_knockback_140)) return false;
-        bool mc_dismounts_141 = false;
-        if (!mc_reader_bool(reader, &mc_dismounts_141)) return false;
-        bool mc_sound_present_142 = false;
-        if (!mc_reader_bool(reader, &mc_sound_present_142)) return false;
-        if (mc_sound_present_142) {
+        bool mc_deals_knockback_136 = false;
+        if (!mc_reader_bool(reader, &mc_deals_knockback_136)) return false;
+        bool mc_dismounts_137 = false;
+        if (!mc_reader_bool(reader, &mc_dismounts_137)) return false;
+        bool mc_sound_present_138 = false;
+        if (!mc_reader_bool(reader, &mc_sound_present_138)) return false;
+        if (mc_sound_present_138) {
             if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
         }
-        bool mc_hit_sound_present_143 = false;
-        if (!mc_reader_bool(reader, &mc_hit_sound_present_143)) return false;
-        if (mc_hit_sound_present_143) {
+        bool mc_hit_sound_present_139 = false;
+        if (!mc_reader_bool(reader, &mc_hit_sound_present_139)) return false;
+        if (mc_hit_sound_present_139) {
             if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 39) {
-        int32_t mc_contact_cooldown_ticks_144 = 0;
-        if (!mc_reader_varint(reader, &mc_contact_cooldown_ticks_144)) return false;
-        int32_t mc_delay_ticks_145 = 0;
-        if (!mc_reader_varint(reader, &mc_delay_ticks_145)) return false;
-        bool mc_dismount_conditions_present_146 = false;
-        if (!mc_reader_bool(reader, &mc_dismount_conditions_present_146)) return false;
-        if (mc_dismount_conditions_present_146) {
+        int32_t mc_contact_cooldown_ticks_140 = 0;
+        if (!mc_reader_varint(reader, &mc_contact_cooldown_ticks_140)) return false;
+        int32_t mc_delay_ticks_141 = 0;
+        if (!mc_reader_varint(reader, &mc_delay_ticks_141)) return false;
+        bool mc_dismount_conditions_present_142 = false;
+        if (!mc_reader_bool(reader, &mc_dismount_conditions_present_142)) return false;
+        if (mc_dismount_conditions_present_142) {
             if (!mc_derived_777_component_kinetic_weapon_condition(reader, depth + 1U)) return false;
         }
-        bool mc_knockback_conditions_present_147 = false;
-        if (!mc_reader_bool(reader, &mc_knockback_conditions_present_147)) return false;
-        if (mc_knockback_conditions_present_147) {
+        bool mc_knockback_conditions_present_143 = false;
+        if (!mc_reader_bool(reader, &mc_knockback_conditions_present_143)) return false;
+        if (mc_knockback_conditions_present_143) {
             if (!mc_derived_777_component_kinetic_weapon_condition(reader, depth + 1U)) return false;
         }
-        bool mc_damage_conditions_present_148 = false;
-        if (!mc_reader_bool(reader, &mc_damage_conditions_present_148)) return false;
-        if (mc_damage_conditions_present_148) {
+        bool mc_damage_conditions_present_144 = false;
+        if (!mc_reader_bool(reader, &mc_damage_conditions_present_144)) return false;
+        if (mc_damage_conditions_present_144) {
             if (!mc_derived_777_component_kinetic_weapon_condition(reader, depth + 1U)) return false;
         }
-        float mc_forward_movement_149 = 0;
-        if (!mc_reader_float(reader, &mc_forward_movement_149)) return false;
-        if (!isfinite(mc_forward_movement_149)) {
+        float mc_forward_movement_145 = 0;
+        if (!mc_reader_float(reader, &mc_forward_movement_145)) return false;
+        if (!isfinite(mc_forward_movement_145)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        float mc_damage_multiplier_150 = 0;
-        if (!mc_reader_float(reader, &mc_damage_multiplier_150)) return false;
-        if (!isfinite(mc_damage_multiplier_150)) {
+        float mc_damage_multiplier_146 = 0;
+        if (!mc_reader_float(reader, &mc_damage_multiplier_146)) return false;
+        if (!isfinite(mc_damage_multiplier_146)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        bool mc_sound_present_151 = false;
-        if (!mc_reader_bool(reader, &mc_sound_present_151)) return false;
-        if (mc_sound_present_151) {
+        bool mc_sound_present_147 = false;
+        if (!mc_reader_bool(reader, &mc_sound_present_147)) return false;
+        if (mc_sound_present_147) {
             if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
         }
-        bool mc_hit_sound_present_152 = false;
-        if (!mc_reader_bool(reader, &mc_hit_sound_present_152)) return false;
-        if (mc_hit_sound_present_152) {
+        bool mc_hit_sound_present_148 = false;
+        if (!mc_reader_bool(reader, &mc_hit_sound_present_148)) return false;
+        if (mc_hit_sound_present_148) {
             if (!mc_derived_777_component_item_sound_holder(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 40) {
-        int32_t mc_type_153 = 0;
-        if (!mc_reader_varint(reader, &mc_type_153)) return false;
-        if (mc_type_153 != 0 && mc_type_153 != 1 && mc_type_153 != 2) {
+        int32_t mc_type_149 = 0;
+        if (!mc_reader_varint(reader, &mc_type_149)) return false;
+        if (mc_type_149 != 0 && mc_type_149 != 1 && mc_type_149 != 2) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        int32_t mc_duration_154 = 0;
-        if (!mc_reader_varint(reader, &mc_duration_154)) return false;
+        int32_t mc_duration_150 = 0;
+        if (!mc_reader_varint(reader, &mc_duration_150)) return false;
     }
     else if (mc_type_1 == 41) {
-        int32_t mc_type_155 = 0;
-        if (!mc_reader_varint(reader, &mc_type_155)) return false;
-        if (mc_type_155 != 0 && mc_type_155 != 1 && mc_type_155 != 2) {
+        int32_t mc_type_151 = 0;
+        if (!mc_reader_varint(reader, &mc_type_151)) return false;
+        if (mc_type_151 != 0 && mc_type_151 != 1 && mc_type_151 != 2) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        int32_t mc_duration_156 = 0;
-        if (!mc_reader_varint(reader, &mc_duration_156)) return false;
+        int32_t mc_duration_152 = 0;
+        if (!mc_reader_varint(reader, &mc_duration_152)) return false;
     }
     else if (mc_type_1 == 42) {
-        int32_t mc_data_branch_42_157 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_42_157)) return false;
+        int32_t mc_data_branch_42_153 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_42_153)) return false;
     }
     else if (mc_type_1 == 43) {
-        int32_t mc_data_branch_43_158 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_43_158)) return false;
+        int32_t mc_data_branch_43_154 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_43_154)) return false;
     }
     else if (mc_type_1 == 44) {
-        int32_t mc_data_branch_44_159 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_44_159)) return false;
+        int32_t mc_data_branch_44_155 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_44_155)) return false;
     }
     else if (mc_type_1 == 45) {
-        int32_t mc_enchantments_count_160 = 0;
-        if (!mc_reader_varint(reader, &mc_enchantments_count_160)) return false;
-        if (mc_enchantments_count_160 < 0
-            || (uint64_t)mc_enchantments_count_160 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_enchantments_count_156 = 0;
+        if (!mc_reader_varint(reader, &mc_enchantments_count_156)) return false;
+        if (mc_enchantments_count_156 < 0
+            || (uint64_t)mc_enchantments_count_156 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_enchantments_bounded_count_161 = (uint32_t)mc_enchantments_count_160;
-        for (uint32_t mc_enchantments_index_162 = 0U; mc_enchantments_index_162 < mc_enchantments_bounded_count_161; ++mc_enchantments_index_162) {
-            int32_t mc_id_163 = 0;
-            if (!mc_reader_varint(reader, &mc_id_163)) return false;
-            int32_t mc_level_164 = 0;
-            if (!mc_reader_varint(reader, &mc_level_164)) return false;
+        const uint32_t mc_enchantments_bounded_count_157 = (uint32_t)mc_enchantments_count_156;
+        for (uint32_t mc_enchantments_index_158 = 0U; mc_enchantments_index_158 < mc_enchantments_bounded_count_157; ++mc_enchantments_index_158) {
+            int32_t mc_id_159 = 0;
+            if (!mc_reader_varint(reader, &mc_id_159)) return false;
+            int32_t mc_level_160 = 0;
+            if (!mc_reader_varint(reader, &mc_level_160)) return false;
         }
     }
     else if (mc_type_1 == 46) {
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 47) {
-        int32_t mc_data_branch_47_165 = 0;
-        if (!mc_reader_i32(reader, &mc_data_branch_47_165)) return false;
+        int32_t mc_data_branch_47_161 = 0;
+        if (!mc_reader_i32(reader, &mc_data_branch_47_161)) return false;
     }
     else if (mc_type_1 == 48) {
-        int32_t mc_data_branch_48_166 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_48_166)) return false;
+        int32_t mc_data_branch_48_162 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_48_162)) return false;
     }
     else if (mc_type_1 == 49) {
         if (!mc_reader_nbt(reader, false, NULL)) return false;
     }
     else if (mc_type_1 == 50) {
-        int32_t mc_data_branch_50_168 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_50_168)) return false;
+        int32_t mc_data_branch_50_164 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_50_164)) return false;
     }
     else if (mc_type_1 == 51) {
-        int32_t mc_data_branch_51_count_169 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_51_count_169)) return false;
-        if (mc_data_branch_51_count_169 < 0
-            || (uint64_t)mc_data_branch_51_count_169 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_data_branch_51_count_165 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_51_count_165)) return false;
+        if (mc_data_branch_51_count_165 < 0
+            || (uint64_t)mc_data_branch_51_count_165 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_data_branch_51_bounded_count_170 = (uint32_t)mc_data_branch_51_count_169;
-        for (uint32_t mc_data_branch_51_index_171 = 0U; mc_data_branch_51_index_171 < mc_data_branch_51_bounded_count_170; ++mc_data_branch_51_index_171) {
-            int32_t mc_item_id_172 = 0;
-            if (!mc_reader_varint(reader, &mc_item_id_172)) return false;
-            int32_t mc_item_count_173 = 0;
-            if (!mc_reader_varint(reader, &mc_item_count_173)) return false;
-            int32_t mc_added_component_count_174 = 0;
-            if (!mc_reader_varint(reader, &mc_added_component_count_174)) return false;
-            int32_t mc_removed_component_count_175 = 0;
-            if (!mc_reader_varint(reader, &mc_removed_component_count_175)) return false;
-            if (mc_added_component_count_174 < 0
-                || (uint64_t)mc_added_component_count_174 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        const uint32_t mc_data_branch_51_bounded_count_166 = (uint32_t)mc_data_branch_51_count_165;
+        for (uint32_t mc_data_branch_51_index_167 = 0U; mc_data_branch_51_index_167 < mc_data_branch_51_bounded_count_166; ++mc_data_branch_51_index_167) {
+            int32_t mc_item_id_168 = 0;
+            if (!mc_reader_varint(reader, &mc_item_id_168)) return false;
+            int32_t mc_item_count_169 = 0;
+            if (!mc_reader_varint(reader, &mc_item_count_169)) return false;
+            int32_t mc_added_component_count_170 = 0;
+            if (!mc_reader_varint(reader, &mc_added_component_count_170)) return false;
+            int32_t mc_removed_component_count_171 = 0;
+            if (!mc_reader_varint(reader, &mc_removed_component_count_171)) return false;
+            if (mc_added_component_count_170 < 0
+                || (uint64_t)mc_added_component_count_170 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
                 return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            const uint32_t mc_components_bounded_count_176 = (uint32_t)mc_added_component_count_174;
-            for (uint32_t mc_components_index_177 = 0U; mc_components_index_177 < mc_components_bounded_count_176; ++mc_components_index_177) {
+            const uint32_t mc_components_bounded_count_172 = (uint32_t)mc_added_component_count_170;
+            for (uint32_t mc_components_index_173 = 0U; mc_components_index_173 < mc_components_bounded_count_172; ++mc_components_index_173) {
                 if (!mc_derived_777_component_slot_component(reader, depth + 1U)) return false;
             }
-            if (mc_removed_component_count_175 < 0
-                || (uint64_t)mc_removed_component_count_175 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+            if (mc_removed_component_count_171 < 0
+                || (uint64_t)mc_removed_component_count_171 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
                 return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            const uint32_t mc_remove_components_bounded_count_178 = (uint32_t)mc_removed_component_count_175;
-            for (uint32_t mc_remove_components_index_179 = 0U; mc_remove_components_index_179 < mc_remove_components_bounded_count_178; ++mc_remove_components_index_179) {
+            const uint32_t mc_remove_components_bounded_count_174 = (uint32_t)mc_removed_component_count_171;
+            for (uint32_t mc_remove_components_index_175 = 0U; mc_remove_components_index_175 < mc_remove_components_bounded_count_174; ++mc_remove_components_index_175) {
                 if (!mc_derived_777_component_slot_component_type(reader, depth + 1U)) return false;
             }
         }
     }
     else if (mc_type_1 == 52) {
-        int32_t mc_data_branch_52_count_180 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_52_count_180)) return false;
-        if (mc_data_branch_52_count_180 < 0
-            || (uint64_t)mc_data_branch_52_count_180 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_data_branch_52_count_176 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_52_count_176)) return false;
+        if (mc_data_branch_52_count_176 < 0
+            || (uint64_t)mc_data_branch_52_count_176 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_data_branch_52_bounded_count_181 = (uint32_t)mc_data_branch_52_count_180;
-        for (uint32_t mc_data_branch_52_index_182 = 0U; mc_data_branch_52_index_182 < mc_data_branch_52_bounded_count_181; ++mc_data_branch_52_index_182) {
-            int32_t mc_item_id_183 = 0;
-            if (!mc_reader_varint(reader, &mc_item_id_183)) return false;
-            int32_t mc_item_count_184 = 0;
-            if (!mc_reader_varint(reader, &mc_item_count_184)) return false;
-            int32_t mc_added_component_count_185 = 0;
-            if (!mc_reader_varint(reader, &mc_added_component_count_185)) return false;
-            int32_t mc_removed_component_count_186 = 0;
-            if (!mc_reader_varint(reader, &mc_removed_component_count_186)) return false;
-            if (mc_added_component_count_185 < 0
-                || (uint64_t)mc_added_component_count_185 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        const uint32_t mc_data_branch_52_bounded_count_177 = (uint32_t)mc_data_branch_52_count_176;
+        for (uint32_t mc_data_branch_52_index_178 = 0U; mc_data_branch_52_index_178 < mc_data_branch_52_bounded_count_177; ++mc_data_branch_52_index_178) {
+            int32_t mc_item_id_179 = 0;
+            if (!mc_reader_varint(reader, &mc_item_id_179)) return false;
+            int32_t mc_item_count_180 = 0;
+            if (!mc_reader_varint(reader, &mc_item_count_180)) return false;
+            int32_t mc_added_component_count_181 = 0;
+            if (!mc_reader_varint(reader, &mc_added_component_count_181)) return false;
+            int32_t mc_removed_component_count_182 = 0;
+            if (!mc_reader_varint(reader, &mc_removed_component_count_182)) return false;
+            if (mc_added_component_count_181 < 0
+                || (uint64_t)mc_added_component_count_181 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
                 return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            const uint32_t mc_components_bounded_count_187 = (uint32_t)mc_added_component_count_185;
-            for (uint32_t mc_components_index_188 = 0U; mc_components_index_188 < mc_components_bounded_count_187; ++mc_components_index_188) {
+            const uint32_t mc_components_bounded_count_183 = (uint32_t)mc_added_component_count_181;
+            for (uint32_t mc_components_index_184 = 0U; mc_components_index_184 < mc_components_bounded_count_183; ++mc_components_index_184) {
                 if (!mc_derived_777_component_slot_component(reader, depth + 1U)) return false;
             }
-            if (mc_removed_component_count_186 < 0
-                || (uint64_t)mc_removed_component_count_186 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+            if (mc_removed_component_count_182 < 0
+                || (uint64_t)mc_removed_component_count_182 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
                 return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
             }
-            const uint32_t mc_remove_components_bounded_count_189 = (uint32_t)mc_removed_component_count_186;
-            for (uint32_t mc_remove_components_index_190 = 0U; mc_remove_components_index_190 < mc_remove_components_bounded_count_189; ++mc_remove_components_index_190) {
+            const uint32_t mc_remove_components_bounded_count_185 = (uint32_t)mc_removed_component_count_182;
+            for (uint32_t mc_remove_components_index_186 = 0U; mc_remove_components_index_186 < mc_remove_components_bounded_count_185; ++mc_remove_components_index_186) {
                 if (!mc_derived_777_component_slot_component_type(reader, depth + 1U)) return false;
             }
         }
     }
     else if (mc_type_1 == 53) {
-        bool mc_potion_id_present_191 = false;
-        if (!mc_reader_bool(reader, &mc_potion_id_present_191)) return false;
-        if (mc_potion_id_present_191) {
-            int32_t mc_potion_id_value_192 = 0;
-            if (!mc_reader_varint(reader, &mc_potion_id_value_192)) return false;
+        bool mc_potion_id_present_187 = false;
+        if (!mc_reader_bool(reader, &mc_potion_id_present_187)) return false;
+        if (mc_potion_id_present_187) {
+            int32_t mc_potion_id_value_188 = 0;
+            if (!mc_reader_varint(reader, &mc_potion_id_value_188)) return false;
         }
-        bool mc_custom_color_present_193 = false;
-        if (!mc_reader_bool(reader, &mc_custom_color_present_193)) return false;
-        if (mc_custom_color_present_193) {
-            int32_t mc_custom_color_value_194 = 0;
-            if (!mc_reader_i32(reader, &mc_custom_color_value_194)) return false;
+        bool mc_custom_color_present_189 = false;
+        if (!mc_reader_bool(reader, &mc_custom_color_present_189)) return false;
+        if (mc_custom_color_present_189) {
+            int32_t mc_custom_color_value_190 = 0;
+            if (!mc_reader_i32(reader, &mc_custom_color_value_190)) return false;
         }
-        int32_t mc_custom_effects_count_195 = 0;
-        if (!mc_reader_varint(reader, &mc_custom_effects_count_195)) return false;
-        if (mc_custom_effects_count_195 < 0
-            || (uint64_t)mc_custom_effects_count_195 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_custom_effects_count_191 = 0;
+        if (!mc_reader_varint(reader, &mc_custom_effects_count_191)) return false;
+        if (mc_custom_effects_count_191 < 0
+            || (uint64_t)mc_custom_effects_count_191 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_custom_effects_bounded_count_196 = (uint32_t)mc_custom_effects_count_195;
-        for (uint32_t mc_custom_effects_index_197 = 0U; mc_custom_effects_index_197 < mc_custom_effects_bounded_count_196; ++mc_custom_effects_index_197) {
+        const uint32_t mc_custom_effects_bounded_count_192 = (uint32_t)mc_custom_effects_count_191;
+        for (uint32_t mc_custom_effects_index_193 = 0U; mc_custom_effects_index_193 < mc_custom_effects_bounded_count_192; ++mc_custom_effects_index_193) {
             if (!mc_derived_777_component_item_potion_effect(reader, depth + 1U)) return false;
         }
-        bool mc_custom_name_present_198 = false;
-        if (!mc_reader_bool(reader, &mc_custom_name_present_198)) return false;
-        if (mc_custom_name_present_198) {
-            McBytes mc_custom_name_value_199;
-            if (!mc_reader_string(reader, &mc_custom_name_value_199)) return false;
+        bool mc_custom_name_present_194 = false;
+        if (!mc_reader_bool(reader, &mc_custom_name_present_194)) return false;
+        if (mc_custom_name_present_194) {
+            McBytes mc_custom_name_value_195;
+            if (!mc_reader_string(reader, &mc_custom_name_value_195)) return false;
         }
     }
     else if (mc_type_1 == 54) {
-        float mc_data_branch_54_200 = 0;
-        if (!mc_reader_float(reader, &mc_data_branch_54_200)) return false;
-        if (!isfinite(mc_data_branch_54_200)) {
+        float mc_data_branch_54_196 = 0;
+        if (!mc_reader_float(reader, &mc_data_branch_54_196)) return false;
+        if (!isfinite(mc_data_branch_54_196)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
     }
     else if (mc_type_1 == 55) {
-        int32_t mc_effects_count_201 = 0;
-        if (!mc_reader_varint(reader, &mc_effects_count_201)) return false;
-        if (mc_effects_count_201 < 0
-            || (uint64_t)mc_effects_count_201 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_effects_count_197 = 0;
+        if (!mc_reader_varint(reader, &mc_effects_count_197)) return false;
+        if (mc_effects_count_197 < 0
+            || (uint64_t)mc_effects_count_197 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_effects_bounded_count_202 = (uint32_t)mc_effects_count_201;
-        for (uint32_t mc_effects_index_203 = 0U; mc_effects_index_203 < mc_effects_bounded_count_202; ++mc_effects_index_203) {
-            int32_t mc_effect_204 = 0;
-            if (!mc_reader_varint(reader, &mc_effect_204)) return false;
-            int32_t mc_duration_205 = 0;
-            if (!mc_reader_varint(reader, &mc_duration_205)) return false;
+        const uint32_t mc_effects_bounded_count_198 = (uint32_t)mc_effects_count_197;
+        for (uint32_t mc_effects_index_199 = 0U; mc_effects_index_199 < mc_effects_bounded_count_198; ++mc_effects_index_199) {
+            int32_t mc_effect_200 = 0;
+            if (!mc_reader_varint(reader, &mc_effect_200)) return false;
+            int32_t mc_duration_201 = 0;
+            if (!mc_reader_varint(reader, &mc_duration_201)) return false;
         }
     }
     else if (mc_type_1 == 56) {
-        int32_t mc_pages_count_206 = 0;
-        if (!mc_reader_varint(reader, &mc_pages_count_206)) return false;
-        if (mc_pages_count_206 < 0
-            || (uint64_t)mc_pages_count_206 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_pages_count_202 = 0;
+        if (!mc_reader_varint(reader, &mc_pages_count_202)) return false;
+        if (mc_pages_count_202 < 0
+            || (uint64_t)mc_pages_count_202 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_pages_bounded_count_207 = (uint32_t)mc_pages_count_206;
-        for (uint32_t mc_pages_index_208 = 0U; mc_pages_index_208 < mc_pages_bounded_count_207; ++mc_pages_index_208) {
+        const uint32_t mc_pages_bounded_count_203 = (uint32_t)mc_pages_count_202;
+        for (uint32_t mc_pages_index_204 = 0U; mc_pages_index_204 < mc_pages_bounded_count_203; ++mc_pages_index_204) {
             if (!mc_derived_777_component_item_book_page(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 57) {
-        McBytes mc_raw_title_209;
-        if (!mc_reader_string(reader, &mc_raw_title_209)) return false;
-        bool mc_filtered_title_present_210 = false;
-        if (!mc_reader_bool(reader, &mc_filtered_title_present_210)) return false;
-        if (mc_filtered_title_present_210) {
-            McBytes mc_filtered_title_value_211;
-            if (!mc_reader_string(reader, &mc_filtered_title_value_211)) return false;
+        McBytes mc_raw_title_205;
+        if (!mc_reader_string(reader, &mc_raw_title_205)) return false;
+        bool mc_filtered_title_present_206 = false;
+        if (!mc_reader_bool(reader, &mc_filtered_title_present_206)) return false;
+        if (mc_filtered_title_present_206) {
+            McBytes mc_filtered_title_value_207;
+            if (!mc_reader_string(reader, &mc_filtered_title_value_207)) return false;
         }
-        McBytes mc_author_212;
-        if (!mc_reader_string(reader, &mc_author_212)) return false;
-        int32_t mc_generation_213 = 0;
-        if (!mc_reader_varint(reader, &mc_generation_213)) return false;
-        int32_t mc_pages_count_214 = 0;
-        if (!mc_reader_varint(reader, &mc_pages_count_214)) return false;
-        if (mc_pages_count_214 < 0
-            || (uint64_t)mc_pages_count_214 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        McBytes mc_author_208;
+        if (!mc_reader_string(reader, &mc_author_208)) return false;
+        int32_t mc_generation_209 = 0;
+        if (!mc_reader_varint(reader, &mc_generation_209)) return false;
+        int32_t mc_pages_count_210 = 0;
+        if (!mc_reader_varint(reader, &mc_pages_count_210)) return false;
+        if (mc_pages_count_210 < 0
+            || (uint64_t)mc_pages_count_210 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_pages_bounded_count_215 = (uint32_t)mc_pages_count_214;
-        for (uint32_t mc_pages_index_216 = 0U; mc_pages_index_216 < mc_pages_bounded_count_215; ++mc_pages_index_216) {
+        const uint32_t mc_pages_bounded_count_211 = (uint32_t)mc_pages_count_210;
+        for (uint32_t mc_pages_index_212 = 0U; mc_pages_index_212 < mc_pages_bounded_count_211; ++mc_pages_index_212) {
             if (!mc_derived_777_component_item_written_book_page(reader, depth + 1U)) return false;
         }
-        bool mc_resolved_217 = false;
-        if (!mc_reader_bool(reader, &mc_resolved_217)) return false;
+        bool mc_resolved_213 = false;
+        if (!mc_reader_bool(reader, &mc_resolved_213)) return false;
     }
     else if (mc_type_1 == 58) {
-        int32_t mc_material_holder_218 = -1;
-        if (!mc_reader_varint(reader, &mc_material_holder_218) || mc_material_holder_218 < 0) {
+        int32_t mc_material_holder_214 = -1;
+        if (!mc_reader_varint(reader, &mc_material_holder_214) || mc_material_holder_214 < 0) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        if (mc_material_holder_218 == 0) {
+        if (mc_material_holder_214 == 0) {
             if (!mc_derived_777_component_armor_trim_material26_3(reader, depth + 1U)) return false;
         }
-        int32_t mc_pattern_holder_219 = -1;
-        if (!mc_reader_varint(reader, &mc_pattern_holder_219) || mc_pattern_holder_219 < 0) {
+        int32_t mc_pattern_holder_215 = -1;
+        if (!mc_reader_varint(reader, &mc_pattern_holder_215) || mc_pattern_holder_215 < 0) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        if (mc_pattern_holder_219 == 0) {
+        if (mc_pattern_holder_215 == 0) {
             if (!mc_derived_777_component_armor_trim_pattern(reader, depth + 1U)) return false;
         }
     }
@@ -22689,79 +22646,78 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
         if (!mc_reader_nbt(reader, false, NULL)) return false;
     }
     else if (mc_type_1 == 60) {
-        int32_t mc_type_221 = 0;
-        if (!mc_reader_varint(reader, &mc_type_221)) return false;
+        int32_t mc_type_217 = 0;
+        if (!mc_reader_varint(reader, &mc_type_217)) return false;
         if (!mc_reader_nbt(reader, false, NULL)) return false;
     }
     else if (mc_type_1 == 61) {
         if (!mc_reader_nbt(reader, false, NULL)) return false;
     }
     else if (mc_type_1 == 62) {
-        int32_t mc_type_224 = 0;
-        if (!mc_reader_varint(reader, &mc_type_224)) return false;
+        int32_t mc_type_220 = 0;
+        if (!mc_reader_varint(reader, &mc_type_220)) return false;
         if (!mc_reader_nbt(reader, false, NULL)) return false;
     }
     else if (mc_type_1 == 63) {
-        int32_t mc_data_branch_63_holder_226 = -1;
-        if (!mc_reader_varint(reader, &mc_data_branch_63_holder_226) || mc_data_branch_63_holder_226 < 0) {
+        int32_t mc_data_branch_63_holder_222 = -1;
+        if (!mc_reader_varint(reader, &mc_data_branch_63_holder_222) || mc_data_branch_63_holder_222 < 0) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        if (mc_data_branch_63_holder_226 == 0) {
+        if (mc_data_branch_63_holder_222 == 0) {
             if (!mc_derived_777_component_instrument_data26_3(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 64) {
-        int32_t mc_data_branch_64_holder_227 = -1;
-        if (!mc_reader_varint(reader, &mc_data_branch_64_holder_227) || mc_data_branch_64_holder_227 < 0) {
+        int32_t mc_data_branch_64_holder_223 = -1;
+        if (!mc_reader_varint(reader, &mc_data_branch_64_holder_223) || mc_data_branch_64_holder_223 < 0) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        if (mc_data_branch_64_holder_227 == 0) {
+        if (mc_data_branch_64_holder_223 == 0) {
             if (!mc_derived_777_component_armor_trim_material26_3(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 65) {
-        int32_t mc_data_branch_65_228 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_65_228)) return false;
+        int32_t mc_data_branch_65_224 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_65_224)) return false;
     }
     else if (mc_type_1 == 66) {
-        int32_t mc_data_branch_66_holder_229 = -1;
-        if (!mc_reader_varint(reader, &mc_data_branch_66_holder_229) || mc_data_branch_66_holder_229 < 0) {
+        int32_t mc_data_branch_66_holder_225 = -1;
+        if (!mc_reader_varint(reader, &mc_data_branch_66_holder_225) || mc_data_branch_66_holder_225 < 0) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        if (mc_data_branch_66_holder_229 == 0) {
+        if (mc_data_branch_66_holder_225 == 0) {
             if (!mc_derived_777_component_jukebox_song_data(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 67) {
-        McBytes mc_data_branch_67_230;
-        if (!mc_reader_string(reader, &mc_data_branch_67_230)) return false;
+        if (!mc_derived_777_component_idset(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 68) {
         if (!mc_reader_nbt(reader, false, NULL)) return false;
     }
     else if (mc_type_1 == 69) {
-        bool mc_global_position_present_232 = false;
-        if (!mc_reader_bool(reader, &mc_global_position_present_232)) return false;
-        if (mc_global_position_present_232) {
+        bool mc_global_position_present_227 = false;
+        if (!mc_reader_bool(reader, &mc_global_position_present_227)) return false;
+        if (mc_global_position_present_227) {
             if (!mc_derived_777_component_global_pos(reader, depth + 1U)) return false;
         }
-        bool mc_tracked_233 = false;
-        if (!mc_reader_bool(reader, &mc_tracked_233)) return false;
+        bool mc_tracked_228 = false;
+        if (!mc_reader_bool(reader, &mc_tracked_228)) return false;
     }
     else if (mc_type_1 == 70) {
         if (!mc_derived_777_component_item_firework_explosion(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 71) {
-        int32_t mc_flight_duration_234 = 0;
-        if (!mc_reader_varint(reader, &mc_flight_duration_234)) return false;
-        int32_t mc_explosions_count_235 = 0;
-        if (!mc_reader_varint(reader, &mc_explosions_count_235)) return false;
-        if (mc_explosions_count_235 < 0
-            || (uint64_t)mc_explosions_count_235 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_flight_duration_229 = 0;
+        if (!mc_reader_varint(reader, &mc_flight_duration_229)) return false;
+        int32_t mc_explosions_count_230 = 0;
+        if (!mc_reader_varint(reader, &mc_explosions_count_230)) return false;
+        if (mc_explosions_count_230 < 0
+            || (uint64_t)mc_explosions_count_230 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_explosions_bounded_count_236 = (uint32_t)mc_explosions_count_235;
-        for (uint32_t mc_explosions_index_237 = 0U; mc_explosions_index_237 < mc_explosions_bounded_count_236; ++mc_explosions_index_237) {
+        const uint32_t mc_explosions_bounded_count_231 = (uint32_t)mc_explosions_count_230;
+        for (uint32_t mc_explosions_index_232 = 0U; mc_explosions_index_232 < mc_explosions_bounded_count_231; ++mc_explosions_index_232) {
             if (!mc_derived_777_component_item_firework_explosion(reader, depth + 1U)) return false;
         }
     }
@@ -22769,18 +22725,18 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
         if (!mc_derived_777_component_resolvable_profile(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 73) {
-        McBytes mc_data_branch_73_238;
-        if (!mc_reader_string(reader, &mc_data_branch_73_238)) return false;
+        McBytes mc_data_branch_73_233;
+        if (!mc_reader_string(reader, &mc_data_branch_73_233)) return false;
     }
     else if (mc_type_1 == 74) {
-        int32_t mc_layers_count_239 = 0;
-        if (!mc_reader_varint(reader, &mc_layers_count_239)) return false;
-        if (mc_layers_count_239 < 0
-            || (uint64_t)mc_layers_count_239 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_layers_count_234 = 0;
+        if (!mc_reader_varint(reader, &mc_layers_count_234)) return false;
+        if (mc_layers_count_234 < 0
+            || (uint64_t)mc_layers_count_234 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_layers_bounded_count_240 = (uint32_t)mc_layers_count_239;
-        for (uint32_t mc_layers_index_241 = 0U; mc_layers_index_241 < mc_layers_bounded_count_240; ++mc_layers_index_241) {
+        const uint32_t mc_layers_bounded_count_235 = (uint32_t)mc_layers_count_234;
+        for (uint32_t mc_layers_index_236 = 0U; mc_layers_index_236 < mc_layers_bounded_count_235; ++mc_layers_index_236) {
             if (!mc_derived_777_component_banner_pattern_layer(reader, depth + 1U)) return false;
         }
     }
@@ -22788,120 +22744,120 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 76) {
-        bool mc_back_present_242 = false;
-        if (!mc_reader_bool(reader, &mc_back_present_242)) return false;
-        if (mc_back_present_242) {
+        bool mc_back_present_237 = false;
+        if (!mc_reader_bool(reader, &mc_back_present_237)) return false;
+        if (mc_back_present_237) {
             if (!mc_derived_777_component_item_stack_template(reader, depth + 1U)) return false;
         }
-        bool mc_left_present_243 = false;
-        if (!mc_reader_bool(reader, &mc_left_present_243)) return false;
-        if (mc_left_present_243) {
+        bool mc_left_present_238 = false;
+        if (!mc_reader_bool(reader, &mc_left_present_238)) return false;
+        if (mc_left_present_238) {
             if (!mc_derived_777_component_item_stack_template(reader, depth + 1U)) return false;
         }
-        bool mc_right_present_244 = false;
-        if (!mc_reader_bool(reader, &mc_right_present_244)) return false;
-        if (mc_right_present_244) {
+        bool mc_right_present_239 = false;
+        if (!mc_reader_bool(reader, &mc_right_present_239)) return false;
+        if (mc_right_present_239) {
             if (!mc_derived_777_component_item_stack_template(reader, depth + 1U)) return false;
         }
-        bool mc_front_present_245 = false;
-        if (!mc_reader_bool(reader, &mc_front_present_245)) return false;
-        if (mc_front_present_245) {
+        bool mc_front_present_240 = false;
+        if (!mc_reader_bool(reader, &mc_front_present_240)) return false;
+        if (mc_front_present_240) {
             if (!mc_derived_777_component_item_stack_template(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 77) {
-        int32_t mc_data_branch_77_count_246 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_77_count_246)) return false;
-        if (mc_data_branch_77_count_246 < 0
-            || (uint64_t)mc_data_branch_77_count_246 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_data_branch_77_count_241 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_77_count_241)) return false;
+        if (mc_data_branch_77_count_241 < 0
+            || (uint64_t)mc_data_branch_77_count_241 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_data_branch_77_bounded_count_247 = (uint32_t)mc_data_branch_77_count_246;
-        for (uint32_t mc_data_branch_77_index_248 = 0U; mc_data_branch_77_index_248 < mc_data_branch_77_bounded_count_247; ++mc_data_branch_77_index_248) {
-            bool mc_data_branch_77_element_present_249 = false;
-            if (!mc_reader_bool(reader, &mc_data_branch_77_element_present_249)) return false;
-            if (mc_data_branch_77_element_present_249) {
-                int32_t mc_item_id_250 = 0;
-                if (!mc_reader_varint(reader, &mc_item_id_250)) return false;
-                int32_t mc_item_count_251 = 0;
-                if (!mc_reader_varint(reader, &mc_item_count_251)) return false;
-                int32_t mc_added_component_count_252 = 0;
-                if (!mc_reader_varint(reader, &mc_added_component_count_252)) return false;
-                int32_t mc_removed_component_count_253 = 0;
-                if (!mc_reader_varint(reader, &mc_removed_component_count_253)) return false;
-                if (mc_added_component_count_252 < 0
-                    || (uint64_t)mc_added_component_count_252 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        const uint32_t mc_data_branch_77_bounded_count_242 = (uint32_t)mc_data_branch_77_count_241;
+        for (uint32_t mc_data_branch_77_index_243 = 0U; mc_data_branch_77_index_243 < mc_data_branch_77_bounded_count_242; ++mc_data_branch_77_index_243) {
+            bool mc_data_branch_77_element_present_244 = false;
+            if (!mc_reader_bool(reader, &mc_data_branch_77_element_present_244)) return false;
+            if (mc_data_branch_77_element_present_244) {
+                int32_t mc_item_id_245 = 0;
+                if (!mc_reader_varint(reader, &mc_item_id_245)) return false;
+                int32_t mc_item_count_246 = 0;
+                if (!mc_reader_varint(reader, &mc_item_count_246)) return false;
+                int32_t mc_added_component_count_247 = 0;
+                if (!mc_reader_varint(reader, &mc_added_component_count_247)) return false;
+                int32_t mc_removed_component_count_248 = 0;
+                if (!mc_reader_varint(reader, &mc_removed_component_count_248)) return false;
+                if (mc_added_component_count_247 < 0
+                    || (uint64_t)mc_added_component_count_247 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
                     return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
                 }
-                const uint32_t mc_components_bounded_count_254 = (uint32_t)mc_added_component_count_252;
-                for (uint32_t mc_components_index_255 = 0U; mc_components_index_255 < mc_components_bounded_count_254; ++mc_components_index_255) {
+                const uint32_t mc_components_bounded_count_249 = (uint32_t)mc_added_component_count_247;
+                for (uint32_t mc_components_index_250 = 0U; mc_components_index_250 < mc_components_bounded_count_249; ++mc_components_index_250) {
                     if (!mc_derived_777_component_slot_component(reader, depth + 1U)) return false;
                 }
-                if (mc_removed_component_count_253 < 0
-                    || (uint64_t)mc_removed_component_count_253 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+                if (mc_removed_component_count_248 < 0
+                    || (uint64_t)mc_removed_component_count_248 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
                     return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
                 }
-                const uint32_t mc_remove_components_bounded_count_256 = (uint32_t)mc_removed_component_count_253;
-                for (uint32_t mc_remove_components_index_257 = 0U; mc_remove_components_index_257 < mc_remove_components_bounded_count_256; ++mc_remove_components_index_257) {
+                const uint32_t mc_remove_components_bounded_count_251 = (uint32_t)mc_removed_component_count_248;
+                for (uint32_t mc_remove_components_index_252 = 0U; mc_remove_components_index_252 < mc_remove_components_bounded_count_251; ++mc_remove_components_index_252) {
                     if (!mc_derived_777_component_slot_component_type(reader, depth + 1U)) return false;
                 }
             }
         }
     }
     else if (mc_type_1 == 78) {
-        int32_t mc_properties_count_258 = 0;
-        if (!mc_reader_varint(reader, &mc_properties_count_258)) return false;
-        if (mc_properties_count_258 < 0
-            || (uint64_t)mc_properties_count_258 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_properties_count_253 = 0;
+        if (!mc_reader_varint(reader, &mc_properties_count_253)) return false;
+        if (mc_properties_count_253 < 0
+            || (uint64_t)mc_properties_count_253 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_properties_bounded_count_259 = (uint32_t)mc_properties_count_258;
-        for (uint32_t mc_properties_index_260 = 0U; mc_properties_index_260 < mc_properties_bounded_count_259; ++mc_properties_index_260) {
-            McBytes mc_name_261;
-            if (!mc_reader_string(reader, &mc_name_261)) return false;
-            McBytes mc_value_262;
-            if (!mc_reader_string(reader, &mc_value_262)) return false;
+        const uint32_t mc_properties_bounded_count_254 = (uint32_t)mc_properties_count_253;
+        for (uint32_t mc_properties_index_255 = 0U; mc_properties_index_255 < mc_properties_bounded_count_254; ++mc_properties_index_255) {
+            McBytes mc_name_256;
+            if (!mc_reader_string(reader, &mc_name_256)) return false;
+            McBytes mc_value_257;
+            if (!mc_reader_string(reader, &mc_value_257)) return false;
         }
     }
     else if (mc_type_1 == 79) {
-        int32_t mc_bees_count_263 = 0;
-        if (!mc_reader_varint(reader, &mc_bees_count_263)) return false;
-        if (mc_bees_count_263 < 0
-            || (uint64_t)mc_bees_count_263 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_bees_count_258 = 0;
+        if (!mc_reader_varint(reader, &mc_bees_count_258)) return false;
+        if (mc_bees_count_258 < 0
+            || (uint64_t)mc_bees_count_258 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_bees_bounded_count_264 = (uint32_t)mc_bees_count_263;
-        for (uint32_t mc_bees_index_265 = 0U; mc_bees_index_265 < mc_bees_bounded_count_264; ++mc_bees_index_265) {
+        const uint32_t mc_bees_bounded_count_259 = (uint32_t)mc_bees_count_258;
+        for (uint32_t mc_bees_index_260 = 0U; mc_bees_index_260 < mc_bees_bounded_count_259; ++mc_bees_index_260) {
             if (!mc_reader_nbt(reader, false, NULL)) return false;
-            int32_t mc_ticks_in_hive_267 = 0;
-            if (!mc_reader_varint(reader, &mc_ticks_in_hive_267)) return false;
-            int32_t mc_min_ticks_in_hive_268 = 0;
-            if (!mc_reader_varint(reader, &mc_min_ticks_in_hive_268)) return false;
+            int32_t mc_ticks_in_hive_262 = 0;
+            if (!mc_reader_varint(reader, &mc_ticks_in_hive_262)) return false;
+            int32_t mc_min_ticks_in_hive_263 = 0;
+            if (!mc_reader_varint(reader, &mc_min_ticks_in_hive_263)) return false;
         }
     }
     else if (mc_type_1 == 80) {
-        int32_t mc_item_id_269 = 0;
-        if (!mc_reader_varint(reader, &mc_item_id_269)) return false;
-        int32_t mc_item_count_270 = 0;
-        if (!mc_reader_varint(reader, &mc_item_count_270)) return false;
-        int32_t mc_added_component_count_271 = 0;
-        if (!mc_reader_varint(reader, &mc_added_component_count_271)) return false;
-        int32_t mc_removed_component_count_272 = 0;
-        if (!mc_reader_varint(reader, &mc_removed_component_count_272)) return false;
-        if (mc_added_component_count_271 < 0
-            || (uint64_t)mc_added_component_count_271 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        int32_t mc_item_id_264 = 0;
+        if (!mc_reader_varint(reader, &mc_item_id_264)) return false;
+        int32_t mc_item_count_265 = 0;
+        if (!mc_reader_varint(reader, &mc_item_count_265)) return false;
+        int32_t mc_added_component_count_266 = 0;
+        if (!mc_reader_varint(reader, &mc_added_component_count_266)) return false;
+        int32_t mc_removed_component_count_267 = 0;
+        if (!mc_reader_varint(reader, &mc_removed_component_count_267)) return false;
+        if (mc_added_component_count_266 < 0
+            || (uint64_t)mc_added_component_count_266 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_components_bounded_count_273 = (uint32_t)mc_added_component_count_271;
-        for (uint32_t mc_components_index_274 = 0U; mc_components_index_274 < mc_components_bounded_count_273; ++mc_components_index_274) {
+        const uint32_t mc_components_bounded_count_268 = (uint32_t)mc_added_component_count_266;
+        for (uint32_t mc_components_index_269 = 0U; mc_components_index_269 < mc_components_bounded_count_268; ++mc_components_index_269) {
             if (!mc_derived_777_component_slot_component(reader, depth + 1U)) return false;
         }
-        if (mc_removed_component_count_272 < 0
-            || (uint64_t)mc_removed_component_count_272 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
+        if (mc_removed_component_count_267 < 0
+            || (uint64_t)mc_removed_component_count_267 > (uint64_t)MC_MAX_PACKET_ARRAY_COUNT) {
             return reader_fail(reader, MC_ERROR_INVALID_LENGTH, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        const uint32_t mc_remove_components_bounded_count_275 = (uint32_t)mc_removed_component_count_272;
-        for (uint32_t mc_remove_components_index_276 = 0U; mc_remove_components_index_276 < mc_remove_components_bounded_count_275; ++mc_remove_components_index_276) {
+        const uint32_t mc_remove_components_bounded_count_270 = (uint32_t)mc_removed_component_count_267;
+        for (uint32_t mc_remove_components_index_271 = 0U; mc_remove_components_index_271 < mc_remove_components_bounded_count_270; ++mc_remove_components_index_271) {
             if (!mc_derived_777_component_slot_component_type(reader, depth + 1U)) return false;
         }
     }
@@ -22927,42 +22883,42 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
     }
     else if (mc_type_1 == 87) {
         if (!mc_derived_777_component_idset(reader, depth + 1U)) return false;
-        float mc_visibility_279 = 0;
-        if (!mc_reader_float(reader, &mc_visibility_279)) return false;
-        if (!isfinite(mc_visibility_279)) {
+        float mc_visibility_274 = 0;
+        if (!mc_reader_float(reader, &mc_visibility_274)) return false;
+        if (!isfinite(mc_visibility_274)) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
     }
     else if (mc_type_1 == 88) {
-        int32_t mc_data_branch_88_280 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_88_280)) return false;
+        int32_t mc_data_branch_88_275 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_88_275)) return false;
     }
     else if (mc_type_1 == 89) {
-        int32_t mc_data_branch_89_281 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_89_281)) return false;
+        int32_t mc_data_branch_89_276 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_89_276)) return false;
     }
     else if (mc_type_1 == 90) {
-        int32_t mc_data_branch_90_282 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_90_282)) return false;
+        int32_t mc_data_branch_90_277 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_90_277)) return false;
     }
     else if (mc_type_1 == 91) {
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 92) {
-        int32_t mc_data_branch_92_283 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_92_283)) return false;
+        int32_t mc_data_branch_92_278 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_92_278)) return false;
     }
     else if (mc_type_1 == 93) {
-        int32_t mc_data_branch_93_284 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_93_284)) return false;
+        int32_t mc_data_branch_93_279 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_93_279)) return false;
     }
     else if (mc_type_1 == 94) {
-        int32_t mc_data_branch_94_285 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_94_285)) return false;
+        int32_t mc_data_branch_94_280 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_94_280)) return false;
     }
     else if (mc_type_1 == 95) {
-        int32_t mc_data_branch_95_286 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_95_286)) return false;
+        int32_t mc_data_branch_95_281 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_95_281)) return false;
     }
     else if (mc_type_1 == 96) {
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
@@ -22971,91 +22927,73 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 98) {
-        int32_t mc_data_branch_98_287 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_98_287)) return false;
+        int32_t mc_data_branch_98_282 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_98_282)) return false;
     }
     else if (mc_type_1 == 99) {
-        int32_t mc_data_branch_99_288 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_99_288)) return false;
+        int32_t mc_data_branch_99_283 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_99_283)) return false;
     }
     else if (mc_type_1 == 100) {
-        int32_t mc_data_branch_100_289 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_100_289)) return false;
+        int32_t mc_data_branch_100_284 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_100_284)) return false;
     }
     else if (mc_type_1 == 101) {
-        int32_t mc_data_branch_101_290 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_101_290)) return false;
+        int32_t mc_data_branch_101_285 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_101_285)) return false;
     }
     else if (mc_type_1 == 102) {
-        int32_t mc_data_branch_102_291 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_102_291)) return false;
+        int32_t mc_data_branch_102_286 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_102_286)) return false;
     }
     else if (mc_type_1 == 103) {
-        int32_t mc_data_branch_103_292 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_103_292)) return false;
+        int32_t mc_data_branch_103_287 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_103_287)) return false;
     }
     else if (mc_type_1 == 104) {
-        int32_t mc_data_branch_104_holder_293 = -1;
-        if (!mc_reader_varint(reader, &mc_data_branch_104_holder_293) || mc_data_branch_104_holder_293 < 0) {
-            return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
-        }
-        if (mc_data_branch_104_holder_293 == 0) {
-            McBytes mc_data_branch_104_inline_294;
-            if (!mc_reader_string(reader, &mc_data_branch_104_inline_294)) return false;
-        }
+        int32_t mc_data_branch_104_288 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_104_288)) return false;
     }
     else if (mc_type_1 == 105) {
-        int32_t mc_data_branch_105_holder_295 = -1;
-        if (!mc_reader_varint(reader, &mc_data_branch_105_holder_295) || mc_data_branch_105_holder_295 < 0) {
-            return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
-        }
-        if (mc_data_branch_105_holder_295 == 0) {
-            McBytes mc_data_branch_105_inline_296;
-            if (!mc_reader_string(reader, &mc_data_branch_105_inline_296)) return false;
-        }
+        int32_t mc_data_branch_105_289 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_105_289)) return false;
     }
     else if (mc_type_1 == 106) {
-        int32_t mc_data_branch_106_holder_297 = -1;
-        if (!mc_reader_varint(reader, &mc_data_branch_106_holder_297) || mc_data_branch_106_holder_297 < 0) {
-            return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
-        }
-        if (mc_data_branch_106_holder_297 == 0) {
-            McBytes mc_data_branch_106_inline_298;
-            if (!mc_reader_string(reader, &mc_data_branch_106_inline_298)) return false;
-        }
+        int32_t mc_data_branch_106_290 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_106_290)) return false;
     }
     else if (mc_type_1 == 107) {
-        int32_t mc_data_branch_107_299 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_107_299)) return false;
+        int32_t mc_data_branch_107_291 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_107_291)) return false;
     }
     else if (mc_type_1 == 108) {
-        int32_t mc_data_branch_108_300 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_108_300)) return false;
+        int32_t mc_data_branch_108_292 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_108_292)) return false;
     }
     else if (mc_type_1 == 109) {
-        int32_t mc_data_branch_109_holder_301 = -1;
-        if (!mc_reader_varint(reader, &mc_data_branch_109_holder_301) || mc_data_branch_109_holder_301 < 0) {
+        int32_t mc_data_branch_109_holder_293 = -1;
+        if (!mc_reader_varint(reader, &mc_data_branch_109_holder_293) || mc_data_branch_109_holder_293 < 0) {
             return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader != NULL ? reader->offset : MC_ERROR_OFFSET_UNKNOWN);
         }
-        if (mc_data_branch_109_holder_301 == 0) {
+        if (mc_data_branch_109_holder_293 == 0) {
             if (!mc_derived_777_component_entity_metadata_painting_variant(reader, depth + 1U)) return false;
         }
     }
     else if (mc_type_1 == 110) {
-        int32_t mc_data_branch_110_302 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_110_302)) return false;
+        int32_t mc_data_branch_110_294 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_110_294)) return false;
     }
     else if (mc_type_1 == 111) {
-        int32_t mc_data_branch_111_303 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_111_303)) return false;
+        int32_t mc_data_branch_111_295 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_111_295)) return false;
     }
     else if (mc_type_1 == 112) {
-        int32_t mc_data_branch_112_304 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_112_304)) return false;
+        int32_t mc_data_branch_112_296 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_112_296)) return false;
     }
     else if (mc_type_1 == 113) {
-        int32_t mc_data_branch_113_305 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_113_305)) return false;
+        int32_t mc_data_branch_113_297 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_113_297)) return false;
     }
     else if (mc_type_1 == 114) {
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
@@ -23067,42 +23005,42 @@ static bool mc_derived_777_component_slot_component(McReader *reader, unsigned i
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
     }
     else if (mc_type_1 == 117) {
-        int32_t mc_data_branch_117_306 = 0;
-        if (!mc_reader_varint(reader, &mc_data_branch_117_306)) return false;
+        int32_t mc_data_branch_117_298 = 0;
+        if (!mc_reader_varint(reader, &mc_data_branch_117_298)) return false;
     }
     else if (mc_type_1 == 118) {
         if (!mc_reader_nbt(reader, false, NULL)) return false;
         if (!mc_reader_nbt(reader, false, NULL)) return false;
         if (!mc_reader_nbt(reader, false, NULL)) return false;
         if (!mc_reader_nbt(reader, false, NULL)) return false;
-        bool mc_filtered_present_311 = false;
-        if (!mc_reader_bool(reader, &mc_filtered_present_311)) return false;
-        if (mc_filtered_present_311) {
+        bool mc_filtered_present_303 = false;
+        if (!mc_reader_bool(reader, &mc_filtered_present_303)) return false;
+        if (mc_filtered_present_303) {
             if (!mc_reader_nbt(reader, false, NULL)) return false;
             if (!mc_reader_nbt(reader, false, NULL)) return false;
             if (!mc_reader_nbt(reader, false, NULL)) return false;
             if (!mc_reader_nbt(reader, false, NULL)) return false;
         }
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
-        bool mc_glowing_316 = false;
-        if (!mc_reader_bool(reader, &mc_glowing_316)) return false;
+        bool mc_glowing_308 = false;
+        if (!mc_reader_bool(reader, &mc_glowing_308)) return false;
     }
     else if (mc_type_1 == 119) {
         if (!mc_reader_nbt(reader, false, NULL)) return false;
         if (!mc_reader_nbt(reader, false, NULL)) return false;
         if (!mc_reader_nbt(reader, false, NULL)) return false;
         if (!mc_reader_nbt(reader, false, NULL)) return false;
-        bool mc_filtered_present_321 = false;
-        if (!mc_reader_bool(reader, &mc_filtered_present_321)) return false;
-        if (mc_filtered_present_321) {
+        bool mc_filtered_present_313 = false;
+        if (!mc_reader_bool(reader, &mc_filtered_present_313)) return false;
+        if (mc_filtered_present_313) {
             if (!mc_reader_nbt(reader, false, NULL)) return false;
             if (!mc_reader_nbt(reader, false, NULL)) return false;
             if (!mc_reader_nbt(reader, false, NULL)) return false;
             if (!mc_reader_nbt(reader, false, NULL)) return false;
         }
         if (!mc_derived_777_component_dye_color(reader, depth + 1U)) return false;
-        bool mc_glowing_326 = false;
-        if (!mc_reader_bool(reader, &mc_glowing_326)) return false;
+        bool mc_glowing_318 = false;
+        if (!mc_reader_bool(reader, &mc_glowing_318)) return false;
     }
     else if (mc_type_1 == 120) {
     }

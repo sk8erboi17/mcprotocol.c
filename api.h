@@ -2060,6 +2060,10 @@ bool mc_reader_clientbound_entity_look(McReader *reader, int protocol,
 bool mc_reader_block_change(McReader *reader, int protocol,
     McPosition *position, int32_t *state_id);
 bool mc_reader_uuid(McReader *reader, McUuid *value);
+/* Reads one item and reports only its id and count (0/0 when empty). From
+ * 1.20.5 (766) the item may carry data components; they are validated and
+ * consumed. Before that, NBT-bearing and damaged items fail. Use
+ * mc_reader_item_stack for the components themselves. */
 bool mc_reader_plain_item(McReader *reader, int protocol,
     int32_t *item_id, int32_t *count);
 /* Decodes either clientbound set_slot/container_set_slot or the dedicated
@@ -2083,8 +2087,10 @@ bool mc_reader_container_content(McReader *reader, int protocol,
 bool mc_entity_equipment_slot_supported(int protocol, McEquipmentSlot slot);
 /* Decodes one clientbound entity_equipment/set_equipment body without packet
  * ID. The 1.16+ continuation-bit list is bounded, rejects duplicate slots and
- * is normalized to the canonical slot enum above. Items must be metadata-free;
- * richer item components deliberately remain visible as a decode failure. */
+ * is normalized to the canonical slot enum above. From 1.20.5 (766) an item
+ * may carry data components (a filled map's map_id, damage, enchantments...):
+ * they are validated with the release codec and consumed, only the item id
+ * and count are reported. Before 1.20.5 items must be metadata-free. */
 bool mc_reader_entity_equipment(McReader *reader, int protocol,
     McEntityEquipment *value);
 /* Decodes the one-entry clientbound entity_metadata body used for player
