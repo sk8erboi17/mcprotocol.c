@@ -506,6 +506,56 @@ static void test_entity_boxes(void)
     }
 }
 
+/* Every block state of the 26.3 table, one alone in a cell of air, meshed. */
+static void test_audit_all(void)
+{
+    int n = hb_state_count(blocks), problems;
+    HAuditRow *rows = hm_audit(mesher, NULL, n);
+    const char *path = getenv("HIGH_AUDIT_REPORT");
+    FILE *f = path != NULL && path[0] != '\0' ? fopen(path, "w") : stdout;
+
+    check(rows != NULL, "audit rows");
+    if (rows == NULL) return;
+    problems = hm_audit_report(mesher, rows, n, f != NULL ? f : stdout, f != NULL && f != stdout);
+    if (f != NULL && f != stdout) fclose(f);
+    check(problems == 0, "no block state with a problem");
+    /* the deliberate lists are closed: anything else without quads is a defect */
+    {
+        int i, standin = 0, hidden = 0, with_quads = 0;
+
+        for (i = 0; i < n; i++) {
+            const char *nm = strip_ns(hb_name(blocks, rows[i].state));
+
+            if (rows[i].flags & HA_STANDIN) {
+                standin++;
+                check(rows[i].quads > 0, "a stand-in has quads");
+                check(strstr(nm, "chest") != NULL || strstr(nm, "banner") != NULL ||
+                    strstr(nm, "shulker_box") != NULL || strstr(nm, "_head") != NULL ||
+                    strstr(nm, "_skull") != NULL || strstr(nm, "golem_statue") != NULL ||
+                    strcmp(nm, "decorated_pot") == 0 || strcmp(nm, "conduit") == 0 ||
+                    strcmp(nm, "end_portal") == 0 || strcmp(nm, "end_gateway") == 0,
+                    "unexpected stand-in block");
+            }
+            if (rows[i].flags & HA_EMPTYMODEL) {
+                check(strcmp(nm, "bubble_column") == 0 || strcmp(nm, "pitcher_crop") == 0,
+                    "unexpected empty model");
+            }
+            if (rows[i].flags & HA_EMPTYMP) {
+                check(strstr(nm, "_wall") != NULL, "unexpected empty multipart");
+            }
+            if (rows[i].flags & HA_HIDDEN) {
+                hidden++;
+                check(rows[i].quads == 0, "hidden blocks emit nothing");
+            }
+            if (rows[i].quads > 0) with_quads++;
+        }
+        check(standin > 700, "stand-ins exist");
+        check(hidden == 50, "hidden technical blocks");
+        check(with_quads > n - 4000, "nearly every state has quads");
+    }
+    free(rows);
+}
+
 int main(void)
 {
     const char *assets = find_assets();
@@ -539,6 +589,7 @@ int main(void)
     test_empty_section();
     test_light_hash();
     test_entity_boxes();
+    test_audit_all();
 
     mc_world_destroy(world);
     hm_destroy(mesher);

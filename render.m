@@ -1022,12 +1022,16 @@ typedef struct {
     int ntex;
     MElem *el;
     int nel;
+    int bad_parent;      /* a parent that is neither a file nor a builtin model */
+    int builtin;         /* a builtin/ parent (generated, entity, missing): no elements */
 } Model;
 
 typedef struct {
     char *name;
     int x, y, w, h;      /* pixels in the atlas */
     int layer;
+    int missing;         /* the missing texture checkerboard stands in for a file that is not there */
+    int animated;        /* first frame of an animation strip (.mcmeta) */
     float u0, v0, u1, v1;
 } Sprite;
 
@@ -1058,6 +1062,18 @@ typedef struct {
     int occ;             /* bit d: face d is fully covered and opaque */
     int fluid;           /* 0 none, 1 water, 2 lava */
     int empty;           /* air */
+    int hidden;          /* vanilla draws nothing for it: barrier, light, ... */
+    int standin;         /* block entity renderer in vanilla: a cuboid of the particle texture here */
+    int empty_model;     /* every model is only a particle texture and the block is no block entity */
+    int empty_mp;        /* a multipart blockstate where no part applies to this state */
+    int no_model;        /* no blockstate file, no matching variant or a model file that is missing */
+    int missing_tex;     /* faces that use the missing texture (file not found) */
+    int unresolved;      /* faces whose #variable has no value */
+    int bad_parent;      /* models with a parent that cannot be found */
+    int builtin;         /* models with a builtin/ parent and no elements of their own */
+    int animated;        /* faces that use an animation strip (first frame) */
+    char bad_tex[80];    /* first texture or model that gave a problem */
+    char *first_model;   /* model of the first variant, for the particle texture */
 } BakedState;
 
 typedef struct HMesher {
@@ -1075,6 +1091,7 @@ typedef struct HMesher {
     HJson **bs_json;
     uint8_t *bs_loaded;
     uint32_t grass, foliage;
+    BakedState *au;      /* the state being baked: where the bake counts its problems */
     pthread_mutex_t lock;
 } HMesher;
 
@@ -1199,6 +1216,67 @@ static Sprite *sprite_add(HMesher *m, const char *name, const uint8_t *rgba, int
     return s;
 }
 
+/* Animation strip of a texture (name.png.mcmeta): the size of one frame and
+ * the position of the frame the animation starts with. Returns 1 when the
+ * texture is animated. A texture without such a file is used whole. */
+static int sprite_animation(const HMesher *m, const char *name, int iw, int ih, int *fw,
+    int *fh, int *fx, int *fy)
+{
+    char rel[512];
+    size_t n = 0;
+    uint8_t *data;
+    HJson *j;
+    const HJson *anim, *frames;
+    int w, h, index = 0, cols, idx_x, idx_y;
+
+    snprintf(rel, sizeof(rel), "textures/%s.png.mcmeta", name);
+    data = read_asset(m, rel, &n);
+    if (data == NULL) return 0;
+    j = hjson_parse((const char *)data, n);
+    free(data);
+    anim = hjson_get(j, "animation");
+    if (anim == NULL) { hjson_free(j); return 0; }
+    w = (int)hjson_num(hjson_get(anim, "width"), 0.0);
+    h = (int)hjson_num(hjson_get(anim, "height"), 0.0);
+    if (w <= 0 && h <= 0) { w = iw; h = iw < ih ? iw : ih; }
+    else if (w <= 0) w = iw;
+    else if (h <= 0) h = ih < w ? ih : w;
+    if (w > iw) w = iw;
+    if (h > ih) h = ih;
+    frames = hjson_get(anim, "frames");
+    if (frames != NULL && frames->type == HJ_ARR && frames->count > 0U) {
+        const HJson *f0 = hjson_at(frames, 0);
+
+        index = (int)hjson_num(f0->type == HJ_OBJ ? hjson_get(f0, "index") : f0, 0.0);
+    }
+    cols = iw / w;
+    if (cols < 1) cols = 1;
+    idx_x = index % cols;
+    idx_y = index / cols;
+    if ((idx_y + 1) * h > ih) { idx_x = 0; idx_y = 0; }
+    *fw = w;
+    *fh = h;
+    *fx = idx_x * w;
+    *fy = idx_y * h;
+    hjson_free(j);
+    return 1;
+}
+
+static void missing_pixels(uint8_t px[16 * 16 * 4])
+{
+    int x, y;
+
+    /* the vanilla missing texture: magenta and black, 8 pixel squares */
+    for (y = 0; y < 16; y++) {
+        for (x = 0; x < 16; x++) {
+            int on = ((x / 8) + (y / 8)) % 2;
+            uint8_t *p = &px[((size_t)y * 16U + (size_t)x) * 4U];
+
+            p[0] = on ? 248 : 0; p[1] = 0; p[2] = on ? 248 : 0; p[3] = 255;
+        }
+    }
+}
+
 static Sprite *get_sprite(HMesher *m, const char *name)
 {
     char rel[512];
@@ -1217,23 +1295,39 @@ static Sprite *get_sprite(HMesher *m, const char *name)
     memset(&img, 0, sizeof(img));
     if (data == NULL || hpng_decode(data, n, &img) != 0) {
         uint8_t px[16 * 16 * 4];
-        int x, y;
 
         free(data);
-        for (y = 0; y < 16; y++) {
-            for (x = 0; x < 16; x++) {
-                int on = ((x / 8) + (y / 8)) % 2;
-                uint8_t *p = &px[((size_t)y * 16U + (size_t)x) * 4U];
-
-                p[0] = on ? 248 : 0; p[1] = 0; p[2] = on ? 248 : 0; p[3] = 255;
-            }
-        }
+        missing_pixels(px);
         s = sprite_add(m, name, px, 16, 16);
-        return s != NULL ? s : &m->sprites[0];
+        if (s == NULL) return &m->sprites[0];
+        s->missing = 1;
+        s->layer = HM_SOLID;
+        return s;
     }
     free(data);
-    /* animated strips: keep the first square frame */
-    if (img.height > img.width) img.height = img.width;
+    {
+        int fw, fh, fx, fy;
+
+        if (sprite_animation(m, name, img.width, img.height, &fw, &fh, &fx, &fy)) {
+            /* animated strips: keep the first frame, cropped to the frame size */
+            uint8_t *crop = malloc((size_t)fw * (size_t)fh * 4U);
+
+            if (crop != NULL) {
+                int y;
+
+                for (y = 0; y < fh; y++) {
+                    memcpy(crop + (size_t)y * (size_t)fw * 4U,
+                        img.rgba + ((size_t)(fy + y) * (size_t)img.width + (size_t)fx) * 4U,
+                        (size_t)fw * 4U);
+                }
+                s = sprite_add(m, name, crop, fw, fh);
+                free(crop);
+                if (s != NULL) s->animated = 1;
+                himage_free(&img);
+                return s != NULL ? s : &m->sprites[0];
+            }
+        }
+    }
     s = sprite_add(m, name, img.rgba, img.width, img.height);
     himage_free(&img);
     return s != NULL ? s : &m->sprites[0];
@@ -1377,6 +1471,13 @@ static Model *model_get(HMesher *m, const char *id, int depth)
     if (parent != NULL) {
         Model *pm = model_get(m, parent, depth + 1);
 
+        if (pm == NULL) {
+            if (strncmp(strip_ns(parent), "builtin/", 8) == 0) md->builtin = 1;
+            else md->bad_parent = 1;
+        } else {
+            md->bad_parent = pm->bad_parent;
+            md->builtin = pm->builtin;
+        }
         if (pm != NULL) {
             for (i = 0; i < pm->ntex; i++) model_set_tex(md, pm->tex[i].key, pm->tex[i].val);
             md->el = calloc((size_t)pm->nel + 1U, sizeof(MElem));
@@ -1531,12 +1632,35 @@ static int bake_face(HMesher *m, const Model *md, const MElem *e, int f, int xro
     const char *texname = resolve_tex(md, mf->tex);
     Sprite *sp;
     float pos[4][3], uv[4], n[3];
+
+    /* a face texture written without the '#' (the 26.3 heavy_core model does it) names
+     * a variable of the model when there is one: the game would draw a missing
+     * texture, a block with an obvious intent should not */
+    if (mf->tex != NULL && mf->tex[0] != '#' && strchr(mf->tex, '/') == NULL &&
+            model_tex(md, mf->tex) != NULL) {
+        texname = resolve_tex(md, model_tex(md, mf->tex));
+    }
     float uvr[4][2];
     int i, c, dir, force_translucent = 0;
 
-    if (!mf->present || texname == NULL) return 0;
+    if (!mf->present) return 0;
+    if (texname == NULL) {
+        /* a #variable nobody defines: the game draws the missing texture */
+        if (m->au != NULL) {
+            m->au->unresolved++;
+            if (m->au->bad_tex[0] == '\0') snprintf(m->au->bad_tex, sizeof(m->au->bad_tex), "%s", mf->tex);
+        }
+        texname = "missingno";
+    }
     if (texname[0] == '!') { force_translucent = 1; texname++; }
     sp = get_sprite(m, texname);
+    if (m->au != NULL) {
+        if (sp->missing || (sp == &m->sprites[0] && strcmp(strip_ns(texname), "white") != 0)) {
+            m->au->missing_tex++;
+            if (m->au->bad_tex[0] == '\0') snprintf(m->au->bad_tex, sizeof(m->au->bad_tex), "%s", texname);
+        }
+        if (sp->animated) m->au->animated++;
+    }
     for (i = 0; i < 4; i++) {
         for (c = 0; c < 3; c++) pos[i][c] = FACE_CORNER[f][i][c] ? e->to[c] : e->from[c];
     }
@@ -1593,7 +1717,17 @@ static int bake_model(HMesher *m, const char *model_id, int xrot, int yrot,
 
     alt->q = NULL;
     alt->nq = 0;
-    if (md == NULL) return 0;
+    if (md == NULL) {
+        if (m->au != NULL) {
+            m->au->no_model++;
+            if (m->au->bad_tex[0] == '\0') snprintf(m->au->bad_tex, sizeof(m->au->bad_tex), "model %s", model_id);
+        }
+        return 0;
+    }
+    if (m->au != NULL) {
+        if (md->bad_parent) m->au->bad_parent++;
+        if (md->builtin && md->nel == 0) m->au->builtin++;
+    }
     cap = md->nel * 6;
     if (cap == 0) return 1;
     alt->q = calloc((size_t)cap, sizeof(Quad));
@@ -1602,6 +1736,40 @@ static int bake_model(HMesher *m, const char *model_id, int xrot, int yrot,
         for (f = 0; f < 6; f++) {
             if (bake_face(m, md, &md->el[i], f, xrot, yrot, uvlock, &alt->q[alt->nq])) alt->nq++;
         }
+    }
+    return 1;
+}
+
+/* A box of one texture, never culled: the cube the game draws for a model it
+ * cannot find (missing texture) and the stand-in of a block entity. Boxes are
+ * in 1/16 block. */
+static int bake_box(HMesher *m, const char *tex, const float from[3], const float to[3],
+    Alt *alt)
+{
+    Model md;
+    MTex mt;
+    MElem e;
+    int f, c;
+
+    memset(&md, 0, sizeof(md));
+    memset(&e, 0, sizeof(e));
+    mt.key = (char *)"all";
+    mt.val = (char *)tex;
+    md.tex = &mt;
+    md.ntex = 1;
+    for (c = 0; c < 3; c++) { e.from[c] = from[c]; e.to[c] = to[c]; }
+    e.shade_dir = -1;
+    for (f = 0; f < 6; f++) {
+        e.face[f].present = 1;
+        e.face[f].tex = (char *)"#all";
+        e.face[f].cull = -1;
+        e.face[f].tint = -1;
+    }
+    alt->q = calloc(6, sizeof(Quad));
+    alt->nq = 0;
+    if (alt->q == NULL) return 0;
+    for (f = 0; f < 6; f++) {
+        if (bake_face(m, &md, &e, f, 0, 0, 0, &alt->q[alt->nq])) alt->nq++;
     }
     return 1;
 }
@@ -1685,10 +1853,14 @@ static void group_add(BakedState *bs, const HJson *apply, HMesher *m)
         Alt *alt = &g->alt[g->nalt];
 
         if (model == NULL) continue;
+        if (bs->first_model == NULL) bs->first_model = str_dup(model);
         if (!bake_model(m, model, (int)hjson_num(hjson_get(v, "x"), 0.0),
                 (int)hjson_num(hjson_get(v, "y"), 0.0),
                 hjson_num(hjson_get(v, "uvlock"), 0.0) != 0.0, alt)) {
-            continue;
+            /* a model that is not there: the game shows the missing cube */
+            static const float lo[3] = {0.0f, 0.0f, 0.0f}, hi[3] = {16.0f, 16.0f, 16.0f};
+
+            if (!bake_box(m, "missingno", lo, hi, alt)) continue;
         }
         alt->weight = (int)hjson_num(hjson_get(v, "weight"), 1.0);
         if (alt->weight < 1) alt->weight = 1;
@@ -1706,6 +1878,136 @@ static int is_water_plant(const char *n)
         strcmp(n, "bubble_column") == 0;
 }
 
+/* ---- stand-ins for the blocks vanilla draws with a block entity renderer ----
+ * The chunk mesh of the game has no geometry for a chest, a bed, a sign, a banner,
+ * a head, a shulker box, a decorated pot or the end portal: their blockstate model
+ * is only a particle texture. The renderer here has no block entity models, so it
+ * draws the outline of the block in the particle texture instead of nothing.
+ * The outline shapes of those blocks are the vanilla ones (api.h does not expose
+ * the physics shapes to the renderer). */
+
+static int name_ends(const char *name, const char *suffix)
+{
+    size_t a = strlen(name), b = strlen(suffix);
+
+    return a >= b && strcmp(name + a - b, suffix) == 0;
+}
+
+static void box_set(float lo[3], float hi[3], float x0, float y0, float z0, float x1,
+    float y1, float z1)
+{
+    lo[0] = x0; lo[1] = y0; lo[2] = z0;
+    hi[0] = x1; hi[1] = y1; hi[2] = z1;
+}
+
+/* A flat box against the wall opposite to the way the block faces. */
+static void wall_box(float lo[3], float hi[3], const char *facing, float w0, float w1,
+    float y0, float y1, float back, float front)
+{
+    /* w0..w1: extent along the wall; back..front: depth from the wall side (0 = wall) */
+    if (facing == NULL) facing = "north";
+    if (strcmp(facing, "south") == 0) box_set(lo, hi, w0, y0, 16.0f - front, w1, y1, 16.0f - back);
+    else if (strcmp(facing, "east") == 0) box_set(lo, hi, back, y0, w0, front, y1, w1);
+    else if (strcmp(facing, "west") == 0) box_set(lo, hi, 16.0f - front, y0, w0, 16.0f - back, y1, w1);
+    else box_set(lo, hi, w0, y0, back, w1, y1, front);
+}
+
+/* Returns 1 when the block is a block entity the table knows, 0 for the rest: a block
+ * whose model is only a particle texture and that is no block entity draws nothing. */
+static int standin_box(const char *name, int state, const HBlocks *hb, float lo[3], float hi[3])
+{
+    const char *facing = hb_prop(hb, state, "facing");
+
+    if (name_ends(name, "shulker_box")) { box_set(lo, hi, 0, 0, 0, 16, 16, 16); return 1; }
+    if (name_ends(name, "chest")) {
+        const char *type = hb_prop(hb, state, "type");
+
+        box_set(lo, hi, 1, 0, 1, 15, 14, 15);
+        if (type != NULL && facing != NULL && strcmp(type, "single") != 0) {
+            /* the double chest reaches to its other half: left is the clockwise side */
+            static const char *const cw[4] = {"east", "south", "west", "north"};
+            static const char *const dirs[4] = {"north", "east", "south", "west"};
+            int k, f = 0;
+
+            for (k = 0; k < 4; k++) if (strcmp(dirs[k], facing) == 0) f = k;
+            {
+                const char *to = strcmp(type, "left") == 0 ? cw[f] : cw[(f + 2) % 4];
+
+                if (strcmp(to, "north") == 0) lo[2] = 0;
+                else if (strcmp(to, "south") == 0) hi[2] = 16;
+                else if (strcmp(to, "west") == 0) lo[0] = 0;
+                else hi[0] = 16;
+            }
+        }
+        return 1;
+    }
+    if (name_ends(name, "_bed")) { box_set(lo, hi, 0, 0, 0, 16, 9, 16); return 1; }
+    if (name_ends(name, "wall_hanging_sign")) {
+        if (facing != NULL && (facing[0] == 'e' || facing[0] == 'w')) box_set(lo, hi, 6, 14, 0, 10, 16, 16);
+        else box_set(lo, hi, 0, 14, 6, 16, 16, 10);
+        return 1;
+    }
+    if (name_ends(name, "hanging_sign")) { box_set(lo, hi, 3, 0, 3, 13, 16, 13); return 1; }
+    if (name_ends(name, "wall_sign")) { wall_box(lo, hi, facing, 0, 16, 4.5f, 12.5f, 14, 16); return 1; }
+    if (name_ends(name, "_sign")) { box_set(lo, hi, 4, 0, 4, 12, 16, 12); return 1; }
+    if (name_ends(name, "wall_banner")) { wall_box(lo, hi, facing, 0, 16, 0, 12, 14, 16); return 1; }
+    if (name_ends(name, "_banner")) { box_set(lo, hi, 4, 0, 4, 12, 16, 12); return 1; }
+    if (name_ends(name, "wall_skull") || name_ends(name, "wall_head")) {
+        if (strncmp(name, "dragon", 6) == 0 || strncmp(name, "piglin", 6) == 0) {
+            wall_box(lo, hi, facing, 3, 13, 4, 12, 8, 16);
+        } else {
+            wall_box(lo, hi, facing, 4, 12, 4, 12, 8, 16);
+        }
+        return 1;
+    }
+    if (name_ends(name, "_skull") || name_ends(name, "_head")) {
+        if (strncmp(name, "dragon", 6) == 0 || strncmp(name, "piglin", 6) == 0) box_set(lo, hi, 3, 0, 3, 13, 8, 13);
+        else box_set(lo, hi, 4, 0, 4, 12, 8, 12);
+        return 1;
+    }
+    if (strcmp(name, "decorated_pot") == 0) { box_set(lo, hi, 1, 0, 1, 15, 16, 15); return 1; }
+    if (strcmp(name, "conduit") == 0) { box_set(lo, hi, 5, 5, 5, 11, 11, 11); return 1; }
+    if (strcmp(name, "end_portal") == 0) { box_set(lo, hi, 0, 0, 0, 16, 12, 16); return 1; }
+    if (strcmp(name, "end_gateway") == 0) { box_set(lo, hi, 0, 0, 0, 16, 16, 16); return 1; }
+    if (name_ends(name, "copper_golem_statue")) { box_set(lo, hi, 3, 0, 3, 13, 14, 13); return 1; }
+    return 0;
+}
+
+/* The texture of a stand-in: the particle texture of the block model, black for
+ * the end portal and gateway (their starry surface is a shader in the game). */
+static const char *standin_texture(HMesher *m, const BakedState *bs, const char *name)
+{
+    const Model *md;
+    const char *t;
+
+    if (strcmp(name, "end_portal") == 0 || strcmp(name, "end_gateway") == 0) {
+        return "block/black_concrete";
+    }
+    md = bs->first_model != NULL ? model_get(m, bs->first_model, 0) : NULL;
+    t = md != NULL ? resolve_tex(md, "#particle") : NULL;
+    return t != NULL ? t : "missingno";
+}
+
+static int standin_group(HMesher *m, BakedState *bs, const char *tex, const float lo[3],
+    const float hi[3])
+{
+    Group *grown = realloc(bs->g, (size_t)(bs->ng + 1) * sizeof(Group));
+    Group *g;
+
+    if (grown == NULL) return 0;
+    bs->g = grown;
+    g = &bs->g[bs->ng];
+    memset(g, 0, sizeof(*g));
+    g->alt = calloc(1, sizeof(Alt));
+    if (g->alt == NULL) return 0;
+    if (!bake_box(m, tex, lo, hi, &g->alt[0])) { free(g->alt); return 0; }
+    g->alt[0].weight = 1;
+    g->total = 1;
+    g->nalt = 1;
+    bs->ng++;
+    return 1;
+}
+
 static BakedState *state_get(HMesher *m, int state)
 {
     BakedState *bs;
@@ -1720,9 +2022,16 @@ static BakedState *state_get(HMesher *m, int state)
     full = hb_name(m->blocks, state);
     name = full != NULL ? strip_ns(full) : "air";
     if (strcmp(name, "air") == 0 || strcmp(name, "cave_air") == 0 ||
-            strcmp(name, "void_air") == 0 || strcmp(name, "barrier") == 0 ||
-            strcmp(name, "light") == 0 || strcmp(name, "structure_void") == 0) {
+            strcmp(name, "void_air") == 0) {
         bs->empty = 1;
+        bs->hidden = 1;
+        return bs;
+    }
+    /* RenderShape.INVISIBLE in vanilla: no model is drawn without a debug aid */
+    if (strcmp(name, "barrier") == 0 || strcmp(name, "light") == 0 ||
+            strcmp(name, "structure_void") == 0 || strcmp(name, "moving_piston") == 0) {
+        bs->empty = 1;
+        bs->hidden = 1;
         return bs;
     }
     if (strcmp(name, "water") == 0) { bs->fluid = 1; bs->empty = 1; return bs; }
@@ -1733,6 +2042,7 @@ static BakedState *state_get(HMesher *m, int state)
         if ((wl != NULL && strcmp(wl, "true") == 0) || is_water_plant(name)) bs->fluid = 1;
     }
     block = hb_block_of(m->blocks, state);
+    m->au = bs;
     if (!m->bs_loaded[block]) {
         char rel[256];
 
@@ -1763,6 +2073,31 @@ static BakedState *state_get(HMesher *m, int state)
             }
         }
     }
+    if (bs->ng == 0 && (m->bs_json[block] == NULL ||
+            hjson_get(m->bs_json[block], "multipart") == NULL)) {
+        /* no blockstate file, or no variant for this state: the missing cube */
+        static const float lo[3] = {0.0f, 0.0f, 0.0f}, hi[3] = {16.0f, 16.0f, 16.0f};
+
+        bs->no_model = 1;
+        if (bs->bad_tex[0] == '\0') snprintf(bs->bad_tex, sizeof(bs->bad_tex), "blockstate %s", name);
+        standin_group(m, bs, "missingno", lo, hi);
+    } else if (bs->ng > 0 && bs->no_model == 0) {
+        int total = 0;
+
+        for (g = 0; g < bs->ng; g++) total += bs->g[g].alt[0].nq;
+        if (total == 0) {
+            float lo[3], hi[3];
+
+            if (standin_box(name, state, m->blocks, lo, hi)) {
+                if (standin_group(m, bs, standin_texture(m, bs, name), lo, hi)) bs->standin = 1;
+            } else {
+                bs->empty_model = 1;
+            }
+        }
+    } else if (bs->ng == 0) {
+        bs->empty_mp = 1;
+    }
+    m->au = NULL;
     for (g = 0; g < bs->ng; g++) {
         int a, i;
 
@@ -1874,7 +2209,7 @@ static void tint_rgb(const HMesher *m, const char *name, int tint, int state, fl
 #define CI(x, y, z) ((((y) * CN) + (z)) * CN + (x))
 
 typedef struct {
-    int16_t st[CN * CN * CN];
+    int32_t st[CN * CN * CN];   /* state ids go past 32767 in 26.3: not 16 bits */
     uint8_t sky[CN * CN * CN];
     uint8_t blk[CN * CN * CN];
     uint32_t light_hash;   /* of every sky and block light value of the cells above */
@@ -2178,7 +2513,7 @@ static Cache *hm_snapshot(const McWorld *world, int sx, int sy, int sz, int *emp
                 int32_t st = mc_world_get_block(world, x0 + x - 1, wy, z0 + z - 1);
 
                 if (st < 0 && (wy < WORLD_MIN_Y || wy >= WORLD_MAX_Y)) st = 0;
-                c->st[CI(x, y, z)] = (int16_t)st;
+                c->st[CI(x, y, z)] = st;
                 if (st != 0 && x >= 1 && x <= 16 && y >= 1 && y <= 16 && z >= 1 && z <= 16) solid = 1;
             }
         }
@@ -2303,6 +2638,7 @@ static void hm_destroy(HMesher *m)
             free(bs->g[g].alt);
         }
         free(bs->g);
+        free(bs->first_model);
         free(bs);
         hjson_free(m->bs_json[i]);
     }
@@ -2355,6 +2691,257 @@ static int hm_state_occlusion(HMesher *m, int state)
     BakedState *bs = state_get(m, state);
 
     return bs != NULL ? bs->occ : 0;
+}
+
+/* ---- block state audit ----
+ * For a block state: does it resolve to a model, how many quads does the mesher
+ * emit for it alone in a cell of air, did a texture fall back to the missing
+ * texture, was it skipped by a rule on purpose (air, the invisible technical
+ * blocks) or replaced by a stand-in (block entities). Works on the real meshing
+ * path (hm_mesh_cache on a snapshot with the state in the middle), no GPU. */
+
+enum {
+    HA_NOMODEL = 1 << 0,     /* no blockstate file or variant, or a model file that is missing */
+    HA_MISSTEX = 1 << 1,     /* a texture that is not in the assets: the checkerboard is drawn */
+    HA_UNRESOLVED = 1 << 2,  /* a #variable with no value: the checkerboard is drawn */
+    HA_NOQUADS = 1 << 3,     /* resolved, not on purpose, and still nothing to draw */
+    HA_BADPARENT = 1 << 4,   /* a model parent that cannot be found */
+    HA_BUILTIN = 1 << 5,     /* a builtin/ model without elements (nothing to draw) */
+    HA_STANDIN = 1 << 6,     /* block entity in vanilla: a stand-in cuboid here */
+    HA_HIDDEN = 1 << 7,      /* vanilla draws nothing: air, barrier, light, ... */
+    HA_FLUID = 1 << 8,       /* water or lava, or a waterlogged block */
+    HA_ANIMATED = 1 << 9,    /* uses an animated texture, the first frame is drawn */
+    HA_EMPTYMODEL = 1 << 10, /* its models are only a particle texture: vanilla draws nothing */
+    HA_EMPTYMP = 1 << 11,    /* multipart blockstate where no part applies: vanilla draws nothing */
+    HA_PROBLEM_MASK = HA_NOMODEL | HA_MISSTEX | HA_UNRESOLVED | HA_NOQUADS | HA_BADPARENT
+};
+
+typedef struct {
+    int state;
+    int block;
+    unsigned flags;
+    int quads;
+    char bad_tex[80];
+} HAuditRow;
+
+static void hm_audit_state(HMesher *m, int state, Cache *c, HMesh *mesh, HAuditRow *row)
+{
+    BakedState *bs;
+    int i;
+
+    memset(row, 0, sizeof(*row));
+    row->state = state;
+    row->block = hb_block_of(m->blocks, state);
+    pthread_mutex_lock(&m->lock);
+    bs = state_get(m, state);
+    pthread_mutex_unlock(&m->lock);
+    if (bs == NULL) { row->flags = HA_NOMODEL; return; }
+    for (i = 0; i < CN * CN * CN; i++) {
+        c->st[i] = 0;
+        c->sky[i] = 15;
+        c->blk[i] = 0;
+    }
+    c->st[CI(9, 9, 9)] = state;
+    hm_mesh_cache(m, c, 0, 0, 0, mesh);
+    row->quads = (int)hm_mesh_quads(mesh);
+    if (bs->hidden) row->flags |= HA_HIDDEN;
+    if (bs->fluid != 0) row->flags |= HA_FLUID;
+    if (bs->standin) row->flags |= HA_STANDIN;
+    if (bs->no_model) row->flags |= HA_NOMODEL;
+    if (bs->missing_tex) row->flags |= HA_MISSTEX;
+    if (bs->unresolved) row->flags |= HA_UNRESOLVED;
+    if (bs->bad_parent) row->flags |= HA_BADPARENT;
+    if (bs->builtin) row->flags |= HA_BUILTIN;
+    if (bs->animated) row->flags |= HA_ANIMATED;
+    if (bs->empty_model) row->flags |= HA_EMPTYMODEL;
+    if (bs->empty_mp) row->flags |= HA_EMPTYMP;
+    if (row->quads == 0 && !(row->flags & (HA_HIDDEN | HA_EMPTYMODEL | HA_EMPTYMP))) {
+        row->flags |= HA_NOQUADS;
+    }
+    snprintf(row->bad_tex, sizeof(row->bad_tex), "%s", bs->bad_tex);
+}
+
+/* Audits the states in list[0..n); NULL means every state of the table. */
+static HAuditRow *hm_audit(HMesher *m, const int *list, int n)
+{
+    HAuditRow *rows;
+    Cache *c = malloc(sizeof(*c));
+    HMesh mesh;
+    int i;
+
+    if (list == NULL) n = hb_state_count(m->blocks);
+    rows = calloc((size_t)(n > 0 ? n : 1), sizeof(*rows));
+    memset(&mesh, 0, sizeof(mesh));
+    if (rows == NULL || c == NULL) { free(rows); free(c); return NULL; }
+    for (i = 0; i < n; i++) hm_audit_state(m, list != NULL ? list[i] : i, c, &mesh, &rows[i]);
+    hm_mesh_free(&mesh);
+    free(c);
+    return rows;
+}
+
+static int hm_audit_problems(const HAuditRow *rows, int n)
+{
+    int i, bad = 0;
+
+    for (i = 0; i < n; i++) if (rows[i].flags & HA_PROBLEM_MASK) bad++;
+    return bad;
+}
+
+static void hm_state_props(const HBlocks *hb, int state, char *out, size_t cap)
+{
+    int i, n = hb_prop_count(hb, state);
+    size_t len = 0;
+
+    out[0] = '\0';
+    for (i = 0; i < n && len + 2U < cap; i++) {
+        const char *k, *v;
+
+        if (!hb_prop_at(hb, state, i, &k, &v)) break;
+        len += (size_t)snprintf(out + len, cap - len, "%s%s=%s", i > 0 ? "," : "", k, v);
+        if (len >= cap) { len = cap - 1U; break; }
+    }
+}
+
+typedef struct {
+    int block;
+    int states;
+    unsigned flags;       /* union over the states */
+    unsigned all;         /* intersection over the states */
+    int qmin, qmax;
+    int example;          /* first state with a problem (or the first state) */
+    unsigned example_flags;
+    char bad_tex[80];
+    int severity;
+} HAuditBlock;
+
+static int audit_severity(unsigned f)
+{
+    if (f & HA_NOMODEL) return 0;
+    if (f & HA_MISSTEX) return 1;
+    if (f & HA_UNRESOLVED) return 2;
+    if (f & HA_NOQUADS) return 3;
+    if (f & HA_BADPARENT) return 4;
+    if (f & HA_STANDIN) return 5;
+    if (f & (HA_HIDDEN | HA_EMPTYMODEL | HA_EMPTYMP)) return 6;
+    if (f & HA_ANIMATED) return 7;
+    return 8;
+}
+
+static int cmp_audit_block(const void *a, const void *b)
+{
+    const HAuditBlock *x = a, *y = b;
+
+    if (x->severity != y->severity) return x->severity - y->severity;
+    return x->block - y->block;
+}
+
+static void audit_flag_names(unsigned f, char *out, size_t cap)
+{
+    static const struct { unsigned bit; const char *name; } names[] = {
+        {HA_NOMODEL, "NO-MODEL"}, {HA_MISSTEX, "MISSING-TEXTURE"}, {HA_UNRESOLVED, "UNRESOLVED-#VAR"},
+        {HA_NOQUADS, "NO-QUADS"}, {HA_BADPARENT, "BAD-PARENT"}, {HA_BUILTIN, "builtin"},
+        {HA_STANDIN, "stand-in"}, {HA_HIDDEN, "hidden"}, {HA_EMPTYMODEL, "empty-model"}, {HA_EMPTYMP, "multipart-none"}, {HA_FLUID, "fluid"},
+        {HA_ANIMATED, "animated"}
+    };
+    size_t i, len = 0;
+
+    out[0] = '\0';
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (f & names[i].bit) {
+            len += (size_t)snprintf(out + len, cap - len, "%s%s", len > 0 ? " " : "", names[i].name);
+            if (len >= cap) { out[cap - 1U] = '\0'; return; }
+        }
+    }
+}
+
+/* The report: a summary by class, then the blocks sorted by problem. Returns the
+ * number of states with a real problem (NO-MODEL, MISSING-TEXTURE, ...). */
+static int hm_audit_report(HMesher *m, const HAuditRow *rows, int n, FILE *out, int full)
+{
+    const HBlocks *hb = m->blocks;
+    HAuditBlock *bl = calloc((size_t)(hb->nblocks + 1), sizeof(*bl));
+    int nb = 0, i, k, problems = hm_audit_problems(rows, n);
+    int cls[12] = {0};
+    char props[200], names[160];
+
+    if (bl == NULL) return -1;
+    for (i = 0; i < n; i++) {
+        const HAuditRow *r = &rows[i];
+        HAuditBlock *b = NULL;
+        int sev;
+
+        for (k = 0; k < nb; k++) if (bl[k].block == r->block) { b = &bl[k]; break; }
+        if (b == NULL) {
+            b = &bl[nb++];
+            b->block = r->block;
+            b->all = ~0U;
+            b->qmin = 1 << 30;
+            b->qmax = -1;
+            b->example = r->state;
+            b->example_flags = r->flags;
+        }
+        b->states++;
+        b->flags |= r->flags;
+        b->all &= r->flags;
+        if (r->quads < b->qmin) b->qmin = r->quads;
+        if (r->quads > b->qmax) b->qmax = r->quads;
+        sev = audit_severity(r->flags);
+        if (sev < audit_severity(b->example_flags)) {
+            b->example = r->state;
+            b->example_flags = r->flags;
+        }
+        if (b->bad_tex[0] == '\0') snprintf(b->bad_tex, sizeof(b->bad_tex), "%s", r->bad_tex);
+        cls[sev]++;
+    }
+    for (k = 0; k < nb; k++) bl[k].severity = audit_severity(bl[k].example_flags);
+    qsort(bl, (size_t)nb, sizeof(*bl), cmp_audit_block);
+    fprintf(out, "HIGH block audit: %d states, %d blocks\n", n, nb);
+    fprintf(out, "  NO-MODEL %d, MISSING-TEXTURE %d, UNRESOLVED %d, NO-QUADS %d, BAD-PARENT %d\n",
+        cls[0], cls[1], cls[2], cls[3], cls[4]);
+    fprintf(out, "  stand-in %d, nothing to draw on purpose %d, animated (first frame) %d, ok %d\n",
+        cls[5], cls[6], cls[7], cls[8]);
+    fprintf(out, "  states with a problem: %d\n\n", problems);
+    fprintf(out, "%-5s %-34s %6s %9s  %s\n", "class", "block", "states", "quads", "flags / example");
+    for (k = 0; k < nb; k++) {
+        const HAuditBlock *b = &bl[k];
+        const char *nm = hb->blocks[b->block].name;
+
+        if (b->severity >= 7 || (!full && b->severity >= 5)) continue;
+        audit_flag_names(b->flags & ~(unsigned)HA_ANIMATED, names, sizeof(names));
+        hm_state_props(hb, b->example, props, sizeof(props));
+        fprintf(out, "%-5d %-34s %6d %4d-%-4d  %s  e.g. [%s]%s%s\n", b->severity, strip_ns(nm),
+            b->states, b->qmin, b->qmax, names, props, b->bad_tex[0] != '\0' ? "  bad: " : "",
+            b->bad_tex);
+    }
+    if (!full) {
+        static const char *const title[2] = {"stand-ins (block entity in vanilla)",
+            "nothing to draw on purpose (hidden, empty model, multipart without a part)"};
+        int sev, col;
+
+        for (sev = 5; sev <= 6; sev++) {
+            col = 0;
+            fprintf(out, "\n%s:", title[sev - 5]);
+            for (k = 0; k < nb; k++) {
+                const char *nm;
+
+                if (bl[k].severity != sev) continue;
+                nm = strip_ns(hb->blocks[bl[k].block].name);
+                if (col == 0 || col + (int)strlen(nm) > 96) { fprintf(out, "\n  "); col = 2; }
+                col += fprintf(out, "%s ", nm);
+            }
+            fprintf(out, "\n");
+        }
+    }
+    fprintf(out, "\nanimated textures drawn as their first frame (cropped to the frame size):\n");
+    for (i = 0; i < m->nsprites; i++) {
+        if (m->sprites[i].animated) fprintf(out, "  %s (%dx%d)\n", m->sprites[i].name, m->sprites[i].w, m->sprites[i].h);
+    }
+    fprintf(out, "\nmissing textures replaced by the checkerboard:\n");
+    for (i = 0; i < m->nsprites; i++) {
+        if (m->sprites[i].missing) fprintf(out, "  %s\n", m->sprites[i].name);
+    }
+    free(bl);
+    return problems;
 }
 
 static uint32_t hm_grass_color(const HMesher *m) { return m->grass; }
