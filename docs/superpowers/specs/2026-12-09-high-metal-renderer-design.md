@@ -1,7 +1,8 @@
 # HIGH: client di rendering con Metal (primo prototipo)
 
-Solo macOS, solo 26.3. Non entra in `api.c`: vive in `high/` e usa l'API
-MEDIUM (`api.h`) come una libreria. Il livello LOW e MEDIUM restano senza
+Solo macOS, solo 26.3. Non entra in `api.c`: vive in un unico file,
+`render.m` nella radice del repo (come MEDIUM vive solo in `api.c`/`api.h`), e
+usa l'API MEDIUM (`api.h`) come una libreria. Il livello LOW e MEDIUM restano senza
 dipendenze grafiche.
 
 ## Perché
@@ -14,8 +15,9 @@ HIGH li mostra e raccoglie l'input.
 
 - Finestra Metal (MTKView) con first-person guidato da `McLocalPlayer`
   (tastiera e mouse diventano `McPlayerInput`).
-- Connessione a un server 26.3 con `McSession` MEDIUM; modalità senza
-  rete: carica un mondo di prova, utile per i test.
+- Connessione a un server 26.3 con `McSession` MEDIUM (`--connect host:port`,
+  offline mode). Nessuna modalità demo per l'utente: il mondo di prova esiste
+  solo nei test unitari del mesher.
 - Terreno: mesh dei chunk dai modelli e blockstates veri (`assets/`),
   atlas delle texture, faccia nascosta rimossa, luce da `mc_world_light`,
   trasparenze e acqua semplici.
@@ -46,6 +48,35 @@ Modelli e animazioni delle entità, particelle, suoni, interfaccia
    linguaggio e il Makefile diventa più complesso. Scartato.
 3. **Libreria portabile (wgpu/Vulkan+MoltenVK).** Fuori dallo scopo: l'utente
    vuole Metal.
+
+## Architettura: un solo file, `render.m`
+
+- Tutto il codice di produzione sta in `render.m`: JSON, PNG (zlib di sistema),
+  tabella degli stati dei blocchi, mesher, atlas, Metal, finestra, input,
+  connessione. Nessun altro sorgente o header.
+- La parte in C puro sta tra i marcatori `BEGIN PURE C` e `END PURE C`; con
+  `RENDER_NO_METAL` il resto (Objective-C) non viene compilato, così
+  `tests/high_mesh_test.c` fa `#include "render.m"` senza Metal né AppKit, come i
+  test MEDIUM includono `api.c`. `make test-high` (solo macOS) lo esegue; `make
+  test` e la CI su Linux non cambiano. `make high` costruisce `build/high`.
+- Gli shader sono una stringa dentro `render.m`, compilata a runtime con
+  `newLibraryWithSource` (nessun file `.metal`). Le tre passate del terreno
+  (opaca, cutout, traslucida) sono specializzazioni con function constant dello
+  stesso fragment shader; pipeline e libreria si creano una volta all'avvio.
+- Dati Mojang letti a runtime da `--assets`, `./assets` o `$MC_ASSETS`:
+  `minecraft/{blockstates,models,textures}` e `reports/blocks.json` (tabella
+  id di stato -> blocco e proprietà, prodotta da `make high-data` con il data
+  generator del server 26.3; serve perché `api.h` non espone i nomi).
+- Prestazioni (Apple GPU, memoria unificata): vertice da 16 byte (posizione a
+  virgola fissa 1/512 rispetto all'origine della sezione, UV a 16 bit, luce
+  cielo/blocco, colore), un buffer condiviso per sezione e un solo buffer di
+  indici per tutti i disegni; atlas in memoria privata caricato con un blit;
+  uniform in anello triplo con semaforo; il mesh si costruisce su una coda
+  seriale in background (la lettura del mondo resta sul thread principale);
+  si rifà solo la sezione cambiata (pacchetti di blocco, chunk e luce).
+- `--stats` stampa ogni secondo fps, tempo CPU e GPU (timestamp del command
+  buffer), ms di mesh per sezione, vertici e sezioni; con `--screenshot` stampa
+  un riepilogo sugli N fotogrammi misurati.
 
 ## Verifica
 
