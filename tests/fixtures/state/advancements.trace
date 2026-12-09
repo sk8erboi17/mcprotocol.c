@@ -1,0 +1,86 @@
+mcstate 1
+# scenario advancements
+time 9000
+# reset + add a tree: roots with background, children, a hidden challenge, a display-less advancement
+recv 133 0106146d696e6563726166743a73746f72792f726f6f7400010800094d696e65637261667408001f54686520686561727420616e642073746f7279206f66207468652067616d653601000000000000012c6d696e6563726166743a6775692f616476616e63656d656e74732f6261636b67726f756e64732f73746f6e6501010e6372616674696e675f7461626c650000000000000000001a6d696e6563726166743a73746f72792f6d696e655f73746f6e6501146d696e6563726166743a73746f72792f726f6f740108000953746f6e65204167650800204d696e652073746f6e65207769746820796f7572206e6577207069636b617865830801000000000000020201096765745f73746f6e65010a6765745f636f62626c65003f800000000000001c6d696e6563726166743a73746f72792f6d696e655f6469616d6f6e64011a6d696e6563726166743a73746f72792f6d696e655f73746f6e65010800094469616d6f6e64732108001041637175697265206469616d6f6e6473f40701000002000000020102076469616d6f6e640d6469616d6f6e645f626c6f636b00400000003f000000166d696e6563726166743a73746f72792f736563726574011c6d696e6563726166743a73746f72792f6d696e655f6469616d6f6e640108000f536563726574202271756f7465642208001048696464656e206368616c6c656e6765ff070100000100000004010101780040400000bfa00000156d696e6563726166743a6e65746865722f726f6f7400010800064e65746865720800144272696e672073756d6d657220636c6f74686573b10301000000000000012d6d696e6563726166743a6775692f616476616e63656d656e74732f6261636b67726f756e64732f6e657468657201010e656e74657265645f6e6574686572000000000000000000166d696e6563726166743a726563697065732f6d69736300000101066861735f697400000000000000000000031a6d696e6563726166743a73746f72792f6d696e655f73746f6e65020a6765745f636f62626c65010000018bcfe56800096765745f73746f6e65001c6d696e6563726166743a73746f72792f6d696e655f6469616d6f6e6402076469616d6f6e64000d6469616d6f6e645f626c6f636b00146d696e6563726166743a73746f72792f726f6f74010e6372616674696e675f7461626c65010000018bcfe5680000
+no_out
+dump advancements
+adv minecraft:nether/root parent=none title="Nether" desc="Bring summer clothes" frame=0 icon=433 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:recipes/misc parent=none title=none desc=none frame=0 icon=-1 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:story/mine_diamond parent=minecraft:story/mine_stone title="Diamonds!" desc="Acquire diamonds" frame=2 icon=1012 x=0x40000000 y=0x3f000000 toast=1 hidden=0 done=0 criteria=0/2
+adv minecraft:story/mine_stone parent=minecraft:story/root title="Stone Age" desc="Mine stone with your new pickaxe" frame=0 icon=1027 x=0x3f800000 y=0x00000000 toast=1 hidden=0 done=0 criteria=1/2
+adv minecraft:story/root parent=none title="Minecraft" desc="The heart and story of the game" frame=0 icon=54 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=1 criteria=1/1
+adv minecraft:story/secret parent=minecraft:story/mine_diamond title="Secret \"quoted\"" desc="Hidden challenge" frame=1 icon=1023 x=0x40400000 y=0xbfa00000 toast=0 hidden=1 done=0 criteria=0/1
+tab none
+end
+# update: progress only (showAdvancements), a second criterion completes mine_stone, progress for an unknown advancement is ignored
+recv 133 000000031a6d696e6563726166743a73746f72792f6d696e655f73746f6e65020a6765745f636f62626c65010000018bcfe56800096765745f73746f6e65010000018bcfe56be8176d696e6563726166743a756e6b6e6f776e2f7468696e67010161010000018bcfe568001c6d696e6563726166743a73746f72792f6d696e655f6469616d6f6e6402076469616d6f6e64000d6469616d6f6e645f626c6f636b010000018bcfe5680001
+no_out
+dump advancements
+adv minecraft:nether/root parent=none title="Nether" desc="Bring summer clothes" frame=0 icon=433 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:recipes/misc parent=none title=none desc=none frame=0 icon=-1 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:story/mine_diamond parent=minecraft:story/mine_stone title="Diamonds!" desc="Acquire diamonds" frame=2 icon=1012 x=0x40000000 y=0x3f000000 toast=1 hidden=0 done=1 criteria=1/2
+adv minecraft:story/mine_stone parent=minecraft:story/root title="Stone Age" desc="Mine stone with your new pickaxe" frame=0 icon=1027 x=0x3f800000 y=0x00000000 toast=1 hidden=0 done=1 criteria=2/2
+adv minecraft:story/root parent=none title="Minecraft" desc="The heart and story of the game" frame=0 icon=54 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=1 criteria=1/1
+adv minecraft:story/secret parent=minecraft:story/mine_diamond title="Secret \"quoted\"" desc="Hidden challenge" frame=1 icon=1023 x=0x40400000 y=0xbfa00000 toast=0 hidden=1 done=0 criteria=0/1
+tab none
+end
+# add a late child and move a node; removing a parent removes its children
+recv 133 0002146d696e6563726166743a73746f72792f6c617465011a6d696e6563726166743a73746f72792f6d696e655f73746f6e65010800044c61746508000b4164646564206c61746572f50701000000000000020301027a3101027a3201027a33003fc00000400000001a6d696e6563726166743a73746f72792f6d696e655f73746f6e6501146d696e6563726166743a73746f72792f726f6f740108000953746f6e65204167650800204d696e652073746f6e65207769746820796f7572206e6577207069636b617865830801000000000000020201096765745f73746f6e65010a6765745f636f62626c65003f8000003f800000000000
+no_out
+dump advancements
+adv minecraft:nether/root parent=none title="Nether" desc="Bring summer clothes" frame=0 icon=433 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:recipes/misc parent=none title=none desc=none frame=0 icon=-1 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:story/late parent=minecraft:story/mine_stone title="Late" desc="Added later" frame=0 icon=1013 x=0x3fc00000 y=0x40000000 toast=1 hidden=0 done=0 criteria=0/3
+adv minecraft:story/mine_diamond parent=minecraft:story/mine_stone title="Diamonds!" desc="Acquire diamonds" frame=2 icon=1012 x=0x40000000 y=0x3f000000 toast=1 hidden=0 done=1 criteria=1/2
+adv minecraft:story/mine_stone parent=minecraft:story/root title="Stone Age" desc="Mine stone with your new pickaxe" frame=0 icon=1027 x=0x3f800000 y=0x3f800000 toast=1 hidden=0 done=1 criteria=2/2
+adv minecraft:story/root parent=none title="Minecraft" desc="The heart and story of the game" frame=0 icon=54 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=1 criteria=1/1
+adv minecraft:story/secret parent=minecraft:story/mine_diamond title="Secret \"quoted\"" desc="Hidden challenge" frame=1 icon=1023 x=0x40400000 y=0xbfa00000 toast=0 hidden=1 done=0 criteria=0/1
+tab none
+end
+recv 133 0000021c6d696e6563726166743a73746f72792f6d696e655f6469616d6f6e64146d696e6563726166743a6e657665722f7365656e0000
+no_out
+dump advancements
+adv minecraft:nether/root parent=none title="Nether" desc="Bring summer clothes" frame=0 icon=433 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:recipes/misc parent=none title=none desc=none frame=0 icon=-1 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:story/late parent=minecraft:story/mine_stone title="Late" desc="Added later" frame=0 icon=1013 x=0x3fc00000 y=0x40000000 toast=1 hidden=0 done=0 criteria=0/3
+adv minecraft:story/mine_stone parent=minecraft:story/root title="Stone Age" desc="Mine stone with your new pickaxe" frame=0 icon=1027 x=0x3f800000 y=0x3f800000 toast=1 hidden=0 done=1 criteria=2/2
+adv minecraft:story/root parent=none title="Minecraft" desc="The heart and story of the game" frame=0 icon=54 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=1 criteria=1/1
+tab none
+end
+# select tab (known, unknown, none), and the client telling the server it opened a tab
+recv 87 01146d696e6563726166743a73746f72792f726f6f74
+no_out
+dump advancements
+adv minecraft:nether/root parent=none title="Nether" desc="Bring summer clothes" frame=0 icon=433 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:recipes/misc parent=none title=none desc=none frame=0 icon=-1 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:story/late parent=minecraft:story/mine_stone title="Late" desc="Added later" frame=0 icon=1013 x=0x3fc00000 y=0x40000000 toast=1 hidden=0 done=0 criteria=0/3
+adv minecraft:story/mine_stone parent=minecraft:story/root title="Stone Age" desc="Mine stone with your new pickaxe" frame=0 icon=1027 x=0x3f800000 y=0x3f800000 toast=1 hidden=0 done=1 criteria=2/2
+adv minecraft:story/root parent=none title="Minecraft" desc="The heart and story of the game" frame=0 icon=54 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=1 criteria=1/1
+tab minecraft:story/root
+end
+recv 87 01136d696e6563726166743a6e6f70652f6e6f7065
+no_out
+dump advancements
+adv minecraft:nether/root parent=none title="Nether" desc="Bring summer clothes" frame=0 icon=433 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:recipes/misc parent=none title=none desc=none frame=0 icon=-1 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+adv minecraft:story/late parent=minecraft:story/mine_stone title="Late" desc="Added later" frame=0 icon=1013 x=0x3fc00000 y=0x40000000 toast=1 hidden=0 done=0 criteria=0/3
+adv minecraft:story/mine_stone parent=minecraft:story/root title="Stone Age" desc="Mine stone with your new pickaxe" frame=0 icon=1027 x=0x3f800000 y=0x3f800000 toast=1 hidden=0 done=1 criteria=2/2
+adv minecraft:story/root parent=none title="Minecraft" desc="The heart and story of the game" frame=0 icon=54 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=1 criteria=1/1
+tab none
+end
+recv 87 01156d696e6563726166743a6e65746865722f726f6f74
+no_out
+open_tab 6d696e6563726166743a6e65746865722f726f6f74
+out 51 00156d696e6563726166743a6e65746865722f726f6f74
+open_tab -
+out 51 01
+recv 87 00
+no_out
+# a reset clears everything
+recv 133 0101166d696e6563726166743a726563697065732f6d69736300000101066861735f6974000000000000000000000000
+no_out
+dump advancements
+adv minecraft:recipes/misc parent=none title=none desc=none frame=0 icon=-1 x=0x00000000 y=0x00000000 toast=0 hidden=0 done=0 criteria=0/1
+tab none
+end

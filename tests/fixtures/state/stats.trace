@@ -1,0 +1,39 @@
+mcstate 1
+# scenario stats
+time 11000
+request_stats
+out 12 01
+recv 3 0c069a01090800040801c0c4070537050033070806cd8306000178029c080301a4084007200203830801043ec801
+no_out
+dump stats
+stat 0 1 120
+stat 0 51 7
+stat 1 1060 64
+stat 2 1052 3
+stat 3 1027 1
+stat 4 62 200
+stat 5 55 5
+stat 6 154 9
+stat 7 32 2
+stat 8 0 4
+stat 8 1 123456
+stat 8 6 98765
+end
+# a later packet overwrites values (set, not add), adds new ones, and can carry large values / zero
+recv 3 040801ffffffff0702e9080b00017901a40800
+no_out
+dump stats
+stat 0 1 121
+stat 0 51 7
+stat 1 1060 0
+stat 2 1052 3
+stat 2 1129 11
+stat 3 1027 1
+stat 4 62 200
+stat 5 55 5
+stat 6 154 9
+stat 7 32 2
+stat 8 0 4
+stat 8 1 2147483647
+stat 8 6 98765
+end

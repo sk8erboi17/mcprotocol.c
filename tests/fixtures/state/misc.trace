@@ -1,0 +1,78 @@
+mcstate 1
+# scenario misc
+time 8000
+# server links in the configuration state (known + custom, one invalid dropped)
+cfg 17 0401001868747470733a2f2f6578616d706c652e636f6d2f6275677301061468747470733a2f2f6578616d706c652e636f6d2f000a080005636f6c6f7200046171756108000474657874000b4f757220446973636f7264002468747470733a2f2f646973636f72642e6578616d706c652e636f6d2f696e766974652f7801081a6674703a2f2f6578616d706c652e636f6d2f6e6f742d68747470
+no_out
+dump misc
+link 0 "report_bug" "https://example.com/bugs"
+link 6 "website" "https://example.com/"
+link -1 "Our Discord" "https://discord.example.com/invite/x"
+completions ""
+end
+# server links in play replace the configuration ones
+recv 140 0201091768747470733a2f2f6578616d706c652e636f6d2f616e6e0008000453686f701968747470733a2f2f73686f702e6578616d706c652e636f6d2f
+no_out
+dump misc
+link 9 "announcements" "https://example.com/ann"
+link -1 "Shop" "https://shop.example.com/"
+completions ""
+end
+# resource packs: push with / without prompt, an invalid url is answered, pop one, pop all
+cfg 9 000000110000400080000000000000111d68747470733a2f2f6578616d706c652e636f6d2f7061636b312e7a6970283031323334353637383961626364656630313233343536373839616263646566303132333435363701010a08000474657874000d506c6561736520616363657074010004626f6c640100
+no_out
+recv 82 000000220000400080000000000000221d68747470733a2f2f6578616d706c652e636f6d2f7061636b322e7a6970000000
+no_out
+recv 82 000000330000400080000000000000331266696c653a2f2f2f6574632f706173737764000000
+out 50 0000003300004000800000000000003305
+dump misc
+link 9 "announcements" "https://example.com/ann"
+link -1 "Shop" "https://shop.example.com/"
+pack 00000011-0000-4000-8000-000000000011 "https://example.com/pack1.zip" "0123456789abcdef0123456789abcdef01234567" required=1 prompt="Please accept"
+pack 00000022-0000-4000-8000-000000000022 "https://example.com/pack2.zip" "" required=0 prompt=none
+completions ""
+end
+recv 81 0100000011000040008000000000000011
+no_out
+dump misc
+link 9 "announcements" "https://example.com/ann"
+link -1 "Shop" "https://shop.example.com/"
+pack 00000022-0000-4000-8000-000000000022 "https://example.com/pack2.zip" "" required=0 prompt=none
+completions ""
+end
+recv 82 000000110000400080000000000000111e68747470733a2f2f6578616d706c652e636f6d2f7061636b31622e7a697028666666666666666666666666666666666666666666666666666666666666666666666666666666660000
+no_out
+recv 81 00
+no_out
+dump misc
+link 9 "announcements" "https://example.com/ann"
+link -1 "Shop" "https://shop.example.com/"
+completions ""
+end
+# chat suggestions: ADD, REMOVE, SET
+recv 23 000305616c70686104626574610567616d6d61
+no_out
+dump misc
+link 9 "announcements" "https://example.com/ann"
+link -1 "Shop" "https://shop.example.com/"
+completions "alpha,beta,gamma"
+end
+recv 23 01020462657461076e6f7468657265
+no_out
+dump misc
+link 9 "announcements" "https://example.com/ann"
+link -1 "Shop" "https://shop.example.com/"
+completions "alpha,gamma"
+end
+recv 23 02020564656c746107657073696c6f6e
+no_out
+dump misc
+link 9 "announcements" "https://example.com/ann"
+link -1 "Shop" "https://shop.example.com/"
+completions "delta,epsilon"
+end
+# client answers to the pack (play state ids)
+resource_pack 00000022000040008000000000000022 3
+out 50 0000002200004000800000000000002203
+resource_pack 00000022000040008000000000000022 0
+out 50 0000002200004000800000000000002200
