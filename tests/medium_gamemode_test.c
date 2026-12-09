@@ -1,11 +1,14 @@
 /* MEDIUM gamemode tests (GAMEMODE slot: MultiPlayerGameMode, screens, hand
  * keys; and the INV-PUBLIC session wiring).
  *
- * Expected values come from Mojang 26.3 code and fastutil 8.5.18 run by a
- * scratch probe (not in the repository): each packet was built with its
- * Mojang constructor and encoded with its STREAM_CODEC, the changed-slot
- * orders are Int2ObjectOpenHashMap.forEach after put in the listed order,
- * and the use classes are the declaring class of Item.use for each item.
+ * Expected values come from Mojang 26.3 code and fastutil 8.5.18 run by
+ * tools/unit_oracle/gamemode/run.sh, which prints the GENERATED regions
+ * below (run.sh --check compares them, run.sh --write replaces them): each
+ * packet was built with its Mojang constructor and encoded with its
+ * STREAM_CODEC, the changed-slot orders are Int2ObjectOpenHashMap.forEach
+ * after put in the listed order, the use classes are the declaring class
+ * of Item.use for each item, and the thrown-item results come from
+ * ItemStack.use on a client-side player.
  *
  * The encoder, map-order and classification tests run on their own. The
  * behaviour tests need the INVENTORY, MENUS-A, HASH and ITEMDATA slots;
@@ -120,13 +123,23 @@ static bool plain_hashed_stack(const McInventory *inventory,
     return mc_packet_varint(packet, 0);
 }
 
+/* ---- BEGIN GENERATED ids: tools/unit_oracle/gamemode/run.sh ---- */
 /* item registry ids of 26.3 (BuiltInRegistries.ITEM.getId) */
 #define ITEM_STONE 1
 #define ITEM_DIRT 55
 #define ITEM_OAK_PLANKS 63
 #define ITEM_DIAMOND 1012
 #define ITEM_DIAMOND_SWORD 1050
+#define ITEM_SNOWBALL 1132
+#define ITEM_EGG 1148
+#define ITEM_ENDER_PEARL 1265
+#define ITEM_WIND_CHARGE 1370
 #define ITEM_SHIELD 1446
+/* MobEffect registry ids (BuiltInRegistries.MOB_EFFECT.getId) */
+#define EFFECT_SPEED 0
+#define EFFECT_HASTE 2
+#define EFFECT_REGENERATION 9
+/* ---- END GENERATED ids ---- */
 
 static McItemStack plain_stack(int32_t item_id, int32_t count)
 {
@@ -137,6 +150,7 @@ static McItemStack plain_stack(int32_t item_id, int32_t count)
     return stack;
 }
 
+/* ---- BEGIN GENERATED orders: tools/unit_oracle/gamemode/run.sh ---- */
 /* fastutil 8.5.18 Int2ObjectOpenHashMap: put order, then forEach order */
 static const int32_t order_inputs[2322] = {
     67,4095,40,66,426,25107,17,24,87,24319,21344,22669,3,27,43,48,
@@ -439,6 +453,7 @@ static const int32_t order_outputs[2322] = {
 static const struct { size_t offset, count; } order_cases[48] = {
     {0, 0}, {0, 0}, {0, 1}, {1, 1}, {2, 2}, {4, 2}, {6, 3}, {9, 3}, {12, 7}, {19, 7}, {26, 12}, {38, 12}, {50, 13}, {63, 13}, {76, 23}, {99, 23}, {122, 24}, {146, 24}, {170, 25}, {195, 25}, {220, 26}, {246, 26}, {272, 40}, {312, 40}, {352, 47}, {399, 47}, {446, 48}, {494, 48}, {542, 49}, {591, 49}, {640, 50}, {690, 50}, {740, 64}, {804, 64}, {868, 89}, {957, 89}, {1046, 90}, {1136, 90}, {1226, 96}, {1322, 96}, {1418, 97}, {1515, 97}, {1612, 100}, {1712, 100}, {1812, 127}, {1939, 127}, {2066, 128}, {2194, 128}
 };
+/* ---- END GENERATED orders ---- */
 
 static void test_changed_slot_order(void)
 {
@@ -459,7 +474,128 @@ static void test_changed_slot_order(void)
     }
 }
 
-/* MultiPlayerGameMode.handleContainerInput packets built by the Mojang probe */
+/* ---- BEGIN GENERATED packets: tools/unit_oracle/gamemode/run.sh ---- */
+/* serverbound packet bodies: the Mojang packet built as each comment says,
+ * encoded with its STREAM_CODEC (container_click stacks: HashedStack.create) */
+/* container_click(0, 5, 36, 0, PICKUP, {36: empty}, stone x64) */
+#define PK_CLICK_PICKUP "000500240000010024000101400000"
+/* container_click(3, 12, 2, 0, QUICK_MOVE, {2: empty, 54: oak_planks x64, 55: oak_planks x6}, empty) */
+#define PK_CLICK_SHIFT "030c00020001030002000036013f4000000037013f06000000"
+/* container_click(1, 32767, -999, 2, QUICK_CRAFT, {0..29: dirt x2}, dirt x4) */
+#define PK_CLICK_DRAG \
+    "01ffff01fc1902051e00000137020000001d0137020000001901370200000004" \
+    "0137020000000c0137020000000d013702000000080137020000000901370200" \
+    "00001c013702000000180137020000001a013702000000120137020000001001" \
+    "3702000000110137020000001301370200000017013702000000140137020000" \
+    "001601370200000015013702000000020137020000001b013702000000060137" \
+    "020000000f0137020000000e0137020000000b0137020000000a013702000000" \
+    "0101370200000003013702000000070137020000000501370200000137040000"
+/* container_click(7, 0, 45, 40, SWAP, {36: empty, 45: shield}, empty) */
+#define PK_CLICK_OFFHAND_SWAP "0700002d280202002400002d01a60b01000000"
+/* container_click(2, 100, -999, 0, PICKUP, {}, empty) */
+#define PK_CLICK_OUTSIDE "0264fc1900000000"
+/* container_click(9, 300, 10, -1, PICKUP_ALL, {i: i % 3 == 0 ? empty : diamond x(1 + i % 64) for i in 0..89}, diamond x64) */
+#define PK_CLICK_CHEST_ALL \
+    "09ac02000aff065a000000002100003a01f4073b0000001901f4071a00000032" \
+    "01f407330000003101f407320000004b00004a01f4070b0000000801f4070900" \
+    "00000900004301f407040000004101f407020000003900001800003b01f4073c" \
+    "0000001a01f4071b0000001001f407110000001101f407120000001701f40718" \
+    "0000001200002301f407240000003c00002700003801f407390000001b00002f" \
+    "01f407300000003300003000003701f407380000003401f407350000001f01f4" \
+    "07200000002001f407210000002201f407230000002400002601f40727000000" \
+    "2e01f4072f0000002801f407290000002901f4072a0000002d00002c01f4072d" \
+    "0000002a00002b01f4072c0000004601f407070000001d01f4071e0000004e00" \
+    "000401f407050000002501f407260000003600000c00000d01f4070e00000047" \
+    "01f407080000003501f407360000004500003d01f4073e0000001e00001c01f4" \
+    "071d0000003f00001301f407140000003e01f4073f0000001500001601f40717" \
+    "0000001401f407150000004001f407010000005901f4071a0000000201f40703" \
+    "0000005801f407190000000600005700004401f407050000000f00000e01f407" \
+    "0f0000005501f407160000004c01f4070d0000004901f4070a0000004800000b" \
+    "01f4070c0000000a01f4070b0000005400000101f407020000000300005301f4" \
+    "07140000000701f407080000004d01f4070e0000004f01f407100000000501f4" \
+    "07060000005201f407130000005001f407110000005601f40717000000510000" \
+    "420001f407400000"
+/* container_button_click(5, 2) */
+#define PK_BUTTON_CLICK_5_2 "0502"
+/* container_button_click(200, 104) */
+#define PK_BUTTON_CLICK_200_104 "c80168"
+/* container_close(0) */
+#define PK_CONTAINER_CLOSE_0 "00"
+/* container_close(130) */
+#define PK_CONTAINER_CLOSE_130 "8201"
+/* container_slot_state_changed(4, 7, true) */
+#define PK_SLOT_STATE_4_7_TRUE "040701"
+/* container_slot_state_changed(0, 1, false) */
+#define PK_SLOT_STATE_0_1_FALSE "000100"
+/* pick_item_from_block((12, -60, -345), true) */
+#define PK_PICK_BLOCK "0000033fffea7fc401"
+/* pick_item_from_block((33554431, 2047, -33554432), false) */
+#define PK_PICK_BLOCK_LIMITS "7fffffe0000007ff00"
+/* pick_item_from_block((40000000, -3000, 2147483647), true) */
+#define PK_PICK_BLOCK_WRAP "9896803ffffff44801"
+/* pick_item_from_entity(1234, false) */
+#define PK_PICK_ENTITY "d20900"
+/* pick_item_from_entity(-7, true) */
+#define PK_PICK_ENTITY_NEGATIVE "f9ffffff0f01"
+/* player_action(DROP_ALL_ITEMS, BlockPos.ZERO, DOWN) */
+#define PK_ACTION_DROP_ALL_ITEMS "0400000000000000000000"
+/* player_action(DROP_ITEM, BlockPos.ZERO, DOWN) */
+#define PK_ACTION_DROP_ITEM "0500000000000000000000"
+/* player_action(RELEASE_USE_ITEM, BlockPos.ZERO, DOWN) */
+#define PK_ACTION_RELEASE_USE_ITEM "0600000000000000000000"
+/* player_action(SWAP_ITEM_WITH_OFFHAND, BlockPos.ZERO, DOWN) */
+#define PK_ACTION_SWAP_ITEM_WITH_OFFHAND "0700000000000000000000"
+/* set_carried_item(0) */
+#define PK_SET_CARRIED_ITEM_0 "0000"
+/* set_carried_item(1) */
+#define PK_SET_CARRIED_ITEM_1 "0001"
+/* set_carried_item(3) */
+#define PK_SET_CARRIED_ITEM_3 "0003"
+/* set_carried_item(4) */
+#define PK_SET_CARRIED_ITEM_4 "0004"
+/* set_carried_item(8) */
+#define PK_SET_CARRIED_ITEM_8 "0008"
+/* use_item(MAIN_HAND, 1, 90.5F, -12.25F) */
+#define PK_USE_ITEM_MAIN_1 "000142b50000c1440000"
+/* use_item(MAIN_HAND, 2, 90.5F, -12.25F) */
+#define PK_USE_ITEM_MAIN_2 "000242b50000c1440000"
+/* use_item(MAIN_HAND, 3, 90.5F, -12.25F) */
+#define PK_USE_ITEM_MAIN_3 "000342b50000c1440000"
+/* use_item(OFF_HAND, 4, 90.5F, -12.25F) */
+#define PK_USE_ITEM_OFF_4 "010442b50000c1440000"
+/* use_item(OFF_HAND, 2, -179.9F, 89.0F) */
+#define PK_USE_ITEM_OFF_2_TURNED "0102c333e66642b20000"
+/* use_item(MAIN_HAND, 300, 0.0F, -0.0F) */
+#define PK_USE_ITEM_MAIN_300 "00ac020000000080000000"
+/* use_item_on(MAIN_HAND, hit (10.5, 65.0, -4.25) UP at (10, 64, -5), 3) */
+#define PK_USE_ITEM_ON_MAIN "00000002bfffffb040013f0000003f8000003f400000000003"
+/* use_item_on(OFF_HAND, hit (-0.30000001192092896, 70.875, 1000.1) WEST at (-1, 70, 1000), inside, world border, 129) */
+#define PK_USE_ITEM_ON_OFF "01ffffffc0003e8046043f3333333f6000003dcccccd01018101"
+/* rename_item("Foo") */
+#define PK_RENAME_FOO "03466f6f"
+/* rename_item("") */
+#define PK_RENAME_EMPTY "00"
+/* rename_item("\u00dcn\u00efc\u00f8d\u00e9 \u2713") */
+#define PK_RENAME_UTF8 "0fc39c6ec3af63c3b864c3a920e29c93"
+/* select_trade(2) */
+#define PK_SELECT_TRADE_2 "02"
+/* select_trade(300) */
+#define PK_SELECT_TRADE_300 "ac02"
+/* set_beacon(speed, none) */
+#define PK_SET_BEACON_SPEED "010000"
+/* set_beacon(haste, regeneration) */
+#define PK_SET_BEACON_HASTE_REGENERATION "01020109"
+/* set_beacon(none, none) */
+#define PK_SET_BEACON_NONE "0000"
+/* set_creative_mode_slot(36, stone x1) */
+#define PK_CREATIVE_SLOT_36_STONE "002401010000"
+/* set_creative_mode_slot(-1, diamond_sword x1) */
+#define PK_CREATIVE_DROP_DIAMOND_SWORD "ffff019a080000"
+/* set_creative_mode_slot(45, empty) */
+#define PK_CREATIVE_SLOT_45_EMPTY "002d00"
+/* ---- END GENERATED packets ---- */
+
+/* MultiPlayerGameMode.handleContainerInput packets, against the PK_CLICK_* bytes */
 static void click_case(const char *what, int32_t container_id, int32_t state_id,
     int32_t slot, int32_t button, int32_t input, const int32_t *slots,
     const McItemStack *stacks, size_t count, McItemStack carried,
@@ -493,7 +629,7 @@ static void test_container_click_bytes(void)
         const McItemStack stacks[] = { empty };
         click_case("container_click pickup", 0, 5, 36, 0, MC777_INPUT_PICKUP,
             slots, stacks, 1U, plain_stack(ITEM_STONE, 64),
-            "000500240000010024000101400000");
+            PK_CLICK_PICKUP);
     }
     {
         const int32_t slots[] = { 2, 54, 55 };
@@ -501,7 +637,7 @@ static void test_container_click_bytes(void)
             plain_stack(ITEM_OAK_PLANKS, 6) };
         click_case("container_click shift", 3, 12, 2, 0, MC777_INPUT_QUICK_MOVE,
             slots, stacks, 3U, empty,
-            "030c00020001030002000036013f4000000037013f06000000");
+            PK_CLICK_SHIFT);
     }
     {
         int32_t slots[30];
@@ -513,13 +649,7 @@ static void test_container_click_bytes(void)
         click_case("container_click drag (30 slots, one rehash)", 1, 32767,
             MC777_SLOT_CLICKED_OUTSIDE, 2, MC777_INPUT_QUICK_CRAFT, slots, stacks,
             30U, plain_stack(ITEM_DIRT, 4),
-            "01ffff01fc1902051e00000137020000001d0137020000001901370200000004"
-            "0137020000000c0137020000000d013702000000080137020000000901370200"
-            "00001c013702000000180137020000001a013702000000120137020000001001"
-            "3702000000110137020000001301370200000017013702000000140137020000"
-            "001601370200000015013702000000020137020000001b013702000000060137"
-            "020000000f0137020000000e0137020000000b0137020000000a013702000000"
-            "0101370200000003013702000000070137020000000501370200000137040000");
+            PK_CLICK_DRAG);
     }
     {
         const int32_t slots[] = { 36, 45 };
@@ -527,11 +657,11 @@ static void test_container_click_bytes(void)
         click_case("container_click offhand swap", 7, 0, 45,
             MC777_SWAP_BUTTON_OFFHAND, MC777_INPUT_SWAP, slots, stacks, 2U,
             empty,
-            "0700002d280202002400002d01a60b01000000");
+            PK_CLICK_OFFHAND_SWAP);
     }
     click_case("container_click outside, nothing changed", 2, 100,
         MC777_SLOT_CLICKED_OUTSIDE, 0, MC777_INPUT_PICKUP, NULL, NULL, 0U, empty,
-        "0264fc1900000000");
+        PK_CLICK_OUTSIDE);
     {
         int32_t slots[MC777_MENU_MAX_SLOTS];
         McItemStack stacks[MC777_MENU_MAX_SLOTS];
@@ -542,25 +672,7 @@ static void test_container_click_bytes(void)
         click_case("container_click every slot of a 9x6 chest (two rehashes)",
             9, 300, 10, -1, MC777_INPUT_PICKUP_ALL, slots, stacks,
             (size_t)MC777_MENU_MAX_SLOTS, plain_stack(ITEM_DIAMOND, 64),
-            "09ac02000aff065a000000002100003a01f4073b0000001901f4071a00000032"
-            "01f407330000003101f407320000004b00004a01f4070b0000000801f4070900"
-            "00000900004301f407040000004101f407020000003900001800003b01f4073c"
-            "0000001a01f4071b0000001001f407110000001101f407120000001701f40718"
-            "0000001200002301f407240000003c00002700003801f407390000001b00002f"
-            "01f407300000003300003000003701f407380000003401f407350000001f01f4"
-            "07200000002001f407210000002201f407230000002400002601f40727000000"
-            "2e01f4072f0000002801f407290000002901f4072a0000002d00002c01f4072d"
-            "0000002a00002b01f4072c0000004601f407070000001d01f4071e0000004e00"
-            "000401f407050000002501f407260000003600000c00000d01f4070e00000047"
-            "01f407080000003501f407360000004500003d01f4073e0000001e00001c01f4"
-            "071d0000003f00001301f407140000003e01f4073f0000001500001601f40717"
-            "0000001401f407150000004001f407010000005901f4071a0000000201f40703"
-            "0000005801f407190000000600005700004401f407050000000f00000e01f407"
-            "0f0000005501f407160000004c01f4070d0000004901f4070a0000004800000b"
-            "01f4070c0000000a01f4070b0000005400000101f407020000000300005301f4"
-            "07140000000701f407080000004d01f4070e0000004f01f407100000000501f4"
-            "07060000005201f407130000005001f407110000005601f40717000000510000"
-            "420001f407400000");
+            PK_CLICK_CHEST_ALL);
     }
 
     /* Shorts.checkedCast / SignedBytes.checkedCast and the 128-entry limit */
@@ -595,102 +707,102 @@ static void test_packet_encoders(void)
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_button_click(&p, 5, 2);
-        check_packet(&p, "0502", "container_button_click 5 2");
+        check_packet(&p, PK_BUTTON_CLICK_5_2, "container_button_click 5 2");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_button_click(&p, 200, 104);
-        check_packet(&p, "c80168", "container_button_click 200 104");
+        check_packet(&p, PK_BUTTON_CLICK_200_104, "container_button_click 200 104");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_container_close(&p, 0);
-        check_packet(&p, "00", "container_close 0");
+        check_packet(&p, PK_CONTAINER_CLOSE_0, "container_close 0");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_container_close(&p, 130);
-        check_packet(&p, "8201", "container_close 130");
+        check_packet(&p, PK_CONTAINER_CLOSE_130, "container_close 130");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_slot_state_changed(&p, 4, 7, true);
-        check_packet(&p, "040701", "container_slot_state_changed 4 7 true");
+        check_packet(&p, PK_SLOT_STATE_4_7_TRUE, "container_slot_state_changed 4 7 true");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_slot_state_changed(&p, 0, 1, false);
-        check_packet(&p, "000100", "container_slot_state_changed 0 1 false");
+        check_packet(&p, PK_SLOT_STATE_0_1_FALSE, "container_slot_state_changed 0 1 false");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_pick_block(&p, packed_pos(12, -60, -345), true);
-        check_packet(&p, "0000033fffea7fc401", "pick_item_from_block");
+        check_packet(&p, PK_PICK_BLOCK, "pick_item_from_block");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_pick_block(&p, packed_pos(33554431, 2047, -33554432), false);
-        check_packet(&p, "7fffffe0000007ff00", "pick_item_from_block at the packing limits");
+        check_packet(&p, PK_PICK_BLOCK_LIMITS, "pick_item_from_block at the packing limits");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_pick_block(&p, packed_pos(40000000, -3000, 2147483647), true);
-        check_packet(&p, "9896803ffffff44801", "pick_item_from_block wrapping coordinates");
+        check_packet(&p, PK_PICK_BLOCK_WRAP, "pick_item_from_block wrapping coordinates");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_pick_entity(&p, 1234, false);
-        check_packet(&p, "d20900", "pick_item_from_entity");
+        check_packet(&p, PK_PICK_ENTITY, "pick_item_from_entity");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_pick_entity(&p, -7, true);
-        check_packet(&p, "f9ffffff0f01", "pick_item_from_entity negative id");
+        check_packet(&p, PK_PICK_ENTITY_NEGATIVE, "pick_item_from_entity negative id");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_player_action(&p, MC777_PLAYER_ACTION_DROP_ALL_ITEMS);
-        check_packet(&p, "0400000000000000000000", "player_action DROP_ALL_ITEMS");
+        check_packet(&p, PK_ACTION_DROP_ALL_ITEMS, "player_action DROP_ALL_ITEMS");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_player_action(&p, MC777_PLAYER_ACTION_DROP_ITEM);
-        check_packet(&p, "0500000000000000000000", "player_action DROP_ITEM");
+        check_packet(&p, PK_ACTION_DROP_ITEM, "player_action DROP_ITEM");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_player_action(&p, MC777_PLAYER_ACTION_RELEASE_USE_ITEM);
-        check_packet(&p, "0600000000000000000000", "player_action RELEASE_USE_ITEM");
+        check_packet(&p, PK_ACTION_RELEASE_USE_ITEM, "player_action RELEASE_USE_ITEM");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_player_action(&p, MC777_PLAYER_ACTION_SWAP_ITEM_WITH_OFFHAND);
-        check_packet(&p, "0700000000000000000000", "player_action SWAP_ITEM_WITH_OFFHAND");
+        check_packet(&p, PK_ACTION_SWAP_ITEM_WITH_OFFHAND, "player_action SWAP_ITEM_WITH_OFFHAND");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_set_carried_item(&p, 0);
-        check_packet(&p, "0000", "set_carried_item 0");
+        check_packet(&p, PK_SET_CARRIED_ITEM_0, "set_carried_item 0");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_set_carried_item(&p, 8);
-        check_packet(&p, "0008", "set_carried_item 8");
+        check_packet(&p, PK_SET_CARRIED_ITEM_8, "set_carried_item 8");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_use_item(&p, MC777_HAND_MAIN, 1, 90.5F, -12.25F);
-        check_packet(&p, "000142b50000c1440000", "use_item main hand");
+        check_packet(&p, PK_USE_ITEM_MAIN_1, "use_item main hand");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_use_item(&p, MC777_HAND_OFF, 2, -179.9F, 89.0F);
-        check_packet(&p, "0102c333e66642b20000", "use_item off hand");
+        check_packet(&p, PK_USE_ITEM_OFF_2_TURNED, "use_item off hand");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_use_item(&p, MC777_HAND_MAIN, 300, 0.0F, -0.0F);
-        check_packet(&p, "00ac020000000080000000", "use_item sequence 300, negative zero");
+        check_packet(&p, PK_USE_ITEM_MAIN_300, "use_item sequence 300, negative zero");
     }
     {
         PACKET_BEGIN(a, p);
@@ -706,7 +818,7 @@ static void test_packet_encoders(void)
         hit.z = -4.25;
         (void)mc777_gm_write_use_item_on(&p, MC777_HAND_MAIN, &hit,
             packed_pos(10, 64, -5), 3);
-        check_packet(&p, "00000002bfffffb040013f0000003f8000003f400000000003", "use_item_on main hand");
+        check_packet(&p, PK_USE_ITEM_ON_MAIN, "use_item_on main hand");
     }
     {
         PACKET_BEGIN(a, p);
@@ -724,52 +836,53 @@ static void test_packet_encoders(void)
         hit.world_border_hit = true;
         (void)mc777_gm_write_use_item_on(&p, MC777_HAND_OFF, &hit,
             packed_pos(-1, 70, 1000), 129);
-        check_packet(&p, "01ffffffc0003e8046043f3333333f6000003dcccccd01018101", "use_item_on off hand, inside, border hit");
+        check_packet(&p, PK_USE_ITEM_ON_OFF, "use_item_on off hand, inside, border hit");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_rename_item(&p, "Foo");
-        check_packet(&p, "03466f6f", "rename_item Foo");
+        check_packet(&p, PK_RENAME_FOO, "rename_item Foo");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_rename_item(&p, "");
-        check_packet(&p, "00", "rename_item empty");
+        check_packet(&p, PK_RENAME_EMPTY, "rename_item empty");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_rename_item(&p, "\xc3\x9c" "n" "\xc3\xaf" "c" "\xc3\xb8" "d" "\xc3\xa9" " " "\xe2\x9c\x93");
-        check_packet(&p, "0fc39c6ec3af63c3b864c3a920e29c93", "rename_item UTF-8");
+        check_packet(&p, PK_RENAME_UTF8, "rename_item UTF-8");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_select_trade(&p, 2);
-        check_packet(&p, "02", "select_trade 2");
+        check_packet(&p, PK_SELECT_TRADE_2, "select_trade 2");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_select_trade(&p, 300);
-        check_packet(&p, "ac02", "select_trade 300");
+        check_packet(&p, PK_SELECT_TRADE_300, "select_trade 300");
     }
-    /* MobEffect ids: speed 0, haste 2, regeneration 9 */
+    /* MobEffect registry ids: EFFECT_* */
     {
         PACKET_BEGIN(a, p);
-        (void)mc777_gm_write_set_beacon(&p, 0, -1);
-        check_packet(&p, "010000", "set_beacon speed");
+        (void)mc777_gm_write_set_beacon(&p, EFFECT_SPEED, -1);
+        check_packet(&p, PK_SET_BEACON_SPEED, "set_beacon speed");
     }
     {
         PACKET_BEGIN(a, p);
-        (void)mc777_gm_write_set_beacon(&p, 2, 9);
-        check_packet(&p, "01020109", "set_beacon haste regeneration");
+        (void)mc777_gm_write_set_beacon(&p, EFFECT_HASTE, EFFECT_REGENERATION);
+        check_packet(&p, PK_SET_BEACON_HASTE_REGENERATION, "set_beacon haste regeneration");
     }
     {
         PACKET_BEGIN(a, p);
         (void)mc777_gm_write_set_beacon(&p, -1, -1);
-        check_packet(&p, "0000", "set_beacon none");
+        check_packet(&p, PK_SET_BEACON_NONE, "set_beacon none");
     }
 }
 
-/* Item.use declaring class of 26.3 items (Mojang probe): every override and a sample of plain Item.use */
+/* ---- BEGIN GENERATED use_classes: tools/unit_oracle/gamemode/run.sh ---- */
+/* Item.use declaring class of 26.3 items (tools/unit_oracle/gamemode/run.sh): every override and a sample of plain Item.use */
 static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] = {
     {"minecraft:lily_pad", MC777_GM_USE_UNMODELLED},
     {"minecraft:carrot_on_a_stick", MC777_GM_USE_UNMODELLED},
@@ -998,6 +1111,7 @@ static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] =
     {"minecraft:burn_pottery_sherd", MC777_GM_USE_ITEM},
     {"minecraft:waxed_weathered_copper_chest", MC777_GM_USE_ITEM},
 };
+/* ---- END GENERATED use_classes ---- */
 
 static void test_use_classes(void)
 {
@@ -1147,7 +1261,7 @@ static void test_hotbar_and_tick(Fixture *f)
     check(mc_inventory_selected_slot(inventory) == 3, "hotbar key selects");
     check(mc_inventory_tick(inventory, capture, NULL, &error) && sent_count == 1U,
         "tick sends the new carried slot");
-    check_sent(0U, MC777_INV_SB_SET_CARRIED_ITEM, "0003", "set_carried_item 3");
+    check_sent(0U, MC777_INV_SB_SET_CARRIED_ITEM, PK_SET_CARRIED_ITEM_3, "set_carried_item 3");
     sent_count = 0U;
     check(mc_inventory_tick(inventory, capture, NULL, &error) && sent_count == 0U,
         "tick without a change sends nothing");
@@ -1174,7 +1288,7 @@ static void test_swap_and_drop(Fixture *f)
     check(mc_inventory_select_hotbar(inventory, 2, &error), "select 2");
     check(mc_inventory_swap_offhand(inventory, capture, NULL, &error)
         && sent_count == 1U, "swap key sends one packet");
-    check_sent(0U, MC777_INV_SB_PLAYER_ACTION, "0700000000000000000000",
+    check_sent(0U, MC777_INV_SB_PLAYER_ACTION, PK_ACTION_SWAP_ITEM_WITH_OFFHAND,
         "swap key: player_action without set_carried_item");
     check(mc_inventory_item(inventory, MC777_INV_SLOT_OFFHAND) != NULL
         && mc_item_stack_is_empty(mc_inventory_item(inventory, MC777_INV_SLOT_OFFHAND)),
@@ -1183,7 +1297,7 @@ static void test_swap_and_drop(Fixture *f)
     check(mc_inventory_select_hotbar(inventory, 0, &error), "select 0");
     check(mc_inventory_drop(inventory, false, capture, NULL, &error)
         && sent_count == 1U, "drop one sends one packet");
-    check_sent(0U, MC777_INV_SB_PLAYER_ACTION, "0500000000000000000000",
+    check_sent(0U, MC777_INV_SB_PLAYER_ACTION, PK_ACTION_DROP_ITEM,
         "drop key: DROP_ITEM");
     check(mc_inventory_item(inventory, 0)->count == 4, "drop predicts one item");
     sent_count = 0U;
@@ -1191,9 +1305,9 @@ static void test_swap_and_drop(Fixture *f)
     check(mc_inventory_select_hotbar(inventory, 1, &error), "select 1");
     check(mc_inventory_drop(inventory, true, capture, NULL, &error)
         && sent_count == 2U, "drop stack after a hotbar change sends two packets");
-    check_sent(0U, MC777_INV_SB_SET_CARRIED_ITEM, "0001",
+    check_sent(0U, MC777_INV_SB_SET_CARRIED_ITEM, PK_SET_CARRIED_ITEM_1,
         "dropItem: ensureHasSentCarriedItem first");
-    check_sent(1U, MC777_INV_SB_PLAYER_ACTION, "0400000000000000000000",
+    check_sent(1U, MC777_INV_SB_PLAYER_ACTION, PK_ACTION_DROP_ALL_ITEMS,
         "drop key: DROP_ALL_ITEMS");
     check(mc_item_stack_is_empty(mc_inventory_item(inventory, 1)),
         "drop stack predicts the whole stack");
@@ -1217,7 +1331,7 @@ static void test_use_hands(Fixture *f)
     put(inventory, MC777_INV_SLOT_OFFHAND, ITEM_SHIELD, 1);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 2U, "use: main hand passes, off hand shield is used");
-    check_sent(0U, MC777_INV_SB_USE_ITEM, "000142b50000c1440000",
+    check_sent(0U, MC777_INV_SB_USE_ITEM, PK_USE_ITEM_MAIN_1,
         "use_item main hand, sequence 1");
     unsigned char storage[16];
     McPacket expected;
@@ -1238,7 +1352,7 @@ static void test_use_hands(Fixture *f)
         && sent_count == 0U, "use and pick keys are swallowed while using");
     check(mc_inventory_release_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U, "release sends one packet");
-    check_sent(0U, MC777_INV_SB_PLAYER_ACTION, "0600000000000000000000",
+    check_sent(0U, MC777_INV_SB_PLAYER_ACTION, PK_ACTION_RELEASE_USE_ITEM,
         "release: RELEASE_USE_ITEM");
     check(!player->local.started_using_item && player->living.use_item.item_id == 0
         && player->living.use_item_remaining == 0, "release stops using");
@@ -1298,7 +1412,38 @@ static int32_t cooldown_ticks(McInventory *inventory, const McItemStack *stack)
     return ticks;
 }
 
-/* Thrown items, against Mojang ItemStack.use on a client-side player
+/* ---- BEGIN GENERATED throws: tools/unit_oracle/gamemode/run.sh ---- */
+/* ItemStack.use of thrown items in a client-side player's main hand
+ * (MultiPlayerGameMode.useItem's setItemInHand): the count left in the
+ * hand (_COUNT) and the ItemCooldowns.tick calls until
+ * isOnCooldown(stackBeforeUse) is false (_COOLDOWN); _PATCH is the
+ * stack's DataComponentPatch.STREAM_CODEC bytes */
+/* egg x16 */
+#define THROW_EGG_X16_COUNT 15
+#define THROW_EGG_X16_COOLDOWN 0
+/* ender_pearl x1 */
+#define THROW_ENDER_PEARL_X1_COUNT 0
+#define THROW_ENDER_PEARL_X1_COOLDOWN 20
+/* ender_pearl x2, infinite materials */
+#define THROW_ENDER_PEARL_X2_INFINITE_COUNT 2
+#define THROW_ENDER_PEARL_X2_INFINITE_COOLDOWN 20
+/* wind_charge x5 */
+#define THROW_WIND_CHARGE_X5_COUNT 4
+#define THROW_WIND_CHARGE_X5_COOLDOWN 10
+/* snowball x2, use_cooldown 0.33 s in group test:snow */
+#define THROW_SNOWBALL_GROUP_PATCH "01001a3ea8f5c30109746573743a736e6f77"
+#define THROW_SNOWBALL_GROUP_COUNT 1
+#define THROW_SNOWBALL_GROUP_COOLDOWN 6
+/* ender_pearl x2, a consumable of 1 s */
+#define THROW_ENDER_PEARL_CONSUMABLE_PATCH "0100183f80000001bf050100"
+#define THROW_ENDER_PEARL_CONSUMABLE_COUNT 1
+#define THROW_ENDER_PEARL_CONSUMABLE_COOLDOWN 0
+/* snowball x2, use_remainder stone, infinite materials */
+#define THROW_SNOWBALL_REMAINDER_PATCH "01001901010000"
+#define THROW_SNOWBALL_REMAINDER_COUNT 2
+/* ---- END GENERATED throws ---- */
+
+/* Thrown items, against Mojang ItemStack.use on a client-side player (THROW_*)
  * (MultiPlayerGameMode.useItem's setItemInHand, ItemCooldowns.tick until
  * isOnCooldown(stackBeforeUse) is false): one item consumed unless
  * instabuild, use_cooldown only when getUseDuration is 0. The cooldown
@@ -1317,19 +1462,19 @@ static void test_use_throwables(Fixture *f)
     const int32_t egg = mc777_item_by_key("minecraft:egg");
     const int32_t ender_pearl = mc777_item_by_key("minecraft:ender_pearl");
     const int32_t wind_charge = mc777_item_by_key("minecraft:wind_charge");
-    check(snowball == 1132 && egg == 1148 && ender_pearl == 1265
-        && wind_charge == 1370, "thrown item ids (BuiltInRegistries.ITEM)");
+    check(snowball == ITEM_SNOWBALL && egg == ITEM_EGG && ender_pearl == ITEM_ENDER_PEARL
+        && wind_charge == ITEM_WIND_CHARGE, "thrown item ids (BuiltInRegistries.ITEM)");
 
     /* egg x16: SUCCESS, x15, no cooldown */
     put(inventory, 0, egg, 16);
     put(inventory, MC777_INV_SLOT_OFFHAND, ITEM_SHIELD, 1);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U, "egg: one use_item, the offhand is not tried");
-    check_sent(0U, MC777_INV_SB_USE_ITEM, "000142b50000c1440000",
+    check_sent(0U, MC777_INV_SB_USE_ITEM, PK_USE_ITEM_MAIN_1,
         "egg: use_item main hand, sequence 1");
-    check(mc_inventory_item(inventory, 0)->count == 15
+    check(mc_inventory_item(inventory, 0)->count == THROW_EGG_X16_COUNT
         && !player->local.started_using_item, "egg: x16 -> x15, nothing in use");
-    check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 0,
+    check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == THROW_EGG_X16_COOLDOWN,
         "egg: no cooldown");
 
     /* ender_pearl x1: the hand empties, 20 ticks of cooldown */
@@ -1337,9 +1482,10 @@ static void test_use_throwables(Fixture *f)
     put(inventory, 0, ender_pearl, 1);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U, "ender pearl: one use_item");
-    check_sent(0U, MC777_INV_SB_USE_ITEM, "000242b50000c1440000",
+    check_sent(0U, MC777_INV_SB_USE_ITEM, PK_USE_ITEM_MAIN_2,
         "ender pearl: use_item main hand, sequence 2");
-    check(mc_item_stack_is_empty(mc_inventory_item(inventory, 0)),
+    check(mc_item_stack_is_empty(mc_inventory_item(inventory, 0))
+        && THROW_ENDER_PEARL_X1_COUNT == 0,
         "ender pearl: x1 -> empty");
     put(inventory, 0, ender_pearl, 2);
     if (math) {
@@ -1347,9 +1493,9 @@ static void test_use_throwables(Fixture *f)
         sent_count = 0U;
         check(mc_inventory_use_item(inventory, capture, NULL, &error)
             && sent_count == 2U, "ender pearl on cooldown: PASS, then the offhand");
-        check_sent(0U, MC777_INV_SB_USE_ITEM, "000342b50000c1440000",
+        check_sent(0U, MC777_INV_SB_USE_ITEM, PK_USE_ITEM_MAIN_3,
             "ender pearl on cooldown: use_item main hand, sequence 3");
-        check_sent(1U, MC777_INV_SB_USE_ITEM, "010442b50000c1440000",
+        check_sent(1U, MC777_INV_SB_USE_ITEM, PK_USE_ITEM_OFF_4,
             "ender pearl on cooldown: use_item off hand, sequence 4");
         check(mc_inventory_item(inventory, 0)->count == 2
             && player->local.started_using_item
@@ -1357,7 +1503,8 @@ static void test_use_throwables(Fixture *f)
             "ender pearl on cooldown: kept, the shield is raised");
         check(mc_inventory_release_use_item(inventory, capture, NULL, &error),
             "release the shield");
-        check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 20,
+        check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0))
+                == THROW_ENDER_PEARL_X1_COOLDOWN,
             "ender pearl: use_cooldown 1.0 s = 20 ticks");
     }
     (void)cooldown_ticks(inventory, mc_inventory_item(inventory, 0));
@@ -1366,9 +1513,11 @@ static void test_use_throwables(Fixture *f)
     sent_count = 0U;
     player->player.abilities.instabuild = true;
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
-        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 2,
+        && sent_count == 1U
+        && mc_inventory_item(inventory, 0)->count == THROW_ENDER_PEARL_X2_INFINITE_COUNT,
         "ender pearl with infinite materials: not consumed");
-    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 20,
+    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0))
+            == THROW_ENDER_PEARL_X2_INFINITE_COOLDOWN,
         "ender pearl with infinite materials: 20 ticks of cooldown");
     player->player.abilities.instabuild = false;
 
@@ -1376,38 +1525,42 @@ static void test_use_throwables(Fixture *f)
     sent_count = 0U;
     put(inventory, 0, wind_charge, 5);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
-        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 4,
+        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == THROW_WIND_CHARGE_X5_COUNT,
         "wind charge: x5 -> x4");
-    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 10,
+    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0))
+            == THROW_WIND_CHARGE_X5_COOLDOWN,
         "wind charge: 10 ticks of cooldown");
 
     /* snowball x2 with use_cooldown 0.33 s in group test:snow: 6 ticks on the group */
     sent_count = 0U;
-    put_patch(inventory, 0, snowball, 2, "01001a3ea8f5c30109746573743a736e6f77");
+    put_patch(inventory, 0, snowball, 2, THROW_SNOWBALL_GROUP_PATCH);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
-        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 1,
+        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == THROW_SNOWBALL_GROUP_COUNT,
         "snowball with a cooldown group: x2 -> x1");
     {
         const McItemStack plain = plain_stack(snowball, 1);
         check(!mc777_inv_on_cooldown(inventory, &plain),
             "a plain snowball is outside group test:snow");
     }
-    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 6,
+    check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0))
+            == THROW_SNOWBALL_GROUP_COOLDOWN,
         "snowball: (int)(0.33F * 20.0F) = 6 ticks on test:snow");
 
     /* ender_pearl x2 with a 1 s consumable: thrown, getUseDuration 20, no cooldown */
     sent_count = 0U;
-    put_patch(inventory, 0, ender_pearl, 2, "0100183f80000001bf050100");
+    put_patch(inventory, 0, ender_pearl, 2, THROW_ENDER_PEARL_CONSUMABLE_PATCH);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
-        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 1
+        && sent_count == 1U
+        && mc_inventory_item(inventory, 0)->count == THROW_ENDER_PEARL_CONSUMABLE_COUNT
         && !player->local.started_using_item,
         "ender pearl with a consumable: thrown, nothing in use");
-    check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == 0,
+    check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0))
+            == THROW_ENDER_PEARL_CONSUMABLE_COOLDOWN,
         "ender pearl with a consumable: not used instantly, no cooldown");
 
     /* snowball x2 with use_remainder stone: Inventory.add is not modelled ... */
     sent_count = 0U;
-    put_patch(inventory, 0, snowball, 2, "01001901010000");
+    put_patch(inventory, 0, snowball, 2, THROW_SNOWBALL_REMAINDER_PATCH);
     mc_error_clear(&error);
     check(!mc_inventory_use_item(inventory, capture, NULL, &error)
         && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
@@ -1417,7 +1570,8 @@ static void test_use_throwables(Fixture *f)
     player->player.abilities.instabuild = true;
     mc_error_clear(&error);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
-        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == 2,
+        && sent_count == 1U
+        && mc_inventory_item(inventory, 0)->count == THROW_SNOWBALL_REMAINDER_COUNT,
         "snowball with use_remainder and infinite materials: x2 kept");
     player->player.abilities.instabuild = false;
 }
@@ -1431,7 +1585,7 @@ static void test_click(Fixture *f)
     inventory->inventory_menu.state_id = 5;
     check(mc_inventory_click(inventory, 0, 36, 0, MC_CONTAINER_INPUT_PICKUP,
         capture, NULL, &error) && sent_count == 1U, "pickup click sends one packet");
-    check_sent(0U, MC777_INV_SB_CONTAINER_CLICK, "000500240000010024000101400000",
+    check_sent(0U, MC777_INV_SB_CONTAINER_CLICK, PK_CLICK_PICKUP,
         "container_click of a pickup (Mojang bytes)");
     const McItemStack *carried = mc_inventory_carried(inventory);
     check(carried != NULL && carried->item_id == ITEM_STONE && carried->count == 64
@@ -1460,21 +1614,21 @@ static void test_creative(Fixture *f)
     mc_error_clear(&error);
     check(mc_inventory_creative_set_slot(inventory, 36, &stone, capture, NULL, &error)
         && sent_count == 1U, "creative slot 36");
-    check_sent(0U, MC777_INV_SB_SET_CREATIVE_MODE_SLOT, "002401010000",
+    check_sent(0U, MC777_INV_SB_SET_CREATIVE_MODE_SLOT, PK_CREATIVE_SLOT_36_STONE,
         "set_creative_mode_slot 36 stone (Mojang bytes)");
     check(mc_inventory_item(inventory, 0)->item_id == ITEM_STONE,
         "InventoryMenu slot 36 is Inventory slot 0");
     sent_count = 0U;
     check(mc_inventory_creative_set_slot(inventory, -1, &sword, capture, NULL, &error)
         && sent_count == 1U, "creative drop");
-    check_sent(0U, MC777_INV_SB_SET_CREATIVE_MODE_SLOT, "ffff019a080000",
+    check_sent(0U, MC777_INV_SB_SET_CREATIVE_MODE_SLOT, PK_CREATIVE_DROP_DIAMOND_SWORD,
         "set_creative_mode_slot -1 diamond sword (Mojang bytes)");
     sent_count = 0U;
     check(mc_inventory_creative_set_slot(inventory, -1, &empty, capture, NULL, &error)
         && sent_count == 0U, "creative drop of nothing sends nothing");
     check(mc_inventory_creative_set_slot(inventory, 45, &empty, capture, NULL, &error)
         && sent_count == 1U, "creative clear of the offhand slot");
-    check_sent(0U, MC777_INV_SB_SET_CREATIVE_MODE_SLOT, "002d00",
+    check_sent(0U, MC777_INV_SB_SET_CREATIVE_MODE_SLOT, PK_CREATIVE_SLOT_45_EMPTY,
         "set_creative_mode_slot 45 empty (Mojang bytes)");
     player->player.game_mode = MC_GAME_MODE_SURVIVAL;
     player->player.abilities.instabuild = false;
@@ -1492,18 +1646,18 @@ static void test_pick_close_screens(Fixture *f)
     } else {
         check(mc_inventory_pick_block(inventory, 12, -60, -345, true, capture,
             NULL, &error) && sent_count == 1U, "pick block");
-        check_sent(0U, MC777_INV_SB_PICK_ITEM_FROM_BLOCK, "0000033fffea7fc401",
+        check_sent(0U, MC777_INV_SB_PICK_ITEM_FROM_BLOCK, PK_PICK_BLOCK,
             "pick_item_from_block (Mojang bytes)");
     }
     sent_count = 0U;
     check(mc_inventory_pick_entity(inventory, 1234, false, capture, NULL, &error)
         && sent_count == 1U, "pick entity");
-    check_sent(0U, MC777_INV_SB_PICK_ITEM_FROM_ENTITY, "d20900",
+    check_sent(0U, MC777_INV_SB_PICK_ITEM_FROM_ENTITY, PK_PICK_ENTITY,
         "pick_item_from_entity (Mojang bytes)");
     sent_count = 0U;
     check(mc_inventory_close(inventory, capture, NULL, &error) && sent_count == 1U,
         "close of the inventory screen");
-    check_sent(0U, MC777_INV_SB_CONTAINER_CLOSE, "00", "container_close 0");
+    check_sent(0U, MC777_INV_SB_CONTAINER_CLOSE, PK_CONTAINER_CLOSE_0, "container_close 0");
     sent_count = 0U;
     check(mc_inventory_click_button(inventory, 5, 0, capture, NULL, &error)
         && sent_count == 0U, "a button of a container that is not open is ignored");
@@ -1558,7 +1712,7 @@ static void test_session_wiring(void)
     check(mc_inventory_select_hotbar(f.inventory, 4, &error)
         && mc777_inv_session_tick(f.inventory, &error) && sent_count == 1U,
         "session tick sends through the session sender");
-    check_sent(0U, MC777_INV_SB_SET_CARRIED_ITEM, "0004",
+    check_sent(0U, MC777_INV_SB_SET_CARRIED_ITEM, PK_SET_CARRIED_ITEM_4,
         "session tick: set_carried_item 4");
     fixture_close(&f);
 }
