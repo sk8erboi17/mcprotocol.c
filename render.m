@@ -4548,6 +4548,70 @@ static void hud_emit_crumble(HVertexBuf *buf, int bx, int by, int bz, const floa
     }
 }
 
+/* registry id of an item by name (0 when unknown); cached */
+static int hud_item_by_key(const char *key)
+{
+    static int cached_id = -1;
+    int i;
+
+    if (cached_id >= 0) return cached_id;
+    cached_id = 0;
+    for (i = 1; i < 1658; i++) {
+        const char *k = mc_item_key(i);
+
+        if (k != NULL && strcmp(k, key) == 0) { cached_id = i; break; }
+    }
+    return cached_id;
+}
+
+/* A dropped item (ItemEntityRenderer): bobbing and spinning, the model with its "ground"
+ * display transform. world position of the entity (feet), age in ticks + partial, the
+ * per-entity bob phase. Quads go into buf with the world lights of Lighting.java. */
+static void hud_emit_item_entity(HVertexBuf *buf, const HItemMesh *mesh, double x, double y, double z,
+    float age, float phase)
+{
+    float bob = sinf(age / 10.0f + phase) * 0.1f + 0.1f;
+    float spin = age / 20.0f + phase, cs = cosf(spin), sn = sinf(spin);
+    int pi, qi, k, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        const HDisp *d = &part->disp[HD_GROUND];
+        float lift = bob + 0.25f * (d->present ? d->sc[1] : 1.0f);
+
+        for (qi = 0; qi < part->nq; qi++) {
+            const Quad *q = &part->q[qi];
+            float w[4][3], e1[3], e2[3], n[3], len, shade;
+            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            HVertex vt[4];
+
+            for (k = 0; k < 4; k++) {
+                float t[3];
+
+                hud_display_point(d, q->p[k], t);
+                /* Axis.YP rotation, then the lift */
+                w[k][0] = t[0] * cs + t[2] * sn;
+                w[k][1] = t[1] + lift;
+                w[k][2] = -t[0] * sn + t[2] * cs;
+            }
+            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (len < 1e-8f) continue;
+            for (c = 0; c < 3; c++) n[c] /= len;
+            shade = hud_diffuse(n, HUD_LIGHT_ITEMS_3D[0], HUD_LIGHT_ITEMS_3D[1]);
+            for (k = 0; k < 4; k++) {
+                hv_set(buf, &vt[k], x + (double)w[k][0], y + (double)w[k][1], z + (double)w[k][2], q->uv[k][0],
+                    q->uv[k][1], (float)((tint >> 16) & 255U) * shade, (float)((tint >> 8) & 255U) * shade,
+                    (float)(tint & 255U) * shade, 255, 255.0f, 0.0f);
+            }
+            vbuf_push(buf, vt);
+        }
+    }
+}
+
 /* ===== HUD END ===== */
 
 /* END PURE C */
@@ -4870,6 +4934,8 @@ static int32_t pr_int(PReader *r)
 #define PKT_LOGIN 50
 #define PKT_PLAYER_POSITION 73
 #define PKT_REMOVE_ENTITIES 78
+#define PKT_SET_ENTITY_DATA 101
+#define ENTITY_TYPE_ITEM 72
 #define PKT_SECTION_BLOCKS_UPDATE 86
 
 #define MIN_SECTION (-4)
@@ -5014,6 +5080,7 @@ static const char *assets_find(const char *arg)
     HMesh workMesh;
 
     int32_t entityIds[4096];
+    int32_t entityItem[4096];      /* the item id of a dropped item (0 until its entity data arrives) */
     int entityCount;
 
     Samples cpuSamples, gpuSamples, meshSamples, snapSamples, meshAll, snapAll;
@@ -5422,7 +5489,54 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     case PKT_ADD_ENTITY: {
         int32_t eid = pr_varint(&r);
 
-        if (!r.bad && entityCount < 4096) entityIds[entityCount++] = eid;
+        if (!r.bad && entityCount < 4096) { entityItem[entityCount] = 0; entityIds[entityCount++] = eid; }
+        break;
+    }
+    case PKT_SET_ENTITY_DATA: {
+        /* ItemEntity.DATA_ITEM (index 8, the item stack serializer 7): the entries before it are
+         * walked by serializer; the first one this walk cannot skip ends it */
+        int32_t eid = pr_varint(&r);
+        int k;
+
+        for (k = 0; k < entityCount && entityIds[k] != eid; k++) {}
+        if (k == entityCount || r.bad) break;
+        while (!r.bad && r.n > 0U) {
+            unsigned idx = *r.p++;
+            int32_t ser;
+
+            r.n--;
+            if (idx == 0xFFU) break;
+            ser = pr_varint(&r);
+            if (r.bad) break;
+            if (ser == 7) {
+                McReader rd;
+                McItemStack st;
+                McError e;
+
+                mc_item_stack_init(&st);
+                mc_error_clear(&e);
+                mc_reader_init(&rd, r.p, r.n);
+                if (!mc_item_stack_read(&st, &rd, &e)) { mc_item_stack_clear(&st); break; }
+                r.p += r.n - mc_reader_remaining(&rd);
+                r.n = mc_reader_remaining(&rd);
+                if (idx == 8U) entityItem[k] = mc_item_stack_is_empty(&st) ? 0 : st.item_id;
+                mc_item_stack_clear(&st);
+            } else if (ser == 0 || ser == 8) {
+                if (r.n < 1U) break;
+                r.p++; r.n--;
+            } else if (ser == 1 || ser == 12 || ser == 20) {
+                (void)pr_varint(&r);
+            } else if (ser == 3) {
+                (void)pr_int(&r);
+            } else if (ser == 2) {
+                (void)pr_long(&r);
+            } else if (ser == 6) {
+                if (r.n < 1U || r.p[0] != 0U) break;   /* an optional name: absent */
+                r.p++; r.n--;
+            } else {
+                break;
+            }
+        }
         break;
     }
     case PKT_REMOVE_ENTITIES: {
@@ -5433,7 +5547,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             int k;
 
             for (k = 0; k < entityCount; k++) {
-                if (entityIds[k] == eid) { entityIds[k] = entityIds[--entityCount]; break; }
+                if (entityIds[k] == eid) { entityIds[k] = entityIds[entityCount - 1]; entityItem[k] = entityItem[entityCount - 1]; entityCount--; break; }
             }
         }
         break;
@@ -5791,7 +5905,7 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     int draws = 0, i;
     HVertexBuf dyn;
     int camOrigin[3];
-    size_t crumbleStart = 0, crumbleQuads = 0;
+    size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0;
 
     if (partial > 1.0) partial = 1.0;
     if (partial < 0.0) partial = 0.0;
@@ -5859,29 +5973,45 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
         HVertex *store = (HVertex *)dynRing[slot].contents;
         size_t capVerts = DYN_BUFFER_SIZE / sizeof(HVertex);
         McWorld *world = mc_session_world(session);
-        HVertexBuf tmp;
+        HVertexBuf tmp, itm;
         McBlockTarget target;
+        int itemsLocked = 0;
         McError err;
 
         memset(&tmp, 0, sizeof(tmp));
         tmp.origin[0] = camOrigin[0]; tmp.origin[1] = camOrigin[1]; tmp.origin[2] = camOrigin[2];
+        itm = tmp;
+        /* the item models come from the mesher cache (atlas, lock): skipped for a frame when it is busy */
+        itemsLocked = pthread_mutex_trylock(&mesher->lock) == 0;
+        if (itemsLocked) hud_mesher = mesher;
         for (i = 0; i < entityCount; i++) {
             McEntityState es;
             uint8_t r, g, bl;
 
             if (!mc_world_entity_state(world, entityIds[i], &es)) {
-                entityIds[i--] = entityIds[--entityCount];
+                entityIds[i] = entityIds[entityCount - 1]; entityItem[i] = entityItem[entityCount - 1]; entityCount--; i--;
                 continue;
             }
             if (!es.alive || fabs(es.x - ex) > 60.0 || fabs(es.z - ez) > 60.0 ||
                     fabs(es.y - ey) > 60.0) {
                 continue;
             }
+            if (es.type_id == ENTITY_TYPE_ITEM && itemsLocked) {
+                /* a dropped item: its model, or a generic sprite while the stack is unknown */
+                const HItemMesh *mesh = hud_item_cached(mesher, entityItem[i] > 0 ? entityItem[i] : hud_item_by_key("minecraft:paper"), HC_GROUND);
+                float phase = (float)(hud_hash((uint32_t)entityIds[i]) & 0xFFFFU) / 65536.0f * 6.2831853f;
+
+                if (mesh != NULL) {
+                    hud_emit_item_entity(&itm, mesh, es.x, es.y, es.z, (float)ticks + (float)partial, phase);
+                    continue;
+                }
+            }
             entity_color(es.type_id, &r, &g, &bl);
             hm_emit_box(mesher, &tmp, es.min_x, es.min_y, es.min_z, es.max_x, es.max_y,
                 es.max_z, r, g, bl, 255);
         }
         mc_error_clear(&err);
+        if (itemsLocked) pthread_mutex_unlock(&mesher->lock);
         if (gotPosition && mc_local_player_pick(mc_session_player(session), &target, &err) &&
                 target.hit) {
             hm_emit_outline(mesher, &tmp, target.x, target.y, target.z, target.x + 1,
@@ -5903,6 +6033,14 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
                 crumbleStart = base / 4U;
                 crumbleQuads = (tmp.count - base) / 4U;
             }
+            if (itm.count > 0U && tmp.count + itm.count <= capVerts) {
+                size_t q;
+
+                itemStart = tmp.count / 4U;
+                for (q = 0; q < itm.count; q += 4U) vbuf_push(&tmp, itm.v + q);
+                itemQuads = itm.count / 4U;
+            }
+            free(itm.v);
             if (tmp.count > capVerts) tmp.count = capVerts;
             if (tmp.count > 0U) memcpy(store, tmp.v, tmp.count * sizeof(HVertex));
             dyn = tmp;
@@ -5967,6 +6105,19 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:s->quads[pass_i] * 6U
                 indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
             vertices += (size_t)s->quads[pass_i] * 4U;
+            draws++;
+        }
+        if (pass_i == 1 && itemQuads > 0U) {
+            float org[4];
+
+            org[0] = (float)((double)camOrigin[0] - ex);
+            org[1] = (float)((double)camOrigin[1] - ey);
+            org[2] = (float)((double)camOrigin[2] - ez);
+            org[3] = 0.0f;
+            [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+            [enc setVertexBuffer:dynRing[slot] offset:itemStart * 4U * sizeof(HVertex) atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:itemQuads * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
             draws++;
         }
         if (pass_i == 0 && dyn.count > 0U) {
