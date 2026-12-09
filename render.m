@@ -3751,6 +3751,29 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
     hud_batch = NULL;
 }
 
+/* The destroy stage overlay of a block being broken: a slightly grown cube whose
+ * faces carry the destroy_stage_N texture (the real overlay follows the block's
+ * shape; the cube is exact for full blocks). uv is u0, v0, u1, v1. */
+static void hud_emit_crumble(HVertexBuf *buf, int bx, int by, int bz, const float uv[4])
+{
+    int d, i, c;
+    const double lo[3] = {bx - 0.002, by - 0.002, bz - 0.002};
+    const double hi[3] = {bx + 1.002, by + 1.002, bz + 1.002};
+
+    for (d = 0; d < 6; d++) {
+        HVertex vt[4];
+
+        for (i = 0; i < 4; i++) {
+            double pc[3];
+
+            for (c = 0; c < 3; c++) pc[c] = FACE_CORNER[d][i][c] ? hi[c] : lo[c];
+            hv_set(buf, &vt[i], pc[0], pc[1], pc[2], i < 2 ? uv[0] : uv[2],
+                (i == 0 || i == 3) ? uv[1] : uv[3], 255.0f, 255.0f, 255.0f, 255, 255.0f, 255.0f);
+        }
+        vbuf_push(buf, vt);
+    }
+}
+
 /* ===== HUD END ===== */
 
 /* END PURE C */
@@ -3854,6 +3877,36 @@ static const char *const kShaderSource =
         return float4(mix(f.fogColor.rgb, f.skyTop.rgb, t), 1.0);
     }
 
+    struct HIn {
+        float3 pos [[attribute(0)]];
+        float2 uv [[attribute(1)]];
+        float4 color [[attribute(2)]];
+    };
+    struct HOut {
+        float4 position [[position]];
+        float2 uv;
+        float4 color;
+    };
+    vertex HOut vs_hud(HIn in [[stage_in]], constant float4x4 &m [[buffer(1)]]) {
+        HOut o;
+        o.position = m * float4(in.pos, 1.0);
+        o.uv = in.uv;
+        o.color = in.color;
+        return o;
+    }
+    fragment float4 fs_hud(HOut in [[stage_in]], texture2d<float> atlas [[texture(0)]],
+                           sampler smp [[sampler(0)]]) {
+        float4 c = atlas.sample(smp, in.uv) * in.color;
+        if (c.a < 0.004) discard_fragment();
+        return c;
+    }
+    fragment float4 fs_crumble(VOut in [[stage_in]], texture2d<float> atlas [[texture(0)]],
+                               sampler smp [[sampler(0)]]) {
+        float4 c = atlas.sample(smp, in.uv);
+        if (c.a < 0.1) discard_fragment();
+        return float4(c.rgb, 1.0);
+    }
+
     vertex float4 vs_overlay(uint vid [[vertex_id]], constant float2 *p [[buffer(0)]]) {
         return float4(p[vid], 0.0, 1.0);
     }
@@ -3876,6 +3929,7 @@ typedef struct {
 #define FRAMES_IN_FLIGHT 3
 #define MAX_QUADS_PER_DRAW 65536U
 #define DYN_BUFFER_SIZE (512U * 1024U)
+#define HUD_BUFFER_SIZE (3U * 1024U * 1024U)
 
 /* ---- small math ---- */
 
@@ -4062,6 +4116,16 @@ typedef struct {
     int has_yaw, has_pitch;
     float yaw, pitch;
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
+    int no_hud;          /* --no-hud */
+    int inventory;       /* --inventory: open the player inventory screen */
+    int hotbar;          /* --hotbar N: select hotbar slot N (1-9) */
+    int has_mouse;       /* --mouse X,Y: cursor position in pixels */
+    float mouse_x, mouse_y;
+    int has_tick;        /* --tick N / --partial F: deterministic hand animation frame */
+    long tick;
+    float partial;
+    float fov;           /* --fov DEG */
+    float wait;          /* --wait S: seconds before the screenshot is taken */
 } Options;
 
 static int assets_ok(const char *dir)
@@ -4118,6 +4182,18 @@ static const char *assets_find(const char *arg)
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay;
+    id<MTLRenderPipelineState> psHud, psHudInvert, psCrumble;
+    id<MTLSamplerState> samplerUI;
+    id<MTLBuffer> hudRing[FRAMES_IN_FLIGHT];
+    HudBatch hudMain, hudCross;
+    HudResult hudRes;
+    BOOL screenRequested, guiOpen, recapture;
+    float mouseX, mouseY;
+    float scrollAcc;
+    double lastClickTime;
+    int lastClickSlot;
+    float crumbleUV[10][4];
+    BOOL crumbleReady, hotbarApplied;
     id<MTLDepthStencilState> dsWrite, dsNoWrite, dsNone;
     id<MTLSamplerState> sampler;
     id<MTLBuffer> indexBuffer;
@@ -4204,6 +4280,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         yaw = options.has_yaw ? options.yaw : 0.0f;
         pitch = options.has_pitch ? options.pitch : 0.0f;
         lastChunkX = lastChunkZ = 1 << 30;
+        screenRequested = options.inventory != 0;
+        mouseX = options.has_mouse ? options.mouse_x : -1000.0f;
+        mouseY = options.has_mouse ? options.mouse_y : -1000.0f;
+        lastClickSlot = -2;
         needScan = YES;
         for (const char *h = options.hold; h != NULL && *h != '\0'; h++) {
             switch (*h) {
@@ -4224,7 +4304,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 /* ---- setup ---- */
 
 - (id<MTLRenderPipelineState>)pipelineWithLibrary:(id<MTLLibrary>)lib vertex:(NSString *)vs
-    fragment:(NSString *)fs pass:(int)pass blend:(BOOL)blend vertexDesc:(MTLVertexDescriptor *)vd
+    fragment:(NSString *)fs pass:(int)pass blend:(int)blend vertexDesc:(MTLVertexDescriptor *)vd
     depth:(BOOL)hasDepth
 {
     NSError *error = nil;
@@ -4256,6 +4336,17 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         c.sourceAlphaBlendFactor = MTLBlendFactorOne;
         c.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        if (blend == 2) {            /* the crosshair: invert the colours under it */
+            c.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationColor;
+            c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
+            c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            c.destinationAlphaBlendFactor = MTLBlendFactorZero;
+        } else if (blend == 3) {     /* destroy stages: dst * src + src * dst */
+            c.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+            c.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
+            c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            c.destinationAlphaBlendFactor = MTLBlendFactorZero;
+        }
     }
     state = [device newRenderPipelineStateWithDescriptor:d error:&error];
     if (state == nil) {
@@ -4337,8 +4428,29 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                            vertexDesc:nil depth:YES];
     psOverlay = [self pipelineWithLibrary:lib vertex:@"vs_overlay" fragment:@"fs_overlay" pass:-1
                                     blend:YES vertexDesc:nil depth:YES];
+    {
+        MTLVertexDescriptor *hd = [[MTLVertexDescriptor alloc] init];
+
+        hd.attributes[0].format = MTLVertexFormatFloat3;
+        hd.attributes[0].offset = 0;
+        hd.attributes[0].bufferIndex = 0;
+        hd.attributes[1].format = MTLVertexFormatFloat2;
+        hd.attributes[1].offset = 12;
+        hd.attributes[1].bufferIndex = 0;
+        hd.attributes[2].format = MTLVertexFormatUChar4Normalized;
+        hd.attributes[2].offset = 20;
+        hd.attributes[2].bufferIndex = 0;
+        hd.layouts[0].stride = sizeof(HudVert);
+        hd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+        psHud = [self pipelineWithLibrary:lib vertex:@"vs_hud" fragment:@"fs_hud" pass:-1 blend:1
+                               vertexDesc:hd depth:YES];
+        psHudInvert = [self pipelineWithLibrary:lib vertex:@"vs_hud" fragment:@"fs_hud" pass:-1
+                                          blend:2 vertexDesc:hd depth:YES];
+        psCrumble = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_crumble" pass:-1
+                                        blend:3 vertexDesc:vd depth:YES];
+    }
     if (psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
-            psOverlay == nil) {
+            psOverlay == nil || psHud == nil || psHudInvert == nil || psCrumble == nil) {
         return NO;
     }
     dd = [[MTLDepthStencilDescriptor alloc] init];
@@ -4358,6 +4470,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
     sampler = [device newSamplerStateWithDescriptor:sd];
+    sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    sd.lodMaxClamp = 0.0f;
+    samplerUI = [device newSamplerStateWithDescriptor:sd];
 
     /* one shared quad index buffer serves every draw */
     indexBuffer = [device newBufferWithLength:(NSUInteger)MAX_QUADS_PER_DRAW * 6U * 4U
@@ -4375,6 +4490,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
         for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
             dynRing[i] = [device newBufferWithLength:DYN_BUFFER_SIZE
+                                             options:MTLResourceStorageModeShared];
+            hudRing[i] = [device newBufferWithLength:HUD_BUFFER_SIZE
                                              options:MTLResourceStorageModeShared];
         }
     }
@@ -4559,8 +4676,11 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     in.sprint = keys[59] || keys[62];
     in.yaw = yaw;
     in.pitch = pitch;
-    in.use = captured && mouseRight;
-    in.attack = captured && mouseLeft;
+    in.use = captured && mouseRight && !guiOpen;
+    in.attack = captured && mouseLeft && !guiOpen;
+    if (guiOpen) {
+        in.forward = in.backward = in.left = in.right = in.jump = in.shift = in.sprint = false;
+    }
     prevState = curState;
     error[0] = '\0';
     if (mc_session_tick(session, &in, error, sizeof(error)) != 0 && !tickWarned) {
@@ -4862,6 +4982,7 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     int draws = 0, i;
     HVertexBuf dyn;
     int camOrigin[3];
+    size_t crumbleStart = 0, crumbleQuads = 0;
 
     if (partial > 1.0) partial = 1.0;
     if (partial < 0.0) partial = 0.0;
@@ -4958,10 +5079,28 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
                 target.y + 1, target.z + 1, 0.0035);
         }
         if (tmp.count > capVerts) tmp.count = capVerts;
-        if (tmp.count > 0U) memcpy(store, tmp.v, tmp.count * sizeof(HVertex));
-        dyn = tmp;
-        dyn.v = NULL;
-        free(tmp.v);
+        {
+            McBreakState bs;
+            McInventory *binv = mc_session_inventory(session);
+            size_t base = tmp.count;
+
+            if (binv != NULL && crumbleReady && base + 24U <= capVerts &&
+                    mc_inventory_break_state(binv, &bs) && bs.destroying) {
+                int stage = (int)(bs.progress * 10.0f);
+
+                if (stage < 0) stage = 0;
+                if (stage > 9) stage = 9;
+                hud_emit_crumble(&tmp, bs.x, bs.y, bs.z, crumbleUV[stage]);
+                crumbleStart = base / 4U;
+                crumbleQuads = (tmp.count - base) / 4U;
+            }
+            if (tmp.count > capVerts) tmp.count = capVerts;
+            if (tmp.count > 0U) memcpy(store, tmp.v, tmp.count * sizeof(HVertex));
+            dyn = tmp;
+            dyn.count = base;
+            dyn.v = NULL;
+            free(tmp.v);
+        }
     }
 
     enc = [cb renderCommandEncoderWithDescriptor:pass];
@@ -5061,21 +5200,48 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
         }
     }
     free(vis);
-    /* crosshair */
-    {
-        float px = 2.0f / (float)w, py = 2.0f / (float)h;
-        float len = 9.0f, th = 1.0f;
-        float p[12][2] = {
-            {-len * px, -th * py}, {len * px, -th * py}, {len * px, th * py},
-            {-len * px, -th * py}, {len * px, th * py}, {-len * px, th * py},
-            {-th * px, -len * py}, {th * px, -len * py}, {th * px, len * py},
-            {-th * px, -len * py}, {th * px, len * py}, {-th * px, len * py}
-        };
+    if (crumbleQuads > 0U) {
+        float org[4];
 
-        [enc setRenderPipelineState:psOverlay];
+        org[0] = (float)((double)camOrigin[0] - ex);
+        org[1] = (float)((double)camOrigin[1] - ey);
+        org[2] = (float)((double)camOrigin[2] - ez);
+        org[3] = 0.0f;
+        [enc setRenderPipelineState:psCrumble];
+        [enc setDepthStencilState:dsNoWrite];
+        [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+        [enc setVertexBuffer:dynRing[slot] offset:crumbleStart * 4U * sizeof(HVertex) atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:crumbleQuads * 6U
+            indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+    }
+    /* HUD: the 2D draw list over everything, then the crosshair with its inverting blend */
+    {
+        float m2d[16] = {2.0f / (float)w, 0, 0, 0, 0, -2.0f / (float)h, 0, 0, 0, 0, 0, 0, -1.0f, 1.0f, 0.5f, 1.0f};
+        size_t nm = hudMain.n, nc = hudCross.n;
+        const size_t mainBytes = HUD_BUFFER_SIZE * 2U / 3U;
+        const size_t halfv = mainBytes / sizeof(HudVert);
+        const size_t crossv = (HUD_BUFFER_SIZE / 3U) / sizeof(HudVert);
+        uint8_t *dst = (uint8_t *)hudRing[slot].contents;
+
+        if (nm > halfv) nm = halfv & ~(size_t)3U;
+        if (nc > crossv) nc = crossv & ~(size_t)3U;
+        if (nm > 0U) memcpy(dst, hudMain.v, nm * sizeof(HudVert));
+        if (nc > 0U) memcpy(dst + mainBytes, hudCross.v, nc * sizeof(HudVert));
         [enc setDepthStencilState:dsNone];
-        [enc setVertexBytes:p length:sizeof(p) atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:12];
+        [enc setFragmentSamplerState:samplerUI atIndex:0];
+        [enc setVertexBytes:m2d length:sizeof(m2d) atIndex:1];
+        if (nm > 0U) {
+            [enc setRenderPipelineState:psHud];
+            [enc setVertexBuffer:hudRing[slot] offset:0 atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(nm / 4U) * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+        }
+        if (nc > 0U) {
+            [enc setRenderPipelineState:psHudInvert];
+            [enc setVertexBuffer:hudRing[slot] offset:mainBytes atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(nc / 4U) * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+        }
     }
     [enc endEncoding];
     if (drawable != nil) [cb presentDrawable:drawable];
@@ -5085,6 +5251,178 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     statDrawn = (int)nvis;
     statDraws = draws;
     [statsLock unlock];
+}
+
+/* ---- HUD glue ---- */
+
+- (void)closeScreen
+{
+    McError err;
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+
+    mc_error_clear(&err);
+    if (inv != NULL) (void)mc_inventory_close(inv, NULL, NULL, &err);
+    screenRequested = NO;
+}
+
+/* Opens and closes the cursor mode with the screens (the player keeps ticking). */
+- (void)updateGui
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    McMenuInfo info;
+    BOOL gui;
+
+    if (inv == NULL) return;
+    mc_inventory_menu(inv, &info);
+    gui = screenRequested || info.menu_type != MC_MENU_INVENTORY;
+    if (gui == guiOpen) return;
+    guiOpen = gui;
+    if (window == nil) return;
+    if (gui) {
+        BOOL was = captured;
+
+        [self releaseMouse];
+        recapture = was;
+        CGAssociateMouseAndMouseCursorPosition(true);
+    } else if (recapture) {
+        recapture = NO;
+        [self captureMouse];
+    }
+}
+
+- (void)buildHudWidth:(NSUInteger)w height:(NSUInteger)h
+{
+    HudFrame f;
+    McInventory *inv;
+    int i;
+
+    if (session == NULL || mesher == NULL) return;
+    inv = mc_session_inventory(session);
+    memset(&f, 0, sizeof(f));
+    f.w = (int)w; f.h = (int)h;
+    f.mx = mouseX; f.my = mouseY;
+    f.screen = screenRequested;
+    f.show_hud = !opt.no_hud && gotPosition;
+    f.tick = ticks;
+    f.inv = inv;
+    f.flags = curState.flags;
+    mc_local_player_vitals(mc_session_player(session), &f.vit);
+    if (pthread_mutex_trylock(&mesher->lock) != 0) return;
+    if (!crumbleReady) {
+        for (i = 0; i < 10; i++) {
+            char name[64];
+            int layer;
+
+            snprintf(name, sizeof(name), "block/destroy_stage_%d", i);
+            hm_sprite(mesher, name, &crumbleUV[i][0], &crumbleUV[i][1], &crumbleUV[i][2],
+                &crumbleUV[i][3], &layer);
+        }
+        crumbleReady = YES;
+    }
+    hudMain.n = 0;
+    hudCross.n = 0;
+    hud_build(mesher, &hudMain, &hudCross, &f, &hudRes);
+    pthread_mutex_unlock(&mesher->lock);
+}
+
+- (void)selectHotbar:(int)slot
+{
+    McError err;
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+
+    if (inv == NULL || slot < 0 || slot > 8) return;
+    mc_error_clear(&err);
+    (void)mc_inventory_select_hotbar(inv, slot, &err);
+}
+
+- (void)scroll:(float)dy
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    int steps, cur;
+
+    if (inv == NULL || guiOpen) return;
+    scrollAcc += dy;
+    steps = (int)scrollAcc;
+    if (steps == 0) return;
+    scrollAcc -= (float)steps;
+    cur = mc_inventory_selected_slot(inv);
+    /* Inventory.swapPaint: scrolling up selects the previous slot */
+    cur = ((cur - steps) % 9 + 9) % 9;
+    [self selectHotbar:cur];
+}
+
+/* A click in a container screen (AbstractContainerScreen.mouseClicked). */
+- (void)guiClick:(int)button shift:(BOOL)shift
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    McError err;
+    int hit, input = MC_CONTAINER_INPUT_PICKUP;
+    double now = now_seconds();
+
+    if (inv == NULL || !hudRes.screen_active || !hudRes.layout.valid) return;
+    hit = hud_screen_hit(&hudRes.layout, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
+    if (hit == -1) return;
+    mc_error_clear(&err);
+    if (hit >= 0 && shift) input = MC_CONTAINER_INPUT_QUICK_MOVE;
+    else if (hit >= 0 && button == 0 && lastClickSlot == hit && now - lastClickTime < 0.3) {
+        input = MC_CONTAINER_INPUT_PICKUP_ALL;
+    }
+    lastClickSlot = hit;
+    lastClickTime = now;
+    if (!mc_inventory_click(inv, hudRes.container_id, hit, button, input, NULL, NULL, &err)) {
+        fprintf(stderr, "render: click refused (error %d)\n", (int)err.code);
+    }
+}
+
+- (void)guiKey:(NSEvent *)e
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    McError err;
+    int hit = -1, k;
+    static const int digit[9] = {18, 19, 20, 21, 23, 22, 26, 28, 25};
+
+    if (inv == NULL || e.isARepeat) return;
+    if (e.keyCode == 53 || e.keyCode == 14) { [self closeScreen]; return; }
+    if (hudRes.layout.valid) {
+        hit = hud_screen_hit(&hudRes.layout, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
+    }
+    if (hit < 0) return;
+    mc_error_clear(&err);
+    for (k = 0; k < 9; k++) {
+        if (e.keyCode == digit[k]) {
+            (void)mc_inventory_click(inv, hudRes.container_id, hit, k, MC_CONTAINER_INPUT_SWAP, NULL, NULL, &err);
+            return;
+        }
+    }
+    if (e.keyCode == 3) {
+        (void)mc_inventory_click(inv, hudRes.container_id, hit, MC_SWAP_BUTTON_OFFHAND,
+            MC_CONTAINER_INPUT_SWAP, NULL, NULL, &err);
+    } else if (e.keyCode == 12) {
+        BOOL ctrl = (e.modifierFlags & NSEventModifierFlagControl) != 0;
+
+        (void)mc_inventory_click(inv, hudRes.container_id, hit, ctrl ? 1 : 0, MC_CONTAINER_INPUT_THROW,
+            NULL, NULL, &err);
+    }
+}
+
+/* The hand keys with no screen open (Minecraft.handleKeybinds). */
+- (void)playKey:(NSEvent *)e
+{
+    McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    McError err;
+    int k;
+    static const int digit[9] = {18, 19, 20, 21, 23, 22, 26, 28, 25};
+
+    if (inv == NULL || e.isARepeat) return;
+    mc_error_clear(&err);
+    for (k = 0; k < 9; k++) if (e.keyCode == digit[k]) { [self selectHotbar:k]; return; }
+    if (e.keyCode == 14) { screenRequested = YES; return; }
+    if (!captured) return;
+    if (e.keyCode == 12) {
+        (void)mc_inventory_drop(inv, (e.modifierFlags & NSEventModifierFlagControl) != 0, NULL, NULL, &err);
+    } else if (e.keyCode == 3) {
+        (void)mc_inventory_swap_offhand(inv, NULL, NULL, &err);
+    }
 }
 
 /* One frame: game step, section scheduling, GPU work. Returns the encoded
@@ -5126,6 +5464,12 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
         }
         [self dispatchSnapshots];
     }
+    if (opt.hotbar >= 1 && opt.hotbar <= 9 && gotPosition && !hotbarApplied) {
+        [self selectHotbar:opt.hotbar - 1];
+        hotbarApplied = YES;
+    }
+    [self updateGui];
+    [self buildHudWidth:w height:h];
     cb = [queue commandBuffer];
     [self uploadAtlas:cb];
     [self installResults];
@@ -5214,7 +5558,8 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
         mipmapped:NO];
     id<MTLTexture> color, depth;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    double deadline = now_seconds() + 90.0, settled = 0.0;
+    double runStart = now_seconds();
+    double deadline = now_seconds() + 90.0 + (double)opt.wait, settled = 0.0;
     int rendered = 0;
     uint8_t *pixels;
     size_t i;
@@ -5266,7 +5611,7 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
             [resultLock lock];
             pending += (int)results.count;
             [resultLock unlock];
-            if (gotPosition && pending == 0 && ticks > 40) {
+            if (gotPosition && pending == 0 && ticks > 40 && now_seconds() - runStart >= (double)opt.wait) {
                 if (settled == 0.0) settled = now_seconds();
             } else {
                 settled = 0.0;
@@ -5305,6 +5650,14 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     if (rc != 0) {
         fprintf(stderr, "render: cannot write %s\n", opt.screenshot);
         return 1;
+    }
+    {
+        McPlayerVitals vv;
+
+        mc_local_player_vitals(mc_session_player(session), &vv);
+        fprintf(stderr, "render: vitals health %.1f/%.1f absorption %.1f food %d sat %.1f air %d xp %d lvl %d %.2f game mode %d effects %#x\n",
+            (double)vv.health, (double)vv.max_health, (double)vv.absorption, vv.food, (double)vv.saturation,
+            vv.air_supply, vv.xp_total, vv.xp_level, (double)vv.xp_progress, vv.game_mode, vv.effects);
     }
     fprintf(stderr, "render: wrote %s (%lux%lu, %d frames, %lu sections, player %.2f %.2f %.2f yaw %.1f pitch %.1f)\n",
         opt.screenshot, (unsigned long)w, (unsigned long)h, rendered, (unsigned long)sections.count,
@@ -5415,8 +5768,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     HighEngine *en = self.engine;
 
+    if (en->guiOpen) { [en guiKey:e]; return; }
     if (e.keyCode == 53) { [en releaseMouse]; return; }   /* Esc */
     if (e.keyCode < 256) en->keys[e.keyCode] = YES;
+    [en playKey:e];
 }
 
 - (void)keyUp:(NSEvent *)e
@@ -5437,10 +5792,28 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     en->keys[62] = NO;
 }
 
+- (void)track:(NSEvent *)e
+{
+    HighEngine *en = self.engine;
+    NSPoint p = [self convertPointToBacking:[self convertPoint:e.locationInWindow fromView:nil]];
+
+    en->mouseX = (float)p.x;
+    en->mouseY = (float)(self.drawableSize.height - p.y);
+}
+
+- (void)scrollWheel:(NSEvent *)e
+{
+    CGFloat dy = e.scrollingDeltaY;
+
+    if (e.hasPreciseScrollingDeltas) dy *= 0.1;
+    [self.engine scroll:(float)dy];
+}
+
 - (void)look:(NSEvent *)e
 {
     HighEngine *en = self.engine;
 
+    [self track:e];
     if (!en->captured) return;
     en->yaw += (float)e.deltaX * 0.15f;
     en->pitch += (float)e.deltaY * 0.15f;
@@ -5458,13 +5831,22 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     HighEngine *en = self.engine;
 
-    (void)e;
+    [self track:e];
+    if (en->guiOpen) { [en guiClick:0 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0]; return; }
     if (!en->captured) { [en captureMouse]; return; }
     en->mouseLeft = YES;
 }
 
 - (void)mouseUp:(NSEvent *)e { (void)e; self.engine->mouseLeft = NO; }
-- (void)rightMouseDown:(NSEvent *)e { (void)e; if (self.engine->captured) self.engine->mouseRight = YES; }
+- (void)rightMouseDown:(NSEvent *)e
+{
+    [self track:e];
+    if (self.engine->guiOpen) {
+        [self.engine guiClick:1 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0];
+    } else if (self.engine->captured) {
+        self.engine->mouseRight = YES;
+    }
+}
 - (void)rightMouseUp:(NSEvent *)e { (void)e; self.engine->mouseRight = NO; }
 
 @end
@@ -5477,6 +5859,8 @@ static void usage(const char *prog)
         "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkc]  (dev: keys held for the run)\n"
+        "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
+        "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
         "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
         "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog);
@@ -5516,6 +5900,17 @@ int main(int argc, char **argv)
             if (sscanf(argv[++i], "%dx%d", &opt.width, &opt.height) != 2) { usage(argv[0]); return 2; }
         } else if (strcmp(a, "--hold") == 0 && more) opt.hold = argv[++i];
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
+        else if (strcmp(a, "--no-hud") == 0) opt.no_hud = 1;
+        else if (strcmp(a, "--wait") == 0 && more) opt.wait = (float)atof(argv[++i]);
+        else if (strcmp(a, "--inventory") == 0) opt.inventory = 1;
+        else if (strcmp(a, "--hotbar") == 0 && more) opt.hotbar = atoi(argv[++i]);
+        else if (strcmp(a, "--fov") == 0 && more) opt.fov = (float)atof(argv[++i]);
+        else if (strcmp(a, "--tick") == 0 && more) { opt.tick = atol(argv[++i]); opt.has_tick = 1; }
+        else if (strcmp(a, "--partial") == 0 && more) { opt.partial = (float)atof(argv[++i]); opt.has_tick = 1; }
+        else if (strcmp(a, "--mouse") == 0 && more) {
+            if (sscanf(argv[++i], "%f,%f", &opt.mouse_x, &opt.mouse_y) != 2) { usage(argv[0]); return 2; }
+            opt.has_mouse = 1;
+        }
         else { usage(argv[0]); return 2; }
     }
     if (opt.host == NULL || opt.host[0] == '\0' || opt.port <= 0 || opt.port > 65535) {

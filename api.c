@@ -61923,6 +61923,35 @@ static bool mc777_lp_skip_entity_data(McReader *reader, int32_t serializer)
     }
 }
 
+#define MC777_SER_PARTICLES 17
+
+/* HUD only: the effect particle list (colour particles: a registry id and an ARGB
+ * int each) is the one entry that hides the entries behind it; walk past it on a
+ * copy of the reader and read the player's absorption float. Any surprise ends
+ * the scan without a failure. */
+static void mc777_lp_scan_absorption(McLocalPlayer *player, McReader reader)
+{
+    int32_t count = 0;
+    if (!mc_reader_varint(&reader, &count) || count < 0 || count > 64) return;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0;
+        if (!mc_reader_varint(&reader, &id) || !mc_reader_skip(&reader, 4U)) return;
+    }
+    for (;;) {
+        uint8_t index = 0U;
+        int32_t serializer = 0;
+        if (!mc_reader_u8(&reader, &index) || index == 0xFFU
+            || !mc_reader_varint(&reader, &serializer)) return;
+        if (serializer == MC777_SER_FLOAT && index > MC777_DATA_SLEEPING_POS) {
+            float value = 0.0F;
+            if (!mc_reader_float(&reader, &value)) return;
+            player->player.absorption = value;
+        } else if (!mc777_lp_skip_entity_data(&reader, serializer)) {
+            return;
+        }
+    }
+}
+
 /* ClientPacketListener.handleSetEntityData for the local player (SynchedEntityData.assignValues) */
 static bool mc777_lp_handle_set_entity_data(McLocalPlayer *player,
     McReader *reader)
@@ -61981,7 +62010,9 @@ static bool mc777_lp_handle_set_entity_data(McLocalPlayer *player,
             player->player.sleeping = present;
         } else if (!mc777_lp_skip_entity_data(reader, serializer)) {
             /* a value MEDIUM cannot decode: the remaining entries carry no
-             * state the local physics reads, stop here */
+             * state the local physics reads, stop here (the HUD still looks
+             * for the absorption behind an effect particle list) */
+            if (serializer == MC777_SER_PARTICLES) mc777_lp_scan_absorption(player, *reader);
             return true;
         }
     }
