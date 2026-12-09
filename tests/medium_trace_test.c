@@ -43,7 +43,10 @@
  *   and the use key.
  *
  * MC_TRACE_FILTER=<substring> limits the scenarios run (matched against
- * "<source>/<scenario>"); MC_TRACE_DIR overrides tests/fixtures/physics. */
+ * "<source>/<scenario>"); MC_TRACE_DIR overrides tests/fixtures/physics.
+ * A missing or empty o1/ or o2/ directory fails, and so does a run
+ * that replays no trace; MC_TRACE_EXPECT=<n> also fails unless exactly n
+ * traces were replayed (the Makefile passes the committed count). */
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -1570,6 +1573,7 @@ static char *read_file(const char *path, char *message, size_t message_size)
 typedef struct {
     size_t run;
     size_t failed;
+    size_t missing;                  /* fixture directories missing or empty */
 } Totals;
 
 static void run_directory(const char *root, const char *source,
@@ -1578,7 +1582,11 @@ static void run_directory(const char *root, const char *source,
     char directory[1024];
     snprintf(directory, sizeof(directory), "%s/%s", root, source);
     DIR *handle = opendir(directory);
-    if (handle == NULL) return;
+    if (handle == NULL) {
+        fprintf(stderr, "FAIL %s: fixture directory missing\n", directory);
+        totals->missing++;
+        return;
+    }
     char **names = NULL;
     size_t count = 0U, capacity = 0U;
     struct dirent *entry;
@@ -1593,6 +1601,10 @@ static void run_directory(const char *root, const char *source,
         count++;
     }
     closedir(handle);
+    if (count == 0U) {
+        fprintf(stderr, "FAIL %s: no .trace files\n", directory);
+        totals->missing++;
+    }
     if (count > 1U) qsort(names, count, sizeof(*names), compare_names);
     for (size_t i = 0; i < count; i++) {
         char stem[TRACE_NAME_SIZE];
@@ -1650,13 +1662,29 @@ int main(void)
     if (root == NULL || root[0] == '\0') root = "tests/fixtures/physics";
     const char *filter = getenv("MC_TRACE_FILTER");
     if (filter != NULL && filter[0] == '\0') filter = NULL;
-    Totals totals = { 0U, 0U };
+    Totals totals = { 0U, 0U, 0U };
     run_directory(root, "o1", filter, &totals);
     run_directory(root, "o2", filter, &totals);
+    if (totals.missing != 0U || totals.run == 0U) {
+        printf("FAIL physics traces (%zu fixture directories missing or empty, "
+            "%zu traces replayed)\n", totals.missing, totals.run);
+        return 1;
+    }
     if (totals.failed != 0U) {
         printf("FAIL physics traces (%zu of %zu failed)\n", totals.failed,
             totals.run);
         return 1;
+    }
+    /* MC_TRACE_EXPECT=<n>: the Makefile's count of committed traces */
+    const char *expect = getenv("MC_TRACE_EXPECT");
+    if (expect != NULL && expect[0] != '\0') {
+        char *end = NULL;
+        const unsigned long long expected = strtoull(expect, &end, 10);
+        if (end == expect || *end != '\0' || expected != (unsigned long long)totals.run) {
+            printf("FAIL physics traces (%zu replayed, MC_TRACE_EXPECT=%s)\n",
+                totals.run, expect);
+            return 1;
+        }
     }
     printf("PASS physics traces (%zu)\n", totals.run);
     return 0;

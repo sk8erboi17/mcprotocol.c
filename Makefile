@@ -187,8 +187,19 @@ test-medium: $(MEDIUM_TEST_BINARIES)
 		$(MEDIUM_REQUIRE_PHYSICS) ./$$test || exit 1; \
 	done
 
+# The committed trace counts. A trace runner fails when a fixture directory
+# is missing or empty, and MC_TRACE_EXPECT makes it fail unless it replayed
+# exactly this many traces: a trace that disappears, or one added without
+# updating its count here, fails the suite.
+MEDIUM_PHYSICS_TRACES = 61
+MEDIUM_INVENTORY_TRACES = 97
+MEDIUM_LIGHT_TRACES = 20
+# The runners read MC_TRACE_DIR and MC_TRACE_FILTER; empty means unset.
+MEDIUM_TRACE_ENV = MC_TRACE_DIR= MC_TRACE_FILTER=
+
 test-medium-traces: tests/medium_trace_test
-	./tests/medium_trace_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_PHYSICS_TRACES) \
+		./tests/medium_trace_test
 
 # MEDIUM inventory, containers, offhand and light: the per-slot unit tests
 # and the mcinv/mclight trace replay. Every slot is implemented, so a test
@@ -203,8 +214,10 @@ test-medium-inventory: $(MEDIUM_INVENTORY_TEST_BINARIES)
 	done
 
 test-medium-inventory-traces: $(MEDIUM_INVENTORY_TRACE_BINARIES)
-	./tests/medium_inventory_trace_test
-	./tests/medium_light_trace_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_INVENTORY_TRACES) \
+		./tests/medium_inventory_trace_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_LIGHT_TRACES) \
+		./tests/medium_light_trace_test
 
 # The contraction guard: built as usual, MEDIUM runs; built with
 # -ffp-contract=fast (clang then ignores the pragmas in api.c), every MEDIUM
