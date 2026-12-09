@@ -93849,9 +93849,14 @@ static bool mc777_gm_drop_item(McInventory *inventory, bool all,
     mc777_stack_clear(&prediction);
     if (!removed) return false;
     if (!mc777_gm_ensure_has_sent_carried_item(inventory, error)) return false;
-    return mc777_gm_send_player_action(inventory, all
-        ? MC777_PLAYER_ACTION_DROP_ALL_ITEMS : MC777_PLAYER_ACTION_DROP_ITEM,
-        error);
+    if (!mc777_gm_send_player_action(inventory, all
+            ? MC777_PLAYER_ACTION_DROP_ALL_ITEMS : MC777_PLAYER_ACTION_DROP_ITEM,
+            error)) {
+        return false;
+    }
+    /* MultiPlayerGameMode.dropItem: LocalPlayer.swing(MAIN_HAND) when the prediction is not empty */
+    inventory->player->local.ent.swings++;
+    return true;
 }
 
 /* ---- ItemStack.use ---- */

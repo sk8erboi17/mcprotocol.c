@@ -5974,6 +5974,7 @@ static int32_t pr_int(PReader *r)
 #define PKT_LOGIN 50
 #define PKT_PLAYER_POSITION 73
 #define PKT_SET_HEALTH 106
+#define PKT_TAKE_ITEM_ENTITY 127
 #define PKT_REMOVE_ENTITIES 78
 #define PKT_SET_ENTITY_DATA 101
 #define ENTITY_TYPE_ITEM 72
@@ -6128,6 +6129,10 @@ static const char *assets_find(const char *arg)
 
     int32_t entityIds[4096];
     int32_t entityItem[4096];      /* the item id of a dropped item (0 until its entity data arrives) */
+    int32_t localEntityId;         /* the entity id of the local player (Login) */
+    /* ItemPickupParticle: a picked-up item flies to its collector for 3 ticks */
+    struct { double x, y, z; float age0, phase; int32_t item, who; long start; } pickups[32];
+    int pickupCount;
     int entityCount;
     struct { double prev[3], cur[3]; long tick; } entTrack[4096];   /* parallel to entityIds */
 
@@ -6538,7 +6543,35 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
     if (state != MC_STATE_PLAY) return;
     switch (id) {
-    case PKT_LOGIN: joined = 1; lastHealth = 20.0f; deadTicks = 0; break;
+    case PKT_LOGIN: {
+        joined = 1; lastHealth = 20.0f; deadTicks = 0; pickupCount = 0;
+        localEntityId = pr_int(&r);
+        break;
+    }
+    case PKT_TAKE_ITEM_ENTITY: {
+        /* ClientPacketListener.handleTakeItemEntity: the item flies to the collector as an
+         * ItemPickupParticle, then the stack shrinks (the entity is removed by the session) */
+        int32_t item = pr_varint(&r), who = pr_varint(&r);
+        McEntityState es;
+        int k;
+
+        if (r.bad || pickupCount >= 32) break;
+        for (k = 0; k < entityCount && entityIds[k] != item; k++) {}
+        if (k == entityCount || entityItem[k] <= 0) break;
+        if (mc_world_entity_state(mc_session_world(session), item, &es)) {
+            pickups[pickupCount].x = es.x; pickups[pickupCount].y = es.y; pickups[pickupCount].z = es.z;
+        } else {
+            pickups[pickupCount].x = entTrack[k].cur[0]; pickups[pickupCount].y = entTrack[k].cur[1];
+            pickups[pickupCount].z = entTrack[k].cur[2];
+        }
+        pickups[pickupCount].item = entityItem[k];
+        pickups[pickupCount].who = who;
+        pickups[pickupCount].phase = (float)(hud_hash((uint32_t)item) & 0xFFFFU) / 65536.0f * 6.2831853f;
+        pickups[pickupCount].age0 = (float)ticks;
+        pickups[pickupCount].start = ticks;
+        pickupCount++;
+        break;
+    }
     case PKT_PLAYER_POSITION: gotPosition = 1; break;
     case PKT_SET_HEALTH: {
         int32_t bits = pr_int(&r);
@@ -7276,6 +7309,35 @@ static int cmp_far_first(const void *a, const void *b)
             hm_emit_box(mesher, &tmp, box[0] + d[0], box[1] + d[1], box[2] + d[2],
                 box[3] + d[0], box[4] + d[1], box[5] + d[2], r, g, bl, 255, sky, blk);
             entsDrawn++;
+        }
+        if (itemsLocked) {
+            /* ItemPickupParticleGroup: lerp(time^2) from the item to (y + eyeY) / 2 of the collector */
+            for (i = 0; i < pickupCount; i++) {
+                long age = ticks - pickups[i].start;
+                float t;
+                double tx, ty, tz;
+                const HItemMesh *mesh;
+
+                if (age >= 3) { pickups[i] = pickups[--pickupCount]; i--; continue; }
+                t = ((float)age + (float)partial) / 3.0f;
+                t *= t;
+                if (pickups[i].who == localEntityId) {
+                    tx = prevState.x + (curState.x - prevState.x) * partial;
+                    ty = prevState.y + (curState.y - prevState.y) * partial + 0.81;
+                    tz = prevState.z + (curState.z - prevState.z) * partial;
+                } else {
+                    McEntityState cs;
+
+                    if (!mc_world_entity_state(world, pickups[i].who, &cs)) { pickups[i].start = ticks - 3; continue; }
+                    tx = cs.x; ty = cs.y + 0.81; tz = cs.z;
+                }
+                mesh = hud_item_cached(mesher, pickups[i].item, HC_GROUND);
+                if (mesh != NULL) {
+                    hud_emit_item_entity(&itm, mesh, pickups[i].x + (tx - pickups[i].x) * (double)t,
+                        pickups[i].y + (ty - pickups[i].y) * (double)t,
+                        pickups[i].z + (tz - pickups[i].z) * (double)t, pickups[i].age0, pickups[i].phase);
+                }
+            }
         }
         mc_error_clear(&err);
         if (itemsLocked) pthread_mutex_unlock(&mesher->lock);
