@@ -26,3 +26,4 @@ tests/medium_*_test
 tests/high_mesh_test
 tests/high_text_test
 tests/high_hud_test
+.DS_Store
