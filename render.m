@@ -6002,6 +6002,7 @@ typedef struct {
     float yaw, pitch;
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
     int no_hud;          /* --no-hud */
+    int vsync;           /* --vsync: lock the window to the display refresh (default: uncapped) */
     int inventory;       /* --inventory: open the player inventory screen */
     int hotbar;          /* --hotbar N: select hotbar slot N (1-9) */
     int has_mouse;       /* --mouse X,Y: cursor position in pixels */
@@ -6947,6 +6948,95 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
 /* ---- rendering ---- */
 
+/* The atlas mip chain (levels 1..4), built on the CPU like the vanilla cutout mipmaps: colours are
+ * weighted by alpha, and in every 16x16 tile whose alpha is only 0 or 255 (a cutout: grass, flowers,
+ * leaves) the alpha of each level is scaled until as many texels pass the 0.5 cutoff as at level 0.
+ * A plain box filter lets thin plants drop under the cutoff, and flicker, as the camera moves. */
+static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
+{
+    int tilesX = ATLAS_SIZE / 16, tilesY = rows / 16, L, tx, ty;
+    uint8_t *binary = (uint8_t *)calloc((size_t)tilesX * (size_t)tilesY, 1);
+    float *cover = (float *)calloc((size_t)tilesX * (size_t)tilesY, sizeof(float));
+
+    lv[0] = (uint8_t *)base;
+    for (ty = 0; ty < tilesY && binary != NULL; ty++) {
+        for (tx = 0; tx < tilesX; tx++) {
+            int x, y, solid = 0, bin = 1;
+
+            for (y = 0; y < 16 && bin; y++) {
+                const uint8_t *p = base + ((size_t)(ty * 16 + y) * ATLAS_SIZE + (size_t)tx * 16U) * 4U;
+
+                for (x = 0; x < 16; x++, p += 4) {
+                    if (p[3] != 0 && p[3] != 255) { bin = 0; break; }
+                    if (p[3] == 255) solid++;
+                }
+            }
+            binary[ty * tilesX + tx] = (uint8_t)bin;
+            cover[ty * tilesX + tx] = (float)solid / 256.0f;
+        }
+    }
+    for (L = 1; L <= 4; L++) {
+        int w = ATLAS_SIZE >> L, h = rows >> L, x, y, bs = 16 >> L;
+        const uint8_t *src = lv[L - 1];
+        int sw = ATLAS_SIZE >> (L - 1);
+        uint8_t *dst = (uint8_t *)malloc((size_t)w * (size_t)h * 4U);
+
+        lv[L] = dst;
+        if (dst == NULL) continue;
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                const uint8_t *p0 = src + ((size_t)(2 * y) * (size_t)sw + (size_t)(2 * x)) * 4U;
+                const uint8_t *p1 = p0 + 4, *p2 = p0 + (size_t)sw * 4U, *p3 = p2 + 4;
+                unsigned sa = (unsigned)p0[3] + p1[3] + p2[3] + p3[3];
+                uint8_t *o = dst + ((size_t)y * (size_t)w + (size_t)x) * 4U;
+                int c;
+
+                for (c = 0; c < 3; c++) {
+                    unsigned v;
+
+                    if (sa == 0U) v = ((unsigned)p0[c] + p1[c] + p2[c] + p3[c] + 2U) / 4U;
+                    else v = ((unsigned)p0[c] * p0[3] + (unsigned)p1[c] * p1[3] +
+                              (unsigned)p2[c] * p2[3] + (unsigned)p3[c] * p3[3] + sa / 2U) / sa;
+                    o[c] = (uint8_t)v;
+                }
+                o[3] = (uint8_t)((sa + 2U) / 4U);
+            }
+        }
+        if (binary == NULL) continue;
+        for (ty = 0; ty < tilesY; ty++) {
+            for (tx = 0; tx < tilesX; tx++) {
+                int n = bs * bs, target, i, j;
+                float lo = 0.25f, hi = 16.0f, scale = 1.0f;
+
+                if (!binary[ty * tilesX + tx]) continue;
+                target = (int)(cover[ty * tilesX + tx] * (float)n + 0.5f);
+                if (target <= 0) continue;
+                for (i = 0; i < 14; i++) {
+                    float mid = sqrtf(lo * hi);
+                    int count = 0;
+
+                    for (j = 0; j < n; j++) {
+                        const uint8_t *q = dst + (((size_t)(ty * bs + j / bs) * (size_t)w) +
+                                                  (size_t)(tx * bs + j % bs)) * 4U;
+
+                        if ((float)q[3] * mid >= 127.5f) count++;
+                    }
+                    if (count >= target) { hi = mid; scale = mid; } else lo = mid;
+                }
+                for (j = 0; j < n; j++) {
+                    uint8_t *q = dst + (((size_t)(ty * bs + j / bs) * (size_t)w) +
+                                        (size_t)(tx * bs + j % bs)) * 4U;
+                    float v = (float)q[3] * scale;
+
+                    q[3] = (uint8_t)(v > 255.0f ? 255.0f : v);
+                }
+            }
+        }
+    }
+    free(binary);
+    free(cover);
+}
+
 - (void)uploadAtlas:(id<MTLCommandBuffer>)cb
 {
     unsigned version;
@@ -6958,17 +7048,37 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     if (mesher->version == atlasUploaded) return;
     if (pthread_mutex_trylock(&mesher->lock) != 0) return;
     version = mesher->version;
-    rows = mesher->used_height;
+    rows = (mesher->used_height + 15) & ~15;
+    if (rows > ATLAS_SIZE) rows = ATLAS_SIZE;
     bytes = (size_t)rows * ATLAS_SIZE * 4U;
     staging = [device newBufferWithBytes:mesher->atlas length:bytes
                                  options:MTLResourceStorageModeShared];
-    pthread_mutex_unlock(&mesher->lock);
-    blit = [cb blitCommandEncoder];
-    [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:ATLAS_SIZE * 4U
-        sourceBytesPerImage:bytes sourceSize:MTLSizeMake(ATLAS_SIZE, (NSUInteger)rows, 1)
-        toTexture:atlasTexture destinationSlice:0 destinationLevel:0
-        destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit generateMipmapsForTexture:atlasTexture];
+    {
+        uint8_t *levels[5];
+        int L;
+
+        /* the mips come from the private copy, so the lock is not held while they are built */
+        pthread_mutex_unlock(&mesher->lock);
+        atlas_build_mips((const uint8_t *)staging.contents, rows, levels);
+        blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:ATLAS_SIZE * 4U
+            sourceBytesPerImage:bytes sourceSize:MTLSizeMake(ATLAS_SIZE, (NSUInteger)rows, 1)
+            toTexture:atlasTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        for (L = 1; L <= 4; L++) {
+            NSUInteger lw = (NSUInteger)(ATLAS_SIZE >> L), lh = (NSUInteger)(rows >> L);
+            id<MTLBuffer> mb;
+
+            if (levels[L] == NULL || lh == 0) continue;
+            mb = [device newBufferWithBytes:levels[L] length:lw * lh * 4U
+                                    options:MTLResourceStorageModeShared];
+            [blit copyFromBuffer:mb sourceOffset:0 sourceBytesPerRow:lw * 4U
+                sourceBytesPerImage:lw * lh * 4U sourceSize:MTLSizeMake(lw, lh, 1)
+                toTexture:atlasTexture destinationSlice:0 destinationLevel:(NSUInteger)L
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            free(levels[L]);
+        }
+    }
     [blit endEncoding];
     atlasUploaded = version;
 }
@@ -8334,6 +8444,7 @@ static void usage(const char *prog)
         "       %s --connect HOST:PORT --audit REPORT.txt [--distance CHUNKS]  (block audit of the world)\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkclr]  (dev: keys held for the run)\n"
+        "          [--vsync] (cap the window at the display refresh; default is uncapped)\n"
         "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
         "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
@@ -8379,6 +8490,7 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
         else if (strcmp(a, "--f3") == 0 || strcmp(a, "--debug") == 0) opt.f3 = 1;
         else if (strcmp(a, "--no-hud") == 0) opt.no_hud = 1;
+        else if (strcmp(a, "--vsync") == 0) opt.vsync = 1;
         else if (strcmp(a, "--skin") == 0 && more) opt.skin = argv[++i];
         else if (strcmp(a, "--left-handed") == 0) opt.left_handed = 1;
         else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];
@@ -8442,6 +8554,20 @@ int main(int argc, char **argv)
             view.clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
             view.delegate = engine;
             view.preferredFramesPerSecond = 120;
+            if (!opt.vsync) {
+                /* no frame cap: the display link would stop at the refresh rate, so draw from a
+                 * 0.5 ms timer on the main queue with the layer's display sync off */
+                static dispatch_source_t drawTimer;
+
+                ((CAMetalLayer *)view.layer).displaySyncEnabled = NO;
+                view.paused = YES;
+                view.enableSetNeedsDisplay = NO;
+                drawTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                    dispatch_get_main_queue());
+                dispatch_source_set_timer(drawTimer, DISPATCH_TIME_NOW, 500 * NSEC_PER_USEC, 0);
+                dispatch_source_set_event_handler(drawTimer, ^{ [view draw]; });
+                dispatch_resume(drawTimer);
+            }
             engine->view = view;
             engine->window = [[NSWindow alloc] initWithContentRect:frame
                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |

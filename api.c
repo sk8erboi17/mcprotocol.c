@@ -104703,6 +104703,7 @@ static bool mc777_wi_start_attack(McInventory *inventory, bool *instant, McError
         local->miss_time = 10;  /* hasMissTime */
     }
     if (miss) mc777_ent_attack_missed(player);  /* resetAttackStrengthTicker, swing */
+    else local->ent.swings++;  /* Minecraft.startAttack swings after startDestroyBlock too */
     return mc777_wi_send_punch(inventory, error);
 }
 
@@ -104758,7 +104759,11 @@ static bool mc777_wi_tick_continue_attack(McInventory *inventory, McPacketOutFn 
                     bool result = false;
                     ok = mc777_wi_continue_destroy_block(inventory, pos,
                         (int32_t)inventory->hit.direction, &result, error);
-                    if (ok && result) ok = mc777_wi_send_punch(inventory, error);
+                    if (ok && result) {
+                        /* continueAttack: LocalPlayer.swing, then the punch */
+                        local->ent.swings++;
+                        ok = mc777_wi_send_punch(inventory, error);
+                    }
                 }
             } else {
                 ok = mc777_wi_stop_destroy_block(inventory, error);
@@ -110344,6 +110349,17 @@ static bool mc777_pl_neighbours_react(const Mc777PlCtx *ctx, int32_t state, Mc77
         /* the pair is keyed by the direction from the neighbour to the changed block */
         const uint32_t row = (uint32_t)mc777_gen_place_react_index[block * 6 + (d ^ 1)];
         if (row == 0U) continue;
+        /* SnowyDirtBlock.updateShape (UP): snowy := the block above is in the snow tag. The table is
+         * per block and sampled with snowy = true, so it says "changes" for a grass block whose own
+         * snowy is false and whose new neighbour is not snow: nothing changes there */
+        if (d == 0 && mc777_pl_get(neighbour, MC777_PN_SNOWY) == MC777_PV_FALSE) {
+            const char *placed = mc777_block_name(state);
+            if (placed != NULL && strcmp(placed, "minecraft:snow") != 0
+                && strcmp(placed, "minecraft:snow_block") != 0
+                && strcmp(placed, "minecraft:powder_snow") != 0) {
+                continue;
+            }
+        }
         const uint32_t bit = signature - 1U;
         if ((mc777_gen_place_react_bits[row - 1U][bit >> 6] >> (bit & 63U)) & 1ULL) return true;
     }
