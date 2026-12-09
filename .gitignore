@@ -20,3 +20,7 @@ tests/player_projection_test
 tests/scoreboard_test
 tests/item_component_test
 tests/medium_*_test
+
+# Mojang assets copied from the local 26.3 client: never committed
+/assets/
+tests/high_mesh_test

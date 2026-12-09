@@ -2710,6 +2710,12 @@ typedef struct {
     bool forward, backward, left, right, jump, shift, sprint;
     float yaw, pitch;
     bool use;
+    /* attack is the attack key (left mouse button): pressing it is a click
+     * (Minecraft.startAttack: starts breaking the targeted block), holding
+     * it keeps breaking (Minecraft.continueAttack). It needs the inventory
+     * attached to the player (mc_inventory_create); without one a held attack
+     * key fails with MC_ERROR_INVALID_STATE. */
+    bool attack;
 } McPlayerInput;
 
 /* Direct Player-level input (the O1 oracle level): the values LivingEntity
@@ -2803,6 +2809,86 @@ void mc_world_set_border(McWorld *world, double center_x, double center_z,
  * restarts at each login and dimension change); set it when the simulation
  * takes over a connection whose level already used some. */
 void mc_world_set_prediction_sequence(McWorld *world, int32_t sequence);
+
+/* The block under the crosshair (Minecraft.hitResult for a block or a miss):
+ * hit is false for a miss, then x/y/z/face are the nearest direction's
+ * block and hit_* the end of the ray. face is the Direction ordinal (0 down,
+ * 1 up, 2 north, 3 south, 4 west, 5 east). Entities are not targeted. */
+typedef struct {
+    bool hit;
+    int32_t x, y, z;
+    int32_t face;
+    double hit_x, hit_y, hit_z;
+    bool inside;
+} McBlockTarget;
+
+/* MultiPlayerGameMode's block breaking state. */
+typedef struct {
+    bool destroying;                 /* isDestroying */
+    int32_t x, y, z;                 /* destroyBlockPos */
+    float progress;                  /* destroyProgress */
+    int32_t delay;                   /* destroyDelay */
+} McBreakState;
+
+/* Minecraft.pick(1.0F) for blocks from the player's current state (eye, rotation,
+ * Player block/entity interaction range attributes, outline shapes, no fluids).
+ * Fails with MC_ERROR_INVALID_STATE when the held item has an ATTACK_RANGE
+ * component. */
+bool mc_local_player_pick(McLocalPlayer *player, McBlockTarget *target,
+    McError *error);
+
+/* The entity under the crosshair (Minecraft.hitResult of type ENTITY, from
+ * LocalPlayer.raycastHitResult: ProjectileUtil.getEntityHitResult over the
+ * tracked entities with their bounding boxes, pick radius and block occlusion,
+ * filtered by the entity interaction range). hit is false when the target is a
+ * block or a miss; x/y/z is the hit point. Fails like mc_local_player_pick. */
+typedef struct {
+    bool hit;
+    int32_t entity_id;
+    int32_t type_id;                 /* BuiltInRegistries.ENTITY_TYPE id */
+    double x, y, z;
+} McEntityTarget;
+
+bool mc_local_player_pick_entity(McLocalPlayer *player, McEntityTarget *target,
+    McError *error);
+
+/* Player.getAttackStrengthScale(partial): the attack cooldown scale 0..1 from
+ * the ticks since the last attack and the ATTACK_SPEED attribute. */
+float mc_local_player_attack_strength(McLocalPlayer *player, float partial);
+
+/* Number of times the client swung its arm because of an attack or a
+ * predicted interaction (LocalPlayer.swing calls). */
+int32_t mc_local_player_swing_count(const McLocalPlayer *player);
+
+/* The Scoreboard name (GameProfile name) of the local player; the team
+ * collision rules of ClientboundSetPlayerTeamPacket look it up. Without a
+ * name the local player belongs to no team. name is at most 47 bytes. */
+bool mc_local_player_set_name(McLocalPlayer *player, const char *name);
+
+/* A client-side entity other than the local player, as the client holds it. */
+typedef struct {
+    int32_t entity_id;
+    int32_t type_id;                 /* BuiltInRegistries.ENTITY_TYPE id */
+    double x, y, z;                  /* Entity.position */
+    double delta_x, delta_y, delta_z;
+    float y_rot, x_rot;
+    double min_x, min_y, min_z, max_x, max_y, max_z; /* Entity.getBoundingBox */
+    float width, height;             /* EntityDimensions */
+    float health;                    /* LivingEntity DATA_HEALTH_ID */
+    uint8_t pose;                    /* Pose ordinal */
+    bool baby;
+    bool alive;
+    bool interpolating;              /* a stepped interpolation is in progress */
+} McEntityState;
+
+bool mc_world_entity_state(const McWorld *world, int32_t entity_id,
+    McEntityState *state);
+size_t mc_world_entity_count(const McWorld *world);
+
+/* True while a predicted block change at x/y/z waits for block_changed_ack
+ * (BlockStatePredictionHandler.serverVerifiedStates). */
+bool mc_world_is_predicting_block(const McWorld *world, int32_t x, int32_t y,
+    int32_t z);
 
 /* Local player. The world must outlive the player. reset places the player
  * at the given state and clears transient movement state; attributes,
@@ -2999,6 +3085,9 @@ typedef struct {
 
 typedef struct McInventory McInventory;
 
+/* Block breaking state of the inventory's MultiPlayerGameMode. */
+bool mc_inventory_break_state(const McInventory *inventory, McBreakState *state);
+
 /* Inventory of one local player: Inventory, InventoryMenu, the open menu,
  * the carried stack, ItemCooldowns and the MultiPlayerGameMode state the
  * hand keys use. A player has at most one inventory (a second create fails
@@ -3148,6 +3237,393 @@ bool mc_world_set_sky_light(McWorld *world, bool has_sky_light,
  * mc_session_tick runs its MultiPlayerGameMode.tick and the use key, then
  * the light part of ClientLevel.update. */
 McInventory *mc_session_inventory(McSession *session);
+
+/* ------------------------------------------------------------
+ * MEDIUM: client state (chat, titles, tab list, scoreboard, boss bars,
+ * advancements, recipes, statistics, maps)
+ *
+ * The non-physical state the vanilla 26.3 client keeps, built from the
+ * clientbound packets, plus the client-side actions that go with it. One
+ * McClientState belongs to one connection: the session owns one
+ * (mc_session_state) and feeds it every CONFIGURATION and PLAY packet; a
+ * standalone state is fed with mc_client_state_apply_packet, which is how
+ * the trace tests run.
+ *
+ * Text components are flattened to plain UTF-8 (text, extra, translate with
+ * the built-in en_us strings of the vanilla chat types and a few common keys,
+ * unknown keys print as the key); styles are dropped. Strings returned by the
+ * getters belong to the state and stay valid until the next call that applies
+ * a packet or destroys the state. Index getters return false past the end.
+ *
+ * Refused, with MC_ERROR_INVALID_STATE and a reason in
+ * mc_client_state_refusal: signing (the library holds no Mojang profile key,
+ * so it sends what the vanilla client sends without one: no signature), and
+ * sending chat when the server enforces secure chat. Not modelled:
+ * translating arbitrary language keys, styles and click/hover events,
+ * advancement and recipe icons beyond the item id, the recipe book search
+ * trees and collections, map textures.
+ * ------------------------------------------------------------ */
+
+typedef struct McClientState McClientState;
+
+McClientState *mc_client_state_create(McError *error);
+void mc_client_state_destroy(McClientState *state);
+/* The sink for serverbound packets the state's actions produce (chat,
+ * commands, chat acknowledgements, advancement tab, stats request, resource
+ * pack answers, recipe book packets). PLAY ids; resource pack answers use the
+ * CONFIGURATION id while the last applied packet was a CONFIGURATION one.
+ * NULL discards (the action still updates the state). */
+void mc_client_state_set_sender(McClientState *state, McPacketOutFn out,
+    void *userdata);
+/* The clock (milliseconds, any monotonic origin) time-dependent state uses,
+ * as Util.getMillis in the client: boss bar progress lerps. Set it before
+ * applying a packet and before reading mc_client_state_boss_bar_progress. */
+void mc_client_state_set_time_ms(McClientState *state, int64_t now_ms);
+/* The level whose teams the state reports (mc_client_state_team_*). The
+ * session sets its own world; the state does not own it. */
+void mc_client_state_set_world(McClientState *state, McWorld *world);
+/* Applies one clientbound packet of the given connection state (packets the
+ * state does not track are ignored). A false return means the body was
+ * malformed (error filled). */
+bool mc_client_state_apply_packet(McClientState *state, McState connection_state,
+    int32_t packet_id, const unsigned char *payload, size_t size,
+    McError *error);
+/* Hud.tick: advances the action bar and title timers one client tick. The
+ * session does this inside mc_session_tick. */
+void mc_client_state_tick(McClientState *state);
+/* A readable reason for the last refused action, or "". */
+const char *mc_client_state_refusal(const McClientState *state);
+/* Canonical text of one part of the state, used by the trace tests. Section
+ * names: chat, hud, tab, scoreboard, teams, boss, advancements, recipes,
+ * stats, maps, commands, misc. Returns the length needed (excluding NUL);
+ * the text is truncated to size. */
+size_t mc_client_state_dump(const McClientState *state, const char *section,
+    char *out, size_t size);
+McClientState *mc_session_state(McSession *session);
+
+/* Chat. The history keeps the last 100 lines as ChatComponent.allMessages. */
+typedef enum {
+    MC_CHAT_LINE_SYSTEM = 0,       /* system_chat, not overlay */
+    MC_CHAT_LINE_PLAYER = 1,       /* player_chat */
+    MC_CHAT_LINE_DISGUISED = 2     /* profileless_chat */
+} McChatLineKind;
+
+typedef struct {
+    int32_t kind;                  /* McChatLineKind */
+    uint64_t serial;               /* grows by one per line ever added */
+    const char *text;              /* the displayed line (decorated) */
+    const char *content;           /* the message without chat decoration */
+    const char *sender;            /* sender name text, "" for system */
+    const char *chat_type;         /* "minecraft:chat", ... or "" */
+    McUuid sender_id;
+    int32_t global_index;          /* player chat: the server's counter */
+    int32_t index;                 /* player chat: the sender's index */
+    int64_t timestamp_ms;          /* player chat: signed time stamp */
+    int64_t salt;
+    const unsigned char *signature; /* 256 bytes, or NULL when unsigned */
+    bool has_sender_id;
+    bool deleted;                  /* removed by delete_chat */
+} McChatLine;
+
+size_t mc_client_state_chat_count(const McClientState *state);
+bool mc_client_state_chat_line(const McClientState *state, size_t index,
+    McChatLine *line);
+
+/* Sends a chat message as ClientPacketListener.sendChat: the time stamp and
+ * salt are the caller's (the session wrapper reads the clock and a random
+ * salt), the signature is absent and the last-seen update is generated from
+ * the messages the state has processed. chat_ack is sent when more than 64
+ * messages are pending. */
+bool mc_client_state_send_chat(McClientState *state, const char *message,
+    int64_t epoch_ms, int64_t salt, McError *error);
+/* ClientPacketListener.sendCommand: chat_command when the parsed command has
+ * no signable (message) argument, chat_command_signed with an empty
+ * argument signature list otherwise. command has no leading slash. */
+bool mc_client_state_send_command(McClientState *state, const char *command,
+    int64_t epoch_ms, int64_t salt, McError *error);
+/* The chat screen's input: "/x" is a command, anything else a message;
+ * disallowed characters are dropped as the edit box does, an empty result is
+ * not sent (returns true). */
+bool mc_client_state_send_chat_input(McClientState *state, const char *input,
+    int64_t epoch_ms, int64_t salt, McError *error);
+/* The same with the system clock and a random salt, through the session. */
+bool mc_session_send_chat(McSession *session, const char *input, char *error,
+    size_t error_size);
+
+/* Action bar and titles (Hud). title/subtitle are NULL when not shown. */
+typedef struct {
+    const char *title;
+    const char *subtitle;
+    int32_t ticks_left;            /* titleTime */
+    int32_t fade_in, stay, fade_out;
+} McTitleState;
+
+bool mc_client_state_overlay(const McClientState *state, const char **text,
+    int32_t *ticks_left);
+void mc_client_state_title(const McClientState *state, McTitleState *title);
+
+/* Player list. All players the server announced, in announcement order. */
+typedef struct {
+    McUuid id;
+    const char *name;
+    const char *display_name;      /* NULL when none */
+    int32_t game_mode;             /* 0 survival .. 3 spectator */
+    int32_t latency;
+    int32_t list_order;
+    bool listed;
+    bool show_hat;
+    bool has_chat_session;
+} McPlayerEntry;
+
+size_t mc_client_state_player_count(const McClientState *state);
+bool mc_client_state_player_at(const McClientState *state, size_t index,
+    McPlayerEntry *entry);
+bool mc_client_state_player_by_id(const McClientState *state, const McUuid *id,
+    McPlayerEntry *entry);
+/* The tab list rows in display order: listed players sorted as
+ * PlayerTabOverlay (list order descending, spectators last, team name, name
+ * ignoring case), at most 80. Returns the row count. */
+size_t mc_client_state_tab_list(const McClientState *state, McUuid *ids,
+    size_t capacity);
+/* The name a row shows (display name, or the team prefix, name and suffix),
+ * NUL-terminated into out. */
+bool mc_client_state_tab_name(const McClientState *state, const McUuid *id,
+    char *out, size_t size);
+/* Header and footer; NULL when empty (an empty text clears them). */
+void mc_client_state_tab_header_footer(const McClientState *state,
+    const char **header, const char **footer);
+
+/* Scoreboard. Display slots follow DisplaySlot ids: 0 list, 1 sidebar,
+ * 2 below_name, 3..18 the team sidebars. */
+typedef struct {
+    const char *name;
+    const char *display_name;
+    int32_t render_type;           /* 0 integer, 1 hearts */
+    int32_t number_format;         /* -1 default, 0 blank, 1 styled, 2 fixed */
+    const char *number_format_text; /* fixed format text or NULL */
+} McObjectiveInfo;
+
+typedef struct {
+    const char *owner;
+    const char *objective;
+    int32_t value;
+    const char *display;           /* NULL when none */
+    int32_t number_format;         /* -1 none, 0 blank, 1 styled, 2 fixed */
+    const char *number_format_text;
+} McScoreInfo;
+
+typedef struct {
+    const char *name;
+    const char *display_name;
+    const char *prefix;
+    const char *suffix;
+    int32_t color;                 /* ChatFormatting id, -1 none */
+    int32_t collision_rule;        /* 0 always, 1 never, 2 push other, 3 push own */
+    int32_t nametag_visibility;    /* 0 always, 1 never, 2 hide other, 3 hide own */
+    uint8_t options;               /* 1 friendly fire, 2 see friendly invisibles */
+    size_t member_count;
+} McTeamInfo;
+
+size_t mc_client_state_objective_count(const McClientState *state);
+bool mc_client_state_objective_at(const McClientState *state, size_t index,
+    McObjectiveInfo *info);
+/* Scores of one objective, or of all when objective is NULL. */
+size_t mc_client_state_score_count(const McClientState *state,
+    const char *objective);
+bool mc_client_state_score_at(const McClientState *state,
+    const char *objective, size_t index, McScoreInfo *info);
+bool mc_client_state_score(const McClientState *state, const char *owner,
+    const char *objective, McScoreInfo *info);
+/* Objective name shown in a slot, or NULL. */
+const char *mc_client_state_display_slot(const McClientState *state,
+    int32_t slot);
+/* Teams of the attached world (mc_client_state_set_world). */
+size_t mc_client_state_team_count(const McClientState *state);
+bool mc_client_state_team_at(const McClientState *state, size_t index,
+    McTeamInfo *info);
+const char *mc_client_state_team_member(const McClientState *state,
+    size_t team_index, size_t member_index);
+const char *mc_client_state_team_of(const McClientState *state,
+    const char *player_name);
+
+/* Boss bars, in the order they were added (BossHealthOverlay.events). */
+typedef struct {
+    McUuid id;
+    const char *name;
+    float progress;                /* the target the bar lerps to */
+    int32_t color;                 /* 0 pink, 1 blue, 2 red, 3 green, 4 yellow, 5 purple, 6 white */
+    int32_t overlay;               /* 0 progress, 1 notched_6, 2 notched_10, 3 notched_12, 4 notched_20 */
+    bool darken_screen, play_music, create_world_fog;
+} McBossBar;
+
+size_t mc_client_state_boss_bar_count(const McClientState *state);
+bool mc_client_state_boss_bar_at(const McClientState *state, size_t index,
+    McBossBar *bar);
+/* LerpingBossEvent.getProgress at the state's clock (100 ms lerp). */
+float mc_client_state_boss_bar_progress(const McClientState *state,
+    size_t index);
+
+/* Advancements. */
+typedef struct {
+    const char *id;
+    const char *parent;            /* NULL for a root */
+    const char *title;             /* NULL when the advancement has no display */
+    const char *description;
+    const char *background;        /* NULL unless a root with a background */
+    int32_t icon_item_id;          /* registry id, -1 without display */
+    int32_t frame;                 /* 0 task, 1 challenge, 2 goal */
+    float x, y;
+    size_t criteria_done;
+    size_t criteria_total;
+    bool has_display;
+    bool show_toast, hidden;
+    bool done;
+} McAdvancementInfo;
+
+size_t mc_client_state_advancement_count(const McClientState *state);
+bool mc_client_state_advancement_at(const McClientState *state, size_t index,
+    McAdvancementInfo *info);
+bool mc_client_state_advancement(const McClientState *state, const char *id,
+    McAdvancementInfo *info);
+const char *mc_client_state_selected_advancement_tab(const McClientState *state);
+/* ClientAdvancements.setSelectedTab(tab, true): selects locally and sends
+ * seen_advancements OPENED_TAB; NULL sends CLOSED_SCREEN. */
+bool mc_client_state_open_advancement_tab(McClientState *state, const char *id,
+    McError *error);
+
+/* Recipes and the recipe book. */
+typedef struct {
+    int32_t display_id;
+    int32_t category;              /* recipe_book_category registry id */
+    int32_t group;                 /* -1 none */
+    bool highlighted;
+    McBytes display;               /* the encoded RecipeDisplay, borrowed */
+} McRecipeBookEntry;
+
+typedef struct {
+    bool open[4], filtering[4];    /* crafting, furnace, blast furnace, smoker */
+} McRecipeBookSettings;
+
+size_t mc_client_state_recipe_book_count(const McClientState *state);
+bool mc_client_state_recipe_book_at(const McClientState *state, size_t index,
+    McRecipeBookEntry *entry);
+void mc_client_state_recipe_book_settings(const McClientState *state,
+    McRecipeBookSettings *settings);
+/* update_recipes: the recipe property sets (smithing, furnace, brewing...) and
+ * the stonecutter options. Item ids are registry ids. */
+size_t mc_client_state_property_set_count(const McClientState *state);
+const char *mc_client_state_property_set_at(const McClientState *state,
+    size_t index, size_t *item_count, const int32_t **item_ids);
+size_t mc_client_state_stonecutter_option_count(const McClientState *state);
+/* recipe_book (settings) and displayed_recipe sends. */
+bool mc_client_state_recipe_book_set_settings(McClientState *state, int32_t book,
+    bool open, bool filtering, McError *error);
+bool mc_client_state_recipe_book_seen(McClientState *state, int32_t display_id,
+    McError *error);
+
+/* Statistics (award_stats). type: 0 mined, 1 crafted, 2 used, 3 broken,
+ * 4 picked_up, 5 dropped, 6 killed, 7 killed_by, 8 custom; value is the id in
+ * the type's built-in registry. */
+size_t mc_client_state_stat_count(const McClientState *state);
+bool mc_client_state_stat_at(const McClientState *state, size_t index,
+    int32_t *type, int32_t *value_id, int32_t *amount);
+bool mc_client_state_stat(const McClientState *state, int32_t type,
+    int32_t value_id, int32_t *amount);
+/* client_command REQUEST_STATS. */
+bool mc_client_state_request_stats(McClientState *state, McError *error);
+
+/* Maps (map_item_data). Colors are 128 x 128 map color bytes, x + y * 128. */
+typedef struct {
+    const unsigned char *colors;   /* 16384 bytes */
+    size_t decoration_count;
+    int32_t scale;
+    bool locked;
+} McMapData;
+
+typedef struct {
+    int32_t type;                  /* map_decoration_type registry id */
+    int32_t x, y, rotation;
+    const char *name;              /* NULL when none */
+} McMapDecoration;
+
+bool mc_client_state_map(const McClientState *state, int32_t map_id,
+    McMapData *map);
+bool mc_client_state_map_decoration(const McClientState *state, int32_t map_id,
+    size_t index, McMapDecoration *decoration);
+size_t mc_client_state_map_count(const McClientState *state);
+bool mc_client_state_map_id_at(const McClientState *state, size_t index,
+    int32_t *map_id);
+
+/* Commands and suggestions. */
+bool mc_client_state_has_commands(const McClientState *state);
+/* declare_commands: nodes (root included) and the literals under the root. */
+size_t mc_client_state_command_node_count(const McClientState *state);
+size_t mc_client_state_command_root_count(const McClientState *state);
+const char *mc_client_state_command_root_at(const McClientState *state,
+    size_t index);
+/* Whether the command (no leading slash) parses against the tree to an
+ * executable node, and whether it has a signable (message) argument. */
+bool mc_client_state_command_parse(const McClientState *state,
+    const char *command, bool *valid, bool *signable);
+/* command_suggestions (the tab_complete reply) and custom chat completions. */
+typedef struct {
+    int32_t id;
+    int32_t start, length;
+    size_t count;
+} McSuggestionsInfo;
+
+bool mc_client_state_suggestions(const McClientState *state,
+    McSuggestionsInfo *info);
+const char *mc_client_state_suggestion_at(const McClientState *state,
+    size_t index);
+/* tab_complete request; returns the transaction id. */
+bool mc_client_state_request_suggestions(McClientState *state, const char *text,
+    int32_t *id, McError *error);
+size_t mc_client_state_chat_completion_count(const McClientState *state);
+const char *mc_client_state_chat_completion_at(const McClientState *state,
+    size_t index);
+
+/* Server links and resource packs. */
+typedef struct {
+    const char *label;             /* known type name or the component text */
+    const char *url;
+    int32_t known_type;            /* 0..9, or -1 for a custom label */
+} McServerLink;
+
+size_t mc_client_state_server_link_count(const McClientState *state);
+bool mc_client_state_server_link_at(const McClientState *state, size_t index,
+    McServerLink *link);
+
+typedef struct {
+    McUuid id;
+    const char *url;
+    const char *hash;
+    const char *prompt;            /* NULL when none */
+    bool required;
+} McResourcePack;
+
+size_t mc_client_state_resource_pack_count(const McClientState *state);
+bool mc_client_state_resource_pack_at(const McClientState *state, size_t index,
+    McResourcePack *pack);
+/* ServerboundResourcePackPacket actions. The library downloads nothing: the
+ * application answers ACCEPTED/DOWNLOADED/SUCCESSFULLY_LOADED only for a pack
+ * it really loaded. A terminal action removes the pack from the pending list. */
+typedef enum {
+    MC_RESOURCE_PACK_SUCCESSFULLY_LOADED = 0,
+    MC_RESOURCE_PACK_DECLINED = 1,
+    MC_RESOURCE_PACK_FAILED_DOWNLOAD = 2,
+    MC_RESOURCE_PACK_ACCEPTED = 3,
+    MC_RESOURCE_PACK_DOWNLOADED = 4,
+    MC_RESOURCE_PACK_INVALID_URL = 5,
+    MC_RESOURCE_PACK_FAILED_RELOAD = 6,
+    MC_RESOURCE_PACK_DISCARDED = 7
+} McResourcePackAction;
+
+bool mc_client_state_resource_pack_respond(McClientState *state,
+    const McUuid *id, int32_t action, McError *error);
+/* Whether the server enforces secure chat (login packet). */
+bool mc_client_state_enforces_secure_chat(const McClientState *state);
+
 
 #endif /* MC_MEDIUM_AVAILABLE */
 

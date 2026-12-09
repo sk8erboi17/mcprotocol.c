@@ -1,0 +1,44 @@
+mcstate 1
+# scenario teams
+time 5000
+# add three teams (with members), then modify, join, leave, remove
+recv 111 0372656400080008526564205465616d0800045b525d20080002202a0203010c010204416c6578055374657665
+no_out
+recv 111 04626c756500080004626c7565080000080000000001090300
+no_out
+recv 111 05706c61696e00080005706c61696e0800000800000000000300
+no_out
+dump teams
+team blue display="blue" prefix="" suffix="" color=9 collision=0 nametag=0 options=3 members=
+team plain display="plain" prefix="" suffix="" color=-1 collision=0 nametag=0 options=3 members=
+team red display="Red Team" prefix="[R] " suffix=" *" color=12 collision=3 nametag=2 options=1 members=Alex,Steve
+end
+recv 111 0372656402080004526564730800045b525d20080002202a01010002
+no_out
+recv 111 04626c7565030103426f62
+no_out
+recv 111 04626c75650301044361726c
+no_out
+recv 111 03726564040104416c6578
+no_out
+dump teams
+team blue display="blue" prefix="" suffix="" color=9 collision=0 nametag=0 options=3 members=Bob,Carl
+team plain display="plain" prefix="" suffix="" color=-1 collision=0 nametag=0 options=3 members=
+team red display="Reds" prefix="[R] " suffix=" *" color=-1 collision=1 nametag=1 options=2 members=Steve
+end
+# a player switching team: joining another team removes it from the first one
+recv 111 04626c75650301055374657665
+no_out
+recv 111 05706c61696e01
+no_out
+dump teams
+team blue display="blue" prefix="" suffix="" color=9 collision=0 nametag=0 options=3 members=Bob,Carl,Steve
+team red display="Reds" prefix="[R] " suffix=" *" color=-1 collision=1 nametag=1 options=2 members=
+end
+# an update for an unknown team is ignored
+recv 111 05706c61696e03010344616e
+no_out
+dump teams
+team blue display="blue" prefix="" suffix="" color=9 collision=0 nametag=0 options=3 members=Bob,Carl,Steve
+team red display="Reds" prefix="[R] " suffix=" *" color=-1 collision=1 nametag=1 options=2 members=
+end

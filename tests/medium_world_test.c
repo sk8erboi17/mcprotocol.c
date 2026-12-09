@@ -1777,12 +1777,12 @@ static void test_boat(void)
     CHECK(apply_hex(world, PKT_TELEPORT_ENTITY, kPkt_teleport_far));
     boat = entity_must(world, 100);
     check_box(boat->bb, kBoatFar, __LINE__);
-    /* a pig is not collidable and is not tracked */
+    /* a pig is tracked since the entity layer (it is not collidable); the boat discard below keeps it */
     CHECK(apply_hex(world, PKT_ADD_ENTITY, kPkt_add_pig));
-    CHECK(world->entity_count == 1U);
+    CHECK(world->entity_count == 2U);
     /* remove_entities (100, 999) */
     CHECK(apply_hex(world, PKT_REMOVE_ENTITIES, kPkt_remove));
-    CHECK(world->entity_count == 0U);
+    CHECK(world->entity_count == 1U);
     CHECK(entity_shapes(world, aabb6((const double[6]){199.0, 63.0, 199.0, 201.0, 65.0, 201.0}),
         NULL) == 0U);
     /* a boat below min_y - 64 is discarded by its tick */
@@ -1806,7 +1806,7 @@ static void test_boat(void)
         mc_packet_bool(&packet, false);
         CHECK(apply(world, PKT_TELEPORT_ENTITY, body, packet.length, &error));
         mc777_world_tick(world);
-        CHECK(world->entity_count == 0U);
+        CHECK(world->entity_count == 1U);
     }
     free_world(world);
 }

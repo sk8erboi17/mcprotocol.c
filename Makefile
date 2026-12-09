@@ -30,13 +30,17 @@ FUZZ_BINARIES = $(addprefix build/fuzz/,$(FUZZ_TARGETS))
 FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 	-fsanitize=fuzzer,address,undefined -DMC_FUZZ_LIBFUZZER
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
-	medium_fluid medium_local_player medium_blockdata
+	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
+	medium_entity \
+	medium_place medium_state
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 # These tests `#include "api.c"` to reach its static internals. Each one is a
 # single translation unit: linking api.c again would define every public
 # symbol twice.
 MEDIUM_INTERNAL_TESTS = medium_math medium_world medium_move \
-	medium_fluid medium_local_player medium_blockdata
+	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
+	medium_entity \
+	medium_place
 MEDIUM_INTERNAL_BINARIES = \
 	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INTERNAL_TESTS)))
 MEDIUM_LINKED_BINARIES = \
@@ -57,8 +61,8 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics \
-	test-medium-inventory test-medium-inventory-traces live-inventory \
-	fuzz-build fuzz-smoke check
+	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity live-place place-oracle-check live-state state-oracle-check \
+	fuzz-build fuzz-smoke check high high-data test-high
 
 all: libmcprotocol.a
 
@@ -103,6 +107,9 @@ generate:
 		--embed --api-header api.h --api-source api.c \
 		--embedded-report "$(EMBEDDED_REPORT)"
 	$(PYTHON) tools/inventory_gen.py --api-source api.c
+	$(PYTHON) tools/world_gen.py --api-source api.c
+	$(PYTHON) tools/entity_gen.py --api-source api.c
+	$(PYTHON) tools/place_gen.py --api-source api.c
 
 generate-check:
 	$(PYTHON) tools/schema_compiler.py \
@@ -112,6 +119,9 @@ generate-check:
 		--embedded-report "$(EMBEDDED_REPORT)" \
 		--verify-embedded
 	$(PYTHON) tools/inventory_gen.py --api-source api.c --check
+	$(PYTHON) tools/world_gen.py --api-source api.c --check
+	$(PYTHON) tools/entity_gen.py --api-source api.c --check
+	$(PYTHON) tools/place_gen.py --api-source api.c --check
 	@if [ -f "$(SCHEMA_PROTOCOL_JSON)" ]; then \
 		$(PYTHON) tools/schema_compiler.py \
 			--protocol-json "$(SCHEMA_PROTOCOL_JSON)" \
@@ -275,6 +285,97 @@ live-inventory: build/inventory_live
 		$(PYTHON) tools/live/local_server.py --port $(INV_LIVE_PORT) --dir $(INV_LIVE_DIR) stop; \
 		exit $$status
 
+# Live check of aim and block breaking against a local vanilla 26.3 server
+# (tools/live/world_live.c). Own port and work directory. Not part of `test`.
+WORLD_LIVE_PORT ?= 25569
+WORLD_LIVE_DIR ?= tools/live/.work/world-live
+
+build/world_live: tools/live/world_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/world_live.c api.c -lz -lm -o $@
+
+live-world: build/world_live
+	$(PYTHON) tools/live/local_server.py --port $(WORLD_LIVE_PORT) --dir $(WORLD_LIVE_DIR) start --fresh
+	@./build/world_live --port $(WORLD_LIVE_PORT) --server-dir $(WORLD_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(WORLD_LIVE_PORT) --dir $(WORLD_LIVE_DIR) stop; \
+		exit $$status
+
+# Live check of the entity layer against a local vanilla 26.3 server
+# (tools/live/entity_live.c). Own port and work directory. Not part of `test`.
+ENTITY_LIVE_PORT ?= 25571
+ENTITY_LIVE_DIR ?= tools/live/.work/entity-live
+
+build/entity_live: tools/live/entity_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/entity_live.c api.c -lz -lm -o $@
+
+live-entity: build/entity_live
+	$(PYTHON) tools/live/local_server.py --port $(ENTITY_LIVE_PORT) --dir $(ENTITY_LIVE_DIR) start --fresh
+	@./build/entity_live --port $(ENTITY_LIVE_PORT) --server-dir $(ENTITY_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(ENTITY_LIVE_PORT) --dir $(ENTITY_LIVE_DIR) stop; \
+		exit $$status
+
+# Regenerates the block-breaking oracle fixture from Mojang's code and compares
+# it with the committed one (needs Java and the 26.3 classpath; not in `test`).
+world-oracle-check:
+	sh tools/world_oracle/run.sh --check
+
+# Same for the entity oracle (tests/fixtures/world/entity.trace).
+entity-oracle-check:
+	sh tools/entity_oracle/run.sh --check
+# Live check of block placement and use on a block against a local vanilla
+# 26.3 server (tools/live/place_live.c). Own port and work directory. Not part
+# of `test`.
+PLACE_LIVE_PORT ?= 25570
+PLACE_LIVE_DIR ?= tools/live/.work/place-live
+
+build/place_live: tools/live/place_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/place_live.c api.c -lz -lm -o $@
+
+live-place: build/place_live
+	$(PYTHON) tools/live/local_server.py --port $(PLACE_LIVE_PORT) --dir $(PLACE_LIVE_DIR) start --fresh
+	@./build/place_live --port $(PLACE_LIVE_PORT) --server-dir $(PLACE_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(PLACE_LIVE_PORT) --dir $(PLACE_LIVE_DIR) stop; \
+		exit $$status
+
+# Regenerates the block placement oracle fixture from Mojang's code and
+# compares it with the committed one (needs Java and the 26.3 classpath; not
+# in `test`).
+place-oracle-check:
+	sh tools/place_oracle/run.sh --check
+
+# Live check of the client state (chat, commands, tab list, scoreboard, teams,
+# boss bars, titles, advancements, statistics, maps) against a local vanilla
+# 26.3 server with two bots (tools/live/state_live.c). Own port and work
+# directory. Not part of `test`.
+STATE_LIVE_PORT ?= 25572
+STATE_LIVE_DIR ?= tools/live/.work/state-live
+
+build/state_live: tools/live/state_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/state_live.c api.c -lz -lm -o $@
+
+live-state: build/state_live
+	$(PYTHON) tools/live/local_server.py --port $(STATE_LIVE_PORT) --dir $(STATE_LIVE_DIR) start --fresh
+	@./build/state_live --port $(STATE_LIVE_PORT) --server-dir $(STATE_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(STATE_LIVE_PORT) --dir $(STATE_LIVE_DIR) stop; \
+		exit $$status
+
+# Regenerates the state fixtures (tests/fixtures/state) from Mojang's code and
+# compares them with the committed ones (needs Java and the 26.3 classpath;
+# not in `test`).
+state-oracle-check:
+	sh tools/state_oracle/run.sh --check
+
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py
 
@@ -371,8 +472,45 @@ build/fuzz/%: tests/fuzz/%_fuzz.c tests/fuzz/fuzz_common.h api.c api.h
 	@mkdir -p build/fuzz
 	$(FUZZ_CC) $(CPPFLAGS) $(FUZZ_FLAGS) -I. $< api.c -lz -o $@
 
+# HIGH: the Metal renderer (macOS only, one file: render.m). Not part of
+# `test`, which stays free of graphics: `make test-high` runs the mesher unit
+# tests (render.m with RENDER_NO_METAL, so no Metal or AppKit is involved).
+# Mojang assets are read at run time from HIGH_ASSETS (git-ignored); the
+# block state table comes from the server data generator (`make high-data`).
+HIGH_ASSETS ?= assets
+MC_SERVER_JAR ?= ../mcprotocol-ref/26.3/server.jar
+HIGH_FRAMEWORKS = -framework Metal -framework MetalKit -framework AppKit \
+	-framework QuartzCore -framework Foundation -framework CoreGraphics
+
+build/api_high.o: api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(API_CFLAGS) -c api.c -o $@
+
+high: build/high
+
+build/high: render.m api.h build/api_high.o
+	@if [ "$$(uname -s)" != Darwin ]; then \
+		echo "make high needs macOS (Metal)" >&2; exit 1; fi
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -fobjc-arc -x objective-c \
+		-Wall -Wextra -Wshadow -I. render.m -x none build/api_high.o \
+		$(HIGH_FRAMEWORKS) -lz -o $@
+
+high-data:
+	@mkdir -p "$(HIGH_ASSETS)/reports" build/high-data
+	java -DbundlerMainClass=net.minecraft.data.Main \
+		-jar "$(MC_SERVER_JAR)" --reports --output build/high-data
+	cp build/high-data/reports/blocks.json "$(HIGH_ASSETS)/reports/blocks.json"
+
+tests/high_mesh_test: tests/high_mesh_test.c render.m api.h build/api_high.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
+		tests/high_mesh_test.c build/api_high.o -lz -lm -o $@
+
+test-high: tests/high_mesh_test
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP test-high (macOS only)"; exit 0; fi
+	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_mesh_test
+
 clean:
-	rm -f api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
+	rm -f build/high build/api_high.o tests/high_mesh_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/item_component_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \

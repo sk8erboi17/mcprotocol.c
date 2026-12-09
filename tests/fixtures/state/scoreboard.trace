@@ -1,0 +1,108 @@
+mcstate 1
+# scenario scoreboard
+time 4000
+# objectives: add / change / remove, number formats
+recv 108 056b696c6c73000a080005636f6c6f7200037265640800047465787400054b696c6c73000000
+no_out
+recv 108 066865616c7468000800064865616c7468010100
+no_out
+recv 108 067374796c6564000800065374796c65640001010a080005636f6c6f720004676f6c6400
+no_out
+recv 108 0566697865640008000546697865640001020800046d616e79
+no_out
+recv 108 03746d700008000954656d706f726172790000
+no_out
+dump scoreboard
+objective fixed display="Fixed" render=integer format=fixed:"many"
+objective health display="Health" render=hearts format=blank
+objective kills display="Kills" render=integer format=default
+objective styled display="Styled" render=integer format=styled
+objective tmp display="Temporary" render=integer format=default
+end
+recv 108 056b696c6c73020800064b696c6c73210101020800046c6f7473
+no_out
+recv 108 03746d7001
+no_out
+# scores: set with display and number format overrides, then reset
+recv 112 055374657665056b696c6c73050000
+no_out
+recv 112 04416c6578056b696c6c73fdffffff0f0108000e416c65782074686520677265617400
+no_out
+recv 112 04416c6578066865616c74681400010208000466756c6c
+no_out
+recv 112 055374657665067374796c6564c0c407000100
+no_out
+recv 112 055374657665056669786564010001010a010004626f6c640100
+no_out
+recv 112 072368696464656e056b696c6c73010000
+no_out
+# score for an unknown objective is ignored
+recv 112 055374657665076e6f7468657265010000
+no_out
+recv 112 055374657665056b696c6c73060000
+no_out
+dump scoreboard
+objective fixed display="Fixed" render=integer format=fixed:"many"
+objective health display="Health" render=hearts format=blank
+objective kills display="Kills!" render=hearts format=fixed:"lots"
+objective styled display="Styled" render=integer format=styled
+score fixed Steve value=1 display=none format=styled
+score health Alex value=20 display=none format=fixed:"full"
+score kills #hidden value=1 display=none format=none
+score kills Alex value=-3 display="Alex the great" format=none
+score kills Steve value=6 display=none format=none
+score styled Steve value=123456 display=none format=blank
+end
+recv 80 05537465766501056b696c6c73
+no_out
+recv 80 04416c657800
+no_out
+dump scoreboard
+objective fixed display="Fixed" render=integer format=fixed:"many"
+objective health display="Health" render=hearts format=blank
+objective kills display="Kills!" render=hearts format=fixed:"lots"
+objective styled display="Styled" render=integer format=styled
+score fixed Steve value=1 display=none format=styled
+score kills #hidden value=1 display=none format=none
+score styled Steve value=123456 display=none format=blank
+end
+# display slots, incl. a team sidebar slot (id 15 = sidebar.team.red)
+recv 100 01056b696c6c73
+no_out
+recv 100 00066865616c7468
+no_out
+recv 100 02067374796c6564
+no_out
+recv 100 0f056669786564
+no_out
+recv 100 12056b696c6c73
+no_out
+dump scoreboard
+objective fixed display="Fixed" render=integer format=fixed:"many"
+objective health display="Health" render=hearts format=blank
+objective kills display="Kills!" render=hearts format=fixed:"lots"
+objective styled display="Styled" render=integer format=styled
+score fixed Steve value=1 display=none format=styled
+score kills #hidden value=1 display=none format=none
+score styled Steve value=123456 display=none format=blank
+slot 0 health
+slot 1 kills
+slot 2 styled
+slot 15 fixed
+slot 18 kills
+end
+# removing an objective clears its slots and scores; an empty name clears a slot
+recv 108 067374796c656401
+no_out
+recv 100 0100
+no_out
+dump scoreboard
+objective fixed display="Fixed" render=integer format=fixed:"many"
+objective health display="Health" render=hearts format=blank
+objective kills display="Kills!" render=hearts format=fixed:"lots"
+score fixed Steve value=1 display=none format=styled
+score kills #hidden value=1 display=none format=none
+slot 0 health
+slot 15 fixed
+slot 18 kills
+end
