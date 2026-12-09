@@ -869,6 +869,30 @@ item, the book taken from a lectern. `mc_inventory_click_button`, `_close`,
 screen buttons; `_select_hotbar`, `_swap_offhand`, `_drop`, `_use_item`,
 `_release_use_item`, `_pick_block` and `_pick_entity` are the keys.
 
+`mc_inventory_use_item` (and the use key of `mc_local_player_tick`) models
+the use key with nothing targeted for these items:
+- food, drinks and other consumables that take time;
+- equippables of a single item that swap into their slot;
+- shields and other `blocks_attacks` items, and `kinetic_weapon` items;
+- bows, crossbows, tridents and the spyglass;
+- filled buckets;
+- thrown items (snowballs, eggs, ender pearls, bottles o' enchanting,
+  splash and lingering potions, wind charges);
+- firework rockets while gliding.
+
+Any other `Item.use` is refused with `MC_ERROR_INVALID_STATE` before a
+packet leaves. These wait for the next sub-project, block and entity
+targeting (the raycast):
+- the empty bucket and glass bottles;
+- empty maps, the eye of ender, the fishing rod, and the carrot and warped
+  fungus on a stick;
+- goat horns, and writable, written and knowledge books;
+- spawn eggs, boats and rafts, lily pads and frogspawn;
+- bundles;
+- instant consumables (`consume_seconds` 0) and equippables of more than
+  one item;
+- a riptide trident out of water.
+
 A menu opens when the server sends `open_screen`. MEDIUM does not aim at
 blocks or entities yet, so the application sends the `use_item_on` on a
 chest, furnace or dispenser (`mc_client_place_block` on
@@ -881,6 +905,21 @@ following one.
 `mc_world_light` returns the sky and block light the vanilla client has at
 that position, including the light the client recomputes itself after a
 block change.
+
+The vanilla client runs that light update once per rendered frame, not
+once per tick: `Minecraft.runTick` runs the due ticks and then
+`ClientLevel.update` (`pollLightUpdates`, then `runLightUpdates`). Each
+`pollLightUpdates` call runs at most `max(10, queued / 10)` of the queued
+light-data tasks of chunk and `light_update` packets (all of them once 1000
+or more are queued). MEDIUM has no frames and runs the update once per
+`mc_session_tick`, as if the client rendered one frame per tick. When many
+chunks arrive at once, its queue therefore drains more slowly than on a
+client at 60 frames per second. The light at a position only differs while
+that queue is not empty. To follow a frame rate, call
+`mc_world_light_update(mc_session_world(session), &error)` once for every
+frame that runs no tick, between `mc_session_tick` calls. A frame that runs
+a tick needs nothing more, because `mc_session_tick` ends with the update,
+as `runTick` does.
 
 `make live-inventory` checks all of this against a vanilla 26.3 server
 (see [Regenerating data and traces](#regenerating-data-and-traces)).
@@ -1021,7 +1060,7 @@ own work directory.
 `make live-inventory` builds `tools/live/inventory_live.c`, also a bot on
 `McSession`, and starts its own fresh server (port 25568, work directory
 `tools/live/.work/inventory-live`, so it can run next to `live-physics`).
-It replays the 41 real-client recordings of the inventory catalog
+It replays the 45 real-client recordings of the inventory catalog
 (`tests/fixtures/inventory/client/`) at their recorded coordinates: the
 recording's setup commands go to the server console, the bot sends the
 recorded `use_item_on` or `interact` that opens the menu, and every click,
@@ -1043,7 +1082,18 @@ roof) and compares `mc_world_light` over a 31x31x16 box with the light
 arrays of the chunks the server sends to a second connection.
 `--self-check` sends every `container_click` with a wrong state id: the
 server must then resync after each click, and every scenario that clicks
-must fail.
+must fail, except the injected menus below.
+
+No vanilla block or entity opens `generic_9x1`, `generic_9x2`,
+`generic_9x4` or `generic_9x5`. For the `generic_9x*_injected` recordings,
+the recorder therefore hands the real client an `open_screen` and a
+`container_set_content` it builds itself. It encodes them with the client's
+own codec and writes them as `packet` lines after a `#@ client inject`
+line. The server never opened that menu and ignores its clicks, because the
+container id does not match. These recordings therefore show what the
+real client predicts and sends, not what a server answers. `inventory_live`
+applies the same two packets to the bot's inventory at the same point and
+checks the predictions and sends.
 
 ## Verification
 
@@ -1071,10 +1121,12 @@ fails instead of skipping. `test-medium-traces` replays the 61 O1/O2
 physics traces bit for bit. `test-medium-fp-contract` checks that a build
 that contracts into FMA is refused. `test-medium-inventory` runs the unit
 tests of item data, component hashes, inventory, menus, the hand keys and
-light. `test-medium-inventory-traces` replays the 97 inventory traces
-(Mojang menus run headless, and the real client) and the 20 light traces.
-`make test-sanitize` runs the physics unit tests and the physics trace
-replay too, under ASan and UBSan.
+light. `test-medium-inventory-traces` replays the 109 inventory traces
+(64 from Mojang menus run headless, 45 from the real client) and the 20
+light traces (10 + 10). `make test-sanitize` also runs, under ASan and
+UBSan, the physics, inventory and light unit tests and the physics,
+inventory and light trace replays. It fails on any SKIP and when a replay
+does not cover every committed trace.
 
 The amalgamation test copies only `api.c` and `api.h` to an isolated temporary
 directory and compiles a consumer with zlib. The export test compares every
