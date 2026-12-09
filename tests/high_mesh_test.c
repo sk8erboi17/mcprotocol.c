@@ -560,6 +560,51 @@ static void test_standins(void)
     check(hm_state_quads(mesher, S("barrier", "waterlogged=false")) == 0, "barrier draws nothing");
 }
 
+/* x of the highest and of the lowest vertex of a lone state (to see which way it leans). */
+static void lean_of(int state, double *top_x, double *top_z, double *bottom_x, double *bottom_z)
+{
+    double lo = 1e9, hi = -1e9, sx0 = 0, sz0 = 0, sx1 = 0, sz1 = 0;
+    int n0 = 0, n1 = 0;
+    size_t i;
+    HMesh mesh;
+
+    memset(&mesh, 0, sizeof(mesh));
+    clear_area(0, 0);
+    put(0, 64, 0, state);
+    mesh_area(0, 0, &mesh);
+    for (i = 0; i < ntv; i++) {
+        if (tv[i].y < lo) lo = tv[i].y;
+        if (tv[i].y > hi) hi = tv[i].y;
+    }
+    for (i = 0; i < ntv; i++) {
+        if (tv[i].y < lo + 0.01) { sx0 += tv[i].x; sz0 += tv[i].z; n0++; }
+        if (tv[i].y > hi - 0.01) { sx1 += tv[i].x; sz1 += tv[i].z; n1++; }
+    }
+    *bottom_x = sx0 / (n0 > 0 ? n0 : 1);
+    *bottom_z = sz0 / (n0 > 0 ? n0 : 1);
+    *top_x = sx1 / (n1 > 0 ? n1 : 1);
+    *top_z = sz1 / (n1 > 0 ? n1 : 1);
+}
+
+/* A wall torch leans away from its wall: the top is further out than the foot. */
+static void test_wall_torch_lean(void)
+{
+    static const struct { const char *facing; int dx, dz; } dirs[4] = {
+        {"east", 1, 0}, {"west", -1, 0}, {"north", 0, -1}, {"south", 0, 1}
+    };
+    int k;
+
+    for (k = 0; k < 4; k++) {
+        char props[32];
+        double tx, tz, bx, bz, out;
+
+        snprintf(props, sizeof(props), "facing=%s", dirs[k].facing);
+        lean_of(S("wall_torch", props), &tx, &tz, &bx, &bz);
+        out = (tx - bx) * dirs[k].dx + (tz - bz) * dirs[k].dz;
+        check(out > 0.05, "a wall torch leans away from its wall");
+    }
+}
+
 /* The audit of a loaded world lists the distinct states it holds, with their counts. */
 static void test_world_states(void)
 {
@@ -685,6 +730,7 @@ int main(void)
     test_light_hash();
     test_entity_boxes();
     test_standins();
+    test_wall_torch_lean();
     test_world_states();
     test_variant_random();
     test_audit_all();
