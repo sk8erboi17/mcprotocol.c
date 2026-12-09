@@ -2437,6 +2437,32 @@ static int jr_next_int(JRand *r, int bound)
     }
 }
 
+/* Two quads on the same four corners (the two sides of a plant plane: the cross model has a north and
+ * a south face at the same place). Vanilla draws both with a LEQUAL depth test, so the later one wins
+ * everywhere; Metal draws both too, and their depths differ by rounding (the vertex order differs), so the
+ * two textures, one of them mirrored, fight pixel by pixel. Only the later quad is emitted. */
+static int quad_covered_by_later(const Quad *alt_q, int nq, int i)
+{
+    const Quad *a = &alt_q[i];
+    int j, k, m;
+
+    if (a->cull >= 0) return 0;
+    for (j = i + 1; j < nq; j++) {
+        const Quad *b = &alt_q[j];
+        int match = 0;
+
+        if (b->cull >= 0 || b->layer != a->layer) continue;
+        for (k = 0; k < 4; k++) {
+            for (m = 0; m < 4; m++) {
+                if (fabsf(a->p[k][0] - b->p[m][0]) < 1e-4f && fabsf(a->p[k][1] - b->p[m][1]) < 1e-4f &&
+                        fabsf(a->p[k][2] - b->p[m][2]) < 1e-4f) { match++; break; }
+            }
+        }
+        if (match == 4) return 1;
+    }
+    return 0;
+}
+
 static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, int st,
     int lx, int ly, int lz, int wx, int wy, int wz)
 {
@@ -2462,6 +2488,7 @@ static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, i
             float tint[3];
             int k;
 
+            if (quad_covered_by_later(alt->q, alt->nq, i)) continue;
             if (q->cull >= 0) {
                 int ni = CI(cx + DV[q->cull][0], cy + DV[q->cull][1], cz + DV[q->cull][2]);
                 int nst = c->st[ni];
@@ -7271,10 +7298,32 @@ static const char *const kShaderSource =
         return o;
     }
 
+    /* texture_sampling.glsl sampleNearest of the vanilla terrain shader: the sampler is bilinear with
+     * trilinear mips, and the UV is moved towards the centre of the texel by the size of a texel on
+     * screen, so a texel bigger than a pixel is sharp with a one pixel blend at its edge and a texel
+     * smaller than a pixel is filtered over the pixel. Plain point sampling shimmers on thin plants
+     * as the camera moves. The atlas tiles touch (no padding), so the sample point is also kept half
+     * a texel of the coarsest level in use away from the edge of the 16x16 tile it is in: the
+     * bilinear taps never read the neighbouring sprite. */
+    float4 sampleNearestAA(texture2d<float> atlas, sampler smp, float2 uv) {
+        const float size = 2048.0;
+        float2 du = dfdx(uv), dv = dfdy(uv);
+        float2 screen = max(sqrt(du * du + dv * dv), float2(1e-9));
+        float2 t = uv * size;
+        float2 center = round(t) - 0.5;
+        float2 off = clamp((t - center - 0.5) * (1.0 / size) / screen + 0.5, 0.0, 1.0);
+        float2 p = center + off;
+        float rho = max(length(du * size), length(dv * size));
+        float margin = 0.5 * exp2(ceil(clamp(log2(max(rho, 1e-6)), 0.0, 4.0)));
+        float2 lo = floor(t / 16.0) * 16.0 + margin;
+        p = clamp(p, lo, lo + (16.0 - 2.0 * margin));
+        return atlas.sample(smp, p / size, gradient2d(du, dv));
+    }
+
     fragment float4 fs_main(VOut in [[stage_in]], constant Frame &f [[buffer(1)]],
                             texture2d<float> atlas [[texture(0)]],
                             sampler smp [[sampler(0)]]) {
-        float4 c = atlas.sample(smp, in.uv);
+        float4 c = sampleNearestAA(atlas, smp, in.uv);
         if (kPass == 1 && c.a < 0.5) discard_fragment();
         float3 rgb = mix(c.rgb * in.color.rgb, f.fogColor.rgb, in.fog);
         float a = (kPass == 2) ? c.a * in.color.a : 1.0;
@@ -7324,7 +7373,7 @@ static const char *const kShaderSource =
     }
     fragment float4 fs_crumble(VOut in [[stage_in]], texture2d<float> atlas [[texture(0)]],
                                sampler smp [[sampler(0)]]) {
-        float4 c = atlas.sample(smp, in.uv);
+        float4 c = sampleNearestAA(atlas, smp, in.uv);
         if (c.a < 0.1) discard_fragment();
         return float4(c.rgb, 1.0);
     }
@@ -7556,6 +7605,7 @@ typedef struct {
     const char *record;  /* --record PREFIX: write PREFIXnnn.png for every frame after the scene settles */
     float record_step;   /* --record-step DEG: yaw added after every recorded frame */
     int record_count;    /* --record-count N */
+    float record_dx, record_dz; /* --record-walk DX,DZ: camera moved by this many blocks after every recorded frame */
     int inventory;       /* --inventory: open the player inventory screen */
     int hotbar;          /* --hotbar N: select hotbar slot N (1-9) */
     int has_mouse;       /* --mouse X,Y: cursor position in pixels */
@@ -7570,6 +7620,7 @@ typedef struct {
     const char *use_pose; /* --use eat|drink|bow|block|brush|trident|crossbow: pin the use animation (with --tick) */
     const char *fake_menu; /* dev: --fake-menu chest|furnace|crafting|dispenser|hopper: injects an open_screen */
 } Options;
+static double recordOffset[2];   /* --record-walk: accumulated camera offset (x, z) */
 
 static int assets_ok(const char *dir)
 {
@@ -7944,9 +7995,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     dsNone = [device newDepthStencilStateWithDescriptor:dd];
 
     sd = [[MTLSamplerDescriptor alloc] init];
-    sd.minFilter = MTLSamplerMinMagFilterNearest;
-    sd.magFilter = MTLSamplerMinMagFilterNearest;
-    sd.mipFilter = MTLSamplerMipFilterLinear;   /* GL_NEAREST_MIPMAP_LINEAR: levels blend, no LOD bands */
+    sd.minFilter = MTLSamplerMinMagFilterLinear;   /* the vanilla terrain sampler: LINEAR, with sampleNearestAA */
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.mipFilter = MTLSamplerMipFilterLinear;
     sd.lodMaxClamp = 4.0f;
     sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
     sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -8783,6 +8834,8 @@ static int cmp_far_first(const void *a, const void *b)
     ez = a.z + (b.z - a.z) * partial;
     if ((b.flags & MC_PLAYER_FLAG_CROUCHING) != 0U) eye = 1.27;
     if ((b.flags & MC_PLAYER_FLAG_SWIMMING) != 0U) eye = 0.4;
+    ex += recordOffset[0];
+    ez += recordOffset[1];
     playerPos[0] = ex; playerPos[1] = ey; playerPos[2] = ez;
     ey += (double)pm_camera_eye(&pm, (float)partial, (float)eye);
     if (pm.perspective != 0 && gotPosition) {
@@ -8999,7 +9052,8 @@ static int cmp_far_first(const void *a, const void *b)
         }
         mc_error_clear(&err);
         if (itemsLocked) pthread_mutex_unlock(&mesher->lock);
-        if (gotPosition && mc_local_player_pick(mc_session_player(session), &target, &err) &&
+        /* LevelRenderer: the outline is drawn only while the HUD is not hidden (F1) */
+        if (gotPosition && !opt.no_hud && mc_local_player_pick(mc_session_player(session), &target, &err) &&
                 target.hit) {
             hm_emit_outline(mesher, &tmp, target.x, target.y, target.z, target.x + 1,
                 target.y + 1, target.z + 1, 0.0035);
@@ -9916,6 +9970,8 @@ static int item_id_by_name(const char *name)
                 free(fp);
                 rendered++;
                 yaw += opt.record_step;
+                recordOffset[0] += (double)opt.record_dx;
+                recordOffset[1] += (double)opt.record_dz;
                 if (rendered >= (opt.record_count > 0 ? opt.record_count : opt.frames)) break;
                 continue;
             }
@@ -10317,6 +10373,9 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--record") == 0 && more) opt.record = argv[++i];
         else if (strcmp(a, "--record-step") == 0 && more) opt.record_step = (float)atof(argv[++i]);
         else if (strcmp(a, "--record-count") == 0 && more) opt.record_count = atoi(argv[++i]);
+        else if (strcmp(a, "--record-walk") == 0 && more) {
+            if (sscanf(argv[++i], "%f,%f", &opt.record_dx, &opt.record_dz) != 2) { fprintf(stderr, "--record-walk DX,DZ\n"); return 2; }
+        }
         else if (strcmp(a, "--skin") == 0 && more) opt.skin = argv[++i];
         else if (strcmp(a, "--left-handed") == 0) opt.left_handed = 1;
         else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];

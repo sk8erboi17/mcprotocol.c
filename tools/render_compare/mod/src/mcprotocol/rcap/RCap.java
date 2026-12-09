@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.io.File;
+import java.util.concurrent.atomic.AtomicInteger;
 import net.fabricmc.api.ClientModInitializer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
@@ -46,6 +47,19 @@ public final class RCap implements ClientModInitializer {
     }
 
     private static Shot shot;
+
+    /** A numbered frame sequence on one camera path (flicker measurements). */
+    private static final class Seq {
+        String prefix;
+        int count, idx, hold, waitLeft, width, height;
+        float yaw, pitch, dyaw, dpitch;
+        double x0, y0, z0, dx, dz;
+        final AtomicInteger pending = new AtomicInteger();
+        final AtomicInteger errors = new AtomicInteger();
+    }
+
+    private static Seq seq;
+    private static boolean hudHiddenBySeq;
 
     @Override
     public void onInitializeClient() {
@@ -146,6 +160,53 @@ public final class RCap implements ClientModInitializer {
         return true;
     }
 
+    /** Frame i is rendered at yaw + i*dyaw, pitch + i*dpitch, position + i*(dx,dz), each view held
+     *  for {@code hold} frames before the framebuffer is read, so it is exactly that view. */
+    static boolean requestSeq(String prefix, int count, float yaw, float pitch, float dyaw, float dpitch,
+                              double dx, double dz, int hold, int warm, int width, int height) {
+        Minecraft mc = Minecraft.getInstance();
+        if (seq != null || shot != null || mc.player == null) {
+            return false;
+        }
+        if (!mc.gui.hud.isHidden()) {
+            mc.gui.hud.toggle();   // F1: no HUD, no hand
+            hudHiddenBySeq = true;
+        }
+        Seq q = new Seq();
+        q.prefix = prefix;
+        q.count = count;
+        q.yaw = yaw;
+        q.pitch = pitch;
+        q.dyaw = dyaw;
+        q.dpitch = dpitch;
+        q.dx = dx;
+        q.dz = dz;
+        q.hold = hold;
+        q.width = width;
+        q.height = height;
+        q.x0 = mc.player.getX();
+        q.y0 = mc.player.getY();
+        q.z0 = mc.player.getZ();
+        q.waitLeft = warm;
+        seq = q;
+        applySeqView(mc, q);
+        return true;
+    }
+
+    private static void applySeqView(Minecraft mc, Seq q) {
+        look(q.yaw + q.idx * q.dyaw, q.pitch + q.idx * q.dpitch);
+        if (q.dx != 0 || q.dz != 0) {
+            LocalPlayer p = mc.player;
+            p.setPos(q.x0 + q.dx * q.idx, q.y0, q.z0 + q.dz * q.idx);
+            p.setOldPosAndRot();
+        }
+    }
+
+    static boolean seqDone() {
+        Seq q = seq;
+        return q != null && q.idx >= q.count && q.pending.get() == 0;
+    }
+
     static JsonObject status(Minecraft mc) {
         JsonObject s = new JsonObject();
         LocalPlayer p = mc.player;
@@ -159,6 +220,12 @@ public final class RCap implements ClientModInitializer {
         s.addProperty("guiScale", mc.getWindow().getGuiScale());
         s.addProperty("fov", mc.options.fov().get());
         s.addProperty("renderDistance", mc.options.getEffectiveRenderDistance());
+        s.addProperty("graphicsPreset", mc.options.graphicsPreset().get().toString());
+        s.addProperty("textureFiltering", mc.options.textureFiltering().get().name());
+        s.addProperty("mipmapLevels", mc.options.mipmapLevels().get());
+        s.addProperty("maxAnisotropy", mc.options.maxAnisotropyValue());
+        s.addProperty("cutoutLeaves", mc.options.cutoutLeaves().get());
+        s.addProperty("improvedTransparency", mc.options.improvedTransparency().get());
         if (p != null) {
             s.addProperty("x", p.getX());
             s.addProperty("y", p.getY());
@@ -199,8 +266,60 @@ public final class RCap implements ClientModInitializer {
         }
     }
 
+    private static void seqFrame(Minecraft mc, Seq q) {
+        if (q.waitLeft > 0) {
+            q.waitLeft--;
+            if (q.idx < q.count) {
+                applySeqView(mc, q);   // keep the view pinned while waiting (a tick may have moved it)
+            }
+            return;
+        }
+        if (q.idx >= q.count) {
+            if (q.pending.get() == 0) {
+                JsonObject reply = new JsonObject();
+                reply.addProperty("reply", "seq");
+                reply.addProperty("frames", q.count);
+                reply.addProperty("errors", q.errors.get());
+                seq = null;
+                Control.send(reply);
+            }
+            return;
+        }
+        RenderTarget target = mc.gameRenderer.mainRenderTarget();
+        int factor = 1;
+        if (target.width != q.width && target.width % q.width == 0) {
+            factor = target.width / q.width;
+        }
+        String path = String.format("%s%03d.png", q.prefix, q.idx);
+        q.pending.incrementAndGet();
+        try {
+            Screenshot.takeScreenshot(target, factor, image -> {
+                try (NativeImage img = image) {
+                    img.writeToFile(new File(path));
+                } catch (Exception e) {
+                    q.errors.incrementAndGet();
+                }
+                q.pending.decrementAndGet();
+            });
+        } catch (RuntimeException e) {
+            q.errors.incrementAndGet();
+            q.pending.decrementAndGet();
+        }
+        q.idx++;
+        q.waitLeft = q.hold;
+        if (q.idx < q.count) {
+            applySeqView(mc, q);
+        }
+    }
+
     public static void onFrameDone(Minecraft mc) {
         frames++;
+        if (seq != null && mc.player != null) {
+            seqFrame(mc, seq);
+        } else if (seq == null && mc.gui.hud.isHidden() && hudHiddenBySeq) {
+            hudHiddenBySeq = false;
+            mc.gui.hud.toggle();
+        }
         Shot s = shot;
         if (s == null || s.busy || ticks < s.afterTick || frames < s.afterFrame) {
             return;
