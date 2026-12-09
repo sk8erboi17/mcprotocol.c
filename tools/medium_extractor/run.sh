@@ -14,13 +14,25 @@
 #        tools/medium_extractor/run.sh --samples
 #            prints the Mojang values tests/medium_itemdata_test.c expects
 #            (PrintItemsLightSamples.java) instead of extracting.
+#        tools/medium_extractor/run.sh --check
+#            compares those values byte for byte with the BEGIN SAMPLES ...
+#            END SAMPLES block of tests/medium_itemdata_test.c: prints
+#            "identical" and exits 0, or prints a diff and exits 1.
 set -eu
 
 SAMPLES=
-if [ "${1:-}" = "--samples" ]; then
-    SAMPLES=1
-    shift
-fi
+CHECK=
+case ${1:-} in
+    --samples)
+        SAMPLES=1
+        shift
+        ;;
+    --check)
+        SAMPLES=1
+        CHECK=1
+        shift
+        ;;
+esac
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 OUTPUT=${1:-"$ROOT/schema/derived/777-items-light.json"}
@@ -61,11 +73,24 @@ trap 'rm -rf "$BUILD"' EXIT HUP INT TERM
 javac -nowarn -encoding UTF-8 -cp "$REF_CLASSPATH" -d "$BUILD" \
     "$ROOT/tools/medium_extractor/ExtractItemsLight.java" \
     "$ROOT/tools/medium_extractor/PrintItemsLightSamples.java"
-if [ -n "$SAMPLES" ]; then
+if [ -n "$SAMPLES" ] && [ -z "$CHECK" ]; then
     # Game log lines go to stderr; stdout is the C fragment.
     (cd "$BUILD" && java -Djava.awt.headless=true -cp "$REF_CLASSPATH:$BUILD" \
         PrintItemsLightSamples)
     exit 0
+fi
+if [ -n "$CHECK" ]; then
+    (cd "$BUILD" && java -Djava.awt.headless=true -cp "$REF_CLASSPATH:$BUILD" \
+        PrintItemsLightSamples) >"$BUILD/samples.c"
+    awk '/^\/\* ---- BEGIN SAMPLES/{inside = 1} inside {print} /^\/\* ---- END SAMPLES/{inside = 0}' \
+        "$ROOT/tests/medium_itemdata_test.c" >"$BUILD/test-samples.c"
+    if cmp -s "$BUILD/test-samples.c" "$BUILD/samples.c"; then
+        echo identical
+        exit 0
+    fi
+    (cd "$BUILD" && diff -u test-samples.c samples.c) || true
+    echo "run.sh: the SAMPLES block of tests/medium_itemdata_test.c differs from --samples" >&2
+    exit 1
 fi
 # The game writes logs and caches relative to the working directory.
 (cd "$BUILD" && java -Djava.awt.headless=true -cp "$REF_CLASSPATH:$BUILD" \
