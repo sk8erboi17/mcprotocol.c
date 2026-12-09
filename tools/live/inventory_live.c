@@ -12,7 +12,9 @@
  *   rotation and selected slot;
  * - containers open as they did for the real client: use_item_on on the
  *   placed block (chest, dispenser, furnace, anvil, ...) or interact on the
- *   villager, with the recorded hit and the bot's own prediction sequence;
+ *   villager or the mount (the recorded payload, usingSecondaryAction
+ *   included, sent to the nearest entity), with the recorded hit and the
+ *   bot's own prediction sequence;
  *   a menu no vanilla block opens (generic_9x2, _9x4, _9x5) was injected
  *   into the real client by the recorder ("#@ client inject"): the bot
  *   applies the same open_screen and container_set_content to its own
@@ -2019,6 +2021,8 @@ static const char *MENU_NAMES[] = {
 static const char *menu_name(int32_t type)
 {
     if (type == MC_MENU_INVENTORY) return "inventory";
+    if (type == MC_MENU_HORSE) return "horse";
+    if (type == MC_MENU_NAUTILUS) return "nautilus";
     if (type >= 0 && (size_t)type < sizeof(MENU_NAMES) / sizeof(MENU_NAMES[0])) {
         return MENU_NAMES[type];
     }

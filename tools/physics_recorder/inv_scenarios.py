@@ -23,7 +23,8 @@ double click):
     {"do": "outside", "button": "left"}  a press left of the menu
     {"do": "hover", "slot": N}    mouse over a slot (for keys in menus)
     {"do": "key", "key": "hotbar1".."hotbar9"|"swapOffhand"|"drop"|"use"|
-             "pickItem"|"inventory", "ctrl": true, "press": "down|up|both"}
+             "pickItem"|"inventory"|"sneak", "ctrl": true,
+             "press": "down|up|both"}
     {"do": "escape"}              Escape (closes the screen)
     {"do": "at", "x": X, "y": Y}  a press at menu-relative GUI coordinates
     {"do": "widget", "cls": "TradeOfferButton", "index": 0}
@@ -65,6 +66,7 @@ HOTBAR = {
     "grindstone": 30, "stonecutter": 29, "loom": 31, "smithing": 31,
     "cartography": 30, "merchant": 30, "crafting": 37, "inventory": 36,
     "crafter": 36, "generic_9x2": 45, "generic_9x4": 63, "generic_9x5": 72,
+    "horse": 29, "nautilus": 29, "donkey_chest": 44,
 }
 
 
@@ -907,6 +909,64 @@ def _inventory_late() -> list[InvScenario]:
                    hover(10), key("drop"), hover(10), key("drop", ctrl=True),
                    click(9), click(12), {"do": "double", "slot": 12},
                    click(12), click(hotbar + 2), {"do": "outside"}, esc()]))
+
+    # mounts: sneak + use on a tamed adult opens its inventory
+    # (AbstractHorse/AbstractNautilus.mobInteract, usingSecondaryAction)
+    mount = ",NoAI:1b,Invulnerable:1b,Silent:1b,Rotation:[180f,0f]}"
+    horse = HOTBAR["horse"]
+    s.append(InvScenario(
+        "horse_mount_inventory",
+        "Tamed horse, sneak + use: mount_screen_open (0 columns); shift "
+        "clicks put a saddle and iron horse armor on, a diamond armor swaps "
+        "with the iron one, stone is refused by both armor slots, the saddle "
+        "comes back with a shift click and the armor with a number key.",
+        arena=["summon horse {x+0.5} {y} {z+2.5} {Tame:1b" + mount],
+        items=[f"{hot(0)} saddle", f"{hot(1)} iron_horse_armor",
+               f"{hot(2)} diamond_horse_armor", f"{hot(3)} stone 10"],
+        steps=[key("sneak", press="down", wait=8), wait(5),
+               {"do": "use_entity", "type": "horse", "wait": 10}, wait(10),
+               click(horse, shift=True), click(horse + 1, shift=True),
+               click(horse + 2), click(1), click(horse + 2), click(horse + 3),
+               click(0), click(1), click(horse + 3), click(0, shift=True),
+               hover(1), key("hotbar5"), esc(),
+               key("sneak", press="up", wait=5)]))
+
+    donkey = HOTBAR["donkey_chest"]
+    s.append(InvScenario(
+        "donkey_chest_mount_inventory",
+        "Tamed donkey with a chest, sneak + use: mount_screen_open with 5 "
+        "columns; the saddle goes on, horse armor (a donkey cannot wear it) "
+        "and stone go into the chest, back out again, the body slot refuses "
+        "the armor.",
+        arena=["summon donkey {x+0.5} {y} {z+2.5} {Tame:1b,ChestedHorse:1b"
+               + mount],
+        items=[f"{hot(0)} saddle", f"{hot(1)} iron_horse_armor",
+               f"{hot(2)} diamond_horse_armor", f"{hot(3)} stone 10"],
+        steps=[key("sneak", press="down", wait=8), wait(5),
+               {"do": "use_entity", "type": "donkey", "wait": 10}, wait(10),
+               click(donkey, shift=True), click(donkey + 1, shift=True),
+               click(donkey + 3, shift=True), click(2, shift=True),
+               click(donkey + 2), click(1), click(donkey + 2),
+               click(0, shift=True), esc(),
+               key("sneak", press="up", wait=5)]))
+
+    nautilus = HOTBAR["nautilus"]
+    s.append(InvScenario(
+        "nautilus_mount_inventory",
+        "Tamed nautilus (an owner UUID makes it tame), sneak + use: the "
+        "NautilusInventoryMenu; saddle and iron nautilus armor go on with "
+        "shift clicks, horse armor is refused by the body slot, both come "
+        "back off.",
+        arena=["summon nautilus {x+0.5} {y} {z+2.5} {Owner:[I;1,2,3,4]"
+               + mount],
+        items=[f"{hot(0)} saddle", f"{hot(1)} iron_nautilus_armor",
+               f"{hot(2)} iron_horse_armor", f"{hot(3)} stone 10"],
+        steps=[key("sneak", press="down", wait=8), wait(5),
+               {"do": "use_entity", "type": "nautilus", "wait": 10},
+               wait(10), click(nautilus, shift=True),
+               click(nautilus + 1, shift=True), click(nautilus + 2), click(1),
+               click(nautilus + 2), click(1, shift=True), click(0, shift=True),
+               esc(), key("sneak", press="up", wait=5)]))
 
     return s
 

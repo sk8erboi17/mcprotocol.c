@@ -57,8 +57,11 @@ import net.minecraft.network.protocol.configuration.ClientboundRegistryDataPacke
 import net.minecraft.network.protocol.configuration.ClientboundUpdateEnabledFeaturesPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
 import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
@@ -78,7 +81,10 @@ import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.animal.nautilus.AbstractNautilus;
 import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.DataSlot;
@@ -139,6 +145,14 @@ public final class InvRecorder {
         "container_close", "set_cursor_item", "set_player_inventory", "set_held_slot", "merchant_offers",
         "mount_screen_open", "cooldown", "update_recipes", "update_tags", "game_event", "login", "respawn",
         "player_abilities", "set_experience");
+    /**
+     * Entity packets kept in inventory traces for the mounts only (AbstractHorse, AbstractNautilus):
+     * ClientPacketListener.handleMountScreenOpen opens the menu of the entity the level holds.
+     */
+    private static final Set<String> MOUNT_PACKETS = Set.of("add_entity", "set_entity_data", "remove_entities");
+    private static final Set<String> MOUNT_TYPES = Set.of(
+        "horse", "donkey", "mule", "skeleton_horse", "zombie_horse", "llama", "trader_llama", "camel",
+        "camel_husk", "nautilus", "zombie_nautilus");
     /** Block packets kept in inventory traces when they touch the region. */
     private static final Set<String> BLOCK_PACKETS = Set.of("block_update", "section_blocks_update");
     /** Clientbound packets a light trace keeps when they touch the region. */
@@ -611,7 +625,8 @@ public final class InvRecorder {
         String packetName = packet.type().id().getPath();
         boolean keep;
         if (inventory) {
-            keep = INV_PACKETS.contains(packetName) || (BLOCK_PACKETS.contains(packetName) && touchesRegion(packet));
+            keep = INV_PACKETS.contains(packetName) || (BLOCK_PACKETS.contains(packetName) && touchesRegion(packet))
+                || (MOUNT_PACKETS.contains(packetName) && touchesMount(packet));
         } else {
             keep = LIGHT_PACKETS.contains(packetName) && touchesRegion(packet);
         }
@@ -638,6 +653,27 @@ public final class InvRecorder {
         } else {
             lightDirty = true;
         }
+    }
+
+    /** add_entity of a mount type, or set_entity_data / remove_entities of a mount the level holds. */
+    private static boolean touchesMount(Packet<?> packet) {
+        ClientLevel level = Minecraft.getInstance().level;
+        if (packet instanceof ClientboundAddEntityPacket add) {
+            return MOUNT_TYPES.contains(BuiltInRegistries.ENTITY_TYPE.getKey(add.getType()).getPath());
+        } else if (packet instanceof ClientboundSetEntityDataPacket data) {
+            return isMount(level.getEntity(data.id()));
+        } else if (packet instanceof ClientboundRemoveEntitiesPacket remove) {
+            for (int id : remove.entityIds()) {
+                if (isMount(level.getEntity(id))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isMount(Entity entity) {
+        return entity instanceof AbstractHorse || entity instanceof AbstractNautilus;
     }
 
     private boolean touchesRegion(Packet<?> packet) {
@@ -848,6 +884,19 @@ public final class InvRecorder {
         }
         writeSynthetic(t, channel, new ClientboundContainerSetContentPacket(menu.containerId, menu.getStateId(),
             items, menu.getCarried().copy()));
+        // the mounts the level holds near the scenario (their add_entity arrived while settling)
+        for (Entity entity : level.entitiesForRendering()) {
+            BlockPos at = entity.blockPosition();
+            if (!isMount(entity) || at.getX() < region[0] || at.getX() > region[3] || at.getZ() < region[2]
+                || at.getZ() > region[5]) {
+                continue;
+            }
+            writeSynthetic(t, channel, new ClientboundAddEntityPacket(entity, 0, at));
+            List<SynchedEntityData.DataValue<?>> values = entity.getEntityData().getNonDefaultValues();
+            if (values != null) {
+                writeSynthetic(t, channel, new ClientboundSetEntityDataPacket(entity.getId(), values));
+            }
+        }
         BlockStatePredictionHandler prediction = (BlockStatePredictionHandler) Recorder.Reflect.get(level,
             ClientLevel.class, "blockStatePredictionHandler");
         t.append("#@ prediction-sequence ").append(prediction.currentSequence()).append('\n');
@@ -1324,6 +1373,14 @@ public final class InvRecorder {
                 case "pickItem" -> {
                     // pick_item_from_block/entity: written from the packet (implicit action)
                     mapping = options.keyPickItem;
+                }
+                case "sneak" -> {
+                    // held for the interact's usingSecondaryAction (a mount's inventory); a screen that
+                    // opens releases it (Minecraft.setScreen: KeyMapping.releaseAll)
+                    mapping = options.keyShift;
+                    if (trace != null) {
+                        out("#@ client sneak " + press(step));
+                    }
                 }
                 case "inventory" -> {
                     // opening the screen sends nothing itself; what the creative screen sends when it
