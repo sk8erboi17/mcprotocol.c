@@ -1128,6 +1128,66 @@ aims at, attacks (fist, iron sword, weak second hit, kill), uses and gets
 pushed by NoAI villagers, and checks the server's health and log. No O2
 (real client) recording exists for entities: the recorder needs a desktop
 session.
+### Block placement and use on a block (MEDIUM)
+
+Setting `McPlayerInput.use` (or a use click) now runs
+`Minecraft.startUseItem` on the block under the crosshair
+(`mc_local_player_pick`), as `MultiPlayerGameMode.useItemOn` and
+`performUseItemOn` do: the world border check, the block's own use
+(`useItemOn`, then `useWithoutItem` for the main hand, suppressed by sneaking
+with an item in a hand), then `ItemStack.useOn` and `BlockItem.place`. The
+client computes the placement position and the predicted state
+(`getStateForPlacement`), checks replaceable blocks, `canSurvive`,
+obstruction by the player and by tracked boats, shulkers, happy ghasts and
+other players, the world height and border, and adventure mode, then sends
+`use_item_on` with the shared prediction sequence. The block is predicted,
+the item is consumed in survival, and `block_changed_ack` or a block update
+confirms or rolls it back. A `FAIL` result ends the tick's use but still
+sends the packet, as vanilla does.
+
+Placement families: plain blocks, pillars (logs, bone block, hay, basalt),
+slabs (top, bottom, merging into a double slab), stairs (facing, half, shape
+from the neighbours), face attached blocks (lever, buttons, grindstone),
+horizontally facing blocks (furnaces, loom, stonecutter, carved pumpkin,
+glazed terracotta), wall torches and standing torches (also soul, redstone
+and copper torches). Toggling a door, trapdoor or fence gate is predicted
+including the partner half of a door.
+
+Refused with `MC_ERROR_INVALID_STATE` before any packet is sent:
+
+- placement of every block outside those families: doors, beds, fences, walls,
+  panes, rails, redstone components, double high plants, signs, banners,
+  heads, chests and other block entities, fluids, buckets, lily pad, frog
+  spawn, anything the generated table marks `NOT_VANILLA`;
+- a placement or toggle whose changed block makes a neighbour react
+  (`updateShape` or `neighborChanged`): the generated reaction table is
+  sampled (5 states per reactive block over 4 backgrounds), and an unmeasured
+  state is refused as well;
+- using a block that has its own use (chest, furnace menu, button, lever,
+  bed, cake, ...) with a non-empty item in a hand, unless the table knows the
+  result is a plain toggle with an empty hand;
+- items with a `useOn` override that is not a block item: bone meal, flint
+  and steel, fire charge, spawn eggs, boats and minecarts, buckets, bottles,
+  hoes, axes, shovels (the `BLOCK_TRANSFORMER` component), dyes, sign and
+  armor stand items, game master blocks, ender eye and end crystal;
+- stacks with a `BLOCK_STATE`, `BLOCK_ENTITY_DATA` or `CONSUMABLE` component;
+- adventure mode with a `can_place_on` component.
+
+The refused `Item.use` list of the gamemode region (item use in the air:
+buckets, bottles, eye of ender, fishing rod, goat horn, books, spawn eggs,
+boats, lily pad, frog spawn, bundles and instant consumables) is unchanged in
+this phase: it is still refused, none of it was made replicable.
+
+Not modelled: block entity data, mobs other than boats, shulkers, happy
+ghasts and players as obstacles, entities under the crosshair (not
+targeted), the swing animation and sounds. Checks: the oracle trace
+(`tests/fixtures/world/place.trace`, 2751 cases) is compared by
+`tests/medium_place_test.c`: every case is either exactly equal to Mojang's
+`performUseItemOn` result or refused (1744 exact, 1002 refused, 5 skipped for
+a Mojang exception, 0 mismatches); `make live-place` places and uses blocks
+on a local vanilla server (port 25570) and checks the server console for
+`moved wrongly`, exceptions and kicks. No O2 (real client) recording exists
+for placement: the recorder needs a desktop session.
 
 ### Regenerating data and traces
 
@@ -1153,6 +1213,9 @@ tools read a reference tree next to the checkout,
 | Entity data (`schema/derived/777-entity.json` and the `MC_GENERATED_ENTITY` region of `api.c`: flags, pick radius, dimensions, baby data, interaction table) | `tools/entity_extractor/run.sh`, then `python3 tools/entity_gen.py --api-source api.c` | `make generate-check` |
 | Entity oracle (`tests/fixtures/world/entity.trace`, `mcworld 1`: hit tests, stepped interpolation, attack strength, push, team rules, interaction codes) | `tools/entity_oracle/run.sh`; `--check` runs it twice and compares | `make test-medium` (`tests/medium_entity_test.c`); `make entity-oracle-check` needs Java |
 | Live entity check | `make live-entity` (local vanilla server, port 25571) | — |
+| Placement data (`schema/derived/777-place.json` and the `GENERATED-777-PLACE` region of `api.c`: families, properties, item classes, use results, neighbour reaction masks) | `tools/place_extractor/run.sh` (several minutes) | `make generate-check` |
+| Placement oracle (`tests/fixtures/world/place.trace`, `mcworld 1` kind `place`) | `tools/place_oracle/run.sh`; `make place-oracle-check` runs it twice and compares (needs Java) | `make test-medium` (`tests/medium_place_test.c`) |
+| Live placement check | `make live-place` (local vanilla server, port 25570) | — |
 
 `make live-physics` builds `tools/live/physics_live.c`, a bot on
 `McSession`. It starts a fresh local vanilla 26.3 server with
