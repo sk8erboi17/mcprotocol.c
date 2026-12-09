@@ -48,8 +48,10 @@ FLOOR_Y = -61          # top layer of the flat world's ground
 Y = FLOOR_Y + 1        # the exhibits stand here
 PER_ROW = 64
 PITCH = 2
+# water and lava would flow over the museum; the water plants make water; the fire burns
 SKIP = {"air", "cave_air", "void_air", "moving_piston", "water", "lava", "piston_head",
-        "nether_portal", "fire", "soul_fire"}
+        "nether_portal", "fire", "soul_fire", "kelp", "kelp_plant", "seagrass", "tall_seagrass",
+        "bubble_column", "lava_cauldron_fluid"}
 # every state of these (up to a limit) is an exhibit
 ALL_STATES = (
     "oak_stairs", "oak_slab", "oak_fence", "oak_fence_gate", "oak_door", "oak_trapdoor",
@@ -93,7 +95,22 @@ ALL_STATES = (
     "jigsaw", "command_block", "barrier", "light", "structure_void", "end_gateway",
     "end_portal", "bubble_column", "sea_lantern", "magma_block", "soul_sand", "soul_soil",
 )
-LIMIT_PER_BLOCK = 96
+LIMIT_PER_BLOCK = 12
+FAMILY_LIMIT = 2       # blocks that differ only by colour, wood or oxidation: this many
+COLORS = ("white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+          "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black")
+WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry",
+         "pale_oak", "bamboo", "crimson", "warped")
+STONES = ("exposed", "weathered", "oxidized", "waxed", "waxed_exposed", "waxed_weathered",
+          "waxed_oxidized", "polished", "cut", "smooth", "chiseled", "mossy", "cracked")
+
+
+def family(name: str) -> str:
+    """The block name without its colour or wood prefix (white_wool -> wool)."""
+    for prefix in sorted(COLORS + WOODS + STONES, key=len, reverse=True):
+        if name.startswith(prefix + "_"):
+            return name[len(prefix) + 1:]
+    return name
 
 
 def state_string(name: str, props: dict[str, str]) -> str:
@@ -107,11 +124,19 @@ def exhibits() -> list[str]:
     data = json.loads(BLOCKS.read_text())
     out: list[str] = []
     seen_names = set()
+    in_family: dict[str, int] = {}
     for full, block in data.items():
         name = full.removeprefix("minecraft:")
         if name in SKIP:
             continue
         default = next((s for s in block["states"] if s.get("default")), block["states"][0])
+        if default.get("properties", {}).get("waterlogged") == "true":
+            continue
+        fam = family(name)
+        if fam != name:
+            in_family[fam] = in_family.get(fam, 0) + 1
+            if in_family[fam] > FAMILY_LIMIT:
+                continue
         out.append(state_string(name, default.get("properties", {})))
         seen_names.add(name)
     extra = []
@@ -124,6 +149,8 @@ def exhibits() -> list[str]:
             step = len(states) // LIMIT_PER_BLOCK + 1
             states = states[::step]
         for st in states:
+            if st.get("properties", {}).get("waterlogged") == "true":
+                continue      # a waterlogged block feeds water to its neighbours
             s = state_string(name, st.get("properties", {}))
             if s not in out and s not in extra:
                 extra.append(s)
@@ -140,6 +167,8 @@ def place(server: LocalServer, index: int, state: str) -> tuple[int, int]:
 def build() -> None:
     server = LocalServer(DIRECTORY, PORT)
     server.start(fresh=True)
+    server.run("gamerule send_command_feedback false", check=False)
+    server.run("gamerule log_admin_commands false", check=False)
     server.run("gamerule spawn_radius 0", check=False)
     server.run("gamerule respawn_radius 0", check=False)
     items = exhibits()

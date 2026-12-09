@@ -560,6 +560,28 @@ static void test_standins(void)
     check(hm_state_quads(mesher, S("barrier", "waterlogged=false")) == 0, "barrier draws nothing");
 }
 
+/* The audit of a loaded world lists the distinct states it holds, with their counts. */
+static void test_world_states(void)
+{
+    int *list = NULL, n, i, deepslate = S("deepslate", "axis=y"), found = 0;
+    long *counts = NULL;
+
+    check(deepslate > 32767, "deepslate has a state id past 16 bits (the audit's reason to be)");
+    clear_area(0, 0);
+    put(0, 64, 0, deepslate);
+    put(1, 64, 0, deepslate);
+    put(2, 64, 0, S("stone", NULL));
+    n = hm_world_states(world, 0, 0, 0, hb_state_count(blocks), &list, &counts);
+    check(n >= 2, "the world scan finds the states");
+    for (i = 0; i < n; i++) {
+        if (list[i] == deepslate) { found = 1; check(counts[i] >= 2, "two deepslate cells counted"); }
+    }
+    check(found, "the world scan finds a state past 32767");
+    free(list);
+    free(counts);
+    clear_area(0, 0);
+}
+
 /* The variant choice uses java.util.Random seeded with Mth.getSeed. */
 static void test_variant_random(void)
 {
@@ -663,6 +685,7 @@ int main(void)
     test_light_hash();
     test_entity_boxes();
     test_standins();
+    test_world_states();
     test_variant_random();
     test_audit_all();
 
