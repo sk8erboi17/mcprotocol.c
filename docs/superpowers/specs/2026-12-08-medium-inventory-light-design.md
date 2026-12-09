@@ -90,39 +90,58 @@ pacchetto, il motore di luce vive in `McWorld` e gira alla fine di ogni
 tick del client, la sequenza di predizione è una sola (quella del mondo), e
 la fisica legge mani e armatura dall'inventario.
 
-**Tracce.** `make test-medium-inventory-traces` riproduce 117 tracce su 117
-senza differenze: 97 di inventario (56 dell'oracolo headless con i menu
-Mojang veri, 41 registrate dal client 26.3 vero) e 20 di luce (10 + 10).
+**Tracce.** `make test-medium-inventory-traces` riproduce 132 tracce su 132
+senza differenze: 112 di inventario (64 dell'oracolo headless con i menu
+Mojang veri, 48 registrate dal client 26.3 vero) e 20 di luce (10 + 10).
 `make test` comprende i test unitari (`test-medium-inventory`) e le tracce.
+I valori attesi dei test unitari vengono da generatori nel repository
+(`tools/unit_oracle/*/run.sh`, `tools/medium_extractor/run.sh --check`), che
+eseguono le classi Mojang dal classpath esterno e confrontano byte per byte.
+
+Le tracce coprono anche i menu che il catalogo all'inizio non apriva:
+`generic_9x2/9x4/9x5` (oracolo, e client con apertura iniettata: nessun
+blocco vanilla apre questi menu, quindi il registratore consegna al client
+vero `open_screen` e `container_set_content` costruiti da sé, e il server
+ignora i click di quel container), `crafter_3x3` (oracolo e un crafter vero:
+`container_slot_state_changed`, il risultato mostrato dal server, un blocco
+di redstone che lo attiva) e i menu delle cavalcature (oracolo: cavallo,
+asino con cassa, lama, nautilus e un `mount_screen_open` per un'entità che
+il livello non ha; client: cavallo, asino con cassa e nautilus aperti con
+sneak + uso). Per questi ultimi il C segue l'entità della cavalcatura
+(`add_entity`, `set_entity_data`, `remove_entities`) come
+`ClientPacketListener.handleMountScreenOpen`.
 
 **Prova dal vivo** (`make live-inventory`, `tools/live/inventory_live.c`;
 server vanilla 26.3 locale, porta 25568, directory propria). Un bot su
-`McSession` rigioca le 41 registrazioni del client alle coordinate
+`McSession` rigioca le 48 registrazioni del client alle coordinate
 registrate. Apre i menu come il client vero: `use_item_on` sul blocco
 (cassa, dispenser, dropper, fornace, affumicatoio, altoforno, tramoggia,
-shulker, banchi di lavoro, incudine, faro, leggio, ...) e `interact` sul
-villico. Poi esegue ogni click, bottone e tasto tramite l'API MEDIUM al
-tick registrato. Risultato:
+shulker, banchi di lavoro, incudine, faro, leggio, crafter, ...) e
+`interact` sul villico e sulle cavalcature (con lo sneak, che rilascia
+quando la schermata si apre, come `Minecraft.setScreen`). I menu iniettati
+li applica al proprio inventario nello stesso punto. Poi esegue ogni click,
+bottone e tasto tramite l'API MEDIUM al tick registrato. Risultato
+dell'ultimo giro su un server nuovo:
 
-- 41 scenari su 41 superati: **nessuna correzione dal server**. Coprono
-  19 dei 25 tipi di menu più l'inventario del giocatore; mancano
-  `generic_9x1/9x2/9x4/9x5/9x6` e `crafter_3x3`, che il catalogo del
-  client non apre (li coprono solo i test unitari dei menu). Ogni
-  `container_set_content`/`container_set_slot`/`set_cursor_item`/
-  `set_player_inventory` ricevuto dopo l'apertura è uno di quelli che ha
-  ricevuto anche il client vero, cioè un risultato calcolato dal server
-  (crafting, incudine, telaio, tagliapietre, villico, leggio, mappa).
-  Nessun kick, e ogni azione restituisce quello che restituiva nella
-  registrazione. La seconda mano funziona: il tasto di scambio e il click
-  `SWAP` con button 40 scambiano davvero l'oggetto (5 controlli su 5).
-- I pacchetti inviati e lo stato dopo ogni azione sono uguali a quelli del
-  client vero in tutti i 41 scenari (ultimo `make live-inventory` su un
-  server nuovo). `enchanting_lapis_and_button` può differire da un giro
-  all'altro: gli incantesimi dipendono dal seme casuale del giocatore
-  (`Player.enchantmentSeed`). Quando il piccone incantato è diverso, è
-  diverso anche l'hash che il click successivo invia. In un giro precedente
-  è successo: il server non ha corretto nulla, e lo strumento lo segnala
-  come differenza nota.
+- 48 scenari su 48 superati: **nessuna correzione dal server**. Coprono
+  23 dei 25 tipi di menu (mancano solo `generic_9x1` e `generic_9x6`, che
+  coprono l'oracolo e i test unitari), i menu del cavallo e del nautilus e
+  l'inventario del giocatore. Ogni `container_set_content`/
+  `container_set_slot`/`set_cursor_item`/`set_player_inventory` ricevuto
+  dopo l'apertura è uno di quelli che ha ricevuto anche il client vero,
+  cioè un risultato calcolato dal server (crafting, incudine, telaio,
+  tagliapietre, villico, leggio, mappa, crafter). Nessun kick, e ogni
+  azione restituisce quello che restituiva nella registrazione. La seconda
+  mano funziona: il tasto di scambio e il click `SWAP` con button 40
+  scambiano davvero l'oggetto.
+- I pacchetti inviati sono uguali a quelli del client vero in 361 azioni su
+  361; lo stato dopo ogni azione in 358 su 361. Le 3 differenze sono tutte
+  in `enchanting_lapis_and_button`: gli incantesimi dipendono dal seme
+  casuale del giocatore (`Player.enchantmentSeed`), quindi il piccone
+  incantato è diverso da quello della registrazione. Il server non ha
+  corretto nulla, e lo strumento lo segnala come differenza nota. Per i
+  menu iniettati il server ignora i click: lì il confronto riguarda le
+  predizioni e i pacchetti inviati.
 - Luce: dopo aver piazzato una torcia (`use_item_on`), averla rotta
   (`player_action`) e aver costruito e tolto un tetto, `mc_world_light`
   coincide con i dati di luce che il server manda in 8 controlli su 8
@@ -132,15 +151,22 @@ tick registrato. Risultato:
   state id sbagliato e il server risincronizza dopo ogni click. Provato su
   5 scenari (cassa, dispenser, crafting, villico, seconda mano nel menu):
   il bot conta una correzione per click e tutti e 5 falliscono, come
-  devono.
+  devono. I menu iniettati non possono fallire così, perché il server
+  ignora i loro click.
 
 **Limiti noti.** MEDIUM non mira ancora a blocchi ed entità
 (sotto-progetto 4). L'applicazione invia da sé `use_item_on` e `interact`
 e passa la sequenza a `mc_world_set_prediction_sequence`. Gli `Item.use`
-non modellati (mappa vuota, secchio vuoto, bottiglia, canna da pesca,
-uova di spawn, barche, ...) vengono rifiutati con `MC_ERROR_INVALID_STATE`
-prima di inviare qualcosa. `make test-sanitize` non comprende ancora i test
-dell'inventario.
+non modellati vengono rifiutati con `MC_ERROR_INVALID_STATE` prima di
+inviare qualcosa e restano al sotto-progetto 4: secchio vuoto, bottiglie,
+mappe, occhio di ender, canna da pesca, canne con carota o fungo, corno di
+capra, libri, uova di spawn, barche, ninfea, uova di rana, sacchetti,
+consumabili istantanei, equipaggiabili di più oggetti, tridente con
+riptide fuori dall'acqua (elenco nel README). La luce gira una volta per
+tick (`mc_session_tick`), mentre il client vanilla esegue
+`ClientLevel.update` a ogni frame; il README spiega come chiamare
+`mc_world_light_update` per frame. `make test-sanitize` comprende i test
+unitari dell'inventario e della luce e le tracce, sotto ASan e UBSan.
 
 ## Non obiettivi
 
