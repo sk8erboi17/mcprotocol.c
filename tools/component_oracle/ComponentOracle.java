@@ -152,6 +152,35 @@ public final class ComponentOracle {
         return result.result().get();
     }
 
+    static String line(final OracleEnv env, final String name, final int entityId,
+        final List<Pair<EquipmentSlot, ItemStack>> slots) {
+        OracleEnv.Encoded enc = env.encodeClientboundPlay(new ClientboundSetEquipmentPacket(entityId, slots));
+        return name + " " + enc.id() + ":" + HEX.formatHex(enc.payload()) + "\n";
+    }
+
+    /* Whole set_equipment packets of what a player really holds: a filled
+     * map (map_id, and with the post-processing flag), a map in each hand
+     * next to a damaged enchanted sword, and a chestplate with a custom name. */
+    static String equipmentScenarios(final OracleEnv env) {
+        StringBuilder out = new StringBuilder();
+        out.append("# set_equipment packets (tools/component_oracle/run.sh): name packetId:hex, entity id 5\n");
+        ItemStack map = new ItemStack(Items.FILLED_MAP);
+        map.set(DataComponents.MAP_ID, new MapId(7));
+        out.append(line(env, "filled_map_mainhand", 5, List.of(Pair.of(EquipmentSlot.MAINHAND, map))));
+        ItemStack locked = new ItemStack(Items.FILLED_MAP);
+        locked.set(DataComponents.MAP_ID, new MapId(300));
+        locked.set(DataComponents.MAP_POST_PROCESSING, MapPostProcessing.LOCK);
+        ItemStack sword = new ItemStack(Items.DIAMOND_SWORD);
+        sword.set(DataComponents.DAMAGE, 12);
+        sword.set(DataComponents.CUSTOM_NAME, Component.literal("Blade"));
+        ItemStack chest = new ItemStack(Items.IRON_CHESTPLATE);
+        chest.set(DataComponents.DAMAGE, 3);
+        out.append(line(env, "map_offhand_sword_mainhand_chest", 5, List.of(
+            Pair.of(EquipmentSlot.MAINHAND, sword), Pair.of(EquipmentSlot.OFFHAND, locked),
+            Pair.of(EquipmentSlot.CHEST, chest))));
+        return out.toString();
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static void main(final String[] args) throws Exception {
         OracleEnv env = OracleEnv.load();
@@ -229,6 +258,9 @@ public final class ComponentOracle {
             }
         }
         Files.writeString(Path.of(args[0]), out.toString());
+        if (args.length > 1) {
+            Files.writeString(Path.of(args[1]), equipmentScenarios(env));
+        }
         System.out.println("component oracle: " + ok + " components");
     }
 }

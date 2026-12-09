@@ -60,7 +60,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
-	test-medium test-medium-traces test-medium-fp-contract live-physics \
+	test-medium test-medium-traces test-medium-fp-contract live-physics live-equip \
 	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity live-place place-oracle-check live-state state-oracle-check \
 	fuzz-build fuzz-smoke check high high-data test-high
 
@@ -317,6 +317,25 @@ live-entity: build/entity_live
 	@./build/entity_live --port $(ENTITY_LIVE_PORT) --server-dir $(ENTITY_LIVE_DIR) $(LIVE_ARGS); \
 		status=$$?; \
 		$(PYTHON) tools/live/local_server.py --port $(ENTITY_LIVE_PORT) --dir $(ENTITY_LIVE_DIR) stop; \
+		exit $$status
+
+# Live check that a player holding items with data components (filled map,
+# damaged or enchanted gear) does not disconnect the players who see it
+# (tools/live/equip_live.c, two bots). Own port and work directory. Not part
+# of `test`.
+EQUIP_LIVE_PORT ?= 25576
+EQUIP_LIVE_DIR ?= tools/live/.work/equip-live
+
+build/equip_live: tools/live/equip_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/equip_live.c api.c -lz -lm -o $@
+
+live-equip: build/equip_live
+	$(PYTHON) tools/live/local_server.py --port $(EQUIP_LIVE_PORT) --dir $(EQUIP_LIVE_DIR) start --fresh
+	@./build/equip_live --port $(EQUIP_LIVE_PORT) --server-dir $(EQUIP_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(EQUIP_LIVE_PORT) --dir $(EQUIP_LIVE_DIR) stop; \
 		exit $$status
 
 # Regenerates the block-breaking oracle fixture from Mojang's code and compares

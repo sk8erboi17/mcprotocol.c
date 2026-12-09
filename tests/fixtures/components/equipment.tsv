@@ -1,0 +1,3 @@
+# set_equipment packets (tools/component_oracle/run.sh): name packetId:hex, entity id 5
+filled_map_mainhand 104:050001d60901003007
+map_offhand_sword_mainhand_chest 104:0580019a080200030c06080005426c6164658101d609020030ac0232000401b90801000303

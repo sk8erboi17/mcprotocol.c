@@ -24,4 +24,5 @@ javac -nowarn -encoding UTF-8 -cp "$CP" -d "$BUILD/classes" \
     "$ROOT/tools/component_oracle/ComponentOracle.java"
 mkdir -p "$ROOT/tests/fixtures/components"
 (cd "$BUILD/work" && java -Djava.awt.headless=true -cp "$CP:$BUILD/classes" \
-    ComponentOracle "$ROOT/tests/fixtures/components/26.3.tsv")
+    ComponentOracle "$ROOT/tests/fixtures/components/26.3.tsv" \
+    "$ROOT/tests/fixtures/components/equipment.tsv")
