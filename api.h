@@ -2837,6 +2837,12 @@ typedef struct {
 bool mc_local_player_pick(McLocalPlayer *player, McBlockTarget *target,
     McError *error);
 
+/* Camera.getMaxZoom's level.clip from one point to another: ClipContext
+ * Block.VISUAL, Fluid.NONE, the local player as the context entity. hit->hit
+ * is false for a miss, then hit_x/y/z is the end of the segment. */
+bool mc_local_player_clip_visual(McLocalPlayer *player, const double from[3],
+    const double to[3], McBlockTarget *hit, McError *error);
+
 /* The entity under the crosshair (Minecraft.hitResult of type ENTITY, from
  * LocalPlayer.raycastHitResult: ProjectileUtil.getEntityHitResult over the
  * tracked entities with their bounding boxes, pick radius and block occlusion,

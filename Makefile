@@ -60,11 +60,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
-<<<<<<< HEAD
-	test-medium test-medium-traces test-medium-fp-contract live-physics live-equip \
-=======
-	test-medium test-medium-traces test-medium-fp-contract live-physics render-compare \
->>>>>>> worktree-agent-a784d0bf6e2730a46
+	test-medium test-medium-traces test-medium-fp-contract live-physics live-equip render-compare \
 	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity live-place place-oracle-check live-state state-oracle-check \
 	fuzz-build fuzz-smoke check high high-data test-high
 
@@ -551,14 +547,19 @@ tests/high_hud_test: tests/high_hud_test.c render.m api.h build/api_high.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
 		tests/high_hud_test.c build/api_high.o -lz -lm -o $@
 
-test-high: tests/high_mesh_test tests/high_text_test tests/high_hud_test
+tests/high_model_test: tests/high_model_test.c render.m api.h build/api_high.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -ffp-contract=off -DRENDER_NO_METAL -I. \
+		tests/high_model_test.c build/api_high.o -lz -lm -o $@
+
+test-high: tests/high_mesh_test tests/high_text_test tests/high_hud_test tests/high_model_test
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP test-high (macOS only)"; exit 0; fi
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_mesh_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_text_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_hud_test
+	./tests/high_model_test
 
 clean:
-	rm -f build/high build/api_high.o tests/high_mesh_test tests/high_hud_test tests/high_text_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
+	rm -f build/high build/api_high.o tests/high_mesh_test tests/high_hud_test tests/high_text_test tests/high_model_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/item_component_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \
