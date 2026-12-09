@@ -1,0 +1,228 @@
+/* HIGH entity model tests: the ENTITY MODELS region of render.m (the generated LayerDefinition tables, the cuboid
+ * geometry and the setupAnim ports) against tests/fixtures/entitymodel/entitymodel.trace, which
+ * tools/entity_model_oracle writes from the real 26.3 model classes. Pure C: render.m is included with
+ * RENDER_NO_METAL and api.c is linked. */
+#define RENDER_NO_METAL 1
+#include "../render.m"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if !MC_MEDIUM_AVAILABLE
+
+int main(void)
+{
+    puts("SKIP high entity (MEDIUM unavailable on this target)");
+    return 0;
+}
+
+#else
+
+static int failures, checks;
+static double worst;
+
+static void fail(const char *what, int line)
+{
+    if (failures < 40) fprintf(stderr, "FAIL high entity: %s (fixture line %d)\n", what, line);
+    failures++;
+}
+
+static float fbits(const char *s)
+{
+    uint32_t u = (uint32_t)strtoul(s, NULL, 16);
+    float f;
+
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* the oracle and this port share the float operation order: demand the same value up to a few ulp */
+static int same(float a, float b)
+{
+    double e = fabs((double)a - (double)b);
+
+    if (e > worst) worst = e;
+    return e <= 2e-6 + 2e-6 * fabs((double)b);
+}
+
+static int cmp(float mine, float oracle, const char *what, int line)
+{
+    checks++;
+    if (!same(mine, oracle)) {
+        char msg[200];
+
+        snprintf(msg, sizeof(msg), "%s: %.9g, oracle %.9g", what, (double)mine, (double)oracle);
+        fail(msg, line);
+        return 0;
+    }
+    return 1;
+}
+
+static int split(char *line, char **tok, int max)
+{
+    int n = 0;
+    char *p = strtok(line, " \t\r\n");
+
+    while (p != NULL && n < max) { tok[n++] = p; p = strtok(NULL, " \t\r\n"); }
+    return n;
+}
+
+static void set_state(EmState *s, const char *name, const char *val)
+{
+    float f = fbits(val);
+    int i = atoi(val);
+
+    if (strcmp(name, "xRot") == 0) s->xRot = f;
+    else if (strcmp(name, "yRot") == 0) s->yRot = f;
+    else if (strcmp(name, "walkAnimationPos") == 0) s->walkAnimationPos = f;
+    else if (strcmp(name, "walkAnimationSpeed") == 0) s->walkAnimationSpeed = f;
+    else if (strcmp(name, "ageInTicks") == 0) s->ageInTicks = f;
+    else if (strcmp(name, "ageScale") == 0) s->ageScale = f;
+    else if (strcmp(name, "scale") == 0) s->scale = f;
+    else if (strcmp(name, "isBaby") == 0) s->isBaby = i;
+    else if (strcmp(name, "headEatPositionScale") == 0) s->headEatPositionScale = f;
+    else if (strcmp(name, "headEatAngleScale") == 0) s->headEatAngleScale = f;
+    else if (strcmp(name, "flap") == 0) s->flap = f;
+    else if (strcmp(name, "flapSpeed") == 0) s->flapSpeed = f;
+    else if (strcmp(name, "swelling") == 0) s->swelling = f;
+    else if (strcmp(name, "isUnhappy") == 0) s->isUnhappy = i;
+}
+
+/* the index of the Mojang accessor named like the oracle's meta line */
+static int meta_index(const char *name)
+{
+    static const struct { const char *n; int v; } M[] = {
+        {"Mob.DATA_MOB_FLAGS_ID", EMD_MOB_FLAGS}, {"AgeableMob.DATA_BABY_ID", EMD_BABY},
+        {"animal.sheep.Sheep.DATA_WOOL_ID", EMD_SHEEP_WOOL}, {"monster.Creeper.DATA_SWELL_DIR", EMD_CREEPER_SWELL_DIR},
+        {"monster.Creeper.DATA_IS_POWERED", EMD_CREEPER_POWERED}, {"monster.Creeper.DATA_IS_IGNITED", EMD_CREEPER_IGNITED},
+        {"animal.pig.Pig.DATA_VARIANT_ID", EMD_PIG_VARIANT}, {"animal.cow.Cow.DATA_VARIANT_ID", EMD_COW_VARIANT},
+        {"animal.chicken.Chicken.DATA_VARIANT_ID", EMD_CHICKEN_VARIANT}, {"animal.cow.MushroomCow.DATA_TYPE", EMD_MOOSHROOM_TYPE},
+        {"npc.villager.AbstractVillager.DATA_UNHAPPY_COUNTER", EMD_VILLAGER_UNHAPPY},
+        {"npc.villager.Villager.DATA_VILLAGER_DATA", EMD_VILLAGER_DATA},
+        {"monster.zombie.ZombieVillager.DATA_VILLAGER_DATA", EMD_ZOMBIE_VILLAGER_DATA},
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(M) / sizeof(M[0]); i++) if (strcmp(M[i].n, name) == 0) return M[i].v;
+    return -1;
+}
+
+int main(void)
+{
+    FILE *f = fopen("tests/fixtures/entitymodel/entitymodel.trace", "r");
+    char line[4096];
+    int lineno = 0;
+    const EmLayer *layer = NULL;
+    int partIndex = 0, cubeIndex = -1, polyIndex = 0, np = 0, metas = 0, polys = 0, poses = 0, anims = 0;
+    EmPoly polyBuf[6];
+    const EmCube *cube = NULL;
+    EmState st;
+    EmPose pose;
+    EmAnimFn fn = NULL;
+    const EmLayer *alayer = NULL;
+    int poseIndex = 0, haveAnim = 0;
+
+    if (f == NULL) f = fopen("../tests/fixtures/entitymodel/entitymodel.trace", "r");
+    if (f == NULL) { fputs("FAIL high entity: fixture missing\n", stderr); return 1; }
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *tok[64], copy[4096];
+        int n;
+
+        lineno++;
+        if (line[0] == '#') continue;
+        snprintf(copy, sizeof(copy), "%s", line);
+        n = split(copy, tok, 64);
+        if (n == 0) continue;
+        if (strcmp(tok[0], "layer") == 0 && n == 2) {
+            layer = em_layer(strncmp(tok[1], "minecraft:", 10) == 0 ? tok[1] + 10 : tok[1]);
+            if (layer == NULL) fail("layer missing in the tables", lineno);
+            partIndex = -1; cubeIndex = -1;
+        } else if (strcmp(tok[0], "part") == 0 && n == 11 && layer != NULL) {
+            char path[128];
+            const EmPart *pt;
+            int k;
+
+            partIndex++;
+            cubeIndex = -1;
+            if (partIndex >= layer->nparts) { fail("more parts than the table has", lineno); continue; }
+            pt = em_part(layer, partIndex);
+            em_part_path(layer, partIndex, path, sizeof(path));
+            checks++;
+            if (strcmp(path, tok[1]) != 0) { fail("part path", lineno); continue; }
+            for (k = 0; k < 9; k++) cmp(pt->pose[k], fbits(tok[2 + k]), "part pose", lineno);
+        } else if (strcmp(tok[0], "cube") == 0 && layer != NULL && partIndex >= 0 && partIndex < layer->nparts) {
+            const EmPart *pt = em_part(layer, partIndex);
+
+            cubeIndex++;
+            polyIndex = 0;
+            checks++;
+            if (cubeIndex >= pt->ncubes) { fail("more cubes than the table has", lineno); cube = NULL; continue; }
+            cube = &EM_CUBES[pt->cube0 + cubeIndex];
+            np = em_cube_polys(layer, cube, polyBuf);
+            if (np != atoi(tok[1])) { fail("polygon count", lineno); cube = NULL; }
+        } else if (strcmp(tok[0], "poly") == 0 && cube != NULL && n == 24) {
+            int k, c;
+
+            if (polyIndex >= np) { fail("more polygons", lineno); continue; }
+            for (k = 0; k < 4; k++) for (c = 0; c < 5; c++) cmp(polyBuf[polyIndex].v[k][c], fbits(tok[1 + k * 5 + c]), "vertex", lineno);
+            for (c = 0; c < 3; c++) cmp(polyBuf[polyIndex].n[c], fbits(tok[21 + c]), "normal", lineno);
+            polyIndex++;
+            polys++;
+        } else if (strcmp(tok[0], "meta") == 0 && n == 3) {
+            int want = meta_index(tok[1]);
+
+            metas++;
+            checks++;
+            if (want >= 0 && want != atoi(tok[2])) { fail(tok[1], lineno); }
+        } else if (strcmp(tok[0], "anim") == 0 && n == 3) {
+            const char *key = strncmp(tok[2], "minecraft:", 10) == 0 ? tok[2] + 10 : tok[2];
+
+            memset(&st, 0, sizeof(st));
+            st.scale = 1.0f;
+            alayer = em_layer(key);
+            fn = em_anim_by_name(tok[1]);
+            haveAnim = alayer != NULL && fn != NULL;
+            if (!haveAnim) fail("anim case without layer or function", lineno);
+            poseIndex = 0;
+            anims++;
+        } else if (strcmp(tok[0], "state") == 0 && haveAnim) {
+            int k;
+
+            for (k = 1; k < n; k++) {
+                char *eq = strchr(tok[k], '=');
+
+                if (eq != NULL) { *eq = '\0'; set_state(&st, tok[k], eq + 1); }
+            }
+            em_pose_reset(alayer, &pose);
+            fn(alayer, &pose, &st);
+        } else if (strcmp(tok[0], "pose") == 0 && n == 11 && haveAnim) {
+            char path[128];
+            int k;
+
+            if (poseIndex >= alayer->nparts) { fail("more poses than parts", lineno); continue; }
+            em_part_path(alayer, poseIndex, path, sizeof(path));
+            checks++;
+            if (strcmp(path, tok[1]) != 0) { fail("pose path", lineno); continue; }
+            for (k = 0; k < 9; k++) {
+                char what[160];
+
+                snprintf(what, sizeof(what), "%s %s pose[%d]", tok[1], alayer->name, k);
+                cmp(pose.v[poseIndex][k], fbits(tok[2 + k]), what, lineno);
+            }
+            poseIndex++;
+            poses++;
+        }
+    }
+    fclose(f);
+    printf("high entity: %d checks, %d layers, %d polygons, %d metas, %d anim cases, %d poses, worst %.3g\n", checks, EM_NLAYERS,
+        polys, metas, anims, poses, worst);
+    if (failures != 0) {
+        fprintf(stderr, "FAIL high entity: %d failures\n", failures);
+        return 1;
+    }
+    puts("PASS high entity");
+    return 0;
+}
+
+#endif
