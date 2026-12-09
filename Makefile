@@ -32,7 +32,7 @@ FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
 	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
 	medium_entity \
-	medium_place
+	medium_place medium_state
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 # These tests `#include "api.c"` to reach its static internals. Each one is a
 # single translation unit: linking api.c again would define every public

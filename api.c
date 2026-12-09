@@ -32776,7 +32776,13 @@ typedef struct {                   /* PlayerTeam */
     bool used;
     char name[MC777_ENT_NAME_SIZE];
     uint8_t collision_rule;          /* Team.CollisionRule id: 0 always, 1 never, 2 push other, 3 push own */
+    /* PlayerTeam parameters kept for MEDIUM STATE (mc_client_state_team_*) */
+    char display[64], prefix[64], suffix[64];
+    int32_t color;                   /* -1 none */
+    uint8_t nametag, options;
 } Mc777EntTeam;
+
+static char *mc777_st_component(const unsigned char *data, size_t size);
 
 typedef struct {                   /* Scoreboard.teamsByPlayer entry */
     char player[MC777_ENT_NAME_SIZE];
@@ -54757,14 +54763,18 @@ static bool mc777_ent_handle_team(McWorld *world, McReader *reader)
     char name[MC777_ENT_NAME_SIZE];
     mc777_ent_copy_name(name, name_bytes.data, name_bytes.size);
     uint8_t collision = 0U;
+    char texts[3][64] = {{0}, {0}, {0}};
+    int32_t color_id = -1;
+    uint8_t team_options = 0U, team_nametag = 0U;
     if (method == 0U || method == 2U) {
         int32_t ignored = 0;
         uint8_t color_present = 0U;
         uint8_t options = 0U;
         int32_t visibility = 0;
         int32_t rule = 0;
-        if (!mc_reader_nbt(reader, false, NULL) || !mc_reader_nbt(reader, false, NULL)
-            || !mc_reader_nbt(reader, false, NULL) || !mc_reader_varint(reader, &visibility)
+        McBytes encoded[3];
+        if (!mc_reader_nbt(reader, false, &encoded[0]) || !mc_reader_nbt(reader, false, &encoded[1])
+            || !mc_reader_nbt(reader, false, &encoded[2]) || !mc_reader_varint(reader, &visibility)
             || !mc_reader_varint(reader, &rule) || !mc_reader_u8(reader, &color_present)) {
             return false;
         }
@@ -54773,6 +54783,16 @@ static bool mc777_ent_handle_team(McWorld *world, McReader *reader)
         if (!mc_reader_u8(reader, &options)) return false;
         /* ByIdMap.OutOfBoundsStrategy.ZERO */
         collision = (uint8_t)(rule >= 0 && rule <= 3 ? rule : 0);
+        team_nametag = (uint8_t)(visibility >= 0 && visibility <= 3 ? visibility : 0);
+        team_options = options;
+        color_id = color_present == 1U ? ignored : -1;
+        for (int i = 0; i < 3; i++) {
+            char *flat = mc777_st_component(encoded[i].data, encoded[i].size);
+            if (flat != NULL) {
+                (void)snprintf(texts[i], sizeof(texts[i]), "%s", flat);
+                free(flat);
+            }
+        }
     }
     char players[MC777_ENT_MAX_MEMBERS][MC777_ENT_NAME_SIZE];
     int32_t player_count = 0;
@@ -54805,7 +54825,15 @@ static bool mc777_ent_handle_team(McWorld *world, McReader *reader)
         }
     }
     if (team < 0) return true;  /* "Received packet for unknown team" */
-    if (method == 0U || method == 2U) state->teams[team].collision_rule = collision;
+    if (method == 0U || method == 2U) {
+        state->teams[team].collision_rule = collision;
+        memcpy(state->teams[team].display, texts[0], sizeof(texts[0]));
+        memcpy(state->teams[team].prefix, texts[1], sizeof(texts[1]));
+        memcpy(state->teams[team].suffix, texts[2], sizeof(texts[2]));
+        state->teams[team].color = color_id;
+        state->teams[team].nametag = team_nametag;
+        state->teams[team].options = team_options;
+    }
     if (method == 0U || method == 3U) {
         for (int32_t i = 0; i < player_count && i < MC777_ENT_MAX_MEMBERS; i++) {
             mc777_ent_add_member(state, players[i], team);
@@ -62322,6 +62350,7 @@ struct McSession {
     McWorld *world;
     McLocalPlayer *player;
     McInventory *inventory;          /* the player's inventory (mc_session_inventory) */
+    McClientState *state;            /* chat, tab list, scoreboard... (mc_session_state) */
     McCallbacks callbacks;
     McCallbacks app_callbacks;       /* mc_session_set_callbacks */
     void *app_userdata;
@@ -62549,6 +62578,14 @@ static void mc777_session_flush(McSession *session)
     player->local.out_userdata = NULL;
 }
 
+/* Util.getMillis: the clock of the state's time dependent parts */
+static int64_t mc777_session_millis(void)
+{
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0;
+    return (int64_t)value.tv_sec * 1000 + (int64_t)(value.tv_nsec / 1000000L);
+}
+
 /* feeds one received packet to the world and local player */
 static void mc777_session_handle_packet(McSession *session, McState state,
     int32_t packet_id, const unsigned char *payload, size_t payload_size)
@@ -62556,6 +62593,20 @@ static void mc777_session_handle_packet(McSession *session, McState state,
     if (session->failed) return;
     McError error;
     mc_error_clear(&error);
+    if (session->state != NULL && (state == MC_STATE_CONFIGURATION || state == MC_STATE_PLAY)) {
+        /* MEDIUM STATE: the non-physical client state sees every packet; a
+         * malformed body of a tracked packet fails the session like the
+         * others */
+        mc_client_state_set_world(session->state, session->world);
+        mc_client_state_set_time_ms(session->state, mc777_session_millis());
+        if (!mc_client_state_apply_packet(session->state, state, packet_id, payload,
+                payload_size, &error)) {
+            mc777_session_fail(session,
+                "MEDIUM state could not apply a packet", packet_id,
+                error.code == MC_ERROR_NONE ? MC_ERROR_INTERNAL : error.code);
+            return;
+        }
+    }
     if (state == MC_STATE_CONFIGURATION) {
         if (packet_id == MC777_CFG_REGISTRY_DATA) {
             mc777_session_on_registry_data(session, payload, payload_size);
@@ -62679,8 +62730,15 @@ static McSession *mc777_session_create(char *error, size_t error_size)
         session->inventory = mc777_inv_session_attach(session->player,
             mc777_session_send, session, &mc_error);
     }
+    if (session->world != NULL) {
+        session->state = mc_client_state_create(&mc_error);
+        if (session->state != NULL) {
+            mc_client_state_set_sender(session->state, mc777_session_send, session);
+            mc_client_state_set_world(session->state, session->world);
+        }
+    }
     if (session->world == NULL || session->player == NULL
-        || session->inventory == NULL) {
+        || session->inventory == NULL || session->state == NULL) {
         set_error(error, error_size, "MEDIUM session setup failed: %s",
             mc_error_name(mc_error.code == MC_ERROR_NONE ? MC_ERROR_OUT_OF_MEMORY
                                                          : mc_error.code));
@@ -62731,6 +62789,10 @@ static int mc777_session_tick(McSession *session, const McPlayerInput *input,
     session->failed = false;
     McError mc_error;
     mc_error_clear(&mc_error);
+    if (session->state != NULL) {
+        mc_client_state_set_time_ms(session->state, mc777_session_millis());
+        mc_client_state_tick(session->state);        /* Hud.tick */
+    }
     session->player->sim = (uint8_t)MC777_SIM_LOCAL_PLAYER;
     bool ok = mc777_local_player_client_tick(session->player, input,
         mc777_session_send, session, &mc_error);
@@ -62781,6 +62843,7 @@ static void mc777_session_destroy(McSession *session)
 {
     if (session->client != NULL) mc_client_destroy(session->client);
     if (session->inventory != NULL) mc_inventory_destroy(session->inventory);
+    if (session->state != NULL) mc_client_state_destroy(session->state);
     if (session->player != NULL) mc_local_player_destroy(session->player);
     if (session->world != NULL) mc_world_destroy(session->world);
     free(session);
@@ -110523,5 +110586,4740 @@ static bool mc777_pl_pick_hit(McInventory *inventory, Mc777GmHit *hit)
 }
 
 /* ===== MEDIUM PLACE END ===== */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/* ===== MEDIUM STATE BEGIN ===== */
+
+/* McClientState: the non-physical state the 26.3 client keeps (chat, hud,
+ * player list, scoreboard, boss bars, advancements, recipes, statistics,
+ * maps, commands, server links, resource packs). Each handler ports the
+ * ClientPacketListener/ChatListener/Hud/BossHealthOverlay/ClientAdvancements/
+ * ClientRecipeBook/MapItemSavedData method of the same packet. */
+
+#define MC777_ST_CHAT_MAX 100            /* ChatComponent.MAX_CHAT_HISTORY */
+#define MC777_ST_LAST_SEEN 20            /* LastSeenMessages.LAST_SEEN_MESSAGES_MAX_LENGTH */
+#define MC777_ST_CACHE 128               /* MessageSignatureCache.DEFAULT_CAPACITY */
+#define MC777_ST_SIG 256                 /* MessageSignature.BYTES */
+#define MC777_ST_MAP_COLORS 16384
+#define MC777_ST_SLOTS 19                /* DisplaySlot */
+#define MC777_ST_MAX_ITEMS 1000000       /* sanity bound for counted lists */
+
+/* clientbound PLAY ids */
+#define MC777_ST_CB_STATISTICS 3
+#define MC777_ST_CB_BOSS_BAR 9
+#define MC777_ST_CB_CLEAR_TITLES 14
+#define MC777_ST_CB_COMMAND_SUGGESTIONS 15
+#define MC777_ST_CB_COMMANDS 16
+#define MC777_ST_CB_CHAT_SUGGESTIONS 23
+#define MC777_ST_CB_DELETE_CHAT 31
+#define MC777_ST_CB_DISGUISED_CHAT 33
+#define MC777_ST_CB_LOGIN 50
+#define MC777_ST_CB_MAP 52
+#define MC777_ST_CB_PLAYER_CHAT 66
+#define MC777_ST_CB_PLAYER_INFO_REMOVE 70
+#define MC777_ST_CB_PLAYER_INFO_UPDATE 71
+#define MC777_ST_CB_RECIPE_BOOK_ADD 75
+#define MC777_ST_CB_RECIPE_BOOK_REMOVE 76
+#define MC777_ST_CB_RECIPE_BOOK_SETTINGS 77
+#define MC777_ST_CB_RESET_SCORE 80
+#define MC777_ST_CB_REMOVE_RESOURCE_PACK 81
+#define MC777_ST_CB_ADD_RESOURCE_PACK 82
+#define MC777_ST_CB_SELECT_ADVANCEMENT_TAB 87
+#define MC777_ST_CB_ACTION_BAR 89
+#define MC777_ST_CB_DISPLAY_OBJECTIVE 100
+#define MC777_ST_CB_OBJECTIVE 108
+#define MC777_ST_CB_SCORE 112
+#define MC777_ST_CB_SUBTITLE 114
+#define MC777_ST_CB_TITLE 116
+#define MC777_ST_CB_TITLE_TIMES 117
+#define MC777_ST_CB_SYSTEM_CHAT 124
+#define MC777_ST_CB_TAB_LIST 125
+#define MC777_ST_CB_ADVANCEMENTS 133
+#define MC777_ST_CB_UPDATE_RECIPES 136
+#define MC777_ST_CB_SERVER_LINKS 140
+/* CONFIGURATION clientbound ids */
+#define MC777_ST_CFG_RESET_CHAT 6
+#define MC777_ST_CFG_REGISTRY_DATA 7
+#define MC777_ST_CFG_REMOVE_RESOURCE_PACK 8
+#define MC777_ST_CFG_ADD_RESOURCE_PACK 9
+#define MC777_ST_CFG_SERVER_LINKS 17
+/* serverbound ids */
+#define MC777_ST_SB_ACK 6
+#define MC777_ST_SB_COMMAND 7
+#define MC777_ST_SB_COMMAND_SIGNED 8
+#define MC777_ST_SB_CHAT 9
+#define MC777_ST_SB_CLIENT_COMMAND 12
+#define MC777_ST_SB_TAB_COMPLETE 15
+#define MC777_ST_SB_RECIPE_BOOK 47
+#define MC777_ST_SB_DISPLAYED_RECIPE 48
+#define MC777_ST_SB_RESOURCE_PACK 50
+#define MC777_ST_SB_SEEN_ADVANCEMENTS 51
+#define MC777_ST_SB_CFG_RESOURCE_PACK 6
+
+/* ---- growing buffers and strings ---- */
+
+typedef struct {
+    unsigned char *data;
+    size_t size, capacity;
+    bool failed;
+} Mc777StBuf;
+
+static void mc777_st_buf_put(Mc777StBuf *buf, const void *data, size_t size)
+{
+    if (buf->failed || size == 0U) return;
+    if (buf->size + size + 1U > buf->capacity) {
+        size_t capacity = buf->capacity == 0U ? 64U : buf->capacity;
+        while (capacity < buf->size + size + 1U) capacity *= 2U;
+        unsigned char *grown = realloc(buf->data, capacity);
+        if (grown == NULL) { buf->failed = true; return; }
+        buf->data = grown;
+        buf->capacity = capacity;
+    }
+    memcpy(buf->data + buf->size, data, size);
+    buf->size += size;
+    buf->data[buf->size] = 0U;
+}
+
+static void mc777_st_buf_byte(Mc777StBuf *buf, unsigned value)
+{
+    const unsigned char byte = (unsigned char)value;
+    mc777_st_buf_put(buf, &byte, 1U);
+}
+
+static void mc777_st_buf_str(Mc777StBuf *buf, const char *text)
+{
+    mc777_st_buf_put(buf, text, strlen(text));
+}
+
+static void mc777_st_buf_varint(Mc777StBuf *buf, int32_t value)
+{
+    uint32_t bits = (uint32_t)value;
+    do {
+        unsigned byte = bits & 0x7FU;
+        bits >>= 7U;
+        if (bits != 0U) byte |= 0x80U;
+        mc777_st_buf_byte(buf, byte);
+    } while (bits != 0U);
+}
+
+static void mc777_st_buf_i64(Mc777StBuf *buf, int64_t value)
+{
+    const uint64_t bits = (uint64_t)value;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        mc777_st_buf_byte(buf, (unsigned)((bits >> (unsigned)shift) & 0xFFU));
+    }
+}
+
+static void mc777_st_buf_utf(Mc777StBuf *buf, const char *text)
+{
+    mc777_st_buf_varint(buf, (int32_t)strlen(text));
+    mc777_st_buf_str(buf, text);
+}
+
+static char *mc777_st_dup(const void *data, size_t size)
+{
+    char *copy = malloc(size + 1U);
+    if (copy == NULL) return NULL;
+    if (size != 0U) memcpy(copy, data, size);
+    copy[size] = '\0';
+    return copy;
+}
+
+static char *mc777_st_dupz(const char *text)
+{
+    return mc777_st_dup(text, strlen(text));
+}
+
+static void mc777_st_set(char **slot, char *value)
+{
+    free(*slot);
+    *slot = value;
+}
+
+/* grows an array of elements so that count + 1 fit */
+static bool mc777_st_reserve(void **array, size_t *capacity, size_t element,
+    size_t needed)
+{
+    if (needed <= *capacity) return true;
+    size_t grown = *capacity == 0U ? 8U : *capacity;
+    while (grown < needed) grown *= 2U;
+    void *bigger = realloc(*array, grown * element);
+    if (bigger == NULL) return false;
+    *array = bigger;
+    *capacity = grown;
+    return true;
+}
+
+static void mc777_st_uuid_text(const McUuid *id, char out[37])
+{
+    static const char hex[] = "0123456789abcdef";
+    size_t pos = 0U;
+    for (size_t i = 0U; i < 16U; i++) {
+        if (i == 4U || i == 6U || i == 8U || i == 10U) out[pos++] = '-';
+        out[pos++] = hex[id->bytes[i] >> 4U];
+        out[pos++] = hex[id->bytes[i] & 15U];
+    }
+    out[pos] = '\0';
+}
+
+/* ---- network NBT cursor and component flattening ---- */
+
+typedef struct {
+    const unsigned char *p, *end;
+    bool failed;
+} Mc777StNbt;
+
+static unsigned mc777_st_nbt_u8(Mc777StNbt *c)
+{
+    if (c->failed || c->p >= c->end) { c->failed = true; return 0U; }
+    return *c->p++;
+}
+
+static int32_t mc777_st_nbt_i32(Mc777StNbt *c)
+{
+    uint32_t v = 0U;
+    for (int i = 0; i < 4; i++) v = (v << 8U) | mc777_st_nbt_u8(c);
+    return (int32_t)v;
+}
+
+static unsigned mc777_st_nbt_u16(Mc777StNbt *c)
+{
+    unsigned v = mc777_st_nbt_u8(c) << 8U;
+    return v | mc777_st_nbt_u8(c);
+}
+
+static bool mc777_st_nbt_take(Mc777StNbt *c, size_t size)
+{
+    if (c->failed || (size_t)(c->end - c->p) < size) { c->failed = true; return false; }
+    c->p += size;
+    return true;
+}
+
+static bool mc777_st_nbt_skip(Mc777StNbt *c, unsigned type, unsigned depth);
+
+static bool mc777_st_nbt_skip(Mc777StNbt *c, unsigned type, unsigned depth)
+{
+    if (depth > 512U || c->failed) { c->failed = true; return false; }
+    switch (type) {
+    case 1U: return mc777_st_nbt_take(c, 1U);
+    case 2U: return mc777_st_nbt_take(c, 2U);
+    case 3U: case 5U: return mc777_st_nbt_take(c, 4U);
+    case 4U: case 6U: return mc777_st_nbt_take(c, 8U);
+    case 7U: case 11U: case 12U: {
+        const int32_t n = mc777_st_nbt_i32(c);
+        const size_t width = type == 7U ? 1U : type == 11U ? 4U : 8U;
+        if (n < 0 || c->failed) { c->failed = true; return false; }
+        return mc777_st_nbt_take(c, (size_t)n * width);
+    }
+    case 8U: return mc777_st_nbt_take(c, mc777_st_nbt_u16(c));
+    case 9U: {
+        const unsigned element = mc777_st_nbt_u8(c);
+        const int32_t n = mc777_st_nbt_i32(c);
+        if (n < 0 || c->failed) { c->failed = true; return false; }
+        for (int32_t i = 0; i < n && !c->failed; i++) {
+            if (!mc777_st_nbt_skip(c, element, depth + 1U)) return false;
+        }
+        return !c->failed;
+    }
+    case 10U:
+        for (;;) {
+            const unsigned inner = mc777_st_nbt_u8(c);
+            if (c->failed) return false;
+            if (inner == 0U) return true;
+            if (!mc777_st_nbt_take(c, mc777_st_nbt_u16(c))) return false;
+            if (!mc777_st_nbt_skip(c, inner, depth + 1U)) return false;
+        }
+    default: c->failed = true; return false;
+    }
+}
+
+/* reads a string payload (length already implied by the tag type 8) */
+static bool mc777_st_nbt_string(Mc777StNbt *c, const unsigned char **text,
+    size_t *size)
+{
+    const size_t length = mc777_st_nbt_u16(c);
+    if (c->failed || (size_t)(c->end - c->p) < length) { c->failed = true; return false; }
+    *text = c->p;
+    *size = length;
+    c->p += length;
+    return true;
+}
+
+/* finds a key of the compound the cursor is positioned in (after the
+ * TAG_Compound type byte); on success the cursor sits at the value and
+ * *type is its tag type */
+static bool mc777_st_nbt_find(Mc777StNbt c, const char *key, unsigned *type,
+    Mc777StNbt *value)
+{
+    const size_t key_size = strlen(key);
+    for (;;) {
+        const unsigned inner = mc777_st_nbt_u8(&c);
+        if (c.failed || inner == 0U) return false;
+        const unsigned char *name = NULL;
+        size_t name_size = 0U;
+        if (!mc777_st_nbt_string(&c, &name, &name_size)) return false;
+        if (name_size == key_size && memcmp(name, key, key_size) == 0) {
+            *type = inner;
+            *value = c;
+            return true;
+        }
+        if (!mc777_st_nbt_skip(&c, inner, 0U)) return false;
+    }
+}
+
+/* ---- translation ---- */
+
+static const struct { const char *key, *format; } mc777_st_lang[] = {
+    {"chat.type.text", "<%s> %s"},
+    {"chat.type.text.narrate", "%s says %s"},
+    {"chat.type.announcement", "[%s] %s"},
+    {"chat.type.emote", "* %s %s"},
+    {"chat.type.admin", "[%s: %s]"},
+    {"chat.type.team.text", "%s <%s> %s"},
+    {"chat.type.team.sent", "-> %s <%s> %s"},
+    {"commands.message.display.incoming", "%s whispers to you: %s"},
+    {"commands.message.display.outgoing", "You whisper to %s: %s"},
+    {"chat.validation_error", "Chat validation error"},
+    {"multiplayer.player.joined", "%s joined the game"},
+    {"multiplayer.player.left", "%s left the game"},
+    {"multiplayer.message_not_delivered", "Can't deliver chat message, check server logs: %s"},
+    {"gameMode.survival", "Survival Mode"},
+    {"gameMode.creative", "Creative Mode"},
+    {"gameMode.adventure", "Adventure Mode"},
+    {"gameMode.spectator", "Spectator Mode"},
+    {"commands.gamemode.success.self", "Set own game mode to %s"},
+    {"commands.gamemode.success.other", "Set %s's game mode to %s"},
+    {"commands.time.set", "Set the time to %s"},
+    {"commands.weather.set.clear", "Set the weather to clear"},
+    {"commands.give.success.single", "Gave %s %s to %s"},
+    {"commands.tp.success", "Teleported %s to %s"},
+    {"commands.tp.success.coordinates", "Teleported %s to %s, %s, %s"},
+    {"commands.scoreboard.objectives.add.success", "Created new objective [%s]"},
+    {"commands.scoreboard.objectives.remove.success", "Removed objective [%s]"},
+    {"commands.scoreboard.players.set.success.single", "Set [%s] for %s to %s"},
+    {"commands.bossbar.create.success", "Created custom bossbar %s"},
+    {"commands.advancement.grant.one.to.one.success", "Granted the advancement %s to %s"},
+    {"commands.advancement.revoke.one.to.one.success", "Revoked the advancement %s from %s"},
+    {"commands.title.show.title.single", "Showing new title for %s"},
+    {"advancements.story.root.title", "Minecraft"},
+    {"advancements.story.root.description", "The heart and story of the game"},
+    {"advancements.story.mine_stone.title", "Stone Age"},
+    {"advancements.story.mine_stone.description", "Mine stone with your new pickaxe"},
+    {"advancements.story.upgrade_tools.title", "Getting an Upgrade"},
+    {"advancements.story.upgrade_tools.description", "Construct a better pickaxe"},
+    {"advancements.story.smelt_iron.title", "Acquire Hardware"},
+    {"advancements.story.smelt_iron.description", "Smelt an iron ingot"},
+};
+
+static const char *mc777_st_lang_find(const char *key)
+{
+    for (size_t i = 0U; i < sizeof(mc777_st_lang) / sizeof(mc777_st_lang[0]); i++) {
+        if (strcmp(mc777_st_lang[i].key, key) == 0) return mc777_st_lang[i].format;
+    }
+    return NULL;
+}
+
+/* StringDecomposer-free flattening: appends the plain text of a component */
+#define MC777_ST_MAX_ARGS 8
+
+static void mc777_st_text_append(Mc777StBuf *out, Mc777StNbt *c, unsigned type,
+    unsigned depth);
+
+/* Language.getOrDefault + String.format with %s, %n$s and %% */
+static void mc777_st_format(Mc777StBuf *out, const char *format,
+    char **args, size_t arg_count)
+{
+    size_t next = 0U;
+    for (const char *p = format; *p != '\0'; p++) {
+        if (*p != '%') { mc777_st_buf_byte(out, (unsigned char)*p); continue; }
+        p++;
+        if (*p == '%') { mc777_st_buf_byte(out, '%'); continue; }
+        size_t index = next;
+        if (*p >= '1' && *p <= '9' && p[1] == '$') {
+            index = (size_t)(*p - '1');
+            p += 2;
+        } else {
+            next++;
+        }
+        if (*p != 's' && *p != 'd') {
+            if (*p == '\0') break;
+            continue;
+        }
+        if (index < arg_count && args[index] != NULL) mc777_st_buf_str(out, args[index]);
+    }
+}
+
+static void mc777_st_text_append(Mc777StBuf *out, Mc777StNbt *c, unsigned type,
+    unsigned depth)
+{
+    if (c->failed || depth > 64U) { c->failed = true; return; }
+    switch (type) {
+    case 8U: {
+        const unsigned char *text = NULL;
+        size_t size = 0U;
+        if (mc777_st_nbt_string(c, &text, &size)) mc777_st_buf_put(out, text, size);
+        return;
+    }
+    case 1U: case 2U: case 3U: case 4U: {
+        int64_t value = 0;
+        const size_t width = type == 1U ? 1U : type == 2U ? 2U : type == 3U ? 4U : 8U;
+        for (size_t i = 0U; i < width; i++) value = (value << 8) | (int64_t)mc777_st_nbt_u8(c);
+        if (type == 1U) value = (int8_t)value;
+        else if (type == 2U) value = (int16_t)value;
+        else if (type == 3U) value = (int32_t)value;
+        char number[32];
+        (void)snprintf(number, sizeof(number), "%lld", (long long)value);
+        mc777_st_buf_str(out, number);
+        return;
+    }
+    case 9U: {
+        const unsigned element = mc777_st_nbt_u8(c);
+        const int32_t n = mc777_st_nbt_i32(c);
+        if (n < 0 || c->failed) { c->failed = true; return; }
+        for (int32_t i = 0; i < n && !c->failed; i++) {
+            mc777_st_text_append(out, c, element, depth + 1U);
+        }
+        return;
+    }
+    case 10U: break;
+    default:
+        (void)mc777_st_nbt_skip(c, type, depth);
+        return;
+    }
+    /* a compound: remember where its relevant keys sit, then emit in order */
+    const Mc777StNbt start = *c;
+    unsigned t_text = 0U, t_translate = 0U, t_with = 0U, t_extra = 0U;
+    unsigned t_fallback = 0U, t_selector = 0U, t_keybind = 0U;
+    Mc777StNbt v_text = start, v_translate = start, v_with = start;
+    Mc777StNbt v_extra = start, v_fallback = start, v_selector = start, v_keybind = start;
+    (void)mc777_st_nbt_find(start, "text", &t_text, &v_text);
+    (void)mc777_st_nbt_find(start, "translate", &t_translate, &v_translate);
+    (void)mc777_st_nbt_find(start, "with", &t_with, &v_with);
+    (void)mc777_st_nbt_find(start, "extra", &t_extra, &v_extra);
+    (void)mc777_st_nbt_find(start, "fallback", &t_fallback, &v_fallback);
+    (void)mc777_st_nbt_find(start, "selector", &t_selector, &v_selector);
+    (void)mc777_st_nbt_find(start, "keybind", &t_keybind, &v_keybind);
+    /* move the caller's cursor past the compound */
+    if (!mc777_st_nbt_skip(c, 10U, depth)) return;
+    if (t_text != 0U) {
+        mc777_st_text_append(out, &v_text, t_text, depth + 1U);
+    } else if (t_translate == 8U) {
+        const unsigned char *key = NULL;
+        size_t key_size = 0U;
+        Mc777StNbt kc = v_translate;
+        if (!mc777_st_nbt_string(&kc, &key, &key_size)) { c->failed = true; return; }
+        char *key_text = mc777_st_dup(key, key_size);
+        char *args[MC777_ST_MAX_ARGS] = {0};
+        size_t arg_count = 0U;
+        if (t_with == 9U) {
+            Mc777StNbt wc = v_with;
+            const unsigned element = mc777_st_nbt_u8(&wc);
+            const int32_t n = mc777_st_nbt_i32(&wc);
+            for (int32_t i = 0; i < n && !wc.failed; i++) {
+                Mc777StBuf arg = {0};
+                mc777_st_text_append(&arg, &wc, element, depth + 1U);
+                if (arg_count < MC777_ST_MAX_ARGS) {
+                    args[arg_count++] = arg.data != NULL ? (char *)arg.data : mc777_st_dupz("");
+                } else {
+                    free(arg.data);
+                }
+            }
+        }
+        if (key_text != NULL) {
+            const char *format = mc777_st_lang_find(key_text);
+            char *fallback = NULL;
+            if (format == NULL && t_fallback == 8U) {
+                const unsigned char *fb = NULL;
+                size_t fb_size = 0U;
+                Mc777StNbt fc = v_fallback;
+                if (mc777_st_nbt_string(&fc, &fb, &fb_size)) fallback = mc777_st_dup(fb, fb_size);
+                format = fallback;
+            }
+            mc777_st_format(out, format != NULL ? format : key_text, args, arg_count);
+            free(fallback);
+        }
+        free(key_text);
+        for (size_t i = 0U; i < arg_count; i++) free(args[i]);
+    } else if (t_selector == 8U) {
+        mc777_st_text_append(out, &v_selector, 8U, depth + 1U);
+    } else if (t_keybind == 8U) {
+        mc777_st_text_append(out, &v_keybind, 8U, depth + 1U);
+    }
+    if (t_extra == 9U) mc777_st_text_append(out, &v_extra, 9U, depth + 1U);
+}
+
+/* the plain text of an anonymous-root network NBT component (NULL on
+ * malformed input or out of memory) */
+static char *mc777_st_component(const unsigned char *data, size_t size)
+{
+    Mc777StNbt c = {data, data + size, false};
+    const unsigned type = mc777_st_nbt_u8(&c);
+    Mc777StBuf out = {0};
+    mc777_st_text_append(&out, &c, type, 0U);
+    if (c.failed || out.failed) { free(out.data); return NULL; }
+    if (out.data == NULL) return mc777_st_dupz("");
+    return (char *)out.data;
+}
+
+/* reads one anonymous-root NBT component from the reader */
+static bool mc777_st_read_component(McReader *reader, char **text)
+{
+    McBytes encoded;
+    if (!mc_reader_nbt(reader, false, &encoded)) return false;
+    char *flat = mc777_st_component(encoded.data, encoded.size);
+    if (flat == NULL) return false;
+    *text = flat;
+    return true;
+}
+
+/* the escaped form of a string for the dump */
+static void mc777_st_dump_str(Mc777StBuf *out, const char *text)
+{
+    mc777_st_buf_byte(out, '"');
+    for (const char *p = text; *p != '\0'; p++) {
+        if (*p == '\\' || *p == '"') { mc777_st_buf_byte(out, '\\'); mc777_st_buf_byte(out, (unsigned char)*p); }
+        else if (*p == '\n') mc777_st_buf_str(out, "\\n");
+        else mc777_st_buf_byte(out, (unsigned char)*p);
+    }
+    mc777_st_buf_byte(out, '"');
+}
+
+/* ---- state ---- */
+
+typedef struct {
+    int32_t kind;
+    uint64_t serial;
+    char *text, *content, *sender, *chat_type;
+    McUuid sender_id;
+    bool has_sender, deleted;
+    int32_t global_index, index;
+    int64_t timestamp_ms, salt;
+    unsigned char *signature;
+} Mc777StChatLine;
+
+typedef struct {
+    bool used, pending;
+    unsigned char sig[MC777_ST_SIG];
+} Mc777StSeen;
+
+typedef struct {
+    char *id;                       /* minecraft:chat */
+    char *key;                      /* decoration translation key */
+    uint8_t params[4];              /* 0 sender, 1 target, 2 content */
+    size_t param_count;
+} Mc777StChatType;
+
+typedef struct {
+    McUuid id;
+    char *name, *display;
+    int32_t mode, latency, order;
+    bool listed, hat, session;
+} Mc777StPlayer;
+
+typedef struct {
+    char *name, *display, *format_text;
+    int32_t render, format;
+} Mc777StObjective;
+
+typedef struct {
+    char *owner, *objective, *display, *format_text;
+    int32_t value, format;
+} Mc777StScore;
+
+typedef struct {
+    McUuid id;
+    char *name;
+    float from, target;
+    int64_t set_ms;
+    int32_t color, overlay;
+    bool darken, music, fog;
+} Mc777StBoss;
+
+typedef struct {
+    char *id, *parent, *title, *description, *background;
+    int32_t icon, frame;
+    float x, y;
+    bool has_display, toast, hidden;
+    char **criteria;                /* the requirement names */
+    bool *obtained;
+    size_t criteria_count;
+    size_t *groups;                 /* requirement groups as criterion indices, group_sizes[i] each */
+    size_t *group_sizes;
+    size_t group_count;
+    size_t group_total;
+    bool has_progress;
+} Mc777StAdv;
+
+typedef struct {
+    int32_t id, category, group;
+    bool highlight;
+    unsigned char *display;
+    size_t display_size;
+} Mc777StRecipe;
+
+typedef struct {
+    char *key;
+    int32_t *items;
+    size_t count;
+} Mc777StPropSet;
+
+typedef struct {
+    int32_t type, value, amount;
+} Mc777StStat;
+
+typedef struct {
+    int32_t type, x, y, rotation;
+    char *name;
+} Mc777StDeco;
+
+typedef struct {
+    int32_t id;
+    int32_t scale;
+    bool locked;
+    unsigned char colors[MC777_ST_MAP_COLORS];
+    Mc777StDeco *decorations;
+    size_t decoration_count;
+} Mc777StMap;
+
+typedef struct {
+    unsigned char flags;
+    int32_t redirect;
+    int32_t *children;
+    size_t child_count;
+    char *name;                     /* literal text or argument name */
+    int32_t parser;                 /* argument type id, -1 for none */
+    uint8_t parser_flags;           /* numeric/entity flags */
+    char *parser_text;              /* registry key of resource arguments */
+} Mc777StNode;
+
+typedef struct {
+    char *label, *url;
+    int32_t known;
+} Mc777StLink;
+
+typedef struct {
+    McUuid id;
+    char *url, *hash, *prompt;
+    bool required;
+} Mc777StPack;
+
+struct McClientState {
+    McPacketOutFn out;
+    void *out_userdata;
+    int64_t now_ms;
+    McWorld *world;
+    McState connection_state;
+    char refusal[200];
+    /* chat */
+    Mc777StChatLine chat[MC777_ST_CHAT_MAX];
+    size_t chat_count;
+    uint64_t chat_serial;
+    int32_t next_chat_index;
+    unsigned char (*cache)[MC777_ST_SIG];     /* MessageSignatureCache entries */
+    bool cache_used[MC777_ST_CACHE];
+    Mc777StSeen seen[MC777_ST_LAST_SEEN];     /* LastSeenMessagesTracker */
+    int seen_tail, seen_offset;
+    bool has_last_tracked;
+    unsigned char last_tracked[MC777_ST_SIG];
+    bool enforces_secure_chat;
+    Mc777StChatType *chat_types;
+    size_t chat_type_count, chat_type_cap;
+    /* hud */
+    char *overlay, *title, *subtitle;
+    int32_t overlay_time, title_time, fade_in, stay, fade_out;
+    /* player list */
+    Mc777StPlayer *players;
+    size_t player_count, player_cap;
+    char *header, *footer;
+    /* scoreboard */
+    Mc777StObjective *objectives;
+    size_t objective_count, objective_cap;
+    Mc777StScore *scores;
+    size_t score_count, score_cap;
+    char *slots[MC777_ST_SLOTS];
+    /* boss bars */
+    Mc777StBoss *bosses;
+    size_t boss_count, boss_cap;
+    /* advancements */
+    Mc777StAdv *advs;
+    size_t adv_count, adv_cap;
+    char *adv_tab;
+    /* recipes */
+    Mc777StRecipe *recipes;
+    size_t recipe_count, recipe_cap;
+    bool book_open[4], book_filtering[4];
+    Mc777StPropSet *prop_sets;
+    size_t prop_set_count;
+    size_t stonecutter_count;
+    /* statistics */
+    Mc777StStat *stats;
+    size_t stat_count, stat_cap;
+    /* maps */
+    Mc777StMap **maps;
+    size_t map_count, map_cap;
+    /* commands */
+    Mc777StNode *nodes;
+    size_t node_count;
+    int32_t root_index;
+    int32_t suggestions_id, suggestions_start, suggestions_length;
+    char **suggestions;
+    size_t suggestion_count;
+    bool has_suggestions;
+    int32_t next_suggestion_id;
+    char **completions;
+    size_t completion_count;
+    /* misc */
+    Mc777StLink *links;
+    size_t link_count;
+    Mc777StPack *packs;
+    size_t pack_count, pack_cap;
+};
+
+static void mc777_st_refuse(McClientState *state, const char *reason)
+{
+    (void)snprintf(state->refusal, sizeof(state->refusal), "%s", reason);
+}
+
+static void mc777_st_error(McError *error, McErrorCode code)
+{
+    if (error == NULL || error->code != MC_ERROR_NONE) return;
+    record_error(error, code, MC_ERROR_OFFSET_UNKNOWN);
+    error->protocol = MC777_PROTOCOL;
+    error->state = MC_STATE_PLAY;
+}
+
+static void mc777_st_send(McClientState *state, int32_t packet_id,
+    const Mc777StBuf *body)
+{
+    if (state->out == NULL) return;
+    static const unsigned char empty = 0U;
+    state->out(state->out_userdata, packet_id,
+        body->data != NULL ? body->data : &empty, body->size);
+}
+
+/* ---- chat ---- */
+
+static void mc777_st_chat_line_free(Mc777StChatLine *line)
+{
+    free(line->text);
+    free(line->content);
+    free(line->sender);
+    free(line->chat_type);
+    free(line->signature);
+    memset(line, 0, sizeof(*line));
+}
+
+/* ChatComponent.addMessage: the oldest line leaves past 100 */
+static Mc777StChatLine *mc777_st_chat_add(McClientState *state)
+{
+    if (state->chat_count == MC777_ST_CHAT_MAX) {
+        mc777_st_chat_line_free(&state->chat[0]);
+        memmove(&state->chat[0], &state->chat[1],
+            (MC777_ST_CHAT_MAX - 1U) * sizeof(state->chat[0]));
+        memset(&state->chat[MC777_ST_CHAT_MAX - 1U], 0, sizeof(state->chat[0]));
+        state->chat_count--;
+    }
+    Mc777StChatLine *line = &state->chat[state->chat_count++];
+    memset(line, 0, sizeof(*line));
+    line->serial = state->chat_serial++;
+    return line;
+}
+
+/* MessageSignatureCache.push(body, signature) */
+static void mc777_st_cache_push(McClientState *state,
+    unsigned char (*queue)[MC777_ST_SIG], size_t queue_count)
+{
+    /* queue holds the last-seen entries then the signature; entries pushed
+     * from the back: this.entries[i] = queue.removeLast(); an evicted entry
+     * that is not among the new ones goes back to the front */
+    unsigned char (*work)[MC777_ST_SIG] = malloc((queue_count + MC777_ST_CACHE) * MC777_ST_SIG);
+    if (work == NULL) return;
+    size_t head = 0U, tail = queue_count;     /* deque window in work */
+    /* use work[ MC777_ST_CACHE .. ] as a deque with room in front */
+    head = MC777_ST_CACHE;
+    tail = MC777_ST_CACHE + queue_count;
+    if (queue_count != 0U) memcpy(work[MC777_ST_CACHE], queue, queue_count * MC777_ST_SIG);
+    for (size_t i = 0U; head != tail && i < MC777_ST_CACHE; i++) {
+        const bool had = state->cache_used[i];
+        unsigned char old[MC777_ST_SIG];
+        if (had) memcpy(old, state->cache[i], MC777_ST_SIG);
+        tail--;
+        memcpy(state->cache[i], work[tail], MC777_ST_SIG);
+        state->cache_used[i] = true;
+        if (had) {
+            bool among_new = false;
+            for (size_t j = 0U; j < queue_count && !among_new; j++) {
+                among_new = memcmp(queue[j], old, MC777_ST_SIG) == 0;
+            }
+            if (!among_new) {
+                head--;
+                memcpy(work[head], old, MC777_ST_SIG);
+            }
+        }
+    }
+    free(work);
+}
+
+/* LastSeenMessagesTracker */
+static bool mc777_st_seen_add_pending(McClientState *state,
+    const unsigned char *signature, bool was_shown)
+{
+    if (state->has_last_tracked
+        && memcmp(state->last_tracked, signature, MC777_ST_SIG) == 0) {
+        return false;
+    }
+    state->has_last_tracked = true;
+    memcpy(state->last_tracked, signature, MC777_ST_SIG);
+    Mc777StSeen *slot = &state->seen[state->seen_tail];
+    state->seen_tail = (state->seen_tail + 1) % MC777_ST_LAST_SEEN;
+    state->seen_offset++;
+    memset(slot, 0, sizeof(*slot));
+    if (was_shown) {
+        slot->used = true;
+        slot->pending = true;
+        memcpy(slot->sig, signature, MC777_ST_SIG);
+    }
+    return true;
+}
+
+static void mc777_st_seen_ignore_pending(McClientState *state,
+    const unsigned char *signature)
+{
+    for (int i = 0; i < MC777_ST_LAST_SEEN; i++) {
+        Mc777StSeen *slot = &state->seen[i];
+        if (slot->used && slot->pending
+            && memcmp(slot->sig, signature, MC777_ST_SIG) == 0) {
+            slot->used = false;
+            slot->pending = false;
+            return;
+        }
+    }
+}
+
+static void mc777_st_send_ack(McClientState *state)
+{
+    const int offset = state->seen_offset;
+    state->seen_offset = 0;
+    if (offset <= 0) return;
+    Mc777StBuf body = {0};
+    mc777_st_buf_varint(&body, offset);
+    mc777_st_send(state, MC777_ST_SB_ACK, &body);
+    free(body.data);
+}
+
+/* ClientPacketListener.markMessageAsProcessed */
+static void mc777_st_mark_processed(McClientState *state,
+    const unsigned char *signature, bool was_shown)
+{
+    if (mc777_st_seen_add_pending(state, signature, was_shown)
+        && state->seen_offset > 64) {
+        mc777_st_send_ack(state);
+    }
+}
+
+/* LastSeenMessages.Update written as the wire form: offset, 20-bit set,
+ * checksum; also applies the update (generateAndApplyUpdate) */
+static void mc777_st_last_seen_update(McClientState *state, Mc777StBuf *body)
+{
+    const int offset = state->seen_offset;
+    state->seen_offset = 0;
+    uint32_t bits = 0U;
+    int32_t checksum = 1;
+    for (int i = 0; i < MC777_ST_LAST_SEEN; i++) {
+        Mc777StSeen *entry = &state->seen[(state->seen_tail + i) % MC777_ST_LAST_SEEN];
+        if (!entry->used) continue;
+        bits |= UINT32_C(1) << (unsigned)i;
+        /* MessageSignature.checksum() = Arrays.hashCode(bytes) */
+        int32_t hash = 1;
+        for (size_t k = 0U; k < MC777_ST_SIG; k++) {
+            hash = (int32_t)((uint32_t)hash * 31U + (uint32_t)(int32_t)(int8_t)entry->sig[k]);
+        }
+        checksum = (int32_t)((uint32_t)checksum * 31U + (uint32_t)hash);
+        entry->pending = false;
+    }
+    int8_t byte = (int8_t)checksum;
+    if (byte == 0) byte = 1;
+    mc777_st_buf_varint(body, offset);
+    /* fixedBitSet(20): ceil(20 / 8) = 3 bytes, little endian */
+    mc777_st_buf_byte(body, bits & 0xFFU);
+    mc777_st_buf_byte(body, (bits >> 8U) & 0xFFU);
+    mc777_st_buf_byte(body, (bits >> 16U) & 0xFFU);
+    mc777_st_buf_byte(body, (uint8_t)byte);
+}
+
+/* the chat type of a Holder<ChatType> id (registry order from registry_data) */
+static const Mc777StChatType *mc777_st_chat_type(const McClientState *state,
+    int32_t id)
+{
+    if (id < 0 || (size_t)id >= state->chat_type_count) return NULL;
+    return &state->chat_types[id];
+}
+
+/* ChatType.Bound.decorate: translatable(key, params) flattened */
+static char *mc777_st_decorate(const Mc777StChatType *type, const char *sender,
+    const char *target, const char *content)
+{
+    const char *format = type->key != NULL ? mc777_st_lang_find(type->key) : NULL;
+    char *args[4] = {0};
+    for (size_t i = 0U; i < type->param_count && i < 4U; i++) {
+        const char *value = type->params[i] == 0U ? sender
+            : type->params[i] == 1U ? target : content;
+        args[i] = (char *)(uintptr_t)value;
+    }
+    Mc777StBuf out = {0};
+    mc777_st_format(&out, format != NULL ? format : type->key != NULL ? type->key : "",
+        args, type->param_count);
+    if (out.failed) { free(out.data); return NULL; }
+    return out.data != NULL ? (char *)out.data : mc777_st_dupz("");
+}
+
+/* registry_data minecraft:chat_type: names in registry order and their
+ * decoration (chat.translation_key, chat.parameters) */
+static bool mc777_st_on_registry_data(McClientState *state, McReader *reader)
+{
+    McBytes registry;
+    int32_t count = 0;
+    if (!mc_reader_string(reader, &registry) || !mc_reader_varint(reader, &count)
+        || count < 0 || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    const bool chat_types = registry.size == 19U
+        && memcmp(registry.data, "minecraft:chat_type", 19U) == 0;
+    Mc777StChatType *types = NULL;
+    size_t type_count = 0U;
+    if (chat_types) {
+        types = calloc((size_t)count + 1U, sizeof(*types));
+        if (types == NULL) return false;
+    }
+    bool ok = true;
+    for (int32_t i = 0; i < count && ok; i++) {
+        McBytes id;
+        uint8_t has_data = 0U;
+        ok = mc_reader_string(reader, &id) && mc_reader_u8(reader, &has_data) && has_data <= 1U;
+        McBytes data = {0};
+        if (ok && has_data == 1U) ok = mc_reader_nbt(reader, false, &data);
+        if (!ok || !chat_types) continue;
+        Mc777StChatType *type = &types[type_count++];
+        type->id = mc777_st_dup(id.data, id.size);
+        if (has_data == 0U) {
+            /* known-pack elision: the client holds the vanilla decoration */
+            static const struct { const char *id, *key; uint8_t count, params[3]; } builtin[] = {
+                {"minecraft:chat", "chat.type.text", 2, {0, 2, 0}},
+                {"minecraft:emote_command", "chat.type.emote", 2, {0, 2, 0}},
+                {"minecraft:msg_command_incoming", "commands.message.display.incoming", 2, {0, 2, 0}},
+                {"minecraft:msg_command_outgoing", "commands.message.display.outgoing", 2, {1, 2, 0}},
+                {"minecraft:say_command", "chat.type.announcement", 2, {0, 2, 0}},
+                {"minecraft:team_msg_command_incoming", "chat.type.team.text", 3, {1, 0, 2}},
+                {"minecraft:team_msg_command_outgoing", "chat.type.team.sent", 3, {1, 0, 2}},
+            };
+            for (size_t b = 0U; type->id != NULL && b < sizeof(builtin) / sizeof(builtin[0]); b++) {
+                if (strcmp(type->id, builtin[b].id) != 0) continue;
+                type->key = mc777_st_dupz(builtin[b].key);
+                type->param_count = builtin[b].count;
+                memcpy(type->params, builtin[b].params, sizeof(type->params));
+            }
+        }
+        if (has_data == 1U) {
+            Mc777StNbt root = {data.data, data.data + data.size, false};
+            (void)mc777_st_nbt_u8(&root);               /* TAG_Compound */
+            unsigned t = 0U;
+            Mc777StNbt chat = root;
+            if (mc777_st_nbt_find(root, "chat", &t, &chat) && t == 10U) {
+                Mc777StNbt key = chat, params = chat;
+                unsigned tk = 0U, tp = 0U;
+                if (mc777_st_nbt_find(chat, "translation_key", &tk, &key) && tk == 8U) {
+                    const unsigned char *text = NULL;
+                    size_t size = 0U;
+                    if (mc777_st_nbt_string(&key, &text, &size)) type->key = mc777_st_dup(text, size);
+                }
+                if (mc777_st_nbt_find(chat, "parameters", &tp, &params) && tp == 9U) {
+                    (void)mc777_st_nbt_u8(&params);
+                    const int32_t n = mc777_st_nbt_i32(&params);
+                    for (int32_t k = 0; k < n && !params.failed; k++) {
+                        const unsigned char *text = NULL;
+                        size_t size = 0U;
+                        if (!mc777_st_nbt_string(&params, &text, &size)) break;
+                        if (type->param_count < 4U) {
+                            type->params[type->param_count++] = size == 6U && memcmp(text, "sender", 6U) == 0 ? 0U
+                                : size == 6U && memcmp(text, "target", 6U) == 0 ? 1U : 2U;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!ok || !mc_reader_finish(reader)) {
+        for (size_t i = 0U; i < type_count; i++) { free(types[i].id); free(types[i].key); }
+        free(types);
+        return false;
+    }
+    if (chat_types) {
+        for (size_t i = 0U; i < state->chat_type_count; i++) {
+            free(state->chat_types[i].id);
+            free(state->chat_types[i].key);
+        }
+        free(state->chat_types);
+        state->chat_types = types;
+        state->chat_type_count = type_count;
+    }
+    return true;
+}
+
+/* the signature carried as MessageSignature.Packed: id + 1 (0 = full) */
+static bool mc777_st_read_packed_signature(McClientState *state, McReader *reader,
+    unsigned char out[MC777_ST_SIG])
+{
+    int32_t packed = 0;
+    if (!mc_reader_varint(reader, &packed) || packed < 0) return false;
+    if (packed == 0) {
+        McBytes bytes;
+        if (!mc_reader_bytes(reader, MC777_ST_SIG, &bytes)) return false;
+        memcpy(out, bytes.data, MC777_ST_SIG);
+        return true;
+    }
+    const int32_t id = packed - 1;
+    if (id >= MC777_ST_CACHE || !state->cache_used[id]) return false;
+    memcpy(out, state->cache[id], MC777_ST_SIG);
+    return true;
+}
+
+/* the packed body: content, instant, salt, last seen entries */
+typedef struct {
+    McBytes content;
+    int64_t timestamp, salt;
+    unsigned char (*last_seen)[MC777_ST_SIG];
+    size_t last_seen_count;
+} Mc777StBody;
+
+static bool mc777_st_read_body(McClientState *state, McReader *reader,
+    Mc777StBody *body)
+{
+    int32_t count = 0;
+    memset(body, 0, sizeof(*body));
+    if (!mc_reader_string_bounded(reader, 256U, &body->content)
+        || !mc_reader_i64(reader, &body->timestamp)
+        || !mc_reader_i64(reader, &body->salt)
+        || !mc_reader_varint(reader, &count) || count < 0
+        || count > MC777_ST_LAST_SEEN) {
+        return false;
+    }
+    body->last_seen = malloc((size_t)(count == 0 ? 1 : count) * MC777_ST_SIG);
+    if (body->last_seen == NULL) return false;
+    for (int32_t i = 0; i < count; i++) {
+        if (!mc777_st_read_packed_signature(state, reader, body->last_seen[i])) {
+            free(body->last_seen);
+            body->last_seen = NULL;
+            return false;
+        }
+        body->last_seen_count++;
+    }
+    return true;
+}
+
+/* FilterMask: 0 pass through, 1 fully filtered, 2 partial (long[] mask) */
+typedef struct {
+    int32_t type;
+    uint64_t *mask;
+    size_t words;
+} Mc777StFilter;
+
+static bool mc777_st_read_filter(McReader *reader, Mc777StFilter *filter)
+{
+    memset(filter, 0, sizeof(*filter));
+    if (!mc_reader_varint(reader, &filter->type)) return false;
+    if (filter->type < 0 || filter->type > 2) filter->type = 0;   /* ByIdMap ZERO */
+    if (filter->type != 2) return true;
+    int32_t words = 0;
+    if (!mc_reader_varint(reader, &words) || words < 0
+        || (size_t)words * 8U > mc_reader_remaining(reader)) {
+        return false;
+    }
+    filter->mask = calloc((size_t)words + 1U, sizeof(uint64_t));
+    if (filter->mask == NULL) return false;
+    filter->words = (size_t)words;
+    for (int32_t i = 0; i < words; i++) {
+        int64_t word = 0;
+        if (!mc_reader_i64(reader, &word)) return false;
+        filter->mask[i] = (uint64_t)word;
+    }
+    return true;
+}
+
+/* ClientPacketListener.handlePlayerChat + ChatListener for a client with no
+ * profile key validator (every sender falls back to ACCEPT_UNSIGNED) */
+static bool mc777_st_handle_player_chat(McClientState *state, McReader *reader)
+{
+    int32_t global_index = 0, index = 0, type_id = 0;
+    McUuid sender;
+    uint8_t has_signature = 0U;
+    unsigned char signature[MC777_ST_SIG];
+    Mc777StBody body;
+    Mc777StFilter filter;
+    char *unsigned_text = NULL, *sender_text = NULL, *target_text = NULL;
+    bool ok = mc_reader_varint(reader, &global_index) && mc_reader_uuid(reader, &sender)
+        && mc_reader_varint(reader, &index) && mc_reader_u8(reader, &has_signature)
+        && has_signature <= 1U;
+    if (ok && has_signature == 1U) {
+        McBytes bytes;
+        ok = mc_reader_bytes(reader, MC777_ST_SIG, &bytes);
+        if (ok) memcpy(signature, bytes.data, MC777_ST_SIG);
+    }
+    body.last_seen = NULL;
+    filter.mask = NULL;
+    if (ok) ok = mc777_st_read_body(state, reader, &body);
+    uint8_t has_unsigned = 0U;
+    if (ok) ok = mc_reader_u8(reader, &has_unsigned) && has_unsigned <= 1U;
+    if (ok && has_unsigned == 1U) ok = mc777_st_read_component(reader, &unsigned_text);
+    if (ok) ok = mc777_st_read_filter(reader, &filter);
+    uint8_t has_target = 0U;
+    if (ok) ok = mc_reader_varint(reader, &type_id) && type_id >= 0
+        && mc777_st_read_component(reader, &sender_text)
+        && mc_reader_u8(reader, &has_target) && has_target <= 1U;
+    if (ok && has_target == 1U) ok = mc777_st_read_component(reader, &target_text);
+    if (ok) ok = mc_reader_finish(reader);
+    type_id--;                                    /* Holder: 0 would be a direct type */
+    const Mc777StChatType *type = ok ? mc777_st_chat_type(state, type_id) : NULL;
+    if (ok && (type == NULL || type_id < 0)) ok = false;
+    /* expected index, then the signature cache (handlePlayerChat) */
+    if (ok && global_index != state->next_chat_index) ok = false;
+    if (!ok) goto done;
+    state->next_chat_index++;
+    {
+        const size_t n = body.last_seen_count + (has_signature == 1U ? 1U : 0U);
+        unsigned char (*queue)[MC777_ST_SIG] = malloc((n == 0U ? 1U : n) * MC777_ST_SIG);
+        if (queue == NULL) { ok = false; goto done; }
+        if (body.last_seen_count != 0U) {
+            memcpy(queue, body.last_seen, body.last_seen_count * MC777_ST_SIG);
+        }
+        if (has_signature == 1U) memcpy(queue[body.last_seen_count], signature, MC777_ST_SIG);
+        mc777_st_cache_push(state, queue, n);
+        free(queue);
+    }
+    {
+        /* getPlayerInfo(sender): unknown senders take the error path */
+        bool known = false;
+        for (size_t i = 0U; i < state->player_count && !known; i++) {
+            known = memcmp(state->players[i].id.bytes, sender.bytes, 16U) == 0;
+        }
+        Mc777StChatLine *line = mc777_st_chat_add(state);
+        line->kind = MC_CHAT_LINE_PLAYER;
+        line->sender_id = sender;
+        line->has_sender = true;
+        line->global_index = global_index;
+        line->index = index;
+        line->timestamp_ms = body.timestamp;
+        line->salt = body.salt;
+        line->sender = sender_text; sender_text = NULL;
+        line->chat_type = mc777_st_dupz(type->id != NULL ? type->id : "");
+        if (!known) {
+            /* handleChatMessageError: markMessageAsProcessed(signature, false),
+             * then chat.validation_error decorated */
+            if (has_signature == 1U) mc777_st_mark_processed(state, signature, false);
+            line->content = mc777_st_dupz(mc777_st_lang_find("chat.validation_error"));
+            line->text = mc777_st_decorate(type, line->sender, target_text != NULL ? target_text : "",
+                line->content);
+        } else {
+            /* PlayerChatMessage with the signature removed (ACCEPT_UNSIGNED) */
+            char *content = unsigned_text != NULL ? unsigned_text
+                : mc777_st_dup(body.content.data, body.content.size);
+            if (unsigned_text != NULL) unsigned_text = NULL;
+            if (filter.type == 1) {
+                /* fully filtered: not shown; nothing is added */
+                free(content);
+                mc777_st_chat_line_free(line);
+                state->chat_count--;
+                state->chat_serial--;
+                goto done;
+            }
+            if (filter.type == 2 && content != NULL) {
+                /* FilterMask.applyWithFormatting on the signed content */
+                char *masked = mc777_st_dup(body.content.data, body.content.size);
+                if (masked != NULL) {
+                    for (size_t i = 0U; i < body.content.size && i / 64U < filter.words; i++) {
+                        if ((filter.mask[i / 64U] >> (i % 64U)) & 1U) masked[i] = '#';
+                    }
+                    free(content);
+                    content = masked;
+                }
+            }
+            line->content = content;
+            line->text = mc777_st_decorate(type, line->sender,
+                target_text != NULL ? target_text : "", line->content != NULL ? line->content : "");
+        }
+        if (line->text == NULL || line->content == NULL || line->chat_type == NULL) ok = false;
+    }
+done:
+    free(body.last_seen);
+    free(filter.mask);
+    free(unsigned_text);
+    free(sender_text);
+    free(target_text);
+    return ok;
+}
+
+/* profileless_chat: ClientPacketListener.handleDisguisedChat */
+static bool mc777_st_handle_disguised(McClientState *state, McReader *reader)
+{
+    char *message = NULL, *name = NULL, *target = NULL;
+    int32_t type_id = 0;
+    uint8_t has_target = 0U;
+    bool ok = mc777_st_read_component(reader, &message)
+        && mc_reader_varint(reader, &type_id) && type_id > 0
+        && mc777_st_read_component(reader, &name)
+        && mc_reader_u8(reader, &has_target) && has_target <= 1U;
+    if (ok && has_target == 1U) ok = mc777_st_read_component(reader, &target);
+    if (ok) ok = mc_reader_finish(reader);
+    const Mc777StChatType *type = ok ? mc777_st_chat_type(state, type_id - 1) : NULL;
+    if (ok && type == NULL) ok = false;
+    if (ok) {
+        Mc777StChatLine *line = mc777_st_chat_add(state);
+        line->kind = MC_CHAT_LINE_DISGUISED;
+        line->content = message; message = NULL;
+        line->sender = name; name = NULL;
+        line->chat_type = mc777_st_dupz(type->id != NULL ? type->id : "");
+        line->text = mc777_st_decorate(type, line->sender, target != NULL ? target : "",
+            line->content);
+        if (line->text == NULL || line->chat_type == NULL) ok = false;
+    }
+    free(message);
+    free(name);
+    free(target);
+    return ok;
+}
+
+/* hide_message (delete chat): ChatComponent.deleteMessage after the tracker
+ * stops waiting for it; without gui ticks the line is only marked deleted */
+static bool mc777_st_handle_delete_chat(McClientState *state, McReader *reader)
+{
+    unsigned char signature[MC777_ST_SIG];
+    if (!mc777_st_read_packed_signature(state, reader, signature)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    mc777_st_seen_ignore_pending(state, signature);
+    for (size_t i = 0U; i < state->chat_count; i++) {
+        if (state->chat[i].signature != NULL
+            && memcmp(state->chat[i].signature, signature, MC777_ST_SIG) == 0) {
+            state->chat[i].deleted = true;
+        }
+    }
+    return true;
+}
+
+static bool mc777_st_handle_system_chat(McClientState *state, McReader *reader)
+{
+    McClientboundSystemChat chat;
+    if (!mc_reader_clientbound_system_chat(reader, MC777_PROTOCOL, &chat)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    char *text = mc777_st_component(chat.content.data, chat.content.size);
+    if (text == NULL) return false;
+    if (chat.overlay) {
+        mc777_st_set(&state->overlay, text);
+        state->overlay_time = 60;
+        return true;
+    }
+    Mc777StChatLine *line = mc777_st_chat_add(state);
+    line->kind = MC_CHAT_LINE_SYSTEM;
+    line->text = text;
+    line->content = mc777_st_dupz(text);
+    line->sender = mc777_st_dupz("");
+    line->chat_type = mc777_st_dupz("");
+    return line->content != NULL && line->sender != NULL && line->chat_type != NULL;
+}
+
+
+/* ---- sending chat ---- */
+
+static bool mc777_st_command_info(const McClientState *state, const char *command,
+    bool *valid, bool *signable);
+
+static void mc777_st_write_instant_salt(Mc777StBuf *body, int64_t epoch_ms,
+    int64_t salt)
+{
+    mc777_st_buf_i64(body, epoch_ms);
+    mc777_st_buf_i64(body, salt);
+}
+
+/* ClientPacketListener.sendChat with SignedMessageChain.Encoder.UNSIGNED */
+bool mc_client_state_send_chat(McClientState *state, const char *message,
+    int64_t epoch_ms, int64_t salt, McError *error)
+{
+    if (state == NULL || message == NULL) {
+        mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    state->refusal[0] = '\0';
+    if (strlen(message) > 1024U) {
+        mc777_st_error(error, MC_ERROR_STRING_TOO_LARGE);
+        return false;
+    }
+    if (state->enforces_secure_chat) {
+        mc777_st_refuse(state, "the server enforces secure chat and this client cannot sign messages (no Mojang profile key)");
+        mc777_st_error(error, MC_ERROR_INVALID_STATE);
+        return false;
+    }
+    Mc777StBuf body = {0};
+    mc777_st_buf_utf(&body, message);
+    mc777_st_write_instant_salt(&body, epoch_ms, salt);
+    mc777_st_buf_byte(&body, 0U);                      /* no signature */
+    mc777_st_last_seen_update(state, &body);
+    if (body.failed) { free(body.data); mc777_st_error(error, MC_ERROR_OUT_OF_MEMORY); return false; }
+    mc777_st_send(state, MC777_ST_SB_CHAT, &body);
+    free(body.data);
+    return true;
+}
+
+/* ClientPacketListener.sendCommand */
+bool mc_client_state_send_command(McClientState *state, const char *command,
+    int64_t epoch_ms, int64_t salt, McError *error)
+{
+    if (state == NULL || command == NULL) {
+        mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    state->refusal[0] = '\0';
+    bool valid = false, signable = false;
+    (void)mc777_st_command_info(state, command, &valid, &signable);
+    if (signable && state->enforces_secure_chat) {
+        mc777_st_refuse(state, "the command has a signable argument, the server enforces secure chat and this client cannot sign (no Mojang profile key)");
+        mc777_st_error(error, MC_ERROR_INVALID_STATE);
+        return false;
+    }
+    Mc777StBuf body = {0};
+    mc777_st_buf_utf(&body, command);
+    if (!signable) {
+        mc777_st_send(state, MC777_ST_SB_COMMAND, &body);
+    } else {
+        mc777_st_write_instant_salt(&body, epoch_ms, salt);
+        mc777_st_buf_varint(&body, 0);                 /* no argument signatures */
+        mc777_st_last_seen_update(state, &body);
+        mc777_st_send(state, MC777_ST_SB_COMMAND_SIGNED, &body);
+    }
+    const bool ok = !body.failed;
+    free(body.data);
+    if (!ok) mc777_st_error(error, MC_ERROR_OUT_OF_MEMORY);
+    return ok;
+}
+
+/* ChatScreen.handleChatInput: filter, normalizeSpace, trim to 256 chars */
+bool mc_client_state_send_chat_input(McClientState *state, const char *input,
+    int64_t epoch_ms, int64_t salt, McError *error)
+{
+    if (state == NULL || input == NULL) {
+        mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    const size_t length = strlen(input);
+    char *text = malloc(length + 1U);
+    if (text == NULL) { mc777_st_error(error, MC_ERROR_OUT_OF_MEMORY); return false; }
+    size_t used = 0U;
+    bool pending_space = false;
+    size_t units = 0U;
+    for (size_t i = 0U; i < length; i++) {
+        const unsigned char c = (unsigned char)input[i];
+        if (c == 0xC2U && i + 1U < length && (unsigned char)input[i + 1U] == 0xA7U) {
+            i++;                                       /* section sign */
+            continue;
+        }
+        if (c < 32U || c == 127U) continue;            /* isAllowedChatCharacter */
+        const bool space = c == ' '
+            || (c == 0xC2U && i + 1U < length && (unsigned char)input[i + 1U] == 0xA0U);
+        if (space) {
+            if (c == 0xC2U) i++;
+            pending_space = used != 0U;                /* trim, then collapse */
+            continue;
+        }
+        size_t width = c < 0x80U ? 1U : c < 0xE0U ? 2U : c < 0xF0U ? 3U : 4U;
+        if (i + width > length) width = length - i;
+        const size_t cost = width == 4U ? 2U : 1U;
+        if (units + cost + (pending_space ? 1U : 0U) > 256U) break;
+        if (pending_space) { text[used++] = ' '; units++; pending_space = false; }
+        memcpy(text + used, input + i, width);
+        used += width;
+        units += cost;
+        i += width - 1U;
+    }
+    text[used] = '\0';
+    bool ok = true;
+    if (used != 0U) {
+        ok = text[0] == '/'
+            ? mc_client_state_send_command(state, text + 1, epoch_ms, salt, error)
+            : mc_client_state_send_chat(state, text, epoch_ms, salt, error);
+    }
+    free(text);
+    return ok;
+}
+
+/* ---- hud: action bar and titles ---- */
+
+void mc_client_state_tick(McClientState *state)
+{
+    if (state == NULL) return;
+    if (state->overlay_time > 0) state->overlay_time--;
+    if (state->title_time > 0) {
+        state->title_time--;
+        if (state->title_time <= 0) {
+            mc777_st_set(&state->title, NULL);
+            mc777_st_set(&state->subtitle, NULL);
+        }
+    }
+}
+
+static bool mc777_st_handle_text(McReader *reader, char **text)
+{
+    char *flat = NULL;
+    if (!mc777_st_read_component(reader, &flat)) return false;
+    if (!mc_reader_finish(reader)) { free(flat); return false; }
+    *text = flat;
+    return true;
+}
+
+static bool mc777_st_handle_hud(McClientState *state, int32_t packet_id,
+    McReader *reader)
+{
+    char *text = NULL;
+    switch (packet_id) {
+    case MC777_ST_CB_ACTION_BAR:
+        if (!mc777_st_handle_text(reader, &text)) return false;
+        mc777_st_set(&state->overlay, text);
+        state->overlay_time = 60;              /* Hud.setOverlayMessage */
+        return true;
+    case MC777_ST_CB_TITLE:
+        if (!mc777_st_handle_text(reader, &text)) return false;
+        mc777_st_set(&state->title, text);
+        state->title_time = state->fade_in + state->stay + state->fade_out;
+        return true;
+    case MC777_ST_CB_SUBTITLE:
+        if (!mc777_st_handle_text(reader, &text)) return false;
+        mc777_st_set(&state->subtitle, text);
+        return true;
+    case MC777_ST_CB_TITLE_TIMES: {
+        int32_t in = 0, stay = 0, out = 0;
+        if (!mc_reader_i32(reader, &in) || !mc_reader_i32(reader, &stay)
+            || !mc_reader_i32(reader, &out) || !mc_reader_finish(reader)) {
+            return false;
+        }
+        if (in >= 0) state->fade_in = in;
+        if (stay >= 0) state->stay = stay;
+        if (out >= 0) state->fade_out = out;
+        if (state->title_time > 0) {
+            state->title_time = state->fade_in + state->stay + state->fade_out;
+        }
+        return true;
+    }
+    default: {                                 /* clear_titles */
+        uint8_t reset = 0U;
+        if (!mc_reader_u8(reader, &reset) || reset > 1U || !mc_reader_finish(reader)) return false;
+        mc777_st_set(&state->title, NULL);
+        mc777_st_set(&state->subtitle, NULL);
+        state->title_time = 0;
+        if (reset == 1U) { state->fade_in = 10; state->stay = 70; state->fade_out = 20; }
+        return true;
+    }
+    }
+}
+
+bool mc_client_state_overlay(const McClientState *state, const char **text,
+    int32_t *ticks_left)
+{
+    if (state == NULL || state->overlay == NULL || state->overlay_time <= 0) return false;
+    if (text != NULL) *text = state->overlay;
+    if (ticks_left != NULL) *ticks_left = state->overlay_time;
+    return true;
+}
+
+void mc_client_state_title(const McClientState *state, McTitleState *title)
+{
+    if (state == NULL || title == NULL) return;
+    title->title = state->title_time > 0 ? state->title : NULL;
+    title->subtitle = state->title_time > 0 ? state->subtitle : NULL;
+    title->ticks_left = state->title_time;
+    title->fade_in = state->fade_in;
+    title->stay = state->stay;
+    title->fade_out = state->fade_out;
+}
+
+/* ---- player list ---- */
+
+static Mc777StPlayer *mc777_st_find_player(const McClientState *state,
+    const McUuid *id)
+{
+    for (size_t i = 0U; i < state->player_count; i++) {
+        if (memcmp(state->players[i].id.bytes, id->bytes, 16U) == 0) {
+            return &state->players[i];
+        }
+    }
+    return NULL;
+}
+
+static void mc777_st_player_free(Mc777StPlayer *player)
+{
+    free(player->name);
+    free(player->display);
+}
+
+/* ClientboundPlayerInfoUpdatePacket, read with the codec's own rules: the
+ * list order and the latency are plain VarInts (negative values included),
+ * which the LOW typed decoder rejects */
+static bool mc777_st_handle_player_info(McClientState *state, McReader *reader)
+{
+    uint8_t mask = 0U;
+    int32_t count = 0;
+    if (!mc_reader_u8(reader, &mask) || !mc_reader_varint(reader, &count) || count < 0
+        || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    /* decode everything first, so a malformed packet changes nothing */
+    typedef struct {
+        McUuid id;
+        char *name, *display;
+        bool has_name, has_display, has_session;
+        int32_t mode, latency, order;
+        bool listed, hat;
+    } Row;
+    Row *rows = calloc((size_t)count + 1U, sizeof(*rows));
+    if (rows == NULL) return false;
+    bool ok = true;
+    for (int32_t i = 0; i < count && ok; i++) {
+        Row *row = &rows[i];
+        ok = mc_reader_uuid(reader, &row->id);
+        if (ok && (mask & 1U) != 0U) {
+            McBytes name;
+            int32_t properties = 0;
+            ok = mc_reader_string_bounded(reader, 16U, &name) && name.size != 0U
+                && mc_reader_varint(reader, &properties) && properties >= 0
+                && (size_t)properties <= mc_reader_remaining(reader);
+            for (int32_t k = 0; ok && k < properties; k++) {
+                McBytes text;
+                uint8_t signed_value = 0U;
+                ok = mc_reader_string(reader, &text) && mc_reader_string(reader, &text)
+                    && mc_reader_u8(reader, &signed_value) && signed_value <= 1U
+                    && (signed_value == 0U || mc_reader_string(reader, &text));
+            }
+            if (ok) { row->name = mc777_st_dup(name.data, name.size); row->has_name = true; ok = row->name != NULL; }
+        }
+        if (ok && (mask & 2U) != 0U) {
+            uint8_t present = 0U;
+            ok = mc_reader_u8(reader, &present) && present <= 1U;
+            if (ok && present == 1U) {
+                McUuid session;
+                int64_t expires = 0;
+                int32_t key_size = 0, signature_size = 0;
+                McBytes bytes;
+                ok = mc_reader_uuid(reader, &session) && mc_reader_i64(reader, &expires)
+                    && mc_reader_varint(reader, &key_size) && key_size >= 0 && key_size <= 512
+                    && mc_reader_bytes(reader, (size_t)key_size, &bytes)
+                    && mc_reader_varint(reader, &signature_size) && signature_size >= 0
+                    && signature_size <= 4096 && mc_reader_bytes(reader, (size_t)signature_size, &bytes);
+                row->has_session = ok;
+            }
+        }
+        if (ok && (mask & 4U) != 0U) ok = mc_reader_varint(reader, &row->mode);
+        if (ok && (mask & 8U) != 0U) {
+            uint8_t listed = 0U;
+            ok = mc_reader_u8(reader, &listed) && listed <= 1U;
+            row->listed = listed == 1U;
+        }
+        if (ok && (mask & 16U) != 0U) ok = mc_reader_varint(reader, &row->latency);
+        if (ok && (mask & 32U) != 0U) {
+            uint8_t present = 0U;
+            ok = mc_reader_u8(reader, &present) && present <= 1U;
+            if (ok && present == 1U) {
+                ok = mc777_st_read_component(reader, &row->display);
+                row->has_display = ok;
+            }
+        }
+        if (ok && (mask & 64U) != 0U) ok = mc_reader_varint(reader, &row->order);
+        if (ok && (mask & 128U) != 0U) ok = mc_reader_bool(reader, &row->hat);
+    }
+    ok = ok && mc_reader_finish(reader);
+    for (int32_t i = 0; ok && i < count; i++) {
+        Row *row = &rows[i];
+        Mc777StPlayer *player = mc777_st_find_player(state, &row->id);
+        if (row->has_name && player == NULL) {
+            /* putIfAbsent(profileId, new PlayerInfo(profile)) */
+            if (!mc777_st_reserve((void **)&state->players, &state->player_cap,
+                    sizeof(*state->players), state->player_count + 1U)) {
+                ok = false;
+                break;
+            }
+            player = &state->players[state->player_count++];
+            memset(player, 0, sizeof(*player));
+            player->id = row->id;
+            player->name = row->name;
+            row->name = NULL;
+            player->hat = true;                /* PlayerInfo.showHat default */
+        }
+        if (player == NULL) continue;          /* "Ignoring player info update for unknown player" */
+        if ((mask & 2U) != 0U) player->session = row->has_session;
+        if ((mask & 4U) != 0U) player->mode = row->mode >= 0 && row->mode <= 3 ? row->mode : 0;
+        if ((mask & 8U) != 0U) player->listed = row->listed;
+        if ((mask & 16U) != 0U) player->latency = row->latency;
+        if ((mask & 32U) != 0U) {
+            mc777_st_set(&player->display, row->has_display ? row->display : NULL);
+            row->display = NULL;
+        }
+        if ((mask & 64U) != 0U) player->order = row->order;
+        if ((mask & 128U) != 0U) player->hat = row->hat;
+    }
+    for (int32_t i = 0; i < count; i++) { free(rows[i].name); free(rows[i].display); }
+    free(rows);
+    return ok;
+}
+
+static bool mc777_st_handle_player_remove(McClientState *state, McReader *reader)
+{
+    McClientboundPlayerRemove packet;
+    McUuidIterator iterator;
+    if (!mc_reader_clientbound_player_remove(reader, MC777_PROTOCOL, &packet)
+        || !mc_reader_finish(reader) || !mc_player_remove_iterator(&packet, &iterator)) {
+        return false;
+    }
+    McUuid id;
+    while (mc_uuid_iterator_next(&iterator, &id)) {
+        for (size_t i = 0U; i < state->player_count; i++) {
+            if (memcmp(state->players[i].id.bytes, id.bytes, 16U) == 0) {
+                mc777_st_player_free(&state->players[i]);
+                memmove(&state->players[i], &state->players[i + 1U],
+                    (state->player_count - i - 1U) * sizeof(state->players[0]));
+                state->player_count--;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+static bool mc777_st_handle_tab_list(McClientState *state, McReader *reader)
+{
+    char *header = NULL, *footer = NULL;
+    if (!mc777_st_read_component(reader, &header)
+        || !mc777_st_read_component(reader, &footer) || !mc_reader_finish(reader)) {
+        free(header);
+        free(footer);
+        return false;
+    }
+    /* header().getString().isEmpty() ? null : header */
+    if (header[0] == '\0') { free(header); header = NULL; }
+    if (footer[0] == '\0') { free(footer); footer = NULL; }
+    mc777_st_set(&state->header, header);
+    mc777_st_set(&state->footer, footer);
+    return true;
+}
+
+/* ---- scoreboard ---- */
+
+static Mc777StObjective *mc777_st_find_objective(const McClientState *state,
+    const char *name)
+{
+    for (size_t i = 0U; i < state->objective_count; i++) {
+        if (strcmp(state->objectives[i].name, name) == 0) return &state->objectives[i];
+    }
+    return NULL;
+}
+
+static void mc777_st_score_free(Mc777StScore *score)
+{
+    free(score->owner);
+    free(score->objective);
+    free(score->display);
+    free(score->format_text);
+}
+
+static void mc777_st_remove_score_at(McClientState *state, size_t index)
+{
+    mc777_st_score_free(&state->scores[index]);
+    memmove(&state->scores[index], &state->scores[index + 1U],
+        (state->score_count - index - 1U) * sizeof(state->scores[0]));
+    state->score_count--;
+}
+
+/* number format of an objective or score: kind and fixed text */
+static bool mc777_st_number_format(int32_t format, const McBytes *component,
+    bool has_component, char **text)
+{
+    *text = NULL;
+    if (format == 2 && has_component) {
+        *text = mc777_st_component(component->data, component->size);
+        return *text != NULL;
+    }
+    return true;
+}
+
+static bool mc777_st_handle_objective(McClientState *state, McReader *reader)
+{
+    McScoreboardObjective packet;
+    if (!mc_reader_scoreboard_objective(reader, MC777_PROTOCOL, &packet)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    char *name = mc777_st_dup(packet.objective_name.data, packet.objective_name.size);
+    if (name == NULL) return false;
+    Mc777StObjective *objective = mc777_st_find_objective(state, name);
+    if (packet.action == 1U) {                   /* Scoreboard.removeObjective */
+        if (objective != NULL) {
+            for (size_t i = 0U; i < MC777_ST_SLOTS; i++) {
+                if (state->slots[i] != NULL && strcmp(state->slots[i], name) == 0) {
+                    mc777_st_set(&state->slots[i], NULL);
+                }
+            }
+            for (size_t i = state->score_count; i > 0U; i--) {
+                if (strcmp(state->scores[i - 1U].objective, name) == 0) {
+                    mc777_st_remove_score_at(state, i - 1U);
+                }
+            }
+            free(objective->name);
+            free(objective->display);
+            free(objective->format_text);
+            const size_t index = (size_t)(objective - state->objectives);
+            memmove(objective, objective + 1,
+                (state->objective_count - index - 1U) * sizeof(*objective));
+            state->objective_count--;
+        }
+        free(name);
+        return true;
+    }
+    char *display = mc777_st_component(packet.display_name.data, packet.display_name.size);
+    char *format_text = NULL;
+    if (display == NULL
+        || !mc777_st_number_format(packet.number_format, &packet.number_format_component,
+            packet.has_number_format_component, &format_text)) {
+        free(name);
+        free(display);
+        return false;
+    }
+    const int32_t format = packet.has_number_format ? packet.number_format : -1;
+    const int32_t render = packet.render_type == 1 ? 1 : 0;   /* ByIdMap ZERO */
+    if (objective == NULL && packet.action == 0U) {
+        if (!mc777_st_reserve((void **)&state->objectives, &state->objective_cap,
+                sizeof(*state->objectives), state->objective_count + 1U)) {
+            free(name); free(display); free(format_text);
+            return false;
+        }
+        objective = &state->objectives[state->objective_count++];
+        memset(objective, 0, sizeof(*objective));
+        objective->name = name;
+        name = NULL;
+    }
+    if (objective != NULL) {
+        mc777_st_set(&objective->display, display);
+        mc777_st_set(&objective->format_text, format_text);
+        objective->render = render;
+        objective->format = format;
+    } else {
+        free(display);
+        free(format_text);
+    }
+    free(name);
+    return true;
+}
+
+static bool mc777_st_handle_score(McClientState *state, McReader *reader)
+{
+    McScoreboardScore packet;
+    if (!mc_reader_scoreboard_score(reader, MC777_PROTOCOL, &packet)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    char *owner = mc777_st_dup(packet.entry_name.data, packet.entry_name.size);
+    char *name = mc777_st_dup(packet.objective_name.data, packet.objective_name.size);
+    char *display = NULL, *format_text = NULL;
+    bool ok = owner != NULL && name != NULL;
+    if (ok && packet.has_display_name) {
+        display = mc777_st_component(packet.display_name.data, packet.display_name.size);
+        ok = display != NULL;
+    }
+    if (ok) {
+        ok = mc777_st_number_format(packet.number_format,
+            &packet.number_format_component, packet.has_number_format_component,
+            &format_text);
+    }
+    if (!ok || mc777_st_find_objective(state, name) == NULL) {
+        /* "Received packet for unknown scoreboard objective" */
+        free(owner); free(name); free(display); free(format_text);
+        return ok;
+    }
+    Mc777StScore *score = NULL;
+    for (size_t i = 0U; i < state->score_count && score == NULL; i++) {
+        if (strcmp(state->scores[i].owner, owner) == 0
+            && strcmp(state->scores[i].objective, name) == 0) {
+            score = &state->scores[i];
+        }
+    }
+    if (score == NULL) {
+        if (!mc777_st_reserve((void **)&state->scores, &state->score_cap,
+                sizeof(*state->scores), state->score_count + 1U)) {
+            free(owner); free(name); free(display); free(format_text);
+            return false;
+        }
+        score = &state->scores[state->score_count++];
+        memset(score, 0, sizeof(*score));
+        score->owner = owner;
+        score->objective = name;
+        owner = NULL;
+        name = NULL;
+    }
+    score->value = packet.value;
+    mc777_st_set(&score->display, display);
+    mc777_st_set(&score->format_text, format_text);
+    score->format = packet.has_number_format ? packet.number_format : -1;
+    free(owner);
+    free(name);
+    return true;
+}
+
+static bool mc777_st_handle_reset_score(McClientState *state, McReader *reader)
+{
+    McScoreboardReset packet;
+    if (!mc_reader_scoreboard_reset(reader, MC777_PROTOCOL, &packet)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    char *owner = mc777_st_dup(packet.entry_name.data, packet.entry_name.size);
+    char *name = packet.has_objective_name
+        ? mc777_st_dup(packet.objective_name.data, packet.objective_name.size) : NULL;
+    if (owner == NULL || (packet.has_objective_name && name == NULL)) {
+        free(owner); free(name);
+        return false;
+    }
+    if (!packet.has_objective_name || mc777_st_find_objective(state, name) != NULL) {
+        for (size_t i = state->score_count; i > 0U; i--) {
+            const Mc777StScore *score = &state->scores[i - 1U];
+            if (strcmp(score->owner, owner) == 0
+                && (name == NULL || strcmp(score->objective, name) == 0)) {
+                mc777_st_remove_score_at(state, i - 1U);
+            }
+        }
+    }
+    free(owner);
+    free(name);
+    return true;
+}
+
+static bool mc777_st_handle_display(McClientState *state, McReader *reader)
+{
+    McScoreboardDisplay packet;
+    if (!mc_reader_scoreboard_display(reader, MC777_PROTOCOL, &packet)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    char *name = mc777_st_dup(packet.objective_name.data, packet.objective_name.size);
+    if (name == NULL) return false;
+    /* DisplaySlot.BY_ID with ZERO out of range; an unknown objective clears */
+    const size_t slot = packet.slot >= 0 && packet.slot < MC777_ST_SLOTS
+        ? (size_t)packet.slot : 0U;
+    if (name[0] == '\0' || mc777_st_find_objective(state, name) == NULL) {
+        free(name);
+        name = NULL;
+    }
+    mc777_st_set(&state->slots[slot], name);
+    return true;
+}
+
+size_t mc_client_state_objective_count(const McClientState *state)
+{
+    return state != NULL ? state->objective_count : 0U;
+}
+
+bool mc_client_state_objective_at(const McClientState *state, size_t index,
+    McObjectiveInfo *info)
+{
+    if (state == NULL || info == NULL || index >= state->objective_count) return false;
+    const Mc777StObjective *objective = &state->objectives[index];
+    info->name = objective->name;
+    info->display_name = objective->display != NULL ? objective->display : "";
+    info->render_type = objective->render;
+    info->number_format = objective->format;
+    info->number_format_text = objective->format_text;
+    return true;
+}
+
+static void mc777_st_fill_score(const Mc777StScore *score, McScoreInfo *info)
+{
+    info->owner = score->owner;
+    info->objective = score->objective;
+    info->value = score->value;
+    info->display = score->display;
+    info->number_format = score->format;
+    info->number_format_text = score->format_text;
+}
+
+size_t mc_client_state_score_count(const McClientState *state,
+    const char *objective)
+{
+    if (state == NULL) return 0U;
+    size_t count = 0U;
+    for (size_t i = 0U; i < state->score_count; i++) {
+        if (objective == NULL || strcmp(state->scores[i].objective, objective) == 0) count++;
+    }
+    return count;
+}
+
+bool mc_client_state_score_at(const McClientState *state, const char *objective,
+    size_t index, McScoreInfo *info)
+{
+    if (state == NULL || info == NULL) return false;
+    size_t seen = 0U;
+    for (size_t i = 0U; i < state->score_count; i++) {
+        if (objective != NULL && strcmp(state->scores[i].objective, objective) != 0) continue;
+        if (seen++ == index) {
+            mc777_st_fill_score(&state->scores[i], info);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mc_client_state_score(const McClientState *state, const char *owner,
+    const char *objective, McScoreInfo *info)
+{
+    if (state == NULL || owner == NULL || objective == NULL || info == NULL) return false;
+    for (size_t i = 0U; i < state->score_count; i++) {
+        if (strcmp(state->scores[i].owner, owner) == 0
+            && strcmp(state->scores[i].objective, objective) == 0) {
+            mc777_st_fill_score(&state->scores[i], info);
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *mc_client_state_display_slot(const McClientState *state, int32_t slot)
+{
+    if (state == NULL || slot < 0 || slot >= MC777_ST_SLOTS) return NULL;
+    return state->slots[slot];
+}
+
+/* ---- teams (the level's PlayerTeams, kept by the entity layer) ---- */
+
+static const Mc777EntWorld *mc777_st_teams(const McClientState *state)
+{
+    return state != NULL && state->world != NULL ? state->world->ent : NULL;
+}
+
+/* the index-th used team */
+static const Mc777EntTeam *mc777_st_team_at(const Mc777EntWorld *ent, size_t index,
+    int *slot)
+{
+    size_t seen = 0U;
+    for (int i = 0; i < MC777_ENT_MAX_TEAMS; i++) {
+        if (!ent->teams[i].used) continue;
+        if (seen++ == index) {
+            if (slot != NULL) *slot = i;
+            return &ent->teams[i];
+        }
+    }
+    return NULL;
+}
+
+size_t mc_client_state_team_count(const McClientState *state)
+{
+    const Mc777EntWorld *ent = mc777_st_teams(state);
+    size_t count = 0U;
+    if (ent == NULL) return 0U;
+    for (int i = 0; i < MC777_ENT_MAX_TEAMS; i++) {
+        if (ent->teams[i].used) count++;
+    }
+    return count;
+}
+
+static size_t mc777_st_team_members(const Mc777EntWorld *ent, int slot)
+{
+    size_t count = 0U;
+    for (size_t i = 0U; i < ent->member_count; i++) {
+        if (ent->members[i].team == (int8_t)slot) count++;
+    }
+    return count;
+}
+
+bool mc_client_state_team_at(const McClientState *state, size_t index,
+    McTeamInfo *info)
+{
+    const Mc777EntWorld *ent = mc777_st_teams(state);
+    int slot = 0;
+    const Mc777EntTeam *team = ent != NULL && info != NULL
+        ? mc777_st_team_at(ent, index, &slot) : NULL;
+    if (team == NULL) return false;
+    info->name = team->name;
+    info->display_name = team->display;
+    info->prefix = team->prefix;
+    info->suffix = team->suffix;
+    info->color = team->color;
+    info->collision_rule = team->collision_rule;
+    info->nametag_visibility = team->nametag;
+    info->options = team->options;
+    info->member_count = mc777_st_team_members(ent, slot);
+    return true;
+}
+
+const char *mc_client_state_team_member(const McClientState *state,
+    size_t team_index, size_t member_index)
+{
+    const Mc777EntWorld *ent = mc777_st_teams(state);
+    int slot = 0;
+    if (ent == NULL || mc777_st_team_at(ent, team_index, &slot) == NULL) return NULL;
+    size_t seen = 0U;
+    for (size_t i = 0U; i < ent->member_count; i++) {
+        if (ent->members[i].team == (int8_t)slot && seen++ == member_index) {
+            return ent->members[i].player;
+        }
+    }
+    return NULL;
+}
+
+const char *mc_client_state_team_of(const McClientState *state,
+    const char *player_name)
+{
+    const Mc777EntWorld *ent = mc777_st_teams(state);
+    if (ent == NULL || player_name == NULL) return NULL;
+    const int slot = mc777_ent_team_of_name(state->world, player_name);
+    return slot >= 0 ? ent->teams[slot].name : NULL;
+}
+
+/* ---- tab list order and names ---- */
+
+/* String.compareToIgnoreCase */
+static int mc777_st_compare_ignore_case(const char *a, const char *b)
+{
+    for (; *a != '\0' && *b != '\0'; a++, b++) {
+        int ca = (unsigned char)*a, cb = (unsigned char)*b;
+        if (ca >= 'a' && ca <= 'z') ca -= 32;
+        if (cb >= 'a' && cb <= 'z') cb -= 32;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return ca - cb;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static const char *mc777_st_player_team_name(const McClientState *state,
+    const Mc777StPlayer *player)
+{
+    const char *name = mc_client_state_team_of(state, player->name);
+    return name != NULL ? name : "";
+}
+
+/* PlayerTabOverlay.PLAYER_COMPARATOR */
+static int mc777_st_player_compare(const McClientState *state,
+    const Mc777StPlayer *a, const Mc777StPlayer *b)
+{
+    if (a->order != b->order) return a->order > b->order ? -1 : 1;
+    const int sa = a->mode == 3 ? 1 : 0, sb = b->mode == 3 ? 1 : 0;
+    if (sa != sb) return sa - sb;
+    const int team = strcmp(mc777_st_player_team_name(state, a),
+        mc777_st_player_team_name(state, b));
+    if (team != 0) return team;
+    return mc777_st_compare_ignore_case(a->name, b->name);
+}
+
+size_t mc_client_state_tab_list(const McClientState *state, McUuid *ids,
+    size_t capacity)
+{
+    if (state == NULL) return 0U;
+    const Mc777StPlayer **rows = malloc((state->player_count + 1U) * sizeof(*rows));
+    if (rows == NULL) return 0U;
+    size_t count = 0U;
+    for (size_t i = 0U; i < state->player_count; i++) {
+        if (state->players[i].listed) rows[count++] = &state->players[i];
+    }
+    /* stable insertion sort (Stream.sorted is stable) */
+    for (size_t i = 1U; i < count; i++) {
+        const Mc777StPlayer *value = rows[i];
+        size_t j = i;
+        while (j > 0U && mc777_st_player_compare(state, rows[j - 1U], value) > 0) {
+            rows[j] = rows[j - 1U];
+            j--;
+        }
+        rows[j] = value;
+    }
+    if (count > 80U) count = 80U;
+    if (ids != NULL) {
+        for (size_t i = 0U; i < count && i < capacity; i++) ids[i] = rows[i]->id;
+    }
+    free(rows);
+    return count;
+}
+
+bool mc_client_state_tab_name(const McClientState *state, const McUuid *id,
+    char *out, size_t size)
+{
+    if (state == NULL || id == NULL || out == NULL || size == 0U) return false;
+    const Mc777StPlayer *player = mc777_st_find_player(state, id);
+    if (player == NULL) return false;
+    if (player->display != NULL) {
+        (void)snprintf(out, size, "%s", player->display);
+        return true;
+    }
+    /* PlayerTeam.formatNameForTeam: prefix + name + suffix */
+    const char *prefix = "", *suffix = "";
+    const Mc777EntWorld *ent = mc777_st_teams(state);
+    if (ent != NULL) {
+        const int slot = mc777_ent_team_of_name(state->world, player->name);
+        if (slot >= 0) { prefix = ent->teams[slot].prefix; suffix = ent->teams[slot].suffix; }
+    }
+    (void)snprintf(out, size, "%s%s%s", prefix, player->name, suffix);
+    return true;
+}
+
+void mc_client_state_tab_header_footer(const McClientState *state,
+    const char **header, const char **footer)
+{
+    if (header != NULL) *header = state != NULL ? state->header : NULL;
+    if (footer != NULL) *footer = state != NULL ? state->footer : NULL;
+}
+
+size_t mc_client_state_player_count(const McClientState *state)
+{
+    return state != NULL ? state->player_count : 0U;
+}
+
+static void mc777_st_fill_player(const Mc777StPlayer *player, McPlayerEntry *entry)
+{
+    entry->id = player->id;
+    entry->name = player->name;
+    entry->display_name = player->display;
+    entry->game_mode = player->mode;
+    entry->latency = player->latency;
+    entry->list_order = player->order;
+    entry->listed = player->listed;
+    entry->show_hat = player->hat;
+    entry->has_chat_session = player->session;
+}
+
+bool mc_client_state_player_at(const McClientState *state, size_t index,
+    McPlayerEntry *entry)
+{
+    if (state == NULL || entry == NULL || index >= state->player_count) return false;
+    mc777_st_fill_player(&state->players[index], entry);
+    return true;
+}
+
+bool mc_client_state_player_by_id(const McClientState *state, const McUuid *id,
+    McPlayerEntry *entry)
+{
+    if (state == NULL || id == NULL || entry == NULL) return false;
+    const Mc777StPlayer *player = mc777_st_find_player(state, id);
+    if (player == NULL) return false;
+    mc777_st_fill_player(player, entry);
+    return true;
+}
+
+/* ---- boss bars ---- */
+
+static Mc777StBoss *mc777_st_find_boss(McClientState *state, const McUuid *id)
+{
+    for (size_t i = 0U; i < state->boss_count; i++) {
+        if (memcmp(state->bosses[i].id.bytes, id->bytes, 16U) == 0) return &state->bosses[i];
+    }
+    return NULL;
+}
+
+/* LerpingBossEvent.getProgress */
+static float mc777_st_boss_progress(const McClientState *state,
+    const Mc777StBoss *boss)
+{
+    const int64_t since = state->now_ms - boss->set_ms;
+    float delta = (float)since / 100.0F;
+    delta = delta < 0.0F ? 0.0F : delta > 1.0F ? 1.0F : delta;
+    return boss->from + delta * (boss->target - boss->from);
+}
+
+static bool mc777_st_handle_boss(McClientState *state, McReader *reader)
+{
+    McUuid id;
+    int32_t operation = 0;
+    if (!mc_reader_uuid(reader, &id) || !mc_reader_varint(reader, &operation)) return false;
+    Mc777StBoss *boss = mc777_st_find_boss(state, &id);
+    switch (operation) {
+    case 0: {                                    /* add */
+        char *name = NULL;
+        float progress = 0.0F;
+        int32_t color = 0, overlay = 0;
+        uint8_t flags = 0U;
+        if (!mc777_st_read_component(reader, &name) || !mc_reader_float(reader, &progress)
+            || !mc_reader_varint(reader, &color) || !mc_reader_varint(reader, &overlay)
+            || !mc_reader_u8(reader, &flags) || !mc_reader_finish(reader)) {
+            free(name);
+            return false;
+        }
+        if (boss == NULL) {
+            if (!mc777_st_reserve((void **)&state->bosses, &state->boss_cap,
+                    sizeof(*state->bosses), state->boss_count + 1U)) {
+                free(name);
+                return false;
+            }
+            boss = &state->bosses[state->boss_count++];
+        } else {
+            free(boss->name);                    /* events.put replaces, keeping the slot */
+        }
+        memset(boss, 0, sizeof(*boss));
+        boss->id = id;
+        boss->name = name;
+        boss->from = boss->target = progress;
+        boss->set_ms = state->now_ms;
+        boss->color = color;
+        boss->overlay = overlay;
+        boss->darken = (flags & 1U) != 0U;
+        boss->music = (flags & 2U) != 0U;
+        boss->fog = (flags & 4U) != 0U;
+        return true;
+    }
+    case 1:                                      /* remove */
+        if (!mc_reader_finish(reader)) return false;
+        if (boss != NULL) {
+            free(boss->name);
+            const size_t index = (size_t)(boss - state->bosses);
+            memmove(boss, boss + 1, (state->boss_count - index - 1U) * sizeof(*boss));
+            state->boss_count--;
+        }
+        return true;
+    case 2: {                                    /* update progress */
+        float progress = 0.0F;
+        if (!mc_reader_float(reader, &progress) || !mc_reader_finish(reader)) return false;
+        if (boss != NULL) {
+            boss->from = mc777_st_boss_progress(state, boss);
+            boss->target = progress;
+            boss->set_ms = state->now_ms;
+        }
+        return true;
+    }
+    case 3: {                                    /* update name */
+        char *name = NULL;
+        if (!mc777_st_handle_text(reader, &name)) return false;
+        if (boss != NULL) mc777_st_set(&boss->name, name); else free(name);
+        return true;
+    }
+    case 4: {                                    /* update style */
+        int32_t color = 0, overlay = 0;
+        if (!mc_reader_varint(reader, &color) || !mc_reader_varint(reader, &overlay)
+            || !mc_reader_finish(reader)) {
+            return false;
+        }
+        if (boss != NULL) { boss->color = color; boss->overlay = overlay; }
+        return true;
+    }
+    case 5: {                                    /* update properties */
+        uint8_t flags = 0U;
+        if (!mc_reader_u8(reader, &flags) || !mc_reader_finish(reader)) return false;
+        if (boss != NULL) {
+            boss->darken = (flags & 1U) != 0U;
+            boss->music = (flags & 2U) != 0U;
+            boss->fog = (flags & 4U) != 0U;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+size_t mc_client_state_boss_bar_count(const McClientState *state)
+{
+    return state != NULL ? state->boss_count : 0U;
+}
+
+bool mc_client_state_boss_bar_at(const McClientState *state, size_t index,
+    McBossBar *bar)
+{
+    if (state == NULL || bar == NULL || index >= state->boss_count) return false;
+    const Mc777StBoss *boss = &state->bosses[index];
+    bar->id = boss->id;
+    bar->name = boss->name;
+    bar->progress = boss->target;
+    bar->color = boss->color;
+    bar->overlay = boss->overlay;
+    bar->darken_screen = boss->darken;
+    bar->play_music = boss->music;
+    bar->create_world_fog = boss->fog;
+    return true;
+}
+
+float mc_client_state_boss_bar_progress(const McClientState *state, size_t index)
+{
+    if (state == NULL || index >= state->boss_count) return 0.0F;
+    return mc777_st_boss_progress(state, &state->bosses[index]);
+}
+
+/* ---- registry value skipping: ItemStackTemplate, SlotDisplay, Ingredient ---- */
+
+/* DataComponentPatch: added count, removed count, added values, removed types */
+static bool mc777_st_skip_patch(McReader *reader)
+{
+    int32_t added = 0, removed = 0;
+    if (!mc_reader_varint(reader, &added) || !mc_reader_varint(reader, &removed)
+        || added < 0 || removed < 0 || (uint32_t)added + (uint32_t)removed > MC_MAX_ITEM_COMPONENT_COUNT) {
+        return false;
+    }
+    for (int32_t i = 0; i < added; i++) {
+        if (!skip_slot_component(reader, MC777_PROTOCOL, 0U)) return false;
+    }
+    for (int32_t i = 0; i < removed; i++) {
+        if (!typed_read_component_type(reader, MC777_PROTOCOL)) return false;
+    }
+    return true;
+}
+
+/* ItemStackTemplate: item id, count, patch; returns the item id */
+static bool mc777_st_skip_template(McReader *reader, int32_t *item)
+{
+    int32_t id = 0, count = 0;
+    if (!mc_reader_varint(reader, &id) || !mc_reader_varint(reader, &count)) return false;
+    if (item != NULL) *item = id;
+    return mc777_st_skip_patch(reader);
+}
+
+static bool mc777_st_skip_holder_set(McReader *reader, int32_t **ids, size_t *count);
+
+/* SlotDisplay (registry order of SlotDisplays.bootstrap) */
+static bool mc777_st_skip_slot_display(McReader *reader, unsigned depth)
+{
+    int32_t type = 0, scratch = 0;
+    McBytes text;
+    if (depth > 16U || !mc_reader_varint(reader, &type)) return false;
+    switch (type) {
+    case 0: case 1: return true;                         /* empty, any_fuel */
+    case 2: return mc777_st_skip_slot_display(reader, depth + 1U);       /* with_any_potion */
+    case 3:                                              /* only_with_component */
+        return mc777_st_skip_slot_display(reader, depth + 1U)
+            && mc_reader_varint(reader, &scratch);
+    case 4: return mc_reader_varint(reader, &scratch);   /* item */
+    case 5: return mc777_st_skip_template(reader, NULL); /* item_stack */
+    case 6: return mc777_st_skip_holder_set(reader, NULL, NULL);   /* tag: HolderSet<Item> */
+    case 7: case 9:                                      /* dyed, with_remainder */
+        return mc777_st_skip_slot_display(reader, depth + 1U)
+            && mc777_st_skip_slot_display(reader, depth + 1U);
+    case 8: {                                            /* smithing_trim */
+        if (!mc777_st_skip_slot_display(reader, depth + 1U)
+            || !mc777_st_skip_slot_display(reader, depth + 1U)
+            || !mc_reader_varint(reader, &scratch) || scratch < 0) {
+            return false;
+        }
+        if (scratch == 0) {                              /* direct TrimPattern */
+            bool decal = false;
+            return mc_reader_string(reader, &text) && mc_reader_nbt(reader, false, NULL)
+                && mc_reader_bool(reader, &decal);
+        }
+        return true;
+    }
+    case 10: {                                           /* composite */
+        int32_t count = 0;
+        if (!mc_reader_varint(reader, &count) || count < 0
+            || (size_t)count > mc_reader_remaining(reader)) {
+            return false;
+        }
+        for (int32_t i = 0; i < count; i++) {
+            if (!mc777_st_skip_slot_display(reader, depth + 1U)) return false;
+        }
+        return true;
+    }
+    default: return false;
+    }
+}
+
+/* HolderSet<Item> (Ingredient.CONTENTS_STREAM_CODEC): 0 + tag key, or n + 1 ids */
+static bool mc777_st_skip_holder_set(McReader *reader, int32_t **ids, size_t *count)
+{
+    int32_t n = 0;
+    if (!mc_reader_varint(reader, &n) || n < 0) return false;
+    if (n == 0) {
+        McBytes tag;
+        if (count != NULL) *count = 0U;
+        return mc_reader_string(reader, &tag);
+    }
+    const size_t items = (size_t)n - 1U;
+    if (items > mc_reader_remaining(reader)) return false;
+    int32_t *list = ids != NULL ? malloc((items + 1U) * sizeof(*list)) : NULL;
+    if (ids != NULL && list == NULL) return false;
+    for (size_t i = 0U; i < items; i++) {
+        int32_t id = 0;
+        if (!mc_reader_varint(reader, &id)) { free(list); return false; }
+        if (list != NULL) list[i] = id;
+    }
+    if (ids != NULL) *ids = list;
+    if (count != NULL) *count = items;
+    return true;
+}
+
+/* ---- advancements ---- */
+
+static void mc777_st_adv_free(Mc777StAdv *adv)
+{
+    free(adv->id); free(adv->parent); free(adv->title); free(adv->description);
+    free(adv->background);
+    for (size_t i = 0U; i < adv->criteria_count; i++) free(adv->criteria[i]);
+    free(adv->criteria);
+    free(adv->obtained);
+    free(adv->groups);
+    free(adv->group_sizes);
+}
+
+static Mc777StAdv *mc777_st_find_adv(const McClientState *state, const char *id)
+{
+    for (size_t i = 0U; i < state->adv_count; i++) {
+        if (strcmp(state->advs[i].id, id) == 0) return &state->advs[i];
+    }
+    return NULL;
+}
+
+static void mc777_st_adv_remove(McClientState *state, size_t index)
+{
+    /* AdvancementTree.remove(node): the children go first */
+    char *id = mc777_st_dupz(state->advs[index].id);
+    if (id == NULL) return;
+    for (size_t i = 0U; i < state->adv_count; i++) {
+        if (state->advs[i].parent != NULL && strcmp(state->advs[i].parent, id) == 0) {
+            char *child = mc777_st_dupz(state->advs[i].id);
+            if (child != NULL) {
+                for (size_t k = 0U; k < state->adv_count; k++) {
+                    if (strcmp(state->advs[k].id, child) == 0) {
+                        mc777_st_adv_remove(state, k);
+                        break;
+                    }
+                }
+                free(child);
+            }
+            i = (size_t)-1;                 /* restart: the array shifted */
+        }
+    }
+    for (size_t i = 0U; i < state->adv_count; i++) {
+        if (strcmp(state->advs[i].id, id) == 0) {
+            mc777_st_adv_free(&state->advs[i]);
+            memmove(&state->advs[i], &state->advs[i + 1U],
+                (state->adv_count - i - 1U) * sizeof(state->advs[0]));
+            state->adv_count--;
+            break;
+        }
+    }
+    free(id);
+}
+
+static void mc777_st_advs_clear(McClientState *state)
+{
+    for (size_t i = 0U; i < state->adv_count; i++) mc777_st_adv_free(&state->advs[i]);
+    state->adv_count = 0U;
+}
+
+/* index of a requirement name, adding it when new */
+static bool mc777_st_adv_name(Mc777StAdv *adv, const char *name, size_t *index)
+{
+    for (size_t i = 0U; i < adv->criteria_count; i++) {
+        if (strcmp(adv->criteria[i], name) == 0) { *index = i; return true; }
+    }
+    char **names = realloc(adv->criteria, (adv->criteria_count + 1U) * sizeof(*names));
+    if (names == NULL) return false;
+    adv->criteria = names;
+    bool *flags = realloc(adv->obtained, (adv->criteria_count + 1U) * sizeof(*flags));
+    if (flags == NULL) return false;
+    adv->obtained = flags;
+    adv->criteria[adv->criteria_count] = mc777_st_dupz(name);
+    if (adv->criteria[adv->criteria_count] == NULL) return false;
+    adv->obtained[adv->criteria_count] = false;
+    *index = adv->criteria_count++;
+    return true;
+}
+
+/* AdvancementProgress.isDone: AdvancementRequirements.test */
+static bool mc777_st_adv_done(const Mc777StAdv *adv)
+{
+    if (adv->group_count == 0U) return false;
+    size_t offset = 0U;
+    for (size_t g = 0U; g < adv->group_count; g++) {
+        bool any = false;
+        for (size_t k = 0U; k < adv->group_sizes[g]; k++) {
+            if (adv->obtained[adv->groups[offset + k]]) any = true;
+        }
+        if (!any) return false;
+        offset += adv->group_sizes[g];
+    }
+    return true;
+}
+
+static bool mc777_st_str_same(const char *a, const char *b)
+{
+    return a == NULL || b == NULL ? a == b : strcmp(a, b) == 0;
+}
+
+/* AdvancementHolder equality: the same id and the same advancement */
+static bool mc777_st_adv_same(const Mc777StAdv *a, const Mc777StAdv *b)
+{
+    if (!mc777_st_str_same(a->parent, b->parent) || !mc777_st_str_same(a->title, b->title)
+        || !mc777_st_str_same(a->description, b->description)
+        || !mc777_st_str_same(a->background, b->background) || a->icon != b->icon
+        || a->frame != b->frame || a->toast != b->toast || a->hidden != b->hidden
+        || a->has_display != b->has_display || a->criteria_count != b->criteria_count
+        || a->group_count != b->group_count || a->group_total != b->group_total) {
+        return false;
+    }
+    for (size_t i = 0U; i < a->criteria_count; i++) {
+        if (strcmp(a->criteria[i], b->criteria[i]) != 0) return false;
+    }
+    for (size_t i = 0U; i < a->group_count; i++) if (a->group_sizes[i] != b->group_sizes[i]) return false;
+    for (size_t i = 0U; i < a->group_total; i++) if (a->groups[i] != b->groups[i]) return false;
+    return true;
+}
+
+/* ClientboundUpdateAdvancementsPacket + ClientAdvancements.update */
+static bool mc777_st_handle_advancements(McClientState *state, McReader *reader)
+{
+    uint8_t reset = 0U, show = 0U;
+    int32_t added = 0;
+    if (!mc_reader_u8(reader, &reset) || reset > 1U || !mc_reader_varint(reader, &added)
+        || added < 0 || (size_t)added > mc_reader_remaining(reader)) {
+        return false;
+    }
+    Mc777StAdv *fresh = calloc((size_t)added + 1U, sizeof(*fresh));
+    if (fresh == NULL) return false;
+    bool ok = true;
+    int32_t built = 0;
+    for (; built < added && ok; built++) {
+        Mc777StAdv *adv = &fresh[built];
+        McBytes id, parent, background;
+        uint8_t has_parent = 0U, has_display = 0U, telemetry = 0U;
+        int32_t groups = 0;
+        ok = mc_reader_string(reader, &id) && mc_reader_u8(reader, &has_parent)
+            && has_parent <= 1U;
+        adv->id = ok ? mc777_st_dup(id.data, id.size) : NULL;
+        if (ok && has_parent == 1U) {
+            ok = mc_reader_string(reader, &parent);
+            if (ok) adv->parent = mc777_st_dup(parent.data, parent.size);
+        }
+        adv->icon = -1;
+        ok = ok && mc_reader_u8(reader, &has_display) && has_display <= 1U;
+        if (ok && has_display == 1U) {
+            int32_t flags = 0;
+            adv->has_display = true;
+            ok = mc777_st_read_component(reader, &adv->title)
+                && mc777_st_read_component(reader, &adv->description)
+                && mc777_st_skip_template(reader, &adv->icon)
+                && mc_reader_varint(reader, &adv->frame)
+                && mc_reader_i32(reader, &flags);
+            if (ok && (flags & 1) != 0) {
+                ok = mc_reader_string(reader, &background);
+                if (ok) adv->background = mc777_st_dup(background.data, background.size);
+            }
+            adv->toast = (flags & 2) != 0;
+            adv->hidden = (flags & 4) != 0;
+        }
+        ok = ok && mc_reader_varint(reader, &groups) && groups >= 0
+            && (size_t)groups <= mc_reader_remaining(reader);
+        for (int32_t g = 0; ok && g < groups; g++) {
+            int32_t members = 0;
+            ok = mc_reader_varint(reader, &members) && members >= 0
+                && (size_t)members <= mc_reader_remaining(reader);
+            size_t *sizes = ok ? realloc(adv->group_sizes, ((size_t)g + 1U) * sizeof(*sizes)) : NULL;
+            if (sizes == NULL) { ok = false; break; }
+            adv->group_sizes = sizes;
+            adv->group_sizes[g] = (size_t)members;
+            adv->group_count = (size_t)g + 1U;
+            for (int32_t m = 0; ok && m < members; m++) {
+                McBytes name;
+                size_t index = 0U;
+                char *copy = NULL;
+                ok = mc_reader_string(reader, &name);
+                if (ok) copy = mc777_st_dup(name.data, name.size);
+                ok = ok && copy != NULL && mc777_st_adv_name(adv, copy, &index);
+                free(copy);
+                size_t *list = ok ? realloc(adv->groups, (adv->group_total + 1U) * sizeof(*list)) : NULL;
+                if (list == NULL) { ok = false; break; }
+                adv->groups = list;
+                adv->groups[adv->group_total++] = index;
+            }
+        }
+        ok = ok && mc_reader_u8(reader, &telemetry) && telemetry <= 1U
+            && mc_reader_float(reader, &adv->x) && mc_reader_float(reader, &adv->y)
+            && adv->id != NULL;
+    }
+    int32_t removed = 0;
+    char **removed_ids = NULL;
+    if (ok) ok = mc_reader_varint(reader, &removed) && removed >= 0
+        && (size_t)removed <= mc_reader_remaining(reader);
+    if (ok) removed_ids = calloc((size_t)removed + 1U, sizeof(*removed_ids));
+    ok = ok && removed_ids != NULL;
+    for (int32_t i = 0; ok && i < removed; i++) {
+        McBytes id;
+        ok = mc_reader_string(reader, &id);
+        if (ok) removed_ids[i] = mc777_st_dup(id.data, id.size);
+        ok = ok && removed_ids[i] != NULL;
+    }
+    /* progress: id -> criterion -> obtained */
+    int32_t progress_count = 0;
+    typedef struct { char *id; char **names; bool *got; size_t count; } Progress;
+    Progress *progress = NULL;
+    if (ok) ok = mc_reader_varint(reader, &progress_count) && progress_count >= 0
+        && (size_t)progress_count <= mc_reader_remaining(reader);
+    if (ok) progress = calloc((size_t)progress_count + 1U, sizeof(*progress));
+    ok = ok && progress != NULL;
+    int32_t progress_built = 0;
+    for (; ok && progress_built < progress_count; progress_built++) {
+        Progress *entry = &progress[progress_built];
+        McBytes id;
+        int32_t criteria = 0;
+        ok = mc_reader_string(reader, &id) && mc_reader_varint(reader, &criteria)
+            && criteria >= 0 && (size_t)criteria <= mc_reader_remaining(reader);
+        if (ok) entry->id = mc777_st_dup(id.data, id.size);
+        if (ok) {
+            entry->names = calloc((size_t)criteria + 1U, sizeof(*entry->names));
+            entry->got = calloc((size_t)criteria + 1U, sizeof(*entry->got));
+            ok = entry->id != NULL && entry->names != NULL && entry->got != NULL;
+        }
+        for (int32_t k = 0; ok && k < criteria; k++) {
+            McBytes name;
+            uint8_t has = 0U;
+            int64_t instant = 0;
+            ok = mc_reader_string(reader, &name) && mc_reader_u8(reader, &has) && has <= 1U
+                && (has == 0U || mc_reader_i64(reader, &instant));
+            if (ok) {
+                entry->names[k] = mc777_st_dup(name.data, name.size);
+                entry->got[k] = has == 1U;
+                entry->count = (size_t)k + 1U;
+                ok = entry->names[k] != NULL;
+            }
+        }
+    }
+    if (ok) ok = mc_reader_u8(reader, &show) && show <= 1U && mc_reader_finish(reader);
+    if (ok) {
+        if (reset == 1U) mc777_st_advs_clear(state);
+        /* tree.remove(removed) */
+        for (int32_t i = 0; i < removed; i++) {
+            for (size_t k = 0U; k < state->adv_count; k++) {
+                if (strcmp(state->advs[k].id, removed_ids[i]) == 0) {
+                    mc777_st_adv_remove(state, k);
+                    break;
+                }
+            }
+        }
+        /* tree.addAll: parents first; a duplicate id replaces in place */
+        bool progressed = true;
+        int32_t remaining = added;
+        bool *inserted = calloc((size_t)added + 1U, sizeof(*inserted));
+        ok = inserted != NULL;
+        while (ok && remaining > 0 && progressed) {
+            progressed = false;
+            for (int32_t i = 0; i < added && ok; i++) {
+                if (inserted[i]) continue;
+                Mc777StAdv *adv = &fresh[i];
+                if (adv->parent != NULL && mc777_st_find_adv(state, adv->parent) == NULL) continue;
+                Mc777StAdv *existing = mc777_st_find_adv(state, adv->id);
+                if (existing != NULL) {
+                    /* the progress map is keyed by the holder: an unchanged
+                     * advancement keeps its progress */
+                    if (mc777_st_adv_same(existing, adv)) {
+                        for (size_t c = 0U; c < adv->criteria_count; c++) adv->obtained[c] = existing->obtained[c];
+                        adv->has_progress = existing->has_progress;
+                    }
+                    mc777_st_adv_free(existing);
+                    *existing = *adv;
+                } else if (mc777_st_reserve((void **)&state->advs, &state->adv_cap,
+                        sizeof(*state->advs), state->adv_count + 1U)) {
+                    state->advs[state->adv_count++] = *adv;
+                } else {
+                    ok = false;
+                    break;
+                }
+                memset(adv, 0, sizeof(*adv));
+                inserted[i] = true;
+                remaining--;
+                progressed = true;
+            }
+        }
+        free(inserted);
+        /* progress entries for nodes in the tree: update(requirements) */
+        for (int32_t i = 0; ok && i < progress_count; i++) {
+            Mc777StAdv *adv = mc777_st_find_adv(state, progress[i].id);
+            if (adv == NULL) continue;           /* "unknown advancement" */
+            for (size_t c = 0U; c < adv->criteria_count; c++) {
+                adv->obtained[c] = false;
+                for (size_t k = 0U; k < progress[i].count; k++) {
+                    if (strcmp(adv->criteria[c], progress[i].names[k]) == 0) {
+                        adv->obtained[c] = progress[i].got[k];
+                    }
+                }
+            }
+            adv->has_progress = true;
+        }
+    }
+    for (int32_t i = 0; i < added; i++) mc777_st_adv_free(&fresh[i]);
+    free(fresh);
+    if (removed_ids != NULL) {
+        for (int32_t i = 0; i < removed; i++) free(removed_ids[i]);
+        free(removed_ids);
+    }
+    if (progress != NULL) {
+        for (int32_t i = 0; i < progress_count; i++) {
+            free(progress[i].id);
+            for (size_t k = 0U; k < progress[i].count; k++) free(progress[i].names[k]);
+            free(progress[i].names);
+            free(progress[i].got);
+        }
+        free(progress);
+    }
+    return ok;
+}
+
+static bool mc777_st_handle_select_tab(McClientState *state, McReader *reader)
+{
+    uint8_t has = 0U;
+    McBytes id;
+    if (!mc_reader_u8(reader, &has) || has > 1U || (has == 1U && !mc_reader_string(reader, &id))
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    /* handleSelectAdvancementsTab: setSelectedTab(get(tab), false); an unknown
+     * tab id selects nothing */
+    char *tab = has == 1U ? mc777_st_dup(id.data, id.size) : NULL;
+    if (tab != NULL && mc777_st_find_adv(state, tab) == NULL) { free(tab); tab = NULL; }
+    mc777_st_set(&state->adv_tab, tab);
+    return true;
+}
+
+static void mc777_st_fill_adv(const Mc777StAdv *adv, McAdvancementInfo *info)
+{
+    info->id = adv->id;
+    info->parent = adv->parent;
+    info->title = adv->has_display ? adv->title : NULL;
+    info->description = adv->has_display ? adv->description : NULL;
+    info->background = adv->background;
+    info->icon_item_id = adv->has_display ? adv->icon : -1;
+    info->frame = adv->frame >= 0 && adv->frame <= 2 ? adv->frame : 0;
+    info->x = adv->x;
+    info->y = adv->y;
+    size_t done = 0U;
+    for (size_t i = 0U; i < adv->criteria_count; i++) if (adv->obtained[i]) done++;
+    info->criteria_done = done;
+    info->criteria_total = adv->criteria_count;
+    info->has_display = adv->has_display;
+    info->show_toast = adv->toast;
+    info->hidden = adv->hidden;
+    info->done = mc777_st_adv_done(adv);
+}
+
+size_t mc_client_state_advancement_count(const McClientState *state)
+{
+    return state != NULL ? state->adv_count : 0U;
+}
+
+bool mc_client_state_advancement_at(const McClientState *state, size_t index,
+    McAdvancementInfo *info)
+{
+    if (state == NULL || info == NULL || index >= state->adv_count) return false;
+    mc777_st_fill_adv(&state->advs[index], info);
+    return true;
+}
+
+bool mc_client_state_advancement(const McClientState *state, const char *id,
+    McAdvancementInfo *info)
+{
+    if (state == NULL || id == NULL || info == NULL) return false;
+    const Mc777StAdv *adv = mc777_st_find_adv(state, id);
+    if (adv == NULL) return false;
+    mc777_st_fill_adv(adv, info);
+    return true;
+}
+
+const char *mc_client_state_selected_advancement_tab(const McClientState *state)
+{
+    return state != NULL ? state->adv_tab : NULL;
+}
+
+bool mc_client_state_open_advancement_tab(McClientState *state, const char *id,
+    McError *error)
+{
+    if (state == NULL) { mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT); return false; }
+    Mc777StBuf body = {0};
+    if (id != NULL) {
+        mc777_st_buf_varint(&body, 0);                /* OPENED_TAB */
+        mc777_st_buf_utf(&body, id);
+        char *tab = mc777_st_dupz(id);
+        mc777_st_set(&state->adv_tab, tab);
+    } else {
+        mc777_st_buf_varint(&body, 1);                /* CLOSED_SCREEN */
+    }
+    mc777_st_send(state, MC777_ST_SB_SEEN_ADVANCEMENTS, &body);
+    const bool ok = !body.failed;
+    free(body.data);
+    return ok;
+}
+
+/* ---- recipes and the recipe book ---- */
+
+static void mc777_st_recipe_free(Mc777StRecipe *recipe)
+{
+    free(recipe->display);
+}
+
+/* RecipeDisplayEntry: id, display, group, category, requirements; returns the
+ * encoded display slice for the book */
+static bool mc777_st_read_recipe_entry(McReader *reader, Mc777StRecipe *recipe)
+{
+    int32_t type = 0, scratch = 0, count = 0;
+    memset(recipe, 0, sizeof(*recipe));
+    if (!mc_reader_varint(reader, &recipe->id)) return false;
+    const unsigned char *display_start = reader->data + reader->offset;
+    if (!mc_reader_varint(reader, &type)) return false;
+    switch (type) {
+    case 0:                                              /* crafting_shapeless */
+        if (!mc_reader_varint(reader, &count) || count < 0
+            || (size_t)count > mc_reader_remaining(reader)) {
+            return false;
+        }
+        for (int32_t i = 0; i < count; i++) {
+            if (!mc777_st_skip_slot_display(reader, 0U)) return false;
+        }
+        if (!mc777_st_skip_slot_display(reader, 0U) || !mc777_st_skip_slot_display(reader, 0U)) return false;
+        break;
+    case 1: {                                            /* crafting_shaped */
+        int32_t width = 0, height = 0;
+        if (!mc_reader_varint(reader, &width) || !mc_reader_varint(reader, &height)
+            || !mc_reader_varint(reader, &count) || count < 0
+            || (size_t)count > mc_reader_remaining(reader)) {
+            return false;
+        }
+        for (int32_t i = 0; i < count; i++) {
+            if (!mc777_st_skip_slot_display(reader, 0U)) return false;
+        }
+        if (!mc777_st_skip_slot_display(reader, 0U) || !mc777_st_skip_slot_display(reader, 0U)) return false;
+        break;
+    }
+    case 2:                                              /* furnace */
+        for (int i = 0; i < 4; i++) {
+            if (!mc777_st_skip_slot_display(reader, 0U)) return false;
+        }
+        {
+            float experience = 0.0F;
+            if (!mc_reader_varint(reader, &scratch) || !mc_reader_float(reader, &experience)) return false;
+        }
+        break;
+    case 3:                                              /* stonecutter */
+        for (int i = 0; i < 3; i++) {
+            if (!mc777_st_skip_slot_display(reader, 0U)) return false;
+        }
+        break;
+    case 4:                                              /* smithing */
+        for (int i = 0; i < 5; i++) {
+            if (!mc777_st_skip_slot_display(reader, 0U)) return false;
+        }
+        break;
+    default:
+        return false;
+    }
+    const size_t display_size = (size_t)((reader->data + reader->offset) - display_start);
+    int32_t group = 0;
+    uint8_t has_requirements = 0U;
+    if (!mc_reader_varint(reader, &group) || group < 0 || !mc_reader_varint(reader, &recipe->category)
+        || !mc_reader_u8(reader, &has_requirements) || has_requirements > 1U) {
+        return false;
+    }
+    if (has_requirements == 1U) {
+        if (!mc_reader_varint(reader, &count) || count < 0
+            || (size_t)count > mc_reader_remaining(reader)) {
+            return false;
+        }
+        for (int32_t i = 0; i < count; i++) {
+            if (!mc777_st_skip_holder_set(reader, NULL, NULL)) return false;
+        }
+    }
+    recipe->group = group - 1;                           /* OPTIONAL_VAR_INT */
+    recipe->display = malloc(display_size + 1U);
+    if (recipe->display == NULL) return false;
+    memcpy(recipe->display, display_start, display_size);
+    recipe->display_size = display_size;
+    return true;
+}
+
+static Mc777StRecipe *mc777_st_find_recipe(const McClientState *state, int32_t id)
+{
+    for (size_t i = 0U; i < state->recipe_count; i++) {
+        if (state->recipes[i].id == id) return &state->recipes[i];
+    }
+    return NULL;
+}
+
+static void mc777_st_recipes_clear(McClientState *state)
+{
+    for (size_t i = 0U; i < state->recipe_count; i++) mc777_st_recipe_free(&state->recipes[i]);
+    state->recipe_count = 0U;
+}
+
+/* handleRecipeBookAdd: replace clears, each entry is put, highlight set */
+static bool mc777_st_handle_recipe_add(McClientState *state, McReader *reader)
+{
+    int32_t count = 0;
+    if (!mc_reader_varint(reader, &count) || count < 0
+        || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    Mc777StRecipe *entries = calloc((size_t)count + 1U, sizeof(*entries));
+    uint8_t *flags = calloc((size_t)count + 1U, 1U);
+    uint8_t replace = 0U;
+    bool ok = entries != NULL && flags != NULL;
+    int32_t built = 0;
+    for (; ok && built < count; built++) {
+        ok = mc777_st_read_recipe_entry(reader, &entries[built])
+            && mc_reader_u8(reader, &flags[built]);
+    }
+    ok = ok && mc_reader_u8(reader, &replace) && replace <= 1U && mc_reader_finish(reader);
+    if (ok) {
+        if (replace == 1U) mc777_st_recipes_clear(state);
+        for (int32_t i = 0; ok && i < count; i++) {
+            Mc777StRecipe *existing = mc777_st_find_recipe(state, entries[i].id);
+            const bool highlight = (flags[i] & 2U) != 0U;
+            if (existing != NULL) {
+                const bool kept = existing->highlight;
+                mc777_st_recipe_free(existing);
+                *existing = entries[i];
+                existing->highlight = kept || highlight;
+            } else if (mc777_st_reserve((void **)&state->recipes, &state->recipe_cap,
+                    sizeof(*state->recipes), state->recipe_count + 1U)) {
+                state->recipes[state->recipe_count] = entries[i];
+                state->recipes[state->recipe_count].highlight = highlight;
+                state->recipe_count++;
+            } else {
+                ok = false;
+                break;
+            }
+            entries[i].display = NULL;
+        }
+    }
+    if (entries != NULL) {
+        for (int32_t i = 0; i < count; i++) mc777_st_recipe_free(&entries[i]);
+    }
+    free(entries);
+    free(flags);
+    return ok;
+}
+
+static bool mc777_st_handle_recipe_remove(McClientState *state, McReader *reader)
+{
+    int32_t count = 0;
+    if (!mc_reader_varint(reader, &count) || count < 0
+        || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    int32_t *ids = malloc(((size_t)count + 1U) * sizeof(*ids));
+    if (ids == NULL) return false;
+    for (int32_t i = 0; i < count; i++) {
+        if (!mc_reader_varint(reader, &ids[i])) { free(ids); return false; }
+    }
+    if (!mc_reader_finish(reader)) { free(ids); return false; }
+    for (int32_t i = 0; i < count; i++) {
+        for (size_t k = 0U; k < state->recipe_count; k++) {
+            if (state->recipes[k].id == ids[i]) {
+                mc777_st_recipe_free(&state->recipes[k]);
+                memmove(&state->recipes[k], &state->recipes[k + 1U],
+                    (state->recipe_count - k - 1U) * sizeof(state->recipes[0]));
+                state->recipe_count--;
+                break;
+            }
+        }
+    }
+    free(ids);
+    return true;
+}
+
+static bool mc777_st_handle_recipe_settings(McClientState *state, McReader *reader)
+{
+    bool open[4], filtering[4];
+    for (int i = 0; i < 4; i++) {
+        if (!mc_reader_bool(reader, &open[i]) || !mc_reader_bool(reader, &filtering[i])) return false;
+    }
+    if (!mc_reader_finish(reader)) return false;
+    memcpy(state->book_open, open, sizeof(open));
+    memcpy(state->book_filtering, filtering, sizeof(filtering));
+    return true;
+}
+
+/* ClientboundUpdateRecipesPacket: property sets then the stonecutter options */
+static bool mc777_st_handle_update_recipes(McClientState *state, McReader *reader)
+{
+    int32_t sets = 0;
+    if (!mc_reader_varint(reader, &sets) || sets < 0
+        || (size_t)sets > mc_reader_remaining(reader)) {
+        return false;
+    }
+    Mc777StPropSet *list = calloc((size_t)sets + 1U, sizeof(*list));
+    if (list == NULL) return false;
+    bool ok = true;
+    int32_t built = 0;
+    for (; ok && built < sets; built++) {
+        McBytes key;
+        int32_t items = 0;
+        ok = mc_reader_string(reader, &key) && mc_reader_varint(reader, &items)
+            && items >= 0 && (size_t)items <= mc_reader_remaining(reader);
+        if (!ok) break;
+        list[built].key = mc777_st_dup(key.data, key.size);
+        list[built].items = malloc(((size_t)items + 1U) * sizeof(int32_t));
+        ok = list[built].key != NULL && list[built].items != NULL;
+        for (int32_t k = 0; ok && k < items; k++) {
+            ok = mc_reader_varint(reader, &list[built].items[k]);
+            list[built].count = (size_t)k + 1U;
+        }
+    }
+    int32_t stonecutter = 0;
+    if (ok) ok = mc_reader_varint(reader, &stonecutter) && stonecutter >= 0
+        && (size_t)stonecutter <= mc_reader_remaining(reader);
+    for (int32_t i = 0; ok && i < stonecutter; i++) {
+        ok = mc777_st_skip_holder_set(reader, NULL, NULL) && mc777_st_skip_slot_display(reader, 0U);
+    }
+    ok = ok && mc_reader_finish(reader);
+    if (ok) {
+        for (size_t i = 0U; i < state->prop_set_count; i++) {
+            free(state->prop_sets[i].key);
+            free(state->prop_sets[i].items);
+        }
+        free(state->prop_sets);
+        state->prop_sets = list;
+        state->prop_set_count = (size_t)sets;
+        state->stonecutter_count = (size_t)stonecutter;
+        return true;
+    }
+    for (int32_t i = 0; i < sets; i++) { free(list[i].key); free(list[i].items); }
+    free(list);
+    return false;
+}
+
+size_t mc_client_state_recipe_book_count(const McClientState *state)
+{
+    return state != NULL ? state->recipe_count : 0U;
+}
+
+bool mc_client_state_recipe_book_at(const McClientState *state, size_t index,
+    McRecipeBookEntry *entry)
+{
+    if (state == NULL || entry == NULL || index >= state->recipe_count) return false;
+    const Mc777StRecipe *recipe = &state->recipes[index];
+    entry->display_id = recipe->id;
+    entry->category = recipe->category;
+    entry->group = recipe->group;
+    entry->highlighted = recipe->highlight;
+    entry->display.data = recipe->display;
+    entry->display.size = recipe->display_size;
+    return true;
+}
+
+void mc_client_state_recipe_book_settings(const McClientState *state,
+    McRecipeBookSettings *settings)
+{
+    if (settings == NULL) return;
+    memset(settings, 0, sizeof(*settings));
+    if (state == NULL) return;
+    memcpy(settings->open, state->book_open, sizeof(settings->open));
+    memcpy(settings->filtering, state->book_filtering, sizeof(settings->filtering));
+}
+
+size_t mc_client_state_property_set_count(const McClientState *state)
+{
+    return state != NULL ? state->prop_set_count : 0U;
+}
+
+const char *mc_client_state_property_set_at(const McClientState *state,
+    size_t index, size_t *item_count, const int32_t **item_ids)
+{
+    if (state == NULL || index >= state->prop_set_count) return NULL;
+    if (item_count != NULL) *item_count = state->prop_sets[index].count;
+    if (item_ids != NULL) *item_ids = state->prop_sets[index].items;
+    return state->prop_sets[index].key;
+}
+
+size_t mc_client_state_stonecutter_option_count(const McClientState *state)
+{
+    return state != NULL ? state->stonecutter_count : 0U;
+}
+
+bool mc_client_state_recipe_book_set_settings(McClientState *state, int32_t book,
+    bool open, bool filtering, McError *error)
+{
+    if (state == NULL || book < 0 || book > 3) {
+        mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    state->book_open[book] = open;                      /* applied locally as well */
+    state->book_filtering[book] = filtering;
+    Mc777StBuf body = {0};
+    mc777_st_buf_varint(&body, book);
+    mc777_st_buf_byte(&body, open ? 1U : 0U);
+    mc777_st_buf_byte(&body, filtering ? 1U : 0U);
+    mc777_st_send(state, MC777_ST_SB_RECIPE_BOOK, &body);
+    const bool ok = !body.failed;
+    free(body.data);
+    return ok;
+}
+
+bool mc_client_state_recipe_book_seen(McClientState *state, int32_t display_id,
+    McError *error)
+{
+    if (state == NULL) { mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT); return false; }
+    Mc777StRecipe *recipe = mc777_st_find_recipe(state, display_id);
+    if (recipe != NULL) recipe->highlight = false;        /* removeHighlight */
+    Mc777StBuf body = {0};
+    mc777_st_buf_varint(&body, display_id);
+    mc777_st_send(state, MC777_ST_SB_DISPLAYED_RECIPE, &body);
+    const bool ok = !body.failed;
+    free(body.data);
+    return ok;
+}
+
+/* ---- statistics ---- */
+
+static bool mc777_st_handle_stats(McClientState *state, McReader *reader)
+{
+    int32_t count = 0;
+    if (!mc_reader_varint(reader, &count) || count < 0
+        || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    Mc777StStat *entries = malloc(((size_t)count + 1U) * sizeof(*entries));
+    if (entries == NULL) return false;
+    for (int32_t i = 0; i < count; i++) {
+        if (!mc_reader_varint(reader, &entries[i].type)
+            || !mc_reader_varint(reader, &entries[i].value)
+            || !mc_reader_varint(reader, &entries[i].amount)) {
+            free(entries);
+            return false;
+        }
+    }
+    if (!mc_reader_finish(reader)) { free(entries); return false; }
+    for (int32_t i = 0; i < count; i++) {
+        bool found = false;
+        for (size_t k = 0U; k < state->stat_count && !found; k++) {
+            if (state->stats[k].type == entries[i].type && state->stats[k].value == entries[i].value) {
+                state->stats[k].amount = entries[i].amount;      /* StatsCounter.setValue */
+                found = true;
+            }
+        }
+        if (!found) {
+            if (!mc777_st_reserve((void **)&state->stats, &state->stat_cap,
+                    sizeof(*state->stats), state->stat_count + 1U)) {
+                free(entries);
+                return false;
+            }
+            state->stats[state->stat_count++] = entries[i];
+        }
+    }
+    free(entries);
+    return true;
+}
+
+size_t mc_client_state_stat_count(const McClientState *state)
+{
+    return state != NULL ? state->stat_count : 0U;
+}
+
+bool mc_client_state_stat_at(const McClientState *state, size_t index,
+    int32_t *type, int32_t *value_id, int32_t *amount)
+{
+    if (state == NULL || index >= state->stat_count) return false;
+    if (type != NULL) *type = state->stats[index].type;
+    if (value_id != NULL) *value_id = state->stats[index].value;
+    if (amount != NULL) *amount = state->stats[index].amount;
+    return true;
+}
+
+bool mc_client_state_stat(const McClientState *state, int32_t type,
+    int32_t value_id, int32_t *amount)
+{
+    if (state == NULL) return false;
+    for (size_t i = 0U; i < state->stat_count; i++) {
+        if (state->stats[i].type == type && state->stats[i].value == value_id) {
+            if (amount != NULL) *amount = state->stats[i].amount;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mc_client_state_request_stats(McClientState *state, McError *error)
+{
+    if (state == NULL) { mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT); return false; }
+    Mc777StBuf body = {0};
+    mc777_st_buf_varint(&body, 1);                        /* REQUEST_STATS */
+    mc777_st_send(state, MC777_ST_SB_CLIENT_COMMAND, &body);
+    const bool ok = !body.failed;
+    free(body.data);
+    return ok;
+}
+
+/* ---- maps ---- */
+
+static Mc777StMap *mc777_st_find_map(const McClientState *state, int32_t id)
+{
+    for (size_t i = 0U; i < state->map_count; i++) {
+        if (state->maps[i]->id == id) return state->maps[i];
+    }
+    return NULL;
+}
+
+static void mc777_st_map_clear_decorations(Mc777StMap *map)
+{
+    for (size_t i = 0U; i < map->decoration_count; i++) free(map->decorations[i].name);
+    free(map->decorations);
+    map->decorations = NULL;
+    map->decoration_count = 0U;
+}
+
+/* ClientboundMapItemDataPacket + MapItemSavedData.createForClient / applyToMap */
+static bool mc777_st_handle_map(McClientState *state, McReader *reader)
+{
+    int32_t id = 0;
+    int8_t scale = 0;
+    bool locked = false;
+    uint8_t has_decorations = 0U;
+    if (!mc_reader_varint(reader, &id) || !mc_reader_i8(reader, &scale)
+        || !mc_reader_bool(reader, &locked) || !mc_reader_u8(reader, &has_decorations)
+        || has_decorations > 1U) {
+        return false;
+    }
+    Mc777StDeco *decorations = NULL;
+    int32_t deco_count = 0;
+    bool ok = true;
+    int32_t built = 0;
+    if (has_decorations == 1U) {
+        ok = mc_reader_varint(reader, &deco_count) && deco_count >= 0
+            && (size_t)deco_count <= mc_reader_remaining(reader);
+        if (ok) decorations = calloc((size_t)deco_count + 1U, sizeof(*decorations));
+        ok = ok && decorations != NULL;
+        for (; ok && built < deco_count; built++) {
+            int8_t x = 0, y = 0, rot = 0;
+            uint8_t has_name = 0U;
+            ok = mc_reader_varint(reader, &decorations[built].type)
+                && mc_reader_i8(reader, &x) && mc_reader_i8(reader, &y)
+                && mc_reader_i8(reader, &rot) && mc_reader_u8(reader, &has_name)
+                && has_name <= 1U;
+            if (ok && has_name == 1U) ok = mc777_st_read_component(reader, &decorations[built].name);
+            decorations[built].x = x;
+            decorations[built].y = y;
+            decorations[built].rotation = rot & 15;       /* MapDecoration: rot & 15 */
+        }
+    }
+    uint8_t width = 0U, height = 0U, start_x = 0U, start_y = 0U;
+    McBytes colors = {0};
+    ok = ok && mc_reader_u8(reader, &width);
+    if (ok && width > 0U) {
+        ok = mc_reader_u8(reader, &height) && mc_reader_u8(reader, &start_x)
+            && mc_reader_u8(reader, &start_y) && mc_reader_buffer_varint(reader, &colors);
+        /* a patch that does not fit would throw in setColor: refuse it */
+        ok = ok && start_x + (unsigned)width <= 128U && start_y + (unsigned)height <= 128U
+            && colors.size >= (size_t)width * (size_t)height;
+    }
+    ok = ok && mc_reader_finish(reader);
+    if (ok) {
+        Mc777StMap *map = mc777_st_find_map(state, id);
+        if (map == NULL) {
+            map = calloc(1U, sizeof(*map));
+            if (map == NULL || !mc777_st_reserve((void **)&state->maps, &state->map_cap,
+                    sizeof(*state->maps), state->map_count + 1U)) {
+                free(map);
+                ok = false;
+            } else {
+                map->id = id;
+                map->scale = scale;                       /* createForClient: first packet only */
+                map->locked = locked;
+                state->maps[state->map_count++] = map;
+            }
+        }
+        if (ok) {
+            if (has_decorations == 1U) {
+                mc777_st_map_clear_decorations(map);
+                map->decorations = decorations;
+                map->decoration_count = (size_t)deco_count;
+                decorations = NULL;
+            }
+            for (unsigned x = 0U; width > 0U && x < width; x++) {
+                for (unsigned y = 0U; y < height; y++) {
+                    map->colors[(start_x + x) + (start_y + y) * 128U] =
+                        colors.data[x + y * width];
+                }
+            }
+        }
+    }
+    if (decorations != NULL) {
+        for (int32_t i = 0; i < deco_count; i++) free(decorations[i].name);
+        free(decorations);
+    }
+    return ok;
+}
+
+bool mc_client_state_map(const McClientState *state, int32_t map_id, McMapData *map)
+{
+    if (state == NULL || map == NULL) return false;
+    const Mc777StMap *found = mc777_st_find_map(state, map_id);
+    if (found == NULL) return false;
+    map->colors = found->colors;
+    map->decoration_count = found->decoration_count;
+    map->scale = found->scale;
+    map->locked = found->locked;
+    return true;
+}
+
+bool mc_client_state_map_decoration(const McClientState *state, int32_t map_id,
+    size_t index, McMapDecoration *decoration)
+{
+    if (state == NULL || decoration == NULL) return false;
+    const Mc777StMap *found = mc777_st_find_map(state, map_id);
+    if (found == NULL || index >= found->decoration_count) return false;
+    decoration->type = found->decorations[index].type;
+    decoration->x = found->decorations[index].x;
+    decoration->y = found->decorations[index].y;
+    decoration->rotation = found->decorations[index].rotation;
+    decoration->name = found->decorations[index].name;
+    return true;
+}
+
+size_t mc_client_state_map_count(const McClientState *state)
+{
+    return state != NULL ? state->map_count : 0U;
+}
+
+bool mc_client_state_map_id_at(const McClientState *state, size_t index,
+    int32_t *map_id)
+{
+    if (state == NULL || index >= state->map_count) return false;
+    if (map_id != NULL) *map_id = state->maps[index]->id;
+    return true;
+}
+
+/* ---- command tree (declare_commands) ---- */
+
+static void mc777_st_nodes_free(McClientState *state)
+{
+    for (size_t i = 0U; i < state->node_count; i++) {
+        free(state->nodes[i].children);
+        free(state->nodes[i].name);
+        free(state->nodes[i].parser_text);
+    }
+    free(state->nodes);
+    state->nodes = NULL;
+    state->node_count = 0U;
+    state->root_index = -1;
+}
+
+/* the payload of ArgumentTypeInfo.deserializeFromNetwork for a parser id */
+static bool mc777_st_read_parser(McReader *reader, int32_t parser, uint8_t *flags,
+    char **text)
+{
+    McBytes key;
+    int32_t scratch = 0;
+    *flags = 0U;
+    switch (parser) {
+    case 1: case 3: {                     /* float, integer: min / max 32 bit */
+        if (!mc_reader_u8(reader, flags)) return false;
+        for (unsigned bit = 1U; bit <= 2U; bit <<= 1U) {
+            if ((*flags & bit) != 0U && !mc_reader_i32(reader, &scratch)) return false;
+        }
+        return true;
+    }
+    case 2: case 4: {                     /* double, long: 64 bit */
+        int64_t wide = 0;
+        if (!mc_reader_u8(reader, flags)) return false;
+        for (unsigned bit = 1U; bit <= 2U; bit <<= 1U) {
+            if ((*flags & bit) != 0U && !mc_reader_i64(reader, &wide)) return false;
+        }
+        return true;
+    }
+    case 5:                               /* string type */
+        return mc_reader_varint(reader, &scratch) && scratch >= 0 && scratch <= 2
+            && (*flags = (uint8_t)scratch, true);
+    case 6: case 31:                      /* entity, score_holder: flags */
+        return mc_reader_u8(reader, flags);
+    case 43:                              /* time: minimum */
+        return mc_reader_i32(reader, &scratch);
+    case 44: case 45: case 46: case 47: case 48:   /* resource kinds: registry key */
+        if (!mc_reader_string(reader, &key)) return false;
+        *text = mc777_st_dup(key.data, key.size);
+        return *text != NULL;
+    default:
+        return parser >= 0 && parser <= 61;
+    }
+}
+
+static bool mc777_st_handle_commands(McClientState *state, McReader *reader)
+{
+    int32_t count = 0;
+    if (!mc_reader_varint(reader, &count) || count < 0
+        || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    Mc777StNode *nodes = calloc((size_t)count + 1U, sizeof(*nodes));
+    if (nodes == NULL) return false;
+    bool ok = true;
+    for (int32_t i = 0; i < count && ok; i++) {
+        Mc777StNode *node = &nodes[i];
+        int32_t children = 0;
+        node->parser = -1;
+        node->redirect = -1;
+        ok = mc_reader_u8(reader, &node->flags) && mc_reader_varint(reader, &children)
+            && children >= 0 && (size_t)children <= mc_reader_remaining(reader);
+        if (ok) {
+            node->children = malloc(((size_t)children + 1U) * sizeof(int32_t));
+            ok = node->children != NULL;
+        }
+        for (int32_t k = 0; ok && k < children; k++) {
+            ok = mc_reader_varint(reader, &node->children[k]) && node->children[k] >= 0
+                && node->children[k] < count;
+            node->child_count = (size_t)k + 1U;
+        }
+        if (ok && (node->flags & 8U) != 0U) {
+            ok = mc_reader_varint(reader, &node->redirect) && node->redirect >= 0
+                && node->redirect < count;
+        }
+        const unsigned type = node->flags & 3U;
+        McBytes name;
+        if (ok && type == 1U) {
+            ok = mc_reader_string(reader, &name);
+            if (ok) node->name = mc777_st_dup(name.data, name.size);
+            ok = ok && node->name != NULL;
+        } else if (ok && type == 2U) {
+            ok = mc_reader_string(reader, &name);
+            if (ok) node->name = mc777_st_dup(name.data, name.size);
+            ok = ok && node->name != NULL && mc_reader_varint(reader, &node->parser)
+                && mc777_st_read_parser(reader, node->parser, &node->parser_flags,
+                    &node->parser_text);
+            if (ok && (node->flags & 16U) != 0U) {
+                McBytes suggestion;
+                ok = mc_reader_string(reader, &suggestion);
+            }
+        } else if (ok && type == 3U) {
+            ok = false;
+        }
+    }
+    int32_t root = 0;
+    ok = ok && mc_reader_varint(reader, &root) && root >= 0 && root < count
+        && mc_reader_finish(reader);
+    if (!ok) {
+        Mc777StNode *saved = state->nodes;
+        const size_t saved_count = state->node_count;
+        state->nodes = nodes;
+        state->node_count = (size_t)count;
+        mc777_st_nodes_free(state);
+        state->nodes = saved;
+        state->node_count = saved_count;
+        return false;
+    }
+    mc777_st_nodes_free(state);
+    state->nodes = nodes;
+    state->node_count = (size_t)count;
+    state->root_index = root;
+    return true;
+}
+
+bool mc_client_state_has_commands(const McClientState *state)
+{
+    return state != NULL && state->node_count != 0U;
+}
+
+size_t mc_client_state_command_node_count(const McClientState *state)
+{
+    return state != NULL ? state->node_count : 0U;
+}
+
+size_t mc_client_state_command_root_count(const McClientState *state)
+{
+    if (state == NULL || state->node_count == 0U) return 0U;
+    return state->nodes[state->root_index].child_count;
+}
+
+const char *mc_client_state_command_root_at(const McClientState *state, size_t index)
+{
+    if (state == NULL || state->node_count == 0U) return NULL;
+    const Mc777StNode *root = &state->nodes[state->root_index];
+    if (index >= root->child_count) return NULL;
+    return state->nodes[root->children[index]].name;
+}
+
+/* one argument word of a command: up to a space outside quotes and brackets */
+static size_t mc777_st_word_length(const char *text)
+{
+    int depth = 0;
+    char quote = '\0';
+    size_t i = 0U;
+    for (; text[i] != '\0'; i++) {
+        const char c = text[i];
+        if (quote != '\0') {
+            if (c == '\\' && text[i + 1U] != '\0') i++;
+            else if (c == quote) quote = '\0';
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '{' || c == '[' || c == '(') {
+            depth++;
+        } else if ((c == '}' || c == ']' || c == ')') && depth > 0) {
+            depth--;
+        } else if (c == ' ' && depth == 0) {
+            break;
+        }
+    }
+    return i;
+}
+
+static bool mc777_st_number_word(const char *word, size_t length, bool integer)
+{
+    char buffer[64];
+    if (length == 0U || length >= sizeof(buffer)) return false;
+    memcpy(buffer, word, length);
+    buffer[length] = '\0';
+    char *end = NULL;
+    if (integer) {
+        (void)strtoll(buffer, &end, 10);
+    } else {
+        (void)strtod(buffer, &end);
+        if (strchr(buffer, 'x') != NULL || strchr(buffer, 'X') != NULL
+            || strchr(buffer, 'n') != NULL || strchr(buffer, 'N') != NULL
+            || strchr(buffer, 'i') != NULL || strchr(buffer, 'I') != NULL) {
+            return false;
+        }
+    }
+    return end != NULL && *end == '\0';
+}
+
+static bool mc777_st_coordinate_word(const char *word, size_t length)
+{
+    if (length == 0U) return false;
+    if (word[0] == '^') return length == 1U || mc777_st_number_word(word + 1, length - 1U, false);
+    if (word[0] == '~') return length == 1U || mc777_st_number_word(word + 1, length - 1U, false);
+    return mc777_st_number_word(word, length, false);
+}
+
+/* how an argument parser consumes the input at *cursor; false = the parse
+ * fails (Brigadier exception) */
+static bool mc777_st_consume_argument(const McClientState *state,
+    const Mc777StNode *node, const char *text, size_t *cursor)
+{
+    const char *at = text + *cursor;
+    size_t words = 1U;
+    (void)state;
+    switch (node->parser) {
+    case 5:                                   /* string: word, phrase or greedy */
+        if (node->parser_flags == 2U) { *cursor += strlen(at); return true; }
+        break;
+    case 20:                                  /* message: the rest of the line */
+        *cursor += strlen(at);
+        return true;
+    case 8: case 10: words = 3U; break;       /* block_pos, vec3 */
+    case 9: case 11: case 29: words = 2U; break; /* column_pos, vec2, rotation */
+    default: break;
+    }
+    for (size_t w = 0U; w < words; w++) {
+        if (w != 0U) {
+            if (text[*cursor] != ' ') return false;
+            (*cursor)++;
+        }
+        at = text + *cursor;
+        const size_t length = mc777_st_word_length(at);
+        switch (node->parser) {
+        case 0:                               /* bool */
+            if (!((length == 4U && memcmp(at, "true", 4U) == 0)
+                || (length == 5U && memcmp(at, "false", 5U) == 0))) return false;
+            break;
+        case 1: case 2:
+            if (!mc777_st_number_word(at, length, false)) return false;
+            break;
+        case 3: case 4:
+            if (!mc777_st_number_word(at, length, true)) return false;
+            break;
+        case 6: case 31: case 7:              /* entity, score_holder, game_profile: names and selectors */
+            if (length == 0U) return false;
+            break;
+        case 8: case 9: case 10: case 11: case 29:
+            if (!mc777_st_coordinate_word(at, length)) return false;
+            break;
+        case 42: {                            /* gamemode */
+            static const char *const modes[] = {"survival", "creative", "adventure", "spectator"};
+            bool found = false;
+            for (size_t m = 0U; m < 4U; m++) {
+                found = found || (strlen(modes[m]) == length && memcmp(modes[m], at, length) == 0);
+            }
+            if (!found) return false;
+            break;
+        }
+        default:
+            if (length == 0U) return false;
+            break;
+        }
+        *cursor += length;
+    }
+    return true;
+}
+
+typedef struct {
+    bool valid, signable;
+    size_t reach;                             /* furthest input position a path got to */
+} Mc777StWalk;
+
+static void mc777_st_walk_note(Mc777StWalk *best, bool valid, bool signable, size_t reach)
+{
+    if (best->valid) return;
+    if (valid || reach >= best->reach) {
+        best->valid = valid;
+        best->signable = signable;
+        best->reach = reach;
+    }
+}
+
+/* Brigadier's parseNodes: every child is tried (literals first, then
+ * arguments) and the first parse that consumes the whole input and ends on
+ * an executable node wins; the signable arguments are those parsed before a
+ * redirect to the root (ArgumentVisitor) */
+static void mc777_st_walk(const McClientState *state, int32_t current,
+    const char *command, size_t length, size_t cursor, bool signable,
+    bool redirected, unsigned depth, Mc777StWalk *best)
+{
+    const Mc777StNode *node = &state->nodes[current];
+    if (cursor >= length) {
+        mc777_st_walk_note(best, (node->flags & 4U) != 0U && current != state->root_index,
+            signable, cursor);
+        return;
+    }
+    if (depth > 256U) return;
+    size_t at = cursor;
+    if (current != state->root_index) {
+        if (command[at] != ' ') { mc777_st_walk_note(best, false, signable, cursor); return; }
+        at++;
+    }
+    const Mc777StNode *holder = node->redirect >= 0 ? &state->nodes[node->redirect] : node;
+    bool any = false;
+    for (int pass = 0; pass < 2 && !best->valid; pass++) {
+        for (size_t i = 0U; i < holder->child_count && !best->valid; i++) {
+            const int32_t child = holder->children[i];
+            const Mc777StNode *candidate = &state->nodes[child];
+            const unsigned type = candidate->flags & 3U;
+            size_t after = at;
+            bool picked = false, sign = signable;
+            if (pass == 0 && type == 1U) {
+                const size_t name_length = strlen(candidate->name);
+                if (strncmp(command + at, candidate->name, name_length) == 0
+                    && (command[at + name_length] == '\0' || command[at + name_length] == ' ')) {
+                    picked = true;
+                    after = at + name_length;
+                }
+            } else if (pass == 1 && type == 2U) {
+                size_t used = at;
+                if (mc777_st_consume_argument(state, candidate, command, &used)
+                    && (command[used] == '\0' || command[used] == ' ')) {
+                    picked = true;
+                    after = used;
+                    if (candidate->parser == 20 && !redirected) sign = true;
+                }
+            }
+            if (!picked) continue;
+            any = true;
+            mc777_st_walk(state, child, command, length, after, sign,
+                redirected || candidate->redirect == state->root_index, depth + 1U, best);
+        }
+    }
+    if (!any) mc777_st_walk_note(best, false, signable, cursor);
+}
+
+static bool mc777_st_command_info(const McClientState *state, const char *command,
+    bool *valid, bool *signable)
+{
+    Mc777StWalk best = {false, false, 0U};
+    *valid = false;
+    *signable = false;
+    if (state->node_count == 0U) return false;
+    mc777_st_walk(state, state->root_index, command, strlen(command), 0U, false, false, 0U, &best);
+    *valid = best.valid;
+    *signable = best.signable;
+    return best.valid;
+}
+
+bool mc_client_state_command_parse(const McClientState *state, const char *command,
+    bool *valid, bool *signable)
+{
+    bool v = false, s = false;
+    if (state == NULL || command == NULL) return false;
+    (void)mc777_st_command_info(state, command, &v, &s);
+    if (valid != NULL) *valid = v;
+    if (signable != NULL) *signable = s;
+    return true;
+}
+
+/* ---- suggestions and custom chat completions ---- */
+
+static void mc777_st_strings_free(char ***list, size_t *count)
+{
+    for (size_t i = 0U; i < *count; i++) free((*list)[i]);
+    free(*list);
+    *list = NULL;
+    *count = 0U;
+}
+
+static bool mc777_st_handle_command_suggestions(McClientState *state, McReader *reader)
+{
+    int32_t id = 0, start = 0, length = 0, count = 0;
+    if (!mc_reader_varint(reader, &id) || !mc_reader_varint(reader, &start)
+        || !mc_reader_varint(reader, &length) || !mc_reader_varint(reader, &count)
+        || count < 0 || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    char **list = calloc((size_t)count + 1U, sizeof(*list));
+    if (list == NULL) return false;
+    bool ok = true;
+    for (int32_t i = 0; i < count && ok; i++) {
+        McBytes text;
+        uint8_t has_tooltip = 0U;
+        ok = mc_reader_string(reader, &text) && mc_reader_u8(reader, &has_tooltip)
+            && has_tooltip <= 1U;
+        if (ok && has_tooltip == 1U) ok = mc_reader_nbt(reader, false, NULL);
+        if (ok) list[i] = mc777_st_dup(text.data, text.size);
+        ok = ok && list[i] != NULL;
+    }
+    ok = ok && mc_reader_finish(reader);
+    if (!ok) {
+        for (int32_t i = 0; i < count; i++) free(list[i]);
+        free(list);
+        return false;
+    }
+    /* completeCustomSuggestions: only the answer to the pending request */
+    if (id == state->next_suggestion_id) {
+        mc777_st_strings_free(&state->suggestions, &state->suggestion_count);
+        state->suggestions = list;
+        state->suggestion_count = (size_t)count;
+        state->suggestions_id = id;
+        state->suggestions_start = start;
+        state->suggestions_length = length;
+        state->has_suggestions = true;
+        state->next_suggestion_id = -1;
+    } else {
+        for (int32_t i = 0; i < count; i++) free(list[i]);
+        free(list);
+    }
+    return true;
+}
+
+bool mc_client_state_suggestions(const McClientState *state, McSuggestionsInfo *info)
+{
+    if (state == NULL || info == NULL || !state->has_suggestions) return false;
+    info->id = state->suggestions_id;
+    info->start = state->suggestions_start;
+    info->length = state->suggestions_length;
+    info->count = state->suggestion_count;
+    return true;
+}
+
+const char *mc_client_state_suggestion_at(const McClientState *state, size_t index)
+{
+    if (state == NULL || index >= state->suggestion_count) return NULL;
+    return state->suggestions[index];
+}
+
+bool mc_client_state_request_suggestions(McClientState *state, const char *text,
+    int32_t *id, McError *error)
+{
+    if (state == NULL || text == NULL) {
+        mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    /* ClientSuggestionProvider.customSuggestion: ++pendingSuggestionsId */
+    const int32_t value = ++state->next_suggestion_id;
+    Mc777StBuf body = {0};
+    mc777_st_buf_varint(&body, value);
+    mc777_st_buf_utf(&body, text);
+    mc777_st_send(state, MC777_ST_SB_TAB_COMPLETE, &body);
+    const bool ok = !body.failed;
+    free(body.data);
+    if (id != NULL) *id = value;
+    if (!ok) mc777_st_error(error, MC_ERROR_OUT_OF_MEMORY);
+    return ok;
+}
+
+/* ClientSuggestionProvider.modifyCustomCompletions: a HashSet */
+static bool mc777_st_handle_completions(McClientState *state, McReader *reader)
+{
+    int32_t action = 0, count = 0;
+    if (!mc_reader_varint(reader, &action) || !mc_reader_varint(reader, &count)
+        || count < 0 || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    char **list = calloc((size_t)count + 1U, sizeof(*list));
+    if (list == NULL) return false;
+    bool ok = action >= 0 && action <= 2;
+    for (int32_t i = 0; i < count && ok; i++) {
+        McBytes text;
+        ok = mc_reader_string(reader, &text);
+        if (ok) list[i] = mc777_st_dup(text.data, text.size);
+        ok = ok && list[i] != NULL;
+    }
+    ok = ok && mc_reader_finish(reader);
+    for (int32_t i = 0; ok && i < count; i++) {
+        size_t found = state->completion_count;
+        for (size_t k = 0U; k < state->completion_count; k++) {
+            if (strcmp(state->completions[k], list[i]) == 0) { found = k; break; }
+        }
+        if (action == 1) {
+            if (found < state->completion_count) {
+                free(state->completions[found]);
+                memmove(&state->completions[found], &state->completions[found + 1U],
+                    (state->completion_count - found - 1U) * sizeof(char *));
+                state->completion_count--;
+            }
+        } else if (found == state->completion_count) {
+            if (action == 2 && i == 0) mc777_st_strings_free(&state->completions, &state->completion_count);
+            char **grown = realloc(state->completions, (state->completion_count + 1U) * sizeof(char *));
+            if (grown == NULL) { ok = false; break; }
+            state->completions = grown;
+            state->completions[state->completion_count++] = list[i];
+            list[i] = NULL;
+        }
+    }
+    if (ok && action == 2 && count == 0) {
+        mc777_st_strings_free(&state->completions, &state->completion_count);
+    }
+    for (int32_t i = 0; i < count; i++) free(list[i]);
+    free(list);
+    return ok;
+}
+
+size_t mc_client_state_chat_completion_count(const McClientState *state)
+{
+    return state != NULL ? state->completion_count : 0U;
+}
+
+const char *mc_client_state_chat_completion_at(const McClientState *state, size_t index)
+{
+    if (state == NULL || index >= state->completion_count) return NULL;
+    return state->completions[index];
+}
+
+/* ---- server links and resource packs ---- */
+
+static const char *const mc777_st_link_names[] = {"report_bug", "community_guidelines",
+    "support", "status", "feedback", "community", "website", "forums", "news",
+    "announcements"};
+
+/* Util.parseAndValidateUntrustedUri: an http or https URI */
+static bool mc777_st_trusted_uri(const char *url)
+{
+    const bool http = strncmp(url, "http://", 7U) == 0, https = strncmp(url, "https://", 8U) == 0;
+    if (!http && !https) return false;
+    const char *host = url + (http ? 7 : 8);
+    if (*host == '\0' || *host == '/') return false;
+    for (const char *p = url; *p != '\0'; p++) {
+        if ((unsigned char)*p <= 32U || *p == '\\' || *p == '<' || *p == '>' || *p == '"') return false;
+    }
+    return true;
+}
+
+static void mc777_st_links_free(McClientState *state)
+{
+    for (size_t i = 0U; i < state->link_count; i++) {
+        free(state->links[i].label);
+        free(state->links[i].url);
+    }
+    free(state->links);
+    state->links = NULL;
+    state->link_count = 0U;
+}
+
+static bool mc777_st_handle_links(McClientState *state, McReader *reader)
+{
+    int32_t count = 0;
+    if (!mc_reader_varint(reader, &count) || count < 0
+        || (size_t)count > mc_reader_remaining(reader)) {
+        return false;
+    }
+    Mc777StLink *links = calloc((size_t)count + 1U, sizeof(*links));
+    if (links == NULL) return false;
+    size_t used = 0U;
+    bool ok = true;
+    for (int32_t i = 0; i < count && ok; i++) {
+        uint8_t known = 0U;
+        int32_t type = 0;
+        char *label = NULL;
+        McBytes url;
+        ok = mc_reader_u8(reader, &known) && known <= 1U;
+        if (ok && known == 1U) {
+            ok = mc_reader_varint(reader, &type);
+            if (ok) {
+                if (type < 0 || type > 9) type = 0;           /* ByIdMap ZERO */
+                label = mc777_st_dupz(mc777_st_link_names[type]);
+            }
+        } else if (ok) {
+            type = -1;
+            ok = mc777_st_read_component(reader, &label);
+        }
+        ok = ok && label != NULL && mc_reader_string(reader, &url);
+        char *copy = ok ? mc777_st_dup(url.data, url.size) : NULL;
+        if (ok && copy != NULL && mc777_st_trusted_uri(copy)) {
+            links[used].label = label;
+            links[used].url = copy;
+            links[used].known = type;
+            used++;
+        } else {
+            free(label);
+            free(copy);
+            ok = ok && copy != NULL;
+        }
+    }
+    ok = ok && mc_reader_finish(reader);
+    if (!ok) {
+        for (size_t i = 0U; i < used; i++) { free(links[i].label); free(links[i].url); }
+        free(links);
+        return false;
+    }
+    mc777_st_links_free(state);
+    state->links = links;
+    state->link_count = used;
+    return true;
+}
+
+size_t mc_client_state_server_link_count(const McClientState *state)
+{
+    return state != NULL ? state->link_count : 0U;
+}
+
+bool mc_client_state_server_link_at(const McClientState *state, size_t index,
+    McServerLink *link)
+{
+    if (state == NULL || link == NULL || index >= state->link_count) return false;
+    link->label = state->links[index].label;
+    link->url = state->links[index].url;
+    link->known_type = state->links[index].known;
+    return true;
+}
+
+static void mc777_st_pack_free(Mc777StPack *pack)
+{
+    free(pack->url);
+    free(pack->hash);
+    free(pack->prompt);
+}
+
+static void mc777_st_send_pack_answer(McClientState *state, const McUuid *id,
+    int32_t action)
+{
+    Mc777StBuf body = {0};
+    mc777_st_buf_put(&body, id->bytes, 16U);
+    mc777_st_buf_varint(&body, action);
+    mc777_st_send(state, state->connection_state == MC_STATE_CONFIGURATION
+        ? MC777_ST_SB_CFG_RESOURCE_PACK : MC777_ST_SB_RESOURCE_PACK, &body);
+    free(body.data);
+}
+
+static bool mc777_st_handle_pack_push(McClientState *state, McReader *reader)
+{
+    McUuid id;
+    McBytes url, hash;
+    uint8_t required = 0U, has_prompt = 0U;
+    char *prompt = NULL;
+    if (!mc_reader_uuid(reader, &id) || !mc_reader_string(reader, &url)
+        || !mc_reader_string(reader, &hash) || !mc_reader_u8(reader, &required)
+        || required > 1U || !mc_reader_u8(reader, &has_prompt) || has_prompt > 1U) {
+        return false;
+    }
+    if (has_prompt == 1U && !mc777_st_read_component(reader, &prompt)) return false;
+    if (!mc_reader_finish(reader)) { free(prompt); return false; }
+    char *url_text = mc777_st_dup(url.data, url.size);
+    char *hash_text = mc777_st_dup(hash.data, hash.size);
+    if (url_text == NULL || hash_text == NULL) {
+        free(url_text); free(hash_text); free(prompt);
+        return false;
+    }
+    if (!mc777_st_trusted_uri(url_text)) {
+        /* parseResourcePackUrl failed: INVALID_URL, nothing is kept */
+        mc777_st_send_pack_answer(state, &id, MC_RESOURCE_PACK_INVALID_URL);
+        free(url_text); free(hash_text); free(prompt);
+        return true;
+    }
+    Mc777StPack *pack = NULL;
+    for (size_t i = 0U; i < state->pack_count && pack == NULL; i++) {
+        if (memcmp(state->packs[i].id.bytes, id.bytes, 16U) == 0) pack = &state->packs[i];
+    }
+    if (pack != NULL) {
+        mc777_st_pack_free(pack);
+    } else if (mc777_st_reserve((void **)&state->packs, &state->pack_cap,
+            sizeof(*state->packs), state->pack_count + 1U)) {
+        pack = &state->packs[state->pack_count++];
+    } else {
+        free(url_text); free(hash_text); free(prompt);
+        return false;
+    }
+    pack->id = id;
+    pack->url = url_text;
+    pack->hash = hash_text;
+    pack->prompt = prompt;
+    pack->required = required == 1U;
+    return true;
+}
+
+static bool mc777_st_handle_pack_pop(McClientState *state, McReader *reader)
+{
+    uint8_t has_id = 0U;
+    McUuid id;
+    if (!mc_reader_u8(reader, &has_id) || has_id > 1U
+        || (has_id == 1U && !mc_reader_uuid(reader, &id)) || !mc_reader_finish(reader)) {
+        return false;
+    }
+    for (size_t i = state->pack_count; i > 0U; i--) {
+        if (has_id == 0U || memcmp(state->packs[i - 1U].id.bytes, id.bytes, 16U) == 0) {
+            mc777_st_pack_free(&state->packs[i - 1U]);
+            memmove(&state->packs[i - 1U], &state->packs[i],
+                (state->pack_count - i) * sizeof(state->packs[0]));
+            state->pack_count--;
+        }
+    }
+    return true;
+}
+
+size_t mc_client_state_resource_pack_count(const McClientState *state)
+{
+    return state != NULL ? state->pack_count : 0U;
+}
+
+bool mc_client_state_resource_pack_at(const McClientState *state, size_t index,
+    McResourcePack *pack)
+{
+    if (state == NULL || pack == NULL || index >= state->pack_count) return false;
+    pack->id = state->packs[index].id;
+    pack->url = state->packs[index].url;
+    pack->hash = state->packs[index].hash;
+    pack->prompt = state->packs[index].prompt;
+    pack->required = state->packs[index].required;
+    return true;
+}
+
+bool mc_client_state_resource_pack_respond(McClientState *state, const McUuid *id,
+    int32_t action, McError *error)
+{
+    if (state == NULL || id == NULL || action < 0 || action > 7) {
+        mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    mc777_st_send_pack_answer(state, id, action);
+    if (action != MC_RESOURCE_PACK_ACCEPTED && action != MC_RESOURCE_PACK_DOWNLOADED) {
+        for (size_t i = 0U; i < state->pack_count; i++) {
+            if (memcmp(state->packs[i].id.bytes, id->bytes, 16U) == 0) {
+                mc777_st_pack_free(&state->packs[i]);
+                memmove(&state->packs[i], &state->packs[i + 1U],
+                    (state->pack_count - i - 1U) * sizeof(state->packs[0]));
+                state->pack_count--;
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+bool mc_client_state_enforces_secure_chat(const McClientState *state)
+{
+    return state != NULL && state->enforces_secure_chat;
+}
+
+/* ---- chat getters ---- */
+
+size_t mc_client_state_chat_count(const McClientState *state)
+{
+    return state != NULL ? state->chat_count : 0U;
+}
+
+bool mc_client_state_chat_line(const McClientState *state, size_t index, McChatLine *line)
+{
+    if (state == NULL || line == NULL || index >= state->chat_count) return false;
+    const Mc777StChatLine *source = &state->chat[index];
+    memset(line, 0, sizeof(*line));
+    line->kind = source->kind;
+    line->serial = source->serial;
+    line->text = source->text != NULL ? source->text : "";
+    line->content = source->content != NULL ? source->content : "";
+    line->sender = source->sender != NULL ? source->sender : "";
+    line->chat_type = source->chat_type != NULL ? source->chat_type : "";
+    line->sender_id = source->sender_id;
+    line->global_index = source->global_index;
+    line->index = source->index;
+    line->timestamp_ms = source->timestamp_ms;
+    line->salt = source->salt;
+    line->signature = source->signature;
+    line->has_sender_id = source->has_sender;
+    line->deleted = source->deleted;
+    return true;
+}
+
+const char *mc_client_state_refusal(const McClientState *state)
+{
+    return state != NULL ? state->refusal : "";
+}
+
+void mc_client_state_set_sender(McClientState *state, McPacketOutFn out, void *userdata)
+{
+    if (state == NULL) return;
+    state->out = out;
+    state->out_userdata = userdata;
+}
+
+void mc_client_state_set_time_ms(McClientState *state, int64_t now_ms)
+{
+    if (state != NULL) state->now_ms = now_ms;
+}
+
+void mc_client_state_set_world(McClientState *state, McWorld *world)
+{
+    if (state != NULL) state->world = world;
+}
+
+/* ---- lifecycle and dispatch ---- */
+
+McClientState *mc_client_state_create(McError *error)
+{
+    McClientState *state = calloc(1U, sizeof(*state));
+    if (state != NULL) {
+        state->cache = calloc(MC777_ST_CACHE, MC777_ST_SIG);
+        if (state->cache == NULL) { free(state); state = NULL; }
+    }
+    if (state == NULL) {
+        mc777_st_error(error, MC_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    state->connection_state = MC_STATE_PLAY;
+    state->root_index = -1;
+    state->next_suggestion_id = -1;
+    state->fade_in = 10;                    /* Hud defaults */
+    state->stay = 70;
+    state->fade_out = 20;
+    return state;
+}
+
+void mc_client_state_destroy(McClientState *state)
+{
+    if (state == NULL) return;
+    for (size_t i = 0U; i < state->chat_count; i++) mc777_st_chat_line_free(&state->chat[i]);
+    free(state->cache);
+    for (size_t i = 0U; i < state->chat_type_count; i++) {
+        free(state->chat_types[i].id);
+        free(state->chat_types[i].key);
+    }
+    free(state->chat_types);
+    free(state->overlay); free(state->title); free(state->subtitle);
+    for (size_t i = 0U; i < state->player_count; i++) mc777_st_player_free(&state->players[i]);
+    free(state->players);
+    free(state->header); free(state->footer);
+    for (size_t i = 0U; i < state->objective_count; i++) {
+        free(state->objectives[i].name);
+        free(state->objectives[i].display);
+        free(state->objectives[i].format_text);
+    }
+    free(state->objectives);
+    for (size_t i = 0U; i < state->score_count; i++) mc777_st_score_free(&state->scores[i]);
+    free(state->scores);
+    for (size_t i = 0U; i < MC777_ST_SLOTS; i++) free(state->slots[i]);
+    for (size_t i = 0U; i < state->boss_count; i++) free(state->bosses[i].name);
+    free(state->bosses);
+    mc777_st_advs_clear(state);
+    free(state->advs);
+    free(state->adv_tab);
+    mc777_st_recipes_clear(state);
+    free(state->recipes);
+    for (size_t i = 0U; i < state->prop_set_count; i++) {
+        free(state->prop_sets[i].key);
+        free(state->prop_sets[i].items);
+    }
+    free(state->prop_sets);
+    free(state->stats);
+    for (size_t i = 0U; i < state->map_count; i++) {
+        mc777_st_map_clear_decorations(state->maps[i]);
+        free(state->maps[i]);
+    }
+    free(state->maps);
+    mc777_st_nodes_free(state);
+    mc777_st_strings_free(&state->suggestions, &state->suggestion_count);
+    mc777_st_strings_free(&state->completions, &state->completion_count);
+    mc777_st_links_free(state);
+    for (size_t i = 0U; i < state->pack_count; i++) mc777_st_pack_free(&state->packs[i]);
+    free(state->packs);
+    free(state);
+}
+
+/* reset_chat (configuration): the signature state restarts */
+static void mc777_st_reset_chat(McClientState *state)
+{
+    /* ClientConfigurationPacketListenerImpl.handleResetChat: chatState = null; the lines stay */
+    memset(state->cache_used, 0, sizeof(state->cache_used));
+    memset(state->seen, 0, sizeof(state->seen));
+    state->seen_tail = 0;
+    state->seen_offset = 0;
+    state->has_last_tracked = false;
+    state->next_chat_index = 0;
+}
+
+static bool mc777_st_handle_login(McClientState *state, McReader *reader)
+{
+    McJoinGamePacket join;
+    if (!mc_reader_clientbound_join_game(reader, MC777_PROTOCOL, &join)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    state->enforces_secure_chat = join.has_enforces_secure_chat && join.enforces_secure_chat;
+    return true;
+}
+
+bool mc_client_state_apply_packet(McClientState *state, McState connection_state,
+    int32_t packet_id, const unsigned char *payload, size_t size, McError *error)
+{
+    if (state == NULL || (payload == NULL && size != 0U)) {
+        mc777_st_error(error, MC_ERROR_INVALID_ARGUMENT);
+        return false;
+    }
+    state->connection_state = connection_state;
+    static const unsigned char empty = 0U;
+    McReader reader;
+    mc_reader_init(&reader, payload != NULL ? payload : &empty, size);
+    bool ok = true;
+    if (connection_state == MC_STATE_CONFIGURATION) {
+        switch (packet_id) {
+        case MC777_ST_CFG_RESET_CHAT: mc777_st_reset_chat(state); break;
+        case MC777_ST_CFG_REGISTRY_DATA: ok = mc777_st_on_registry_data(state, &reader); break;
+        case MC777_ST_CFG_REMOVE_RESOURCE_PACK: ok = mc777_st_handle_pack_pop(state, &reader); break;
+        case MC777_ST_CFG_ADD_RESOURCE_PACK: ok = mc777_st_handle_pack_push(state, &reader); break;
+        case MC777_ST_CFG_SERVER_LINKS: ok = mc777_st_handle_links(state, &reader); break;
+        default: break;
+        }
+    } else if (connection_state == MC_STATE_PLAY) {
+        switch (packet_id) {
+        case MC777_ST_CB_STATISTICS: ok = mc777_st_handle_stats(state, &reader); break;
+        case MC777_ST_CB_BOSS_BAR: ok = mc777_st_handle_boss(state, &reader); break;
+        case MC777_ST_CB_CLEAR_TITLES: case MC777_ST_CB_ACTION_BAR: case MC777_ST_CB_SUBTITLE:
+        case MC777_ST_CB_TITLE: case MC777_ST_CB_TITLE_TIMES:
+            ok = mc777_st_handle_hud(state, packet_id, &reader); break;
+        case MC777_ST_CB_COMMAND_SUGGESTIONS: ok = mc777_st_handle_command_suggestions(state, &reader); break;
+        case MC777_ST_CB_COMMANDS: ok = mc777_st_handle_commands(state, &reader); break;
+        case MC777_ST_CB_CHAT_SUGGESTIONS: ok = mc777_st_handle_completions(state, &reader); break;
+        case MC777_ST_CB_DELETE_CHAT: ok = mc777_st_handle_delete_chat(state, &reader); break;
+        case MC777_ST_CB_DISGUISED_CHAT: ok = mc777_st_handle_disguised(state, &reader); break;
+        case MC777_ST_CB_LOGIN: ok = mc777_st_handle_login(state, &reader); break;
+        case MC777_ST_CB_MAP: ok = mc777_st_handle_map(state, &reader); break;
+        case MC777_ST_CB_PLAYER_CHAT: ok = mc777_st_handle_player_chat(state, &reader); break;
+        case MC777_ST_CB_PLAYER_INFO_REMOVE: ok = mc777_st_handle_player_remove(state, &reader); break;
+        case MC777_ST_CB_PLAYER_INFO_UPDATE: ok = mc777_st_handle_player_info(state, &reader); break;
+        case MC777_ST_CB_RECIPE_BOOK_ADD: ok = mc777_st_handle_recipe_add(state, &reader); break;
+        case MC777_ST_CB_RECIPE_BOOK_REMOVE: ok = mc777_st_handle_recipe_remove(state, &reader); break;
+        case MC777_ST_CB_RECIPE_BOOK_SETTINGS: ok = mc777_st_handle_recipe_settings(state, &reader); break;
+        case MC777_ST_CB_RESET_SCORE: ok = mc777_st_handle_reset_score(state, &reader); break;
+        case MC777_ST_CB_REMOVE_RESOURCE_PACK: ok = mc777_st_handle_pack_pop(state, &reader); break;
+        case MC777_ST_CB_ADD_RESOURCE_PACK: ok = mc777_st_handle_pack_push(state, &reader); break;
+        case MC777_ST_CB_SELECT_ADVANCEMENT_TAB: ok = mc777_st_handle_select_tab(state, &reader); break;
+        case MC777_ST_CB_DISPLAY_OBJECTIVE: ok = mc777_st_handle_display(state, &reader); break;
+        case MC777_ST_CB_OBJECTIVE: ok = mc777_st_handle_objective(state, &reader); break;
+        case MC777_ST_CB_SCORE: ok = mc777_st_handle_score(state, &reader); break;
+        case MC777_ST_CB_SYSTEM_CHAT: ok = mc777_st_handle_system_chat(state, &reader); break;
+        case MC777_ST_CB_TAB_LIST: ok = mc777_st_handle_tab_list(state, &reader); break;
+        case MC777_ST_CB_ADVANCEMENTS: ok = mc777_st_handle_advancements(state, &reader); break;
+        case MC777_ST_CB_UPDATE_RECIPES: ok = mc777_st_handle_update_recipes(state, &reader); break;
+        case MC777_ST_CB_SERVER_LINKS: ok = mc777_st_handle_links(state, &reader); break;
+        default: break;
+        }
+    }
+    if (!ok) mc777_st_error(error, MC_ERROR_INVALID_PACKET_BODY);
+    return ok;
+}
+
+/* ---- session wrappers ---- */
+
+McClientState *mc_session_state(McSession *session)
+{
+    return session != NULL ? session->state : NULL;
+}
+
+/* Crypt.SaltSupplier.getLong: a random salt (the system source when there is one) */
+static int64_t mc777_st_random_salt(int64_t epoch_ms)
+{
+    uint64_t value = (uint64_t)epoch_ms * UINT64_C(0x9E3779B97F4A7C15);
+    FILE *source = fopen("/dev/urandom", "rb");
+    if (source != NULL) {
+        unsigned char bytes[8];
+        if (fread(bytes, 1U, sizeof(bytes), source) == sizeof(bytes)) {
+            value = 0U;
+            for (size_t i = 0U; i < sizeof(bytes); i++) value = (value << 8U) | bytes[i];
+        }
+        (void)fclose(source);
+    }
+    return (int64_t)value;
+}
+
+bool mc_session_send_chat(McSession *session, const char *input, char *error,
+    size_t error_size)
+{
+    if (session == NULL || session->state == NULL || input == NULL) {
+        set_error(error, error_size, "%s", "Invalid MEDIUM session arguments");
+        return false;
+    }
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+        set_error(error, error_size, "%s", "The system clock is not available");
+        return false;
+    }
+    const int64_t epoch_ms = (int64_t)now.tv_sec * 1000 + (int64_t)(now.tv_nsec / 1000000L);
+    McError mc_error;
+    mc_error_clear(&mc_error);
+    session->failed = false;
+    const bool ok = mc_client_state_send_chat_input(session->state, input, epoch_ms,
+        mc777_st_random_salt(epoch_ms), &mc_error);
+    if (mc777_session_report(session, error, error_size) != 0) return false;
+    if (!ok) {
+        const char *reason = mc_client_state_refusal(session->state);
+        set_error(error, error_size, "%s", reason[0] != '\0' ? reason
+            : mc_error_name(mc_error.code == MC_ERROR_NONE ? MC_ERROR_INTERNAL : mc_error.code));
+        return false;
+    }
+    return true;
+}
+
+/* ---- dump (the grammar of tests/fixtures/state/ traces) ---- */
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static void mc777_st_pf(Mc777StBuf *out, const char *format, ...)
+{
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    const int length = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (length < 0) { out->failed = true; return; }
+    mc777_st_buf_put(out, line, (size_t)length < sizeof(line) ? (size_t)length : sizeof(line) - 1U);
+}
+
+static void mc777_st_fbits(Mc777StBuf *out, float value)
+{
+    uint32_t bits = 0U;
+    memcpy(&bits, &value, sizeof(bits));
+    mc777_st_pf(out, "0x%08x", (unsigned)bits);
+}
+
+static void mc777_st_dump_opt(Mc777StBuf *out, const char *text)
+{
+    if (text == NULL) mc777_st_buf_str(out, "none"); else mc777_st_dump_str(out, text);
+}
+
+static const char *mc777_st_format_kind(int32_t format)
+{
+    return format == 0 ? "blank" : format == 1 ? "styled" : "fixed";
+}
+
+static void mc777_st_dump_format(Mc777StBuf *out, int32_t format, const char *text,
+    const char *none)
+{
+    if (format < 0) { mc777_st_buf_str(out, none); return; }
+    mc777_st_buf_str(out, mc777_st_format_kind(format));
+    if (format == 2) {
+        mc777_st_buf_byte(out, ':');
+        mc777_st_dump_str(out, text != NULL ? text : "");
+    }
+}
+
+typedef int (*Mc777StCompare)(const void *, const void *);
+
+static int mc777_st_cmp_str(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static const McClientState *mc777_st_sort_state;
+
+static int mc777_st_cmp_player(const void *a, const void *b)
+{
+    char ta[37], tb[37];
+    mc777_st_uuid_text(&mc777_st_sort_state->players[*(const size_t *)a].id, ta);
+    mc777_st_uuid_text(&mc777_st_sort_state->players[*(const size_t *)b].id, tb);
+    return strcmp(ta, tb);
+}
+
+static int mc777_st_cmp_objective(const void *a, const void *b)
+{
+    return strcmp(mc777_st_sort_state->objectives[*(const size_t *)a].name,
+        mc777_st_sort_state->objectives[*(const size_t *)b].name);
+}
+
+static int mc777_st_cmp_score(const void *a, const void *b)
+{
+    return strcmp(mc777_st_sort_state->scores[*(const size_t *)a].owner,
+        mc777_st_sort_state->scores[*(const size_t *)b].owner);
+}
+
+static int mc777_st_cmp_adv(const void *a, const void *b)
+{
+    return strcmp(mc777_st_sort_state->advs[*(const size_t *)a].id,
+        mc777_st_sort_state->advs[*(const size_t *)b].id);
+}
+
+static int mc777_st_cmp_recipe(const void *a, const void *b)
+{
+    const int32_t x = mc777_st_sort_state->recipes[*(const size_t *)a].id;
+    const int32_t y = mc777_st_sort_state->recipes[*(const size_t *)b].id;
+    return x < y ? -1 : x > y;
+}
+
+static int mc777_st_cmp_stat(const void *a, const void *b)
+{
+    const Mc777StStat *x = &mc777_st_sort_state->stats[*(const size_t *)a];
+    const Mc777StStat *y = &mc777_st_sort_state->stats[*(const size_t *)b];
+    if (x->type != y->type) return x->type < y->type ? -1 : 1;
+    return x->value < y->value ? -1 : x->value > y->value;
+}
+
+static int mc777_st_cmp_map(const void *a, const void *b)
+{
+    const int32_t x = mc777_st_sort_state->maps[*(const size_t *)a]->id;
+    const int32_t y = mc777_st_sort_state->maps[*(const size_t *)b]->id;
+    return x < y ? -1 : x > y;
+}
+
+/* indices 0..count-1 sorted with compare (which reads mc777_st_sort_state) */
+static size_t *mc777_st_sorted(const McClientState *state, size_t count,
+    Mc777StCompare compare)
+{
+    size_t *order = malloc((count + 1U) * sizeof(*order));
+    if (order == NULL) return NULL;
+    for (size_t i = 0U; i < count; i++) order[i] = i;
+    mc777_st_sort_state = state;
+    qsort(order, count, sizeof(*order), compare);
+    return order;
+}
+
+static void mc777_st_dump_tab(const McClientState *state, Mc777StBuf *out)
+{
+    mc777_st_buf_str(out, "header ");
+    mc777_st_dump_opt(out, state->header);
+    mc777_st_buf_str(out, "\nfooter ");
+    mc777_st_dump_opt(out, state->footer);
+    mc777_st_buf_byte(out, '\n');
+    size_t *order = mc777_st_sorted(state, state->player_count, mc777_st_cmp_player);
+    if (order == NULL) { out->failed = true; return; }
+    for (size_t i = 0U; i < state->player_count; i++) {
+        const Mc777StPlayer *player = &state->players[order[i]];
+        char id[37];
+        mc777_st_uuid_text(&player->id, id);
+        mc777_st_pf(out, "player %s name=", id);
+        mc777_st_dump_str(out, player->name);
+        mc777_st_pf(out, " mode=%d latency=%d listed=%d hat=%d order=%d display=",
+            (int)player->mode, (int)player->latency, player->listed ? 1 : 0,
+            player->hat ? 1 : 0, (int)player->order);
+        mc777_st_dump_opt(out, player->display);
+        mc777_st_buf_byte(out, '\n');
+    }
+    free(order);
+    McUuid rows[80];
+    const size_t count = mc_client_state_tab_list(state, rows, 80U);
+    for (size_t i = 0U; i < count; i++) {
+        char id[37], name[256];
+        mc777_st_uuid_text(&rows[i], id);
+        (void)mc_client_state_tab_name(state, &rows[i], name, sizeof(name));
+        mc777_st_pf(out, "row %s ", id);
+        mc777_st_dump_str(out, name);
+        mc777_st_buf_byte(out, '\n');
+    }
+}
+
+static void mc777_st_dump_scoreboard(const McClientState *state, Mc777StBuf *out)
+{
+    size_t *objectives = mc777_st_sorted(state, state->objective_count, mc777_st_cmp_objective);
+    if (objectives == NULL) { out->failed = true; return; }
+    for (size_t i = 0U; i < state->objective_count; i++) {
+        const Mc777StObjective *objective = &state->objectives[objectives[i]];
+        mc777_st_pf(out, "objective %s display=", objective->name);
+        mc777_st_dump_str(out, objective->display != NULL ? objective->display : "");
+        mc777_st_pf(out, " render=%s format=", objective->render == 1 ? "hearts" : "integer");
+        mc777_st_dump_format(out, objective->format, objective->format_text, "default");
+        mc777_st_buf_byte(out, '\n');
+    }
+    for (size_t i = 0U; i < state->objective_count; i++) {
+        const char *name = state->objectives[objectives[i]].name;
+        size_t *mine = malloc((state->score_count + 1U) * sizeof(*mine));
+        if (mine == NULL) { out->failed = true; break; }
+        size_t used = 0U;
+        for (size_t k = 0U; k < state->score_count; k++) {
+            if (strcmp(state->scores[k].objective, name) == 0) mine[used++] = k;
+        }
+        mc777_st_sort_state = state;
+        qsort(mine, used, sizeof(*mine), mc777_st_cmp_score);
+        for (size_t k = 0U; k < used; k++) {
+            const Mc777StScore *score = &state->scores[mine[k]];
+            mc777_st_pf(out, "score %s %s value=%d display=", name, score->owner, (int)score->value);
+            mc777_st_dump_opt(out, score->display);
+            mc777_st_buf_str(out, " format=");
+            mc777_st_dump_format(out, score->format, score->format_text, "none");
+            mc777_st_buf_byte(out, '\n');
+        }
+        free(mine);
+    }
+    free(objectives);
+    for (int slot = 0; slot < MC777_ST_SLOTS; slot++) {
+        if (state->slots[slot] != NULL) mc777_st_pf(out, "slot %d %s\n", slot, state->slots[slot]);
+    }
+}
+
+static void mc777_st_dump_teams(const McClientState *state, Mc777StBuf *out)
+{
+    const size_t count = mc_client_state_team_count(state);
+    McTeamInfo *teams = calloc(count + 1U, sizeof(*teams));
+    size_t *order = malloc((count + 1U) * sizeof(*order));
+    if (teams == NULL || order == NULL) { free(teams); free(order); out->failed = true; return; }
+    for (size_t i = 0U; i < count; i++) { (void)mc_client_state_team_at(state, i, &teams[i]); order[i] = i; }
+    /* by name: insertion sort (at most MC777_ENT_MAX_TEAMS) */
+    for (size_t i = 1U; i < count; i++) {
+        const size_t value = order[i];
+        size_t j = i;
+        while (j > 0U && strcmp(teams[order[j - 1U]].name, teams[value].name) > 0) {
+            order[j] = order[j - 1U];
+            j--;
+        }
+        order[j] = value;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        const McTeamInfo *team = &teams[order[i]];
+        mc777_st_pf(out, "team %s display=", team->name);
+        mc777_st_dump_str(out, team->display_name);
+        mc777_st_buf_str(out, " prefix=");
+        mc777_st_dump_str(out, team->prefix);
+        mc777_st_buf_str(out, " suffix=");
+        mc777_st_dump_str(out, team->suffix);
+        mc777_st_pf(out, " color=%d collision=%d nametag=%d options=%d members=",
+            (int)team->color, (int)team->collision_rule, (int)team->nametag_visibility,
+            (int)team->options);
+        const char **members = malloc((team->member_count + 1U) * sizeof(*members));
+        if (members != NULL) {
+            for (size_t k = 0U; k < team->member_count; k++) {
+                members[k] = mc_client_state_team_member(state, order[i], k);
+                if (members[k] == NULL) members[k] = "";
+            }
+            qsort(members, team->member_count, sizeof(*members), mc777_st_cmp_str);
+            for (size_t k = 0U; k < team->member_count; k++) {
+                if (k != 0U) mc777_st_buf_byte(out, ',');
+                mc777_st_buf_str(out, members[k]);
+            }
+            free(members);
+        }
+        mc777_st_buf_byte(out, '\n');
+    }
+    free(teams);
+    free(order);
+}
+
+static void mc777_st_dump_adv_text(Mc777StBuf *out, const Mc777StAdv *adv, const char *text)
+{
+    if (adv->has_display) mc777_st_dump_str(out, text != NULL ? text : "");
+    else mc777_st_buf_str(out, "none");
+}
+
+static void mc777_st_dump_section(const McClientState *state, const char *section,
+    Mc777StBuf *out)
+{
+    if (strcmp(section, "chat") == 0) {
+        static const char *const kinds[] = {"system", "player", "disguised"};
+        for (size_t i = 0U; i < state->chat_count; i++) {
+            const Mc777StChatLine *line = &state->chat[i];
+            mc777_st_pf(out, "chat %s text=", kinds[line->kind >= 0 && line->kind <= 2 ? line->kind : 0]);
+            mc777_st_dump_str(out, line->text != NULL ? line->text : "");
+            mc777_st_buf_str(out, " content=");
+            mc777_st_dump_str(out, line->content != NULL ? line->content : "");
+            mc777_st_buf_str(out, " sender=");
+            mc777_st_dump_str(out, line->sender != NULL ? line->sender : "");
+            mc777_st_buf_str(out, " type=");
+            mc777_st_dump_str(out, line->chat_type != NULL ? line->chat_type : "");
+            mc777_st_pf(out, " signed=%d deleted=%d\n", line->signature != NULL ? 1 : 0,
+                line->deleted ? 1 : 0);
+        }
+    } else if (strcmp(section, "tab") == 0) {
+        mc777_st_dump_tab(state, out);
+    } else if (strcmp(section, "scoreboard") == 0) {
+        mc777_st_dump_scoreboard(state, out);
+    } else if (strcmp(section, "teams") == 0) {
+        mc777_st_dump_teams(state, out);
+    } else if (strcmp(section, "boss") == 0) {
+        for (size_t i = 0U; i < state->boss_count; i++) {
+            const Mc777StBoss *boss = &state->bosses[i];
+            char id[37];
+            mc777_st_uuid_text(&boss->id, id);
+            mc777_st_pf(out, "boss %s name=", id);
+            mc777_st_dump_str(out, boss->name != NULL ? boss->name : "");
+            mc777_st_buf_str(out, " progress=");
+            mc777_st_fbits(out, boss->target);
+            mc777_st_pf(out, " color=%d overlay=%d darken=%d music=%d fog=%d\n",
+                (int)boss->color, (int)boss->overlay, boss->darken ? 1 : 0,
+                boss->music ? 1 : 0, boss->fog ? 1 : 0);
+        }
+    } else if (strcmp(section, "commands") == 0) {
+        mc777_st_pf(out, "commands nodes=%u roots=", (unsigned)state->node_count);
+        const size_t count = mc_client_state_command_root_count(state);
+        const char **roots = malloc((count + 1U) * sizeof(*roots));
+        if (roots == NULL) { out->failed = true; return; }
+        size_t used = 0U;
+        const Mc777StNode *root = &state->nodes[state->root_index];
+        for (size_t i = 0U; state->node_count != 0U && i < root->child_count; i++) {
+            const Mc777StNode *child = &state->nodes[root->children[i]];
+            if ((child->flags & 3U) == 1U) roots[used++] = child->name;
+        }
+        qsort(roots, used, sizeof(*roots), mc777_st_cmp_str);
+        for (size_t i = 0U; i < used; i++) {
+            if (i != 0U) mc777_st_buf_byte(out, ',');
+            mc777_st_buf_str(out, roots[i]);
+        }
+        free(roots);
+        mc777_st_buf_byte(out, '\n');
+    } else if (strcmp(section, "misc") == 0) {
+        for (size_t i = 0U; i < state->link_count; i++) {
+            mc777_st_pf(out, "link %d ", (int)state->links[i].known);
+            mc777_st_dump_str(out, state->links[i].label);
+            mc777_st_buf_byte(out, ' ');
+            mc777_st_dump_str(out, state->links[i].url);
+            mc777_st_buf_byte(out, '\n');
+        }
+        for (size_t i = 0U; i < state->pack_count; i++) {
+            const Mc777StPack *pack = &state->packs[i];
+            char id[37];
+            mc777_st_uuid_text(&pack->id, id);
+            mc777_st_pf(out, "pack %s ", id);
+            mc777_st_dump_str(out, pack->url);
+            mc777_st_buf_byte(out, ' ');
+            mc777_st_dump_str(out, pack->hash);
+            mc777_st_pf(out, " required=%d prompt=", pack->required ? 1 : 0);
+            mc777_st_dump_opt(out, pack->prompt);
+            mc777_st_buf_byte(out, '\n');
+        }
+        const char **sorted = malloc((state->completion_count + 1U) * sizeof(*sorted));
+        if (sorted == NULL) { out->failed = true; return; }
+        for (size_t i = 0U; i < state->completion_count; i++) sorted[i] = state->completions[i];
+        qsort(sorted, state->completion_count, sizeof(*sorted), mc777_st_cmp_str);
+        Mc777StBuf joined = {0};
+        for (size_t i = 0U; i < state->completion_count; i++) {
+            if (i != 0U) mc777_st_buf_byte(&joined, ',');
+            mc777_st_buf_str(&joined, sorted[i]);
+        }
+        mc777_st_buf_byte(&joined, 0U);
+        mc777_st_buf_str(out, "completions ");
+        mc777_st_dump_str(out, joined.data != NULL ? (const char *)joined.data : "");
+        mc777_st_buf_byte(out, '\n');
+        free(joined.data);
+        free(sorted);
+    } else if (strcmp(section, "advancements") == 0) {
+        size_t *order = mc777_st_sorted(state, state->adv_count, mc777_st_cmp_adv);
+        if (order == NULL) { out->failed = true; return; }
+        for (size_t i = 0U; i < state->adv_count; i++) {
+            const Mc777StAdv *adv = &state->advs[order[i]];
+            McAdvancementInfo info;
+            mc777_st_fill_adv(adv, &info);
+            mc777_st_pf(out, "adv %s parent=%s title=", adv->id, adv->parent != NULL ? adv->parent : "none");
+            mc777_st_dump_adv_text(out, adv, adv->title);
+            mc777_st_buf_str(out, " desc=");
+            mc777_st_dump_adv_text(out, adv, adv->description);
+            mc777_st_pf(out, " frame=%d icon=%d x=", (int)info.frame, (int)info.icon_item_id);
+            mc777_st_fbits(out, adv->x);
+            mc777_st_buf_str(out, " y=");
+            mc777_st_fbits(out, adv->y);
+            mc777_st_pf(out, " toast=%d hidden=%d done=%d criteria=%u/%u\n", adv->has_display && adv->toast ? 1 : 0,
+                adv->has_display && adv->hidden ? 1 : 0, info.done ? 1 : 0,
+                (unsigned)info.criteria_done, (unsigned)info.criteria_total);
+        }
+        free(order);
+        mc777_st_pf(out, "tab %s\n", state->adv_tab != NULL ? state->adv_tab : "none");
+    } else if (strcmp(section, "recipes") == 0) {
+        size_t *order = mc777_st_sorted(state, state->recipe_count, mc777_st_cmp_recipe);
+        if (order == NULL) { out->failed = true; return; }
+        for (size_t i = 0U; i < state->recipe_count; i++) {
+            const Mc777StRecipe *recipe = &state->recipes[order[i]];
+            mc777_st_pf(out, "recipe %d category=%d group=%d highlight=%d\n", (int)recipe->id,
+                (int)recipe->category, (int)recipe->group, recipe->highlight ? 1 : 0);
+        }
+        free(order);
+        for (int book = 0; book < 4; book++) {
+            mc777_st_pf(out, "settings %d open=%d filtering=%d\n", book,
+                state->book_open[book] ? 1 : 0, state->book_filtering[book] ? 1 : 0);
+        }
+        const char **keys = malloc((state->prop_set_count + 1U) * sizeof(*keys));
+        if (keys == NULL) { out->failed = true; return; }
+        for (size_t i = 0U; i < state->prop_set_count; i++) keys[i] = state->prop_sets[i].key;
+        qsort(keys, state->prop_set_count, sizeof(*keys), mc777_st_cmp_str);
+        for (size_t i = 0U; i < state->prop_set_count; i++) {
+            for (size_t k = 0U; k < state->prop_set_count; k++) {
+                if (state->prop_sets[k].key != keys[i]) continue;
+                const Mc777StPropSet *set = &state->prop_sets[k];
+                int32_t *ids = malloc((set->count + 1U) * sizeof(*ids));
+                if (ids == NULL) { out->failed = true; break; }
+                memcpy(ids, set->items, set->count * sizeof(*ids));
+                for (size_t a = 1U; a < set->count; a++) {       /* ascending */
+                    const int32_t value = ids[a];
+                    size_t b = a;
+                    while (b > 0U && ids[b - 1U] > value) { ids[b] = ids[b - 1U]; b--; }
+                    ids[b] = value;
+                }
+                mc777_st_pf(out, "propset %s ", set->key);
+                if (set->count == 0U) mc777_st_buf_byte(out, '-');
+                for (size_t a = 0U; a < set->count; a++) {
+                    mc777_st_pf(out, "%s%d", a == 0U ? "" : ",", (int)ids[a]);
+                }
+                mc777_st_buf_byte(out, '\n');
+                free(ids);
+                break;
+            }
+        }
+        free(keys);
+        mc777_st_pf(out, "stonecutter %u\n", (unsigned)state->stonecutter_count);
+    } else if (strcmp(section, "stats") == 0) {
+        size_t *order = mc777_st_sorted(state, state->stat_count, mc777_st_cmp_stat);
+        if (order == NULL) { out->failed = true; return; }
+        for (size_t i = 0U; i < state->stat_count; i++) {
+            const Mc777StStat *stat = &state->stats[order[i]];
+            mc777_st_pf(out, "stat %d %d %d\n", (int)stat->type, (int)stat->value, (int)stat->amount);
+        }
+        free(order);
+    } else if (strcmp(section, "maps") == 0) {
+        size_t *order = mc777_st_sorted(state, state->map_count, mc777_st_cmp_map);
+        if (order == NULL) { out->failed = true; return; }
+        for (size_t i = 0U; i < state->map_count; i++) {
+            const Mc777StMap *map = state->maps[order[i]];
+            uint32_t hash = UINT32_C(0x811c9dc5);                /* FNV-1a */
+            for (size_t k = 0U; k < MC777_ST_MAP_COLORS; k++) {
+                hash ^= map->colors[k];
+                hash *= UINT32_C(0x01000193);
+            }
+            mc777_st_pf(out, "map %d scale=%d locked=%d decorations=%u colors=%08x\n", (int)map->id,
+                (int)map->scale, map->locked ? 1 : 0, (unsigned)map->decoration_count, (unsigned)hash);
+        }
+        for (size_t i = 0U; i < state->map_count; i++) {
+            const Mc777StMap *map = state->maps[order[i]];
+            for (size_t k = 0U; k < map->decoration_count; k++) {
+                const Mc777StDeco *deco = &map->decorations[k];
+                mc777_st_pf(out, "deco %d %u type=%d x=%d y=%d rot=%d name=", (int)map->id,
+                    (unsigned)k, (int)deco->type, (int)deco->x, (int)deco->y, (int)deco->rotation);
+                mc777_st_dump_opt(out, deco->name);
+                mc777_st_buf_byte(out, '\n');
+            }
+        }
+        free(order);
+    }
+}
+
+size_t mc_client_state_dump(const McClientState *state, const char *section,
+    char *out, size_t size)
+{
+    Mc777StBuf buffer = {0};
+    if (state != NULL && section != NULL) mc777_st_dump_section(state, section, &buffer);
+    const size_t needed = buffer.failed ? 0U : buffer.size;
+    if (out != NULL && size != 0U) {
+        const size_t used = needed < size - 1U ? needed : size - 1U;
+        if (used != 0U) memcpy(out, buffer.data, used);
+        out[used] = '\0';
+    }
+    free(buffer.data);
+    return needed;
+}
+
+/* ===== MEDIUM STATE END ===== */
 
 #endif /* MC_MEDIUM_AVAILABLE */

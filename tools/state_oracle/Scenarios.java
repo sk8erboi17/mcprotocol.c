@@ -411,7 +411,7 @@ final class Scenarios {
         s.sendCommand(1700000506000L, 7L, "execute as @a run say hi");
         s.sendCommand(1700000507000L, 8L, "gamemode creativ");
         s.comment("tab completion request");
-        s.suggest(1, "gamemode ");
+        s.suggest(0, "gamemode ");
     }
 
     // ------------------------------------------------------------------ misc
