@@ -1361,9 +1361,52 @@ right click (attack/use), Esc releases the mouse, Cmd-Q quits. Dev flags:
 `--screenshot out.png --frames N` (offscreen, no window; with `--stats` it prints
 a summary of the N measured frames), `--distance CHUNKS`, `--yaw`, `--pitch`.
 `make test-high` runs the mesher unit tests (`tests/high_mesh_test.c` includes
-`render.m` with `RENDER_NO_METAL`, so they need no GPU). Not done yet: entity
-models (entities are coloured boxes), particles, sound, GUI, biome colours
-(plains tints only), day/night, block entities (chests, signs, beds).
+`render.m` with `RENDER_NO_METAL`, so they need no GPU) and the player model
+tests. Not done yet: models of entities other than players (they are coloured
+boxes), particles, sound, GUI, biome colours (plains tints only), day/night,
+block entities (chests, signs, beds).
+
+### F5 camera and the player model
+
+F5 cycles the camera like vanilla `CameraType`: first person, third person back,
+third person front. The third-person camera sits 4 blocks behind (or in front of,
+view flipped) the eye along the look vector and is pulled in by the eight 0.1
+corner clips of `Camera.getMaxZoom` (`mc_local_player_clip_visual`, Block.VISUAL:
+glass, panes and bars are see-through, snow layers and fences use their visual
+shape). The eye height eases like `Camera.eyeHeight`, and the position is
+interpolated with the partial tick. The crosshair stays, mouse look is unchanged,
+and the local player's own body is drawn in third person (never in first person;
+a first-person hand layer must hide itself when `pm.perspective != 0`).
+`--perspective 0|1|2` picks the starting camera, also for `--screenshot`.
+
+Every tracked player (and the local one in third person) is drawn with the real
+`PlayerModel` layout: head, hat, body, jacket, arms, sleeves, legs and pants as
+cuboids with the vanilla UV mapping, wide or slim, from
+`textures/entity/player/{wide,slim}/*.png` in the assets (the skins live in the
+block atlas). Offline players get `DefaultPlayerSkin` from the UUID hash; there is
+no skin server lookup, so every player wears one of the 18 default skins, and the
+skin parts mask (`set_entity_data`) decides which overlay layers show. The
+animation is ported from the real classes and runs at 20 Hz with the partial
+tick: `HumanoidModel.setupAnim` (walk swing, sneak, riding, swimming, crawling,
+fall flying head, item/bow/crossbow/block/spyglass/horn/brush arm poses, attack
+swing, arm sway), `WalkAnimationState`, `LivingEntity` body and head turn,
+`SwingState` (swing_animation), swim amount, the `LivingEntityRenderer` and
+`AvatarRenderer` transforms and the entity light. A held item shows as the item
+arm pose only; the item itself is not drawn.
+
+`tools/model_oracle` runs the real 26.3 classes (numbers only, nothing of Mojang's
+code is copied) and writes `tests/fixtures/model/model.trace`: the model parts and
+cuboid polygons, seven animation scenarios (walk, sprint with turns, backpedal,
+swing, head turn, swim, sneak) at three partial ticks, 1500 random
+`AvatarRenderState` poses, 344 third-person camera cases against a block scene
+and the default skin of 65 UUIDs. `tests/high_model_test.c` compares the C port to
+it (animation exact to the last float bit, camera to 1e-6);
+`sh tools/model_oracle/run.sh --check` verifies the fixture is current.
+
+Not ported: capes and elytra, armor and held item rendering, the item
+animations of spears and tridents beyond the arm pose, other entity models, name
+tags, the hurt tint, the sleeping pose (the player is hidden while in bed),
+frozen shaking, and the mount seat offsets.
 
 ## Verification
 

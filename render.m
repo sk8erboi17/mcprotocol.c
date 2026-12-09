@@ -3946,6 +3946,7 @@ typedef struct {
     int has_yaw, has_pitch;
     float yaw, pitch;
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
+    int perspective;     /* 0 first person, 1 third person back, 2 third person front (F5 cycles) */
 } Options;
 
 static int assets_ok(const char *dir)
@@ -3995,6 +3996,7 @@ static const char *assets_find(const char *arg)
 @interface HighEngine : NSObject <MTKViewDelegate, NSWindowDelegate, NSApplicationDelegate> {
 @public
     Options opt;
+    PmCtx pm;                /* the player model region: F5 camera and the player models */
     const char *assetsDir;
     HBlocks *blocks;
     HMesher *mesher;
@@ -4078,6 +4080,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     self = [super init];
     if (self != nil) {
         opt = options;
+        pm_init(&pm);
+        pm.perspective = options.perspective;
         sections = [NSMutableDictionary dictionary];
         drawList = [NSMutableArray array];
         results = [NSMutableArray array];
@@ -4338,6 +4342,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     int sy;
 
     if (state != MC_STATE_PLAY) return;
+    pm_on_packet(&pm, id, payload, size);
     switch (id) {
     case PKT_LOGIN: joined = 1; break;
     case PKT_PLAYER_POSITION: gotPosition = 1; break;
@@ -4453,6 +4458,13 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         tickWarned = YES;
     }
     mc_local_player_state(mc_session_player(session), &curState);
+    {
+        McInventory *inv = mc_session_inventory(session);
+        const McItemStack *heldItem = inv != NULL ? mc_inventory_item(inv, mc_inventory_selected_slot(inv)) : NULL;
+
+        pm_tick(&pm, mesher, mc_session_world(session), mc_session_player(session), &curState, gotPosition,
+            opt.name, heldItem != NULL && heldItem->count > 0 ? heldItem->item_id : 0);
+    }
     ticks++;
 }
 
@@ -4746,6 +4758,8 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     int draws = 0, i;
     HVertexBuf dyn;
     int camOrigin[3];
+    double playerPos[3];
+    size_t playerStart = 0;
 
     if (partial > 1.0) partial = 1.0;
     if (partial < 0.0) partial = 0.0;
@@ -4755,7 +4769,19 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     ez = a.z + (b.z - a.z) * partial;
     if ((b.flags & MC_PLAYER_FLAG_CROUCHING) != 0U) eye = 1.27;
     if ((b.flags & MC_PLAYER_FLAG_SWIMMING) != 0U) eye = 0.4;
-    ey += eye;
+    playerPos[0] = ex; playerPos[1] = ey; playerPos[2] = ez;
+    ey += (double)pm_camera_eye(&pm, (float)partial, (float)eye);
+    if (pm.perspective != 0 && gotPosition) {
+        /* CameraType.THIRD_PERSON_BACK/FRONT: Camera.alignWithEntity's detached branch */
+        double from[3] = {ex, ey, ez}, cam[3];
+        float cf[3], camYaw, camPitch, dist;
+
+        pm_camera_third(mc_session_player(session), from, yaw, pitch, pm.perspective == 2, 4.0f, cam, &camYaw, &camPitch, cf,
+            &dist);
+        ex = cam[0]; ey = cam[1]; ez = cam[2];
+        fyaw = camYaw * 3.14159265f / 180.0f;
+        fpitch = camPitch * 3.14159265f / 180.0f;
+    }
     fwd[0] = -sinf(fyaw) * cosf(fpitch);
     fwd[1] = -sinf(fpitch);
     fwd[2] = cosf(fyaw) * cosf(fpitch);
@@ -4831,6 +4857,11 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
                     fabs(es.y - ey) > 60.0) {
                 continue;
             }
+            if (es.type_id == PM_PLAYER_TYPE) {
+                PmEnt *pe = pm_find(&pm, entityIds[i]);
+
+                if (pe != NULL && pe->hasSprite && pe->a.init) continue;   /* drawn as a model below */
+            }
             entity_color(es.type_id, &r, &g, &bl);
             hm_emit_box(mesher, &tmp, es.min_x, es.min_y, es.min_z, es.max_x, es.max_y,
                 es.max_z, r, g, bl, 255);
@@ -4841,7 +4872,37 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
             hm_emit_outline(mesher, &tmp, target.x, target.y, target.z, target.x + 1,
                 target.y + 1, target.z + 1, 0.0035);
         }
+        playerStart = tmp.count;
+        {
+            int k;
+            int32_t sky = 15, blk = 0;
+
+            for (k = 0; k < pm.n; k++) {
+                PmEnt *pe = &pm.ent[k];
+                double pos[3];
+
+                if (!pe->used || !pe->a.init || !pe->hasSprite || tmp.count + 400U > capVerts) continue;
+                pos[0] = pm_lerpd(partial, pe->a.xo, pe->a.x);
+                pos[1] = pm_lerpd(partial, pe->a.yo, pe->a.y);
+                pos[2] = pm_lerpd(partial, pe->a.zo, pe->a.z);
+                if (fabs(pos[0] - ex) > 60.0 || fabs(pos[1] - ey) > 60.0 || fabs(pos[2] - ez) > 60.0) continue;
+                sky = 15; blk = 0;
+                mc_world_light(world, (int32_t)floor(pos[0]), (int32_t)floor(pos[1] + 1.0), (int32_t)floor(pos[2]),
+                    &sky, &blk);
+                pm_emit_player(&tmp, &pm, pe, (float)partial, pos, 0, 0.0f, 0.0f, pe->pose == MC_POSE_SWIMMING, (int)sky,
+                    (int)blk);
+            }
+            if (pm.hasLocal && pm.perspective != 0 && gotPosition && pm.local.a.init && pm.local.hasSprite &&
+                    tmp.count + 400U <= capVerts) {
+                sky = 15; blk = 0;
+                mc_world_light(world, (int32_t)floor(playerPos[0]), (int32_t)floor(playerPos[1] + 1.0),
+                    (int32_t)floor(playerPos[2]), &sky, &blk);
+                pm_emit_player(&tmp, &pm, &pm.local, (float)partial, playerPos, 1, yaw, pitch,
+                    (b.flags & MC_PLAYER_FLAG_IN_WATER) != 0U, (int)sky, (int)blk);
+            }
+        }
         if (tmp.count > capVerts) tmp.count = capVerts;
+        if (playerStart > tmp.count) playerStart = tmp.count;
         if (tmp.count > 0U) memcpy(store, tmp.v, tmp.count * sizeof(HVertex));
         dyn = tmp;
         dyn.v = NULL;
@@ -4905,19 +4966,25 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
             vertices += (size_t)s->quads[pass_i] * 4U;
             draws++;
         }
-        if (pass_i == 0 && dyn.count > 0U) {
-            float org[4];
+        {
+            /* boxes and the outline are opaque; the player models have cut-out skin layers */
+            size_t from = pass_i == 0 ? 0U : playerStart;
+            size_t to = pass_i == 0 ? playerStart : dyn.count;
 
-            org[0] = (float)((double)camOrigin[0] - ex);
-            org[1] = (float)((double)camOrigin[1] - ey);
-            org[2] = (float)((double)camOrigin[2] - ez);
-            org[3] = 0.0f;
-            [enc setVertexBytes:org length:sizeof(org) atIndex:2];
-            [enc setVertexBuffer:dynRing[slot] offset:0 atIndex:0];
-            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                indexCount:(NSUInteger)(dyn.count / 4U) * 6U indexType:MTLIndexTypeUInt32
-                indexBuffer:indexBuffer indexBufferOffset:0];
-            draws++;
+            if (to > from) {
+                float org[4];
+
+                org[0] = (float)((double)camOrigin[0] - ex);
+                org[1] = (float)((double)camOrigin[1] - ey);
+                org[2] = (float)((double)camOrigin[2] - ez);
+                org[3] = 0.0f;
+                [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+                [enc setVertexBuffer:dynRing[slot] offset:from * sizeof(HVertex) atIndex:0];
+                [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                    indexCount:(NSUInteger)((to - from) / 4U) * 6U indexType:MTLIndexTypeUInt32
+                    indexBuffer:indexBuffer indexBufferOffset:0];
+                draws++;
+            }
         }
     }
     /* translucent: far to near, no depth writes */
@@ -5300,6 +5367,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     HighEngine *en = self.engine;
 
     if (e.keyCode == 53) { [en releaseMouse]; return; }   /* Esc */
+    if (e.keyCode == 96) {                                /* F5: Options.cameraType.cycle() */
+        if (!e.isARepeat) en->pm.perspective = (en->pm.perspective + 1) % 3;
+        return;
+    }
     if (e.keyCode < 256) en->keys[e.keyCode] = YES;
 }
 
@@ -5361,6 +5432,7 @@ static void usage(const char *prog)
         "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkc]  (dev: keys held for the run)\n"
+        "          [--perspective 0|1|2]  (0 first person, 1 third person back, 2 third person front)\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
         "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
         "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog);
@@ -5393,6 +5465,7 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--assets") == 0 && more) opt.assets = argv[++i];
         else if (strcmp(a, "--screenshot") == 0 && more) opt.screenshot = argv[++i];
         else if (strcmp(a, "--frames") == 0 && more) opt.frames = atoi(argv[++i]);
+        else if (strcmp(a, "--perspective") == 0 && more) opt.perspective = atoi(argv[++i]) % 3;
         else if (strcmp(a, "--distance") == 0 && more) opt.distance = atoi(argv[++i]);
         else if (strcmp(a, "--yaw") == 0 && more) { opt.yaw = (float)atof(argv[++i]); opt.has_yaw = 1; }
         else if (strcmp(a, "--pitch") == 0 && more) { opt.pitch = (float)atof(argv[++i]); opt.has_pitch = 1; }
