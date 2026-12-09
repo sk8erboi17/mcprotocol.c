@@ -324,7 +324,8 @@ static void test_tint_and_fluid(void)
         for (i = 0; i < ntv; i++) {
             if (tv[i].y > top) top = tv[i].y;
         }
-        check(top < 64.95 && top > 64.8, "a water source is lower than a full block");
+        /* FluidRenderer corner average of a lone source: (8/9 * 10) / (10 + 1 + 1) = 0.7407, less 0.001 */
+        check(top < 64.75 && top > 64.73, "a lone water source corner height follows FluidRenderer");
     }
     put(1, 64, 0, water);
     quads = mesh_area(0, 0, &mesh);

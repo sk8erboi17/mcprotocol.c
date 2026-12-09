@@ -1081,6 +1081,7 @@ typedef struct {
     int ng;
     int occ;             /* bit d: face d is fully covered and opaque */
     int fluid;           /* 0 none, 1 water, 2 lava */
+    float fh;            /* FluidState.getOwnHeight of the fluid */
     int empty;           /* air */
     int hidden;          /* vanilla draws nothing for it: barrier, light, ... */
     int standin;         /* block entity renderer in vanilla: a cuboid of the particle texture here */
@@ -2088,12 +2089,20 @@ static BakedState *state_get(HMesher *m, int state)
         bs->hidden = 1;
         return bs;
     }
-    if (strcmp(name, "water") == 0) { bs->fluid = 1; bs->empty = 1; return bs; }
-    if (strcmp(name, "lava") == 0) { bs->fluid = 2; bs->empty = 1; return bs; }
+    if (strcmp(name, "water") == 0 || strcmp(name, "lava") == 0) {
+        const char *lv = hb_prop(m->blocks, state, "level");
+        int lvl = lv != NULL ? atoi(lv) : 0;
+
+        bs->fluid = name[0] == 'w' ? 1 : 2;
+        bs->empty = 1;
+        /* FlowingFluid.getOwnHeight: amount / 9 (a source and a falling column are 8) */
+        bs->fh = (lvl >= 1 && lvl <= 7 ? (float)(8 - lvl) : 8.0f) / 9.0f;
+        return bs;
+    }
     {
         const char *wl = hb_prop(m->blocks, state, "waterlogged");
 
-        if ((wl != NULL && strcmp(wl, "true") == 0) || is_water_plant(name)) bs->fluid = 1;
+        if ((wl != NULL && strcmp(wl, "true") == 0) || is_water_plant(name)) { bs->fluid = 1; bs->fh = 8.0f / 9.0f; }
     }
     block = hb_block_of(m->blocks, state);
     m->au = bs;
@@ -2525,67 +2534,198 @@ static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, i
     }
 }
 
-static void fluid_quad(HMesher *m, HMesh *out, const char *sprite, int dir, const float from[3],
-    const float to[3], float uvrect[4], const float rgb[3], int layer, float sky, float blk,
-    int wx, int wy, int wz)
+/* FluidRenderer.getHeight for the cell (x, y, z) of the cache: the fluid's own height (1 under the same
+ * fluid), 0 for a non solid block and -1 for a solid one. */
+static float fl_height(HMesher *m, const Cache *c, int fluid, int x, int y, int z)
 {
-    Sprite *sp = get_sprite(m, sprite);
-    HVertex vt[4];
-    int i, c;
+    int st = c->st[CI(x, y, z)];
+    BakedState *bs = st > 0 ? state_get(m, st) : NULL;
 
+    if (bs == NULL) return 0.0f;
+    if (bs->fluid == fluid) {
+        int ast = c->st[CI(x, y + 1, z)];
+        BakedState *ab = ast > 0 ? state_get(m, ast) : NULL;
+
+        return ab != NULL && ab->fluid == fluid ? 1.0f : bs->fh;
+    }
+    return bs->occ == 0x3F ? -1.0f : 0.0f;
+}
+
+static void fl_weight(float w[2], float h)
+{
+    if (h >= 0.8f) { w[0] += h * 10.0f; w[1] += 10.0f; }
+    else if (h >= 0.0f) { w[0] += h; w[1] += 1.0f; }
+}
+
+/* FluidRenderer.calculateAverageHeight */
+static float fl_corner(HMesher *m, const Cache *c, int fluid, float self, float h2, float h1, int x, int y, int z)
+{
+    float w[2] = {0.0f, 0.0f};
+
+    if (h1 >= 1.0f || h2 >= 1.0f) return 1.0f;
+    if (h1 > 0.0f || h2 > 0.0f) {
+        float hc = fl_height(m, c, fluid, x, y, z);
+
+        if (hc >= 1.0f) return 1.0f;
+        fl_weight(w, hc);
+    }
+    fl_weight(w, self);
+    fl_weight(w, h1);
+    fl_weight(w, h2);
+    return w[1] > 0.0f ? w[0] / w[1] : 0.0f;
+}
+
+/* FlowingFluid.getFlow (x and z of the vector): the heights of the four neighbours push the flow. */
+static void fl_flow(HMesher *m, const Cache *c, int fluid, float own, int cx, int cy, int cz, float *fx, float *fz)
+{
+    static const int dx[4] = {0, 0, -1, 1}, dz[4] = {-1, 1, 0, 0};
+    int i;
+
+    *fx = 0.0f; *fz = 0.0f;
     for (i = 0; i < 4; i++) {
-        float u = (i == 0 || i == 1) ? uvrect[0] : uvrect[2];
-        float v = (i == 0 || i == 3) ? uvrect[1] : uvrect[3];
-        float shade = DIR_SHADE[dir];
+        int nx = cx + dx[i], nz = cz + dz[i];
+        int st = c->st[CI(nx, cy, nz)];
+        BakedState *nb = st > 0 ? state_get(m, st) : NULL;
+        float nh, dist = 0.0f;
+        int nsame = nb != NULL && nb->fluid == fluid;
+        int nempty = nb == NULL || nb->fluid == 0;
 
-        double pc[3];
+        if (!nsame && !nempty) continue;
+        nh = nsame ? nb->fh : 0.0f;
+        if (nh == 0.0f) {
+            if (nb == NULL || nb->occ != 0x3F) {      /* !blocksMotion */
+                int bst = c->st[CI(nx, cy - 1, nz)];
+                BakedState *bb = bst > 0 ? state_get(m, bst) : NULL;
 
-        for (c = 0; c < 3; c++) pc[c] = (double)(FACE_CORNER[dir][i][c] ? to[c] : from[c]);
-        hv_set(&out->layer[layer], &vt[i], (double)wx + pc[0], (double)wy + pc[1],
-            (double)wz + pc[2], sp->u0 + u / 16.0f * (sp->u1 - sp->u0),
-            sp->v0 + v / 16.0f * (sp->v1 - sp->v0), rgb[0] * shade * 255.0f,
-            rgb[1] * shade * 255.0f, rgb[2] * shade * 255.0f, 255, sky * 17.0f, blk * 17.0f);
+                if (bb != NULL && bb->fluid == fluid && bb->fh > 0.0f) dist = own - (bb->fh - 0.8888889f);
+            }
+        } else {
+            dist = own - nh;
+        }
+        if (dist != 0.0f) { *fx += (float)dx[i] * dist; *fz += (float)dz[i] * dist; }
+    }
+}
+
+static void fl_face(HMesher *m, HMesh *out, int layer, int dir, const float p[4][3], const float uv[4][2],
+    const Sprite *sp, const float rgb[3], float sky, float blk, int wx, int wy, int wz)
+{
+    HVertex vt[4];
+    float shade = DIR_SHADE[dir];
+    int i;
+
+    (void)m;
+    for (i = 0; i < 4; i++) {
+        hv_set(&out->layer[layer], &vt[i], (double)wx + (double)p[i][0], (double)wy + (double)p[i][1],
+            (double)wz + (double)p[i][2], sp->u0 + uv[i][0] * (sp->u1 - sp->u0),
+            sp->v0 + uv[i][1] * (sp->v1 - sp->v0), rgb[0] * shade * 255.0f, rgb[1] * shade * 255.0f,
+            rgb[2] * shade * 255.0f, 255, sky * 17.0f, blk * 17.0f);
     }
     vbuf_push(&out->layer[layer], vt);
 }
 
+/* FluidRenderer.tesselate: heights per corner, the flow rotated top, the sides cut by the corner heights. */
 static void emit_fluid(HMesher *m, HMesh *out, const Cache *c, int st, int fluid, int lx,
     int ly, int lz, int wx, int wy, int wz)
 {
     int cx = lx + 1, cy = ly + 1, cz = lz + 1, d;
-    const char *lvl = hb_prop(m->blocks, st, "level");
-    int level = lvl != NULL ? atoi(lvl) : 0;
-    int above = c->st[CI(cx, cy + 1, cz)];
-    BakedState *ab = above >= 0 ? state_get(m, above) : NULL;
-    float height = level >= 8 ? 1.0f : (float)(8 - level) / 9.0f;
-    const char *still = fluid == 1 ? "block/water_still" : "block/lava_still";
-    const char *flow = fluid == 1 ? "block/water_flow" : "block/lava_flow";
+    BakedState *self = state_get(m, st);
+    const Sprite *still = get_sprite(m, fluid == 1 ? "block/water_still" : "block/lava_still");
+    const Sprite *flow = get_sprite(m, fluid == 1 ? "block/water_flow" : "block/lava_flow");
     float rgb[3] = {1.0f, 1.0f, 1.0f};
     int layer = fluid == 1 ? HM_TRANSLUCENT : HM_SOLID;
     float sky = (float)c->sky[CI(cx, cy, cz)], blk = (float)c->blk[CI(cx, cy, cz)];
-    float from[3] = {0.0f, 0.0f, 0.0f}, to[3] = {1.0f, 1.0f, 1.0f};
-    float uv_full[4] = {0.0f, 0.0f, 16.0f, 16.0f};
+    float asky = (float)c->sky[CI(cx, cy + 1, cz)], ablk = (float)c->blk[CI(cx, cy + 1, cz)];
+    BakedState *nbs[6];
+    int ok[6], render[6];
+    float hs, hn, hsu, he, hw, hNE, hNW, hSE, hSW;
+    float bottom;
 
-    if (ab != NULL && ab->fluid == fluid) height = 1.0f;
+    if (self == NULL || still == NULL || flow == NULL) return;
+    if (sky < asky) sky = asky;
+    if (blk < ablk) blk = ablk;
     if (fluid == 1) unpack_rgb(0x3f76e4U, rgb);
     else { sky = 15.0f; blk = 15.0f; }
-    to[1] = height;
     for (d = 0; d < 6; d++) {
-        int ni = CI(cx + DV[d][0], cy + DV[d][1], cz + DV[d][2]);
-        int nst = c->st[ni];
-        BakedState *nb;
-        float uv[4];
+        int nst = c->st[CI(cx + DV[d][0], cy + DV[d][1], cz + DV[d][2])];
 
-        nb = nst >= 0 ? state_get(m, nst) : NULL;
-        if (nst >= 0 && nb == NULL) continue;
-        if (nb != NULL && nb->fluid == fluid) continue;
-        if (nb != NULL && (nb->occ & (1 << OPP[d])) != 0) continue;
-        if (d == D_UP || d == D_DOWN) {
-            fluid_quad(m, out, still, d, from, to, uv_full, rgb, layer, sky, blk, wx, wy, wz);
-        } else {
-            uv[0] = 0.0f; uv[1] = (1.0f - height) * 16.0f; uv[2] = 8.0f; uv[3] = 16.0f;
-            fluid_quad(m, out, flow, d, from, to, uv, rgb, layer, sky, blk, wx, wy, wz);
+        nbs[d] = nst > 0 ? state_get(m, nst) : NULL;
+        ok[d] = nst >= 0 && (nst == 0 || nbs[d] != NULL);
+        render[d] = ok[d] && !(nbs[d] != NULL && nbs[d]->fluid == fluid);
+    }
+    hs = fl_height(m, c, fluid, cx, cy, cz);
+    if (hs >= 1.0f) {
+        hNE = hNW = hSE = hSW = 1.0f;
+    } else {
+        hn = fl_height(m, c, fluid, cx, cy, cz - 1);
+        hsu = fl_height(m, c, fluid, cx, cy, cz + 1);
+        he = fl_height(m, c, fluid, cx + 1, cy, cz);
+        hw = fl_height(m, c, fluid, cx - 1, cy, cz);
+        hNE = fl_corner(m, c, fluid, hs, hn, he, cx + 1, cy, cz - 1);
+        hNW = fl_corner(m, c, fluid, hs, hn, hw, cx - 1, cy, cz - 1);
+        hSE = fl_corner(m, c, fluid, hs, hsu, he, cx + 1, cy, cz + 1);
+        hSW = fl_corner(m, c, fluid, hs, hsu, hw, cx - 1, cy, cz + 1);
+    }
+    {
+        int down_ok = render[D_DOWN] && !(nbs[D_DOWN] != NULL && (nbs[D_DOWN]->occ & (1 << D_UP)) != 0);
+        float mn = hNW < hSW ? hNW : hSW;
+
+        if (hSE < mn) mn = hSE;
+        if (hNE < mn) mn = hNE;
+        bottom = down_ok ? 0.001f : 0.0f;
+        if (render[D_UP] && !(nbs[D_UP] != NULL && (nbs[D_UP]->occ & (1 << D_DOWN)) != 0 && mn >= 1.0f)) {
+            float fx, fz, uv[4][2], p[4][3];
+
+            hNW -= 0.001f; hSW -= 0.001f; hSE -= 0.001f; hNE -= 0.001f;
+            fl_flow(m, c, fluid, self->fh, cx, cy, cz, &fx, &fz);
+            if (fx == 0.0f && fz == 0.0f) {
+                uv[0][0] = 0.0f; uv[0][1] = 0.0f; uv[1][0] = 0.0f; uv[1][1] = 1.0f;
+                uv[2][0] = 1.0f; uv[2][1] = 1.0f; uv[3][0] = 1.0f; uv[3][1] = 0.0f;
+            } else {
+                float ang = atan2f(fz, fx) - 1.5707964f, s = sinf(ang) * 0.25f, cc = cosf(ang) * 0.25f;
+
+                uv[0][0] = 0.5f + (-cc - s); uv[0][1] = 0.5f + (-cc + s);
+                uv[1][0] = 0.5f + (-cc + s); uv[1][1] = 0.5f + (cc + s);
+                uv[2][0] = 0.5f + (cc + s); uv[2][1] = 0.5f + (cc - s);
+                uv[3][0] = 0.5f + (cc - s); uv[3][1] = 0.5f + (-cc - s);
+            }
+            p[0][0] = 0.0f; p[0][1] = hNW; p[0][2] = 0.0f;
+            p[1][0] = 0.0f; p[1][1] = hSW; p[1][2] = 1.0f;
+            p[2][0] = 1.0f; p[2][1] = hSE; p[2][2] = 1.0f;
+            p[3][0] = 1.0f; p[3][1] = hNE; p[3][2] = 0.0f;
+            fl_face(m, out, layer, D_UP, p, uv, (fx == 0.0f && fz == 0.0f) ? still : flow, rgb, sky, blk, wx, wy, wz);
         }
+        if (down_ok) {
+            static const float uvd[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+            float p[4][3] = {{0, bottom, 0}, {1, bottom, 0}, {1, bottom, 1}, {0, bottom, 1}};
+            float dsky = (float)c->sky[CI(cx, cy - 1, cz)], dblk = (float)c->blk[CI(cx, cy - 1, cz)];
+
+            if (dsky < asky) dsky = asky;
+            if (dblk < ablk) dblk = ablk;
+            if (fluid == 2) { dsky = 15.0f; dblk = 15.0f; }
+            fl_face(m, out, layer, D_DOWN, p, uvd, still, rgb, dsky, dblk, wx, wy, wz);
+        }
+    }
+    for (d = D_NORTH; d <= D_EAST; d++) {
+        float hh0, hh1, x0, z0, x1, z1;
+        float p[4][3], uv[4][2];
+
+        if (!render[d]) continue;
+        switch (d) {
+        case D_NORTH: hh0 = hNW; hh1 = hNE; x0 = 0.0f; x1 = 1.0f; z0 = 0.001f; z1 = 0.001f; break;
+        case D_SOUTH: hh0 = hSE; hh1 = hSW; x0 = 1.0f; x1 = 0.0f; z0 = 0.999f; z1 = 0.999f; break;
+        case D_WEST: hh0 = hSW; hh1 = hNW; x0 = 0.001f; x1 = 0.001f; z0 = 1.0f; z1 = 0.0f; break;
+        default: hh0 = hNE; hh1 = hSE; x0 = 0.999f; x1 = 0.999f; z0 = 0.0f; z1 = 1.0f; break;
+        }
+        if (nbs[d] != NULL && (nbs[d]->occ & (1 << OPP[d])) != 0) continue;
+        p[0][0] = x0; p[0][1] = hh0; p[0][2] = z0;
+        p[1][0] = x1; p[1][1] = hh1; p[1][2] = z1;
+        p[2][0] = x1; p[2][1] = bottom; p[2][2] = z1;
+        p[3][0] = x0; p[3][1] = bottom; p[3][2] = z0;
+        uv[0][0] = 0.0f; uv[0][1] = (1.0f - hh0) * 0.5f;
+        uv[1][0] = 0.5f; uv[1][1] = (1.0f - hh1) * 0.5f;
+        uv[2][0] = 0.5f; uv[2][1] = 0.5f;
+        uv[3][0] = 0.0f; uv[3][1] = 0.5f;
+        fl_face(m, out, layer, d, p, uv, flow, rgb, sky, blk, wx, wy, wz);
     }
 }
 
