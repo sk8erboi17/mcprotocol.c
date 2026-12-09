@@ -523,6 +523,7 @@ static int hpng_decode(const uint8_t *data, size_t size, HImage *image)
                     b = palette[v][2]; a = palette[v][3];
                 } else {
                     r = g = b = (uint8_t)(v * 255U / ((1U << depth) - 1U));
+                    if (ctype == 0 && has_trns_key && v == key_rgb[0]) a = 0;   /* tRNS key of a 1/2/4 bit gray image (clouds.png) */
                 }
             }
             dst[(size_t)x * 4U] = r;
@@ -4990,6 +4991,8 @@ typedef struct {
     float aspect;
     float light;                 /* lightmap brightness 0..1 */
     float warm;                  /* block light warmth 0..1 */
+    float rgb[3];                /* the lightmap colour (the sky region); used when has_rgb */
+    int has_rgb;
     float dir[2][3];             /* the two diffuse lights in camera space */
     const char *skin;            /* textures/entity/player/{wide,slim}/NAME */
     int slim;
@@ -5044,7 +5047,11 @@ static void hh_emit(HhQuad *q, int n, const HHandsView *v)
         }
         shade = hud_diffuse(a->n, v->dir[0], v->dir[1]) * v->light;
         for (c = 0; c < 3; c++) tint[c] = (float)((a->tint >> (16 - 8 * c)) & 255U) * shade;
-        tint[1] *= 1.0f - 0.15f * v->warm; tint[2] *= 1.0f - 0.35f * v->warm;
+        if (v->has_rgb) {
+            for (c = 0; c < 3; c++) tint[c] *= v->rgb[c];
+        } else {
+            tint[1] *= 1.0f - 0.15f * v->warm; tint[2] *= 1.0f - 0.35f * v->warm;
+        }
         col = 0xFF000000U | ((uint32_t)(tint[0] > 255.0f ? 255.0f : tint[0]) << 16) |
             ((uint32_t)(tint[1] > 255.0f ? 255.0f : tint[1]) << 8) |
             (uint32_t)(tint[2] > 255.0f ? 255.0f : tint[2]);
@@ -8299,6 +8306,7 @@ static const char *const kShaderSource =
         float4 camFwd;
         float4 params;
         float4 view;
+        float4 fog2;
     };
     struct VIn {
         float3 pos [[attribute(0)]];
@@ -8310,31 +8318,28 @@ static const char *const kShaderSource =
         float4 position [[position]];
         float2 uv;
         float4 color;
-        float fog;
+        float3 rel;
     };
     constant int kPass [[function_constant(0)]];
 
-    float lightCurve(float l, float gamma) {
-        /* hm_light_brightness in the mesher: the curve above an ambient floor */
-        float v = l / (4.0 - 3.0 * l);
-        float g = 1.0 - pow(1.0 - v, 4.0);
-        return 0.05 + 0.95 * mix(v, g, gamma);
-    }
-
+    /* the lightmap (lightmap.fsh, computed by the sky region on the CPU): x block level, y sky level */
     vertex VOut vs_main(VIn in [[stage_in]], constant Frame &f [[buffer(1)]],
-                        constant float4 &origin [[buffer(2)]]) {
+                        constant float4 &origin [[buffer(2)]],
+                        texture2d<float> lightmap [[texture(1)]]) {
+        constexpr sampler ls(coord::normalized, filter::nearest, address::clamp_to_edge);
         float3 p = in.pos / 512.0 + origin.xyz;
         VOut o;
         o.position = f.vp * float4(p, 1.0);
-        float sky = in.light.x * f.params.z;
-        float blk = in.light.y;
-        float b = lightCurve(max(sky, blk), f.params.w);
-        float warm = saturate((blk - sky) * 2.0);
-        float3 tint = mix(float3(1.0), float3(1.0, 0.85, 0.65), warm);
-        o.color = float4(in.color.rgb * b * tint, in.color.a);
+        float3 lm = lightmap.sample(ls, float2((in.light.y * 15.0 + 0.5) / 16.0,
+                                               (in.light.x * 15.0 + 0.5) / 16.0)).rgb;
+        o.color = float4(in.color.rgb * lm, in.color.a);
         o.uv = in.uv;
-        o.fog = saturate((length(p) - f.params.x) / (f.params.y - f.params.x));
+        o.rel = p;
         return o;
+    }
+
+    float linFog(float d, float s, float e) {
+        return d <= s ? 0.0 : (d >= e ? 1.0 : (d - s) / (e - s));
     }
 
     /* texture_sampling.glsl sampleNearest of the vanilla terrain shader: the sampler is bilinear with
@@ -8364,7 +8369,10 @@ static const char *const kShaderSource =
                             sampler smp [[sampler(0)]]) {
         float4 c = sampleNearestAA(atlas, smp, in.uv);
         if (kPass == 1 && c.a < 0.5) discard_fragment();
-        float3 rgb = mix(c.rgb * in.color.rgb, f.fogColor.rgb, in.fog);
+        /* fog.glsl total_fog_value: the spherical environmental fog and the cylindrical render distance fog */
+        float fv = max(linFog(length(in.rel), f.params.x, f.params.y),
+                       linFog(max(length(in.rel.xz), fabs(in.rel.y)), f.fog2.x, f.fog2.y));
+        float3 rgb = mix(c.rgb * in.color.rgb, f.fogColor.rgb, fv);
         float a = (kPass == 2) ? c.a * in.color.a : 1.0;
         return float4(rgb, a);
     }
@@ -8424,6 +8432,66 @@ static const char *const kShaderSource =
         return float4(1.0, 1.0, 1.0, 0.8);
     }
 
+    /* the sky geometry (SkyRenderer): vertices already carry their colour; the model matrix and the
+     * colour modulator are per draw */
+    struct SkIn {
+        float3 pos [[attribute(0)]];
+        float2 uv [[attribute(1)]];
+        float4 color [[attribute(2)]];
+    };
+    struct SkOut {
+        float4 position [[position]];
+        float2 uv;
+        float4 color;
+    };
+    vertex SkOut vs_skyg(SkIn in [[stage_in]], constant float4x4 &m [[buffer(1)]],
+                         constant float4 &mod [[buffer(2)]]) {
+        SkOut o;
+        o.position = m * float4(in.pos, 1.0);
+        o.uv = in.uv;
+        o.color = in.color * mod;
+        return o;
+    }
+    fragment float4 fs_skyc(SkOut in [[stage_in]]) {
+        return in.color;
+    }
+    fragment float4 fs_skyt(SkOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                            sampler smp [[sampler(0)]]) {
+        float4 c = tex.sample(smp, in.uv) * in.color;
+        if (c.a == 0.0) discard_fragment();
+        return c;
+    }
+
+    /* clouds.vsh / clouds.fsh: the mesh is in cells, the offset and the colour are per frame */
+    struct CIn {
+        float3 pos [[attribute(0)]];
+        float4 color [[attribute(1)]];
+    };
+    struct CU {
+        float4x4 vp;
+        float4 color;
+        float4 offset;
+        float4 fog;
+    };
+    struct COut {
+        float4 position [[position]];
+        float4 color;
+        float dist;
+    };
+    vertex COut vs_cloud(CIn in [[stage_in]], constant CU &u [[buffer(1)]]) {
+        float3 p = in.pos * float3(12.0, 4.0, 12.0) + u.offset.xyz;
+        COut o;
+        o.position = u.vp * float4(p, 1.0);
+        o.color = float4(in.color.rgb * u.color.rgb, u.color.a);
+        o.dist = length(p);
+        return o;
+    }
+    fragment float4 fs_cloud(COut in [[stage_in]], constant CU &u [[buffer(1)]]) {
+        float4 c = in.color;
+        c.a *= 1.0 - linFog(in.dist, 0.0, u.fog.x);
+        return c;
+    }
+
     );
 
 typedef struct {
@@ -8433,8 +8501,9 @@ typedef struct {
     float camRight[4];
     float camUp[4];
     float camFwd[4];
-    float params[4];   /* fog start, fog end, sky light factor, gamma */
+    float params[4];   /* environmental fog start, end (the lightmap replaces the old light factor and gamma) */
     float view[4];     /* tan(fov x / 2), tan(fov y / 2) */
+    float fog2[4];     /* render distance fog start, end */
 } FrameUniforms;
 
 #define FRAMES_IN_FLIGHT 3
@@ -8810,6 +8879,26 @@ static const char *assets_find(const char *arg)
     int fpsFrames, fpsShown;
     int statEntitiesDrawn;
 
+    /* the sky region: clocks, environment of the last and this tick, lightmap, meshes */
+    SkWorld skw;
+    SkEnv skPrev, skCur, skNow;
+    SkFlicker skFlick;
+    int skInit, skWaterTime, skLavaNow;
+    float skRainFog, skFogRgb[3];
+    SkFog skFog;
+    uint8_t skLightBytes[1024];
+    id<MTLTexture> skLightTex[FRAMES_IN_FLIGHT];
+    id<MTLBuffer> skRing[FRAMES_IN_FLIGHT];
+    id<MTLTexture> skSunTex, skEndTex, skMoonTex[8];
+    id<MTLBuffer> skSunBuf, skMoonBuf, skSunriseBuf, skStarBuf, skEndBuf, skCloudBuf;
+    int skSunriseVerts, skStarVerts;
+    SkCloudTex skCloudTex;
+    size_t skCloudQuads;
+    int skCloudCx, skCloudCz, skCloudRel;
+    id<MTLRenderPipelineState> psSkyC, psSkyCAdd, psSkyT, psSkyTAdd, psCloud, psCloudDepth;
+    id<MTLDepthStencilState> dsLessEqual;
+    id<MTLSamplerState> samplerRepeat;
+
     MTKView *view;
     NSWindow *window;
 }
@@ -8824,6 +8913,10 @@ static const char *assets_find(const char *arg)
              drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb;
 - (int)runScreenshot;
 - (int)runAudit;
+- (BOOL)skSetup:(id<MTLLibrary>)lib;
+- (void)skTick;
+- (void)skFrame;
+- (void)skLightRgb:(int)sky block:(int)blk out:(float *)rgb;
 @end
 
 static void engine_on_packet(void *userdata, McState state, int32_t id,
@@ -8912,6 +9005,13 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
             c.sourceAlphaBlendFactor = MTLBlendFactorOne;
             c.destinationAlphaBlendFactor = MTLBlendFactorZero;
+        } else if (blend == 4) {     /* the sun, the moon and the stars: SRC_ALPHA, ONE */
+            c.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            c.destinationRGBBlendFactor = MTLBlendFactorOne;
+            c.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            c.destinationAlphaBlendFactor = MTLBlendFactorZero;
+        } else if (blend == 5) {     /* the cloud depth pre-pass: no colour */
+            c.writeMask = MTLColorWriteMaskNone;
         } else if (blend == 3) {     /* destroy stages: dst * src + src * dst */
             c.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
             c.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
@@ -9024,6 +9124,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             psOverlay == nil || psHud == nil || psHudInvert == nil || psCrumble == nil) {
         return NO;
     }
+    if (![self skSetup:lib]) return NO;
     dd = [[MTLDepthStencilDescriptor alloc] init];
     dd.depthCompareFunction = MTLCompareFunctionLess;
     dd.depthWriteEnabled = YES;
@@ -9205,6 +9306,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
     if (state != MC_STATE_PLAY) return;
     pm_on_packet(&pm, id, payload, size);
+    sk_on_packet(&skw, id, payload, size);
     switch (id) {
     case PKT_LOGIN: {
         joined = 1; lastHealth = 20.0f; deadTicks = 0; pickupCount = 0;
@@ -9389,6 +9491,397 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
 /* ---- game ---- */
 
+/* ---- sky (the Metal side of the SKY region) ---- */
+
+- (id<MTLTexture>)skTexture:(NSString *)rel
+{
+    char path[1300];
+    size_t n = 0;
+    char *data;
+    HImage img;
+    id<MTLTexture> tex = nil;
+
+    snprintf(path, sizeof(path), "%s/minecraft/textures/%s", assetsDir, rel.UTF8String);
+    data = read_file(path, &n);
+    memset(&img, 0, sizeof(img));
+    if (data != NULL && hpng_decode((const uint8_t *)data, n, &img) == 0) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:(NSUInteger)img.width height:(NSUInteger)img.height mipmapped:NO];
+
+        tex = [device newTextureWithDescriptor:td];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)img.width, (NSUInteger)img.height) mipmapLevel:0
+            withBytes:img.rgba bytesPerRow:(NSUInteger)img.width * 4U];
+        himage_free(&img);
+    } else {
+        fprintf(stderr, "render: sky texture %s missing\n", path);
+    }
+    free(data);
+    return tex;
+}
+
+- (BOOL)skSetup:(id<MTLLibrary>)lib
+{
+    MTLVertexDescriptor *sv = [[MTLVertexDescriptor alloc] init], *cv = [[MTLVertexDescriptor alloc] init];
+    MTLDepthStencilDescriptor *dd = [[MTLDepthStencilDescriptor alloc] init];
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:16 height:16 mipmapped:NO];
+    static const char *const moonNames[8] = {"full_moon", "waning_gibbous", "third_quarter", "waning_crescent",
+        "new_moon", "waxing_crescent", "first_quarter", "waxing_gibbous"};
+    SkVert *tmp;
+    int i;
+
+    sv.attributes[0].format = MTLVertexFormatFloat3; sv.attributes[0].offset = 0; sv.attributes[0].bufferIndex = 0;
+    sv.attributes[1].format = MTLVertexFormatFloat2; sv.attributes[1].offset = 12; sv.attributes[1].bufferIndex = 0;
+    sv.attributes[2].format = MTLVertexFormatFloat4; sv.attributes[2].offset = 20; sv.attributes[2].bufferIndex = 0;
+    sv.layouts[0].stride = sizeof(SkVert);
+    sv.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    cv.attributes[0].format = MTLVertexFormatFloat3; cv.attributes[0].offset = 0; cv.attributes[0].bufferIndex = 0;
+    cv.attributes[1].format = MTLVertexFormatUChar4Normalized; cv.attributes[1].offset = 12; cv.attributes[1].bufferIndex = 0;
+    cv.layouts[0].stride = sizeof(SkCloudVert);
+    cv.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+    psSkyC = [self pipelineWithLibrary:lib vertex:@"vs_skyg" fragment:@"fs_skyc" pass:-1 blend:1 vertexDesc:sv depth:YES];
+    psSkyCAdd = [self pipelineWithLibrary:lib vertex:@"vs_skyg" fragment:@"fs_skyc" pass:-1 blend:4 vertexDesc:sv depth:YES];
+    psSkyT = [self pipelineWithLibrary:lib vertex:@"vs_skyg" fragment:@"fs_skyt" pass:-1 blend:1 vertexDesc:sv depth:YES];
+    psSkyTAdd = [self pipelineWithLibrary:lib vertex:@"vs_skyg" fragment:@"fs_skyt" pass:-1 blend:4 vertexDesc:sv depth:YES];
+    psCloud = [self pipelineWithLibrary:lib vertex:@"vs_cloud" fragment:@"fs_cloud" pass:-1 blend:1 vertexDesc:cv depth:YES];
+    psCloudDepth = [self pipelineWithLibrary:lib vertex:@"vs_cloud" fragment:@"fs_cloud" pass:-1 blend:5 vertexDesc:cv depth:YES];
+    if (psSkyC == nil || psSkyCAdd == nil || psSkyT == nil || psSkyTAdd == nil || psCloud == nil || psCloudDepth == nil) {
+        return NO;
+    }
+    dd.depthCompareFunction = MTLCompareFunctionLessEqual;
+    dd.depthWriteEnabled = NO;
+    dsLessEqual = [device newDepthStencilStateWithDescriptor:dd];
+    sd.minFilter = MTLSamplerMinMagFilterNearest;
+    sd.magFilter = MTLSamplerMinMagFilterNearest;
+    sd.sAddressMode = MTLSamplerAddressModeRepeat;
+    sd.tAddressMode = MTLSamplerAddressModeRepeat;
+    samplerRepeat = [device newSamplerStateWithDescriptor:sd];
+    ld.usage = MTLTextureUsageShaderRead;
+    for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
+        skLightTex[i] = [device newTextureWithDescriptor:ld];
+        skRing[i] = [device newBufferWithLength:64U * sizeof(SkVert) options:MTLResourceStorageModeShared];
+    }
+    skSunTex = [self skTexture:@"environment/celestial/sun.png"];
+    skEndTex = [self skTexture:@"environment/end_sky.png"];
+    for (i = 0; i < 8; i++) {
+        skMoonTex[i] = [self skTexture:[NSString stringWithFormat:@"environment/celestial/moon/%s.png", moonNames[i]]];
+    }
+    /* the static meshes: the sun and moon quad, the sunrise fan, the stars */
+    tmp = malloc(sizeof(SkVert) * (SK_STAR_VERTS + 64));
+    if (tmp == NULL) return NO;
+    sk_build_quad(tmp, 0);
+    skSunBuf = [device newBufferWithBytes:tmp length:6U * sizeof(SkVert) options:MTLResourceStorageModeShared];
+    sk_build_quad(tmp, 1);
+    skMoonBuf = [device newBufferWithBytes:tmp length:6U * sizeof(SkVert) options:MTLResourceStorageModeShared];
+    i = sk_build_sunrise(tmp);
+    skSunriseBuf = [device newBufferWithBytes:tmp length:(NSUInteger)i * sizeof(SkVert) options:MTLResourceStorageModeShared];
+    skSunriseVerts = i;
+    skStarVerts = sk_build_stars(tmp);
+    skStarBuf = [device newBufferWithBytes:tmp length:(NSUInteger)skStarVerts * sizeof(SkVert) options:MTLResourceStorageModeShared];
+    {
+        /* the end sky: six faces of a cube, uv 0..16 (SkyRenderer.buildEndSky) */
+        static const int rotAxis[6] = {-1, 0, 0, 0, 2, 2};
+        static const float rotDeg[6] = {0, 90, -90, 180, 90, -90};
+        static const float cx[4] = {-100, -100, 100, 100}, cz[4] = {-100, 100, 100, -100};
+        static const float cu[4] = {0, 0, 16, 16}, cvv[4] = {0, 16, 16, 0};
+        static const int tri[6] = {0, 1, 2, 0, 2, 3};
+        float col[4];
+        int face, k, n = 0;
+
+        sk_argb32(-14145496, col);
+        col[3] = 1.0f;
+        for (face = 0; face < 6; face++) {
+            HMat m;
+
+            hm_ident(&m);
+            if (rotAxis[face] >= 0) hm_rot(&m, rotAxis[face], rotDeg[face]);
+            for (k = 0; k < 6; k++) {
+                float pin[3], pout[3];
+                int q = tri[k];
+
+                pin[0] = cx[q]; pin[1] = -100.0f; pin[2] = cz[q];
+                hm_apply(&m, pin, pout);
+                memset(&tmp[n], 0, sizeof(SkVert));
+                memcpy(tmp[n].p, pout, sizeof(pout));
+                tmp[n].uv[0] = cu[q]; tmp[n].uv[1] = cvv[q];
+                memcpy(tmp[n].c, col, sizeof(col));
+                n++;
+            }
+        }
+        skEndBuf = [device newBufferWithBytes:tmp length:(NSUInteger)n * sizeof(SkVert) options:MTLResourceStorageModeShared];
+    }
+    free(tmp);
+    {
+        char path[1300];
+        size_t n = 0;
+        char *data;
+        HImage img;
+
+        snprintf(path, sizeof(path), "%s/minecraft/textures/environment/clouds.png", assetsDir);
+        data = read_file(path, &n);
+        memset(&img, 0, sizeof(img));
+        if (data != NULL && hpng_decode((const uint8_t *)data, n, &img) == 0) {
+            int px;
+
+            skCloudTex.width = img.width; skCloudTex.height = img.height;
+            skCloudTex.solid = malloc((size_t)img.width * (size_t)img.height);
+            if (skCloudTex.solid != NULL) {
+                for (px = 0; px < img.width * img.height; px++) skCloudTex.solid[px] = img.rgba[px * 4 + 3] >= 10U;
+            }
+            himage_free(&img);
+        }
+        free(data);
+    }
+    sk_world_init(&skw);
+    skw.clock[0].total = 6000;                      /* noon until the server sends the time */
+    skInit = 0;
+    skCloudRel = -1;
+    return YES;
+}
+
+/* ClientLevel.tickTime and the per tick state of the sky: the environment of this tick (the probe
+ * lerps from the last tick), the block light flicker, the water vision and the rain fog */
+- (void)skTick
+{
+    int clk = skw.dim == 2 ? 1 : 0;
+    unsigned flags = (unsigned)curState.flags;
+    int eyeWater = (flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U;
+
+    if (joined) sk_world_tick(&skw);
+    skPrev = skCur;
+    sk_env_compute(skw.dim, skw.clock[clk].total, sk_rain_level(&skw), sk_thunder_level(&skw), sk_can_have_weather(&skw), &skCur);
+    if (!skInit) { skPrev = skCur; skInit = 1; }
+    sk_flicker_tick(&skFlick);
+    if (eyeWater) {
+        skWaterTime += 1;
+        if (skWaterTime > 600) skWaterTime = 600;
+    } else if (skWaterTime > 0) {
+        skWaterTime -= 10;
+        if (skWaterTime < 0) skWaterTime = 0;
+    }
+    {
+        /* AtmosphericFogEnvironment.updateRainFogState (plains: it rains) */
+        McWorld *world = mc_session_world(session);
+        int32_t sky = 15, blk = 0;
+        float lvl, target;
+
+        if (world != NULL && gotPosition) {
+            (void)mc_world_light(world, (int32_t)floor(curState.x), (int32_t)floor(curState.y + 1.62),
+                (int32_t)floor(curState.z), &sky, &blk);
+        }
+        lvl = sk_clampf(((float)sky - 8.0f) / 7.0f, 0.0f, 1.0f);
+        target = sk_rain_level(&skw) * lvl;
+        skRainFog += (target - skRainFog) * 1.0f * 0.2f;
+    }
+}
+
+/* once per frame, before the HUD is built: the interpolated environment and the lightmap */
+- (void)skFrame
+{
+    double partial = accumulator / 0.05;
+    SkLightIn li;
+    uint8_t *px = skLightBytes;
+
+    if (partial > 1.0) partial = 1.0;
+    if (partial < 0.0) partial = 0.0;
+    if (opt.has_tick) partial = (double)opt.partial;
+    if (!skInit) { sk_env_compute(skw.dim, skw.clock[0].total, 0.0f, 0.0f, 0, &skCur); skPrev = skCur; skInit = 1; }
+    sk_env_lerp((float)partial, &skPrev, &skCur, &skNow);
+    sk_light_in(&skNow, skFlick.flicker, &li);
+    sk_lightmap_build(&li, px);
+    [skLightTex[frameSlot] replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:px bytesPerRow:64];
+}
+
+/* the lightmap colour of a (sky, block) level pair: what the vertex shader multiplies in */
+- (void)skLightRgb:(int)sky block:(int)blk out:(float *)rgb
+{
+    const uint8_t *p;
+
+    if (sky < 0) sky = 0;
+    if (sky > 15) sky = 15;
+    if (blk < 0) blk = 0;
+    if (blk > 15) blk = 15;
+    p = skLightBytes + ((size_t)sky * 16U + (size_t)blk) * 4U;
+    rgb[0] = (float)p[0] / 255.0f; rgb[1] = (float)p[1] / 255.0f; rgb[2] = (float)p[2] / 255.0f;
+}
+
+/* apply_fog of the sky shader: the colour mixed to the fog colour by the sky end distances */
+static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const float fogRgb[3], float dy)
+{
+    float x = v->p[0], y = v->p[1] + dy, z = v->p[2];
+    float sph = sqrtf(x * x + y * y + z * z), cyl = fmaxf(sqrtf(x * x + z * z), fabsf(y));
+    float fv = fmaxf(sk_linear_fog(sph, 0.0f, skyEnd), sk_linear_fog(cyl, skyEnd, skyEnd));
+    int i;
+
+    for (i = 0; i < 3; i++) v->c[i] = rgb[i] + (fogRgb[i] - rgb[i]) * fv;
+    v->c[3] = 1.0f;
+}
+
+- (void)skDrawSky:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp fog:(const SkFog *)fog
+    fogRgb:(const float *)fogRgb slot:(NSUInteger)slot camY:(double)camY inWater:(int)inWater
+{
+    const SkEnv *e = &skNow;
+    float mod1[4] = {1, 1, 1, 1};
+    SkVert *dv = (SkVert *)skRing[slot].contents;
+    float m[16];
+    HMat hm;
+    int n, i;
+
+    [enc setDepthStencilState:dsNone];
+    [enc setCullMode:MTLCullModeNone];
+    if (skw.dim == 1) return;
+    if (skw.dim == 2) {
+        /* SkyRenderer.renderEndSky */
+        [enc setRenderPipelineState:psSkyT];
+        [enc setVertexBuffer:skEndBuf offset:0 atIndex:0];
+        [enc setVertexBytes:vp length:64 atIndex:1];
+        [enc setVertexBytes:mod1 length:sizeof(mod1) atIndex:2];
+        [enc setFragmentTexture:skEndTex atIndex:0];
+        [enc setFragmentSamplerState:samplerRepeat atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:36];
+        return;
+    }
+    /* the sky disc */
+    n = sk_build_disc(dv, 16.0f);
+    for (i = 0; i < n; i++) sk_fog_vertex(&dv[i], e->skyColor, fog->skyEnd, fogRgb, 0.0f);
+    [enc setRenderPipelineState:psSkyC];
+    [enc setVertexBuffer:skRing[slot] offset:0 atIndex:0];
+    [enc setVertexBytes:vp length:64 atIndex:1];
+    [enc setVertexBytes:mod1 length:sizeof(mod1) atIndex:2];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)n];
+    /* the sunrise and sunset fan */
+    if (e->sunrise[3] > 0.001f) {
+        hm_ident(&hm);
+        hm_rot(&hm, 0, 90.0f);
+        hm_rot(&hm, 2, (sk_sin(e->sunAngle * SK_DEG2RAD) < 0.0f ? 180.0f : 0.0f) + 90.0f);
+        hm_scale(&hm, 1.0f, 1.0f, e->sunrise[3]);
+        mat_mul(vp, hm.m, m);
+        [enc setVertexBuffer:skSunriseBuf offset:0 atIndex:0];
+        [enc setVertexBytes:m length:64 atIndex:1];
+        [enc setVertexBytes:e->sunrise length:16 atIndex:2];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)skSunriseVerts];
+    }
+    /* the sun, the moon and the stars */
+    {
+        float rainB[4] = {1, 1, 1, 1.0f - sk_rain_level(&skw)};
+        HMat base;
+
+        hm_ident(&base);
+        hm_rot(&base, 1, -90.0f);
+        hm = base;
+        hm_rot(&hm, 0, e->sunAngle);
+        hm_translate(&hm, 0.0f, 100.0f, 0.0f);
+        hm_scale(&hm, 30.0f, 1.0f, 30.0f);
+        mat_mul(vp, hm.m, m);
+        [enc setRenderPipelineState:psSkyTAdd];
+        [enc setVertexBuffer:skSunBuf offset:0 atIndex:0];
+        [enc setVertexBytes:m length:64 atIndex:1];
+        [enc setVertexBytes:rainB length:16 atIndex:2];
+        [enc setFragmentTexture:skSunTex atIndex:0];
+        [enc setFragmentSamplerState:samplerUI atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        hm = base;
+        hm_rot(&hm, 0, e->moonAngle);
+        hm_translate(&hm, 0.0f, 100.0f, 0.0f);
+        hm_scale(&hm, 20.0f, 1.0f, 20.0f);
+        mat_mul(vp, hm.m, m);
+        [enc setVertexBuffer:skMoonBuf offset:0 atIndex:0];
+        [enc setVertexBytes:m length:64 atIndex:1];
+        [enc setFragmentTexture:skMoonTex[e->moonPhase & 7] atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        if (e->starBrightness > 0.0f) {
+            float sb[4] = {e->starBrightness, e->starBrightness, e->starBrightness, e->starBrightness};
+
+            hm = base;
+            hm_rot(&hm, 0, e->starAngle);
+            mat_mul(vp, hm.m, m);
+            [enc setRenderPipelineState:psSkyCAdd];
+            [enc setVertexBuffer:skStarBuf offset:0 atIndex:0];
+            [enc setVertexBytes:m length:64 atIndex:1];
+            [enc setVertexBytes:sb length:16 atIndex:2];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)skStarVerts];
+        }
+    }
+    /* the dark disc below the horizon: the eye is lower than the horizon height (63, minY when flat) */
+    if (camY < (skw.flat ? -64.0 : 63.0) && !inWater) {
+        float black[3] = {0, 0, 0};
+
+        n = sk_build_disc(dv + 24, -16.0f);
+        for (i = 0; i < n; i++) sk_fog_vertex(&dv[24 + i], black, fog->skyEnd, fogRgb, 12.0f);
+        for (i = 0; i < n; i++) dv[24 + i].p[1] += 12.0f;
+        [enc setRenderPipelineState:psSkyC];
+        [enc setVertexBuffer:skRing[slot] offset:24U * sizeof(SkVert) atIndex:0];
+        [enc setVertexBytes:vp length:64 atIndex:1];
+        [enc setVertexBytes:mod1 length:sizeof(mod1) atIndex:2];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)n];
+    }
+}
+
+/* CloudRenderer.prepare/render: the mesh follows the cell the camera is in, the offset the rest */
+- (void)skDrawClouds:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp fog:(const SkFog *)fog
+    ex:(double)ex ey:(double)ey ez:(double)ez
+{
+    const SkEnv *e = &skNow;
+    float relBottom, relTop;
+    int rel, cellX, cellZ;
+    double cloudX, cloudZ, tw, th, off;
+    float xin, zin;
+    struct { float vp[16]; float color[4]; float offset[4]; float fog[4]; } cu;
+    size_t q, total;
+
+    if (skw.dim != 0 || skCloudTex.solid == NULL || e->cloudColor[3] <= 0.0f) return;
+    relBottom = (float)((double)e->cloudHeight - ey);
+    relTop = relBottom + 4.0f;
+    rel = relTop < 0.0f ? SK_CLOUD_ABOVE : (relBottom > 0.0f ? SK_CLOUD_BELOW : SK_CLOUD_INSIDE);
+    off = (double)(float)((double)(skw.gameTime % ((int64_t)skCloudTex.width * 400)) + (opt.has_tick ? (double)opt.partial : fmin(1.0, fmax(0.0, accumulator / 0.05))));
+    cloudX = ex + off * 0.030000001f;
+    cloudZ = ez + 3.96f;
+    tw = (double)skCloudTex.width * 12.0;
+    th = (double)skCloudTex.height * 12.0;
+    cloudX -= floor(cloudX / tw) * tw;
+    cloudZ -= floor(cloudZ / th) * th;
+    cellX = (int)floor(cloudX / 12.0);
+    cellZ = (int)floor(cloudZ / 12.0);
+    xin = (float)(cloudX - (double)cellX * 12.0);
+    zin = (float)(cloudZ - (double)cellZ * 12.0);
+    if (skCloudBuf == nil || cellX != skCloudCx || cellZ != skCloudCz || rel != skCloudRel) {
+        int radius = (int)ceilf(2048.0f / 12.0f);   /* CloudRenderer: range 128 chunks */
+        size_t cap = 400000U;
+        SkCloudVert *verts = malloc(cap * 4U * sizeof(SkCloudVert));
+
+        if (verts == NULL) return;
+        skCloudCx = cellX; skCloudCz = cellZ; skCloudRel = rel;
+        skCloudQuads = sk_cloud_mesh(&skCloudTex, rel, cellX, cellZ, 1, radius, verts, cap);
+        skCloudBuf = skCloudQuads > 0U ? [device newBufferWithBytes:verts length:skCloudQuads * 4U * sizeof(SkCloudVert)
+            options:MTLResourceStorageModeShared] : nil;
+        free(verts);
+    }
+    if (skCloudBuf == nil || skCloudQuads == 0U) return;
+    memcpy(cu.vp, vp, 64);
+    memcpy(cu.color, e->cloudColor, 16);
+    cu.offset[0] = -xin; cu.offset[1] = relBottom; cu.offset[2] = -zin; cu.offset[3] = 0.0f;
+    cu.fog[0] = fog->cloudEnd; cu.fog[1] = cu.fog[2] = cu.fog[3] = 0.0f;
+    total = skCloudQuads;
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setCullMode:MTLCullModeBack];
+    [enc setVertexBytes:&cu length:sizeof(cu) atIndex:1];
+    [enc setFragmentBytes:&cu length:sizeof(cu) atIndex:1];
+    for (int pass_i = 0; pass_i < 2; pass_i++) {
+        [enc setRenderPipelineState:pass_i == 0 ? psCloudDepth : psCloud];
+        [enc setDepthStencilState:pass_i == 0 ? dsWrite : dsLessEqual];
+        for (q = 0; q < total; q += MAX_QUADS_PER_DRAW) {
+            size_t cnt = total - q < MAX_QUADS_PER_DRAW ? total - q : MAX_QUADS_PER_DRAW;
+
+            [enc setVertexBuffer:skCloudBuf offset:q * 4U * sizeof(SkCloudVert) atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:cnt * 6U indexType:MTLIndexTypeUInt32
+                indexBuffer:indexBuffer indexBufferOffset:0];
+        }
+    }
+    [enc setCullMode:MTLCullModeNone];
+}
+
+
 - (void)runTicks
 {
     McPlayerInput in;
@@ -9465,6 +9958,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     } else {
         deadTicks = 0;
     }
+    [self skTick];
     ticks++;
 }
 
@@ -9851,12 +10345,11 @@ static int cmp_far_first(const void *a, const void *b)
     float fyaw = yaw * 3.14159265f / 180.0f, fpitch = pitch * 3.14159265f / 180.0f;
     float fwd[3], right[3], up[3], proj[16], viewm[16], vp[16];
     float aspect = (float)w / (float)h, fov = (opt.fov > 0.0f ? opt.fov : 70.0f) * 3.14159265f / 180.0f;
-    float f = 1.0f / tanf(fov * 0.5f), nearz = 0.05f, farz = 1024.0f;
+    float f = 1.0f / tanf(fov * 0.5f), nearz = 0.05f, farz = 4096.0f;
     float planes[6][4];
     FrameUniforms *u;
     NSUInteger slot = (NSUInteger)frameSlot;
     int underwater = (b.flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U;
-    float fogEnd = (float)(opt.distance - 1) * 16.0f;
     id<MTLRenderCommandEncoder> enc;
     VisibleSection *vis;
     size_t nvis = 0, vertices = 0;
@@ -9922,22 +10415,42 @@ static int cmp_far_first(const void *a, const void *b)
     u = (FrameUniforms *)((uint8_t *)uniformRing.contents + slot * 256U);
     memset(u, 0, sizeof(*u));
     memcpy(u->vp, vp, sizeof(vp));
-    if (underwater) {
-        u->fogColor[0] = 0.08f; u->fogColor[1] = 0.18f; u->fogColor[2] = 0.42f;
-        u->params[0] = 0.0f; u->params[1] = 24.0f;
-    } else {
-        u->fogColor[0] = 0.753f; u->fogColor[1] = 0.847f; u->fogColor[2] = 1.0f;
-        u->params[0] = fogEnd * 0.55f; u->params[1] = fogEnd;
+    /* FogRenderer.setupFog: the colour (atmosphere, water or lava, void darkness, water brightening),
+     * the environmental and the render distance fog */
+    {
+        float wv = sk_water_vision(underwater, skWaterTime), darkness, range = skw.flat ? 1.0f : 32.0f;
+        int lava = (b.flags & MC_PLAYER_FLAG_IN_LAVA) != 0U && !underwater;
+
+        if (lava) {
+            sk_rgb24(-6743808, skFogRgb);
+            sk_fog_setup(&skNow, 0, 0.0f, 0.0f, opt.distance, &skFog);
+            skFog.envStart = 0.25f; skFog.envEnd = 1.0f; skFog.skyEnd = 1.0f; skFog.cloudEnd = 1.0f;
+        } else if (underwater) {
+            memcpy(skFogRgb, skNow.waterFogColor, sizeof(skFogRgb));
+            sk_fog_setup(&skNow, 1, wv, 0.0f, opt.distance, &skFog);
+        } else {
+            sk_fog_base_color(&skNow, fwd, opt.distance, sk_rain_level(&skw), sk_thunder_level(&skw), skFogRgb);
+            sk_fog_setup(&skNow, 0, 0.0f, skRainFog, opt.distance, &skFog);
+        }
+        darkness = sk_clampf((range + (-64.0f) - (float)ey) / range, 0.0f, 1.0f);
+        sk_fog_finish(skFogRgb, lava, darkness, 0.0f, underwater ? wv : 0.0f);
+        /* the render distance fog is the same for every environment */
+        {
+            float rdb = (float)(opt.distance * 16), span = sk_clampf(rdb / 10.0f, 4.0f, 64.0f);
+
+            skFog.rdStart = rdb - span; skFog.rdEnd = rdb;
+        }
+        u->fogColor[0] = skFogRgb[0]; u->fogColor[1] = skFogRgb[1]; u->fogColor[2] = skFogRgb[2];
+        u->params[0] = skFog.envStart; u->params[1] = skFog.envEnd;
+        u->fog2[0] = skFog.rdStart; u->fog2[1] = skFog.rdEnd;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake((double)skFogRgb[0], (double)skFogRgb[1],
+            (double)skFogRgb[2], 1.0);
+        skLavaNow = lava;
     }
     u->fogColor[3] = 1.0f;
-    u->skyTop[0] = underwater ? 0.08f : 0.47f;
-    u->skyTop[1] = underwater ? 0.18f : 0.65f;
-    u->skyTop[2] = underwater ? 0.42f : 1.0f;
     memcpy(u->camRight, right, sizeof(right));
     memcpy(u->camUp, up, sizeof(up));
     memcpy(u->camFwd, fwd, sizeof(fwd));
-    u->params[2] = 1.0f;
-    u->params[3] = 0.5f;
     u->view[0] = tanf(fov * 0.5f) * aspect;
     u->view[1] = tanf(fov * 0.5f);
 
@@ -10177,12 +10690,12 @@ static int cmp_far_first(const void *a, const void *b)
     enc = [cb renderCommandEncoderWithDescriptor:pass];
     [enc setCullMode:MTLCullModeNone];
     [enc setViewport:(MTLViewport){0, 0, (double)w, (double)h, 0.0, 1.0}];
-    /* sky */
-    [enc setRenderPipelineState:psSky];
-    [enc setDepthStencilState:dsNone];
-    [enc setFragmentBuffer:uniformRing offset:slot * 256U atIndex:1];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    /* sky: PowderSnow and lava fog hide it (LevelRenderer) */
+    if (!skLavaNow) {
+        [self skDrawSky:enc vp:vp fog:&skFog fogRgb:skFogRgb slot:slot camY:ey inWater:underwater];
+    }
 
+    [enc setVertexTexture:skLightTex[slot] atIndex:1];
     [enc setVertexBuffer:uniformRing offset:slot * 256U atIndex:1];
     [enc setFragmentBuffer:uniformRing offset:slot * 256U atIndex:1];
     [enc setFragmentTexture:atlasTexture atIndex:0];
@@ -10326,6 +10839,9 @@ static int cmp_far_first(const void *a, const void *b)
         [enc setVertexBuffer:dynRing[slot] offset:crumbleStart * 4U * sizeof(HVertex) atIndex:0];
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:crumbleQuads * 6U
             indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+    }
+    if (!skLavaNow) {
+        [self skDrawClouds:enc vp:vp fog:&skFog ex:ex ey:ey ez:ez];
     }
     /* HUD: the 2D draw list over everything, then the crosshair with its inverting blend */
     {
@@ -10671,6 +11187,10 @@ static int item_id_by_name(const char *name)
             v = l / (4.0f - 3.0f * l);
             g = 1.0f - powf(1.0f - v, 4.0f);
             f.hand_view.light = v + 0.5f * (g - v);
+            /* the lightmap colour of the sky region replaces the curve and the warm tint */
+            [self skLightRgb:(int)sky block:(int)blk out:f.hand_view.rgb];
+            f.hand_view.has_rgb = 1;
+            f.hand_view.light = 1.0f;
             f.hand_view.warm = (float)(blk - sky) / 15.0f * 2.0f;
             if (f.hand_view.warm < 0.0f) f.hand_view.warm = 0.0f;
             if (f.hand_view.warm > 1.0f) f.hand_view.warm = 1.0f;
@@ -10833,6 +11353,7 @@ static int item_id_by_name(const char *name)
     }
     frameSlot = (frameSlot + 1) % FRAMES_IN_FLIGHT;
     [self pumpGame];
+    [self skFrame];
     [self watchLight];
     ccx = (int)floor(curState.x / 16.0);
     ccz = (int)floor(curState.z / 16.0);
