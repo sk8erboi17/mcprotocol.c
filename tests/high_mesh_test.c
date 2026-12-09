@@ -506,6 +506,60 @@ static void test_entity_boxes(void)
     }
 }
 
+/* Bounding box of the quads of a lone state at (0, 64, 0); returns the quad count. */
+static size_t lone_box(int state, double lo[3], double hi[3])
+{
+    HMesh mesh;
+    size_t quads, i;
+
+    memset(&mesh, 0, sizeof(mesh));
+    clear_area(0, 0);
+    put(0, 64, 0, state);
+    quads = mesh_area(0, 0, &mesh);
+    lo[0] = lo[1] = lo[2] = 1e9;
+    hi[0] = hi[1] = hi[2] = -1e9;
+    for (i = 0; i < ntv; i++) {
+        double p[3] = {tv[i].x, tv[i].y - 64.0, tv[i].z};
+        int c;
+
+        for (c = 0; c < 3; c++) {
+            if (p[c] < lo[c]) lo[c] = p[c];
+            if (p[c] > hi[c]) hi[c] = p[c];
+        }
+    }
+    return quads;
+}
+
+static int near(double a, double b) { return fabs(a - b) < 0.002; }
+
+/* Blocks vanilla draws with block entity renderers show their outline in the particle
+ * texture, not nothing. */
+static void test_standins(void)
+{
+    double lo[3], hi[3];
+    size_t q;
+
+    q = lone_box(S("chest", "type=single,facing=north,waterlogged=false"), lo, hi);
+    check(q == 6U, "a chest stand-in is a box");
+    check(near(lo[0], 1.0 / 16) && near(hi[0], 15.0 / 16) && near(lo[1], 0.0) &&
+        near(hi[1], 14.0 / 16) && near(lo[2], 1.0 / 16) && near(hi[2], 15.0 / 16),
+        "the chest stand-in has the chest outline");
+    lone_box(S("chest", "type=left,facing=north,waterlogged=false"), lo, hi);
+    check(near(lo[0], 1.0 / 16) && near(hi[0], 1.0), "the left half of a north chest reaches east");
+    lone_box(S("chest", "type=right,facing=north,waterlogged=false"), lo, hi);
+    check(near(lo[0], 0.0) && near(hi[0], 15.0 / 16), "the right half of a north chest reaches west");
+    q = lone_box(S("red_shulker_box", "facing=up"), lo, hi);
+    check(q == 6U && near(lo[0], 0.0) && near(hi[1], 1.0), "a shulker box is a full cube");
+    q = lone_box(S("white_wall_banner", "facing=north"), lo, hi);
+    check(q == 6U && near(lo[2], 14.0 / 16) && near(hi[2], 1.0) && near(hi[1], 12.0 / 16),
+        "a north wall banner is against the south wall");
+    q = lone_box(S("skeleton_skull", "powered=false,rotation=0"), lo, hi);
+    check(q == 6U && near(hi[1], 8.0 / 16), "a skull is half a block high");
+    q = lone_box(S("end_portal", NULL), lo, hi);
+    check(q == 6U && near(hi[1], 12.0 / 16), "the end portal is a slab of 12/16");
+    check(hm_state_quads(mesher, S("barrier", "waterlogged=false")) == 0, "barrier draws nothing");
+}
+
 /* The variant choice uses java.util.Random seeded with Mth.getSeed. */
 static void test_variant_random(void)
 {
@@ -608,6 +662,7 @@ int main(void)
     test_empty_section();
     test_light_hash();
     test_entity_boxes();
+    test_standins();
     test_variant_random();
     test_audit_all();
 
