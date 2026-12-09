@@ -55535,6 +55535,7 @@ static bool mc777_ent_state(const McWorld *world, int32_t entity_id, McEntitySta
     state->baby = entity->is_baby;
     state->alive = mc777_ent_is_alive(world, index);
     state->interpolating = world->chunks->extras[index].step_count > 0U;
+    for (int i = 0; i < 8; i++) state->equipment_item[i] = entity->equipment_item[i];
     return true;
 }
 

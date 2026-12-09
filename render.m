@@ -1023,9 +1023,9 @@ typedef struct {
 } MTex;
 
 /* display transforms of an item model (the "display" object) */
-enum { HD_GUI, HD_GROUND, HD_FIXED, HD_FP_RIGHT, HD_FP_LEFT, HD_COUNT };
+enum { HD_GUI, HD_GROUND, HD_FIXED, HD_FP_RIGHT, HD_FP_LEFT, HD_TP_RIGHT, HD_TP_LEFT, HD_COUNT };
 static const char *const HD_NAME[HD_COUNT] = {
-    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand"
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand"
 };
 
 typedef struct {
@@ -3795,7 +3795,7 @@ typedef struct {
     int np;
 } HItemMesh;
 
-enum { HC_GUI = 0, HC_GROUND, HC_FIXED, HC_FP_RIGHT, HC_FP_LEFT, HC_COUNT };
+enum { HC_GUI = 0, HC_GROUND, HC_FIXED, HC_FP_RIGHT, HC_FP_LEFT, HC_TP_RIGHT, HC_TP_LEFT, HC_COUNT };
 
 typedef struct {
     Model *model[HUD_MAX_PARTS];
@@ -3869,7 +3869,7 @@ static int hud_when_has(const HJson *when, const char *want)
 }
 
 static const char *const HC_NAME[HC_COUNT] = {
-    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand"
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand"
 };
 
 /* Evaluates one node of an items/NAME.json model tree for the default stack:
@@ -6059,7 +6059,7 @@ typedef struct {
     int swingType;             /* SwingAnimationType: 0 none, 1 whack, 2 stab */
     float ageScale;
     /* mobs (ENTITY MODELS region): keep the pose the caller loaded; 1 zombie arms, 2 aggressive skeleton arms */
-    int keepPose, mobArms, aggressive, isBabyMob, hasMainItem;
+    int keepPose, mobArms, aggressive, isBabyMob, hasMainItem, holdingBow;
 } PmState;
 
 static void pm_pose_reset(PmPose *po)
@@ -6343,7 +6343,7 @@ static void pm_setup_anim(const PmState *st, PmPose *po)
         larm->rx = larm->rx + -1.0f * (pm_sin((double)(st->ageInTicks * 0.067f)) * 0.05f);
     }
     if (swimAmount > 0.0f) pm_swim_animation(st, po, pos, swimAmount);
-    if (st->mobArms == 2) pm_skeleton_arms(st, po);
+    if (st->mobArms == 2 && !st->holdingBow) pm_skeleton_arms(st, po);   /* SkeletonModel.setupAnim: isAggressive && !isHoldingBow */
 }
 
 /* ---- cuboid geometry (ModelPart.Cube / Polygon, CubeListBuilder.addBox) ---- */
@@ -10075,15 +10075,26 @@ static float em_light(const double n[3])
 
 /* Model.renderToBuffer of one layer with the given pose: every cube of every part, transformed by `base` and
  * the part stack. Polygons of a mirrored cube keep their vertex order (the player's port draws unculled too). */
-static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, const EmMat *base, const EmPaint *pt)
+static void em_layer_mats(const EmLayer *L, const EmPose *po, const EmMat *base, EmMat *mats)
 {
-    EmMat mats[EM_MAX_PARTS];
-    int i, c, k, q;
+    int i;
 
     for (i = 0; i < L->nparts && i < EM_MAX_PARTS; i++) {
         const EmPart *part = em_part(L, i);
 
         em_part_mat(&mats[i], i == 0 ? base : &mats[part->parent - L->part0], po->v[i]);
+    }
+}
+
+static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, const EmMat *base, const EmPaint *pt)
+{
+    EmMat mats[EM_MAX_PARTS];
+    int i, c, k, q;
+
+    em_layer_mats(L, po, base, mats);
+    for (i = 0; i < L->nparts && i < EM_MAX_PARTS; i++) {
+        const EmPart *part = em_part(L, i);
+
         for (c = 0; c < part->ncubes; c++) {
             EmPoly polys[6];
             int np = em_cube_polys(L, &EM_CUBES[part->cube0 + c], polys);
@@ -10192,6 +10203,7 @@ typedef struct {
     int fishVariant;              /* salmon size, tropical fish packed variant, pufferfish puff state, axolotl variant */
     float tentMove, tentMoveO, tentSpeed, rotateSpeed, tentAngle, tentAngleO, xBody, xBodyO, zBody, zBodyO;   /* Squid.aiStep */
     double velX, velY, velZ;      /* Entity.deltaMovement */
+    int equip[8];                 /* McEquipmentSlot item ids */
 } EmEnt;
 
 #define EM_MAX_ENTS 1024
@@ -10791,6 +10803,7 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
     float distance;
 
     e->velX = es->delta_x; e->velY = es->delta_y; e->velZ = es->delta_z;
+    memcpy(e->equip, es->equipment_item, sizeof(e->equip));
     e->onGround = fabs(es->delta_y) < 0.003;
     e->baby = es->baby;
     e->health = es->health;
@@ -10966,13 +10979,21 @@ static void em_make_state(const EmEnt *e, float partial, EmState *s, float *body
         h->swingAnimation = pm_swing_animation(a, partial);
         h->isBabyMob = e->baby;
         h->aggressive = (e->mobFlags & 4) != 0;
-        h->hasMainItem = 0;
+        h->hasMainItem = e->equip[0] > 0;
+        h->mainArm = (e->mobFlags & 2) != 0;   /* Mob.isLeftHanded */
+        {
+            const char *mk = e->equip[0] > 0 ? mc_item_key(e->equip[0]) : NULL;
+
+            h->holdingBow = mk != NULL && strcmp(mk, "minecraft:bow") == 0;   /* SkeletonRenderState.isHoldingBow */
+        }
         switch (e->type) {
         case EMT_ZOMBIE: case EMT_HUSK: case EMT_DROWNED: case EMT_ZOMBIE_VILLAGER:
             h->mobArms = 1;
             break;
         case EMT_SKELETON: case EMT_STRAY: case EMT_BOGGED: case EMT_WITHER_SKELETON:
             h->mobArms = h->aggressive ? 2 : 0;
+            /* AbstractSkeletonRenderer.getArmPose */
+            if (h->aggressive && h->holdingBow) { if (h->mainArm == 0) h->rightPose = PM_ARM_BOW; else h->leftPose = PM_ARM_BOW; }
             break;
         default:
             break;
@@ -11058,9 +11079,94 @@ static const EmSprite *em_sprite(EmSpriteCache *c, HMesher *mesher, const char *
     return &c->s[c->n++];
 }
 
+/* ItemStackRenderState.LayerRenderState.submit: the model of an item (THIRD_PERSON display transform) under m, lit
+ * like an entity (the normal in world space) */
+static void em_emit_item(HVertexBuf *buf, const HItemMesh *mesh, const EmMat *m, int left, int sky, int blk)
+{
+    int pi, qi, k, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        HDisp d = part->disp[left && part->disp[HD_TP_LEFT].present ? HD_TP_LEFT : HD_TP_RIGHT];
+
+        if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }   /* ItemTransform.apply(leftHand) */
+        for (qi = 0; qi < part->nq; qi++) {
+            const Quad *q = &part->q[qi];
+            double w[4][3], e1[3], e2[3], n[3], len, shade;
+            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            HVertex vt[4];
+
+            for (k = 0; k < 4; k++) {
+                float loc[3];
+
+                hud_display_point(&d, q->p[k], loc);
+                for (c = 0; c < 3; c++) {
+                    w[k][c] = m->m[c * 4] * (double)loc[0] + m->m[c * 4 + 1] * (double)loc[1] + m->m[c * 4 + 2] * (double)loc[2] + m->m[c * 4 + 3];
+                }
+            }
+            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (len < 1e-12) continue;
+            for (c = 0; c < 3; c++) n[c] /= len;
+            shade = (double)em_light(n);
+            for (k = 0; k < 4; k++) {
+                hv_set(buf, &vt[k], w[k][0], w[k][1], w[k][2], q->uv[k][0], q->uv[k][1], (float)((double)((tint >> 16) & 255U) * shade),
+                    (float)((double)((tint >> 8) & 255U) * shade), (float)((double)(tint & 255U) * shade), 255, (float)sky * 17.0f, (float)blk * 17.0f);
+            }
+            vbuf_push(buf, vt);
+        }
+    }
+}
+
+/* the GROUND/THIRD_PERSON mesh of an item id, baked under the mesher lock when it is not cached yet */
+static const HItemMesh *em_item_mesh(HMesher *mesher, int item, int ctx)
+{
+    const HItemMesh *mesh;
+
+    if (item > 0 && item < HUD_ITEM_CACHE && hud_cache[ctx] != NULL && hud_cache[ctx][item].state == 1) return &hud_cache[ctx][item].mesh;
+    if (mesher == NULL || item <= 0) return NULL;
+    pthread_mutex_lock(&mesher->lock);
+    mesh = hud_item_cached(mesher, item, ctx);
+    pthread_mutex_unlock(&mesher->lock);
+    return mesh;
+}
+
+/* ItemInHandLayer.submit: the items of both hands of a humanoid model. hands: 1 HumanoidModel.translateToHand,
+ * 2 SkeletonModel.translateToHand (the arm pivot moves one unit toward the body) */
+static void em_emit_hands(HVertexBuf *itm, HMesher *mesher, const EmLayer *L, const EmPose *po, const EmMat *frame, const EmEnt *e,
+    int hands, int sky, int blk)
+{
+    int arm;
+
+    for (arm = 0; arm < 2; arm++) {   /* HumanoidArm.RIGHT, LEFT */
+        int pi = em_p(L, arm == 0 ? "right_arm" : "left_arm");
+        int mainArm = (e->mobFlags & 2) != 0;
+        int item = e->equip[arm == mainArm ? 0 : 1];   /* ArmedEntityRenderState: the main hand is on the main arm */
+        const HItemMesh *mesh;
+        EmPose p2;
+        EmMat mats[EM_MAX_PARTS], hm;
+        float offX = e->baby ? 0.0f : 1.0f, offY = e->baby ? 1.0f : 2.0f, offZ = e->baby ? -4.5f : -10.0f;
+
+        if (pi < 0 || item <= 0) continue;
+        mesh = em_item_mesh(mesher, item, arm == 0 ? HC_TP_RIGHT : HC_TP_LEFT);
+        if (mesh == NULL) continue;
+        p2 = *po;
+        if (hands == 2) p2.v[pi][EM_X] += arm == 0 ? 1.0f : -1.0f;
+        em_layer_mats(L, &p2, frame, mats);
+        hm = mats[pi];
+        em_rot_x(&hm, -90.0);
+        em_rot_y(&hm, 180.0);
+        em_translate(&hm, (double)((arm == 1 ? -1.0f : 1.0f) * offX / 16.0f), (double)(offY / 16.0f), (double)(offZ / 16.0f));
+        em_emit_item(itm, mesh, &hm, arm == 1, sky, blk);
+    }
+}
+
 /* Draws one entity: every pass of its renderer (the body, then the layers), the animation of each model
  * ticked and posed for this frame. pos is the interpolated position, sky and blk the light there. */
-static void em_emit_entity(HVertexBuf *buf, EmCtx *cx, EmSpriteCache *sc, HMesher *mesher, const EmEnt *e, float partial,
+static void em_emit_entity(HVertexBuf *buf, HVertexBuf *itm, EmCtx *cx, EmSpriteCache *sc, HMesher *mesher, const EmEnt *e, float partial,
     const double pos[3], int sky, int blk)
 {
     EmDesc d;
@@ -11096,6 +11202,10 @@ static void em_emit_entity(HVertexBuf *buf, EmCtx *cx, EmSpriteCache *sc, HMeshe
         pt.sky = sky; pt.blk = d.fullBlock ? 15 : blk;
         pt.emissive = ps->emissive;
         em_emit_layer(buf, L, &po, &frame, &pt);
+        if (fn == em_anim_humanoid && k == 0 && itm != NULL) {
+            em_emit_hands(itm, mesher, L, &po, &frame, e, e->type == EMT_SKELETON || e->type == EMT_STRAY || e->type == EMT_BOGGED ||
+                e->type == EMT_WITHER_SKELETON ? 2 : 1, sky, blk);
+        }
     }
 }
 
@@ -13897,7 +14007,7 @@ static int cmp_far_first(const void *a, const void *b)
                 psky = 15; pblk = 0;
                 mc_world_light(world, (int32_t)floor(pos[0]), (int32_t)floor(pos[1] + me->eye), (int32_t)floor(pos[2]),
                     &psky, &pblk);
-                em_emit_entity(&tmp, &em_ctx, &em_sprites, mesher, me, (float)partial, pos, (int)psky, (int)pblk);
+                em_emit_entity(&tmp, &itm, &em_ctx, &em_sprites, mesher, me, (float)partial, pos, (int)psky, (int)pblk);
                 entsDrawn++;
             }
             for (k = 0; k < npj; k++) {

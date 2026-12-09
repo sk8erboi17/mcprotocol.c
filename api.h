@@ -2885,6 +2885,7 @@ typedef struct {
     bool baby;
     bool alive;
     bool interpolating;              /* a stepped interpolation is in progress */
+    int32_t equipment_item[8];       /* set_equipment item ids per McEquipmentSlot, 0 empty */
 } McEntityState;
 
 bool mc_world_entity_state(const McWorld *world, int32_t entity_id,
