@@ -27,6 +27,8 @@ LINKED_TESTS = (
     "connect_profile_test",
     "medium_travel_test",
     "medium_trace_test",
+    "medium_inventory_trace_test",
+    "medium_light_trace_test",
 )
 # MEDIUM tests that `#include "api.c"` for its static internals: each is one
 # translation unit, so api.c is not linked again.
@@ -37,16 +39,39 @@ INTERNAL_TESTS = (
     "medium_fluid_test",
     "medium_local_player_test",
     "medium_blockdata_test",
+    "medium_itemdata_test",
+    "medium_hash_test",
+    "medium_inventory_test",
+    "medium_menus_test",
+    "medium_menus_b_test",
+    "medium_gamemode_test",
+    "medium_light_test",
 )
-# As in `make test-medium`: a MEDIUM slot probe that finds a stub fails.
-REQUIRE_PHYSICS = {
+# As in `make test-medium` and `make test-medium-inventory`: a MEDIUM slot
+# probe that finds a stub fails.
+REQUIRE_SLOTS = {
     "MC_WORLD_REQUIRE_PHYSICS": "1",
     "MC_MOVE_REQUIRE_PHYSICS": "1",
     "MC_TRAVEL_REQUIRE_PHYSICS": "1",
     "MC_FLUID_REQUIRE_PHYSICS": "1",
     "MC_LOCAL_PLAYER_REQUIRE_PHYSICS": "1",
+    "MC_MENUS_REQUIRE_INVENTORY": "1",
+    "MC_MENUS_B_REQUIRE": "1",
+    "MC_INVENTORY_REQUIRE_SLOTS": "1",
+    "MC_GAMEMODE_REQUIRE_SLOTS": "1",
+    "MC_LIGHT_REQUIRE_DATA": "1",
 }
-TRACE_ROOT = ROOT / "tests" / "fixtures" / "physics"
+FIXTURES = ROOT / "tests" / "fixtures"
+# Trace runner -> (name in its PASS line, fixture root, source directories).
+TRACE_RUNNERS = {
+    "medium_trace_test": ("physics", FIXTURES / "physics", ("o1", "o2")),
+    "medium_inventory_trace_test": (
+        "inventory",
+        FIXTURES / "inventory",
+        ("oracle", "client"),
+    ),
+    "medium_light_trace_test": ("light", FIXTURES / "light", ("oracle", "client")),
+}
 
 
 def main() -> None:
@@ -76,12 +101,10 @@ def main() -> None:
         "ASAN_OPTIONS", f"detect_leaks={leak_detection}:halt_on_error=1"
     )
     environment.setdefault("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
-    environment.update(REQUIRE_PHYSICS)
-    environment["MC_TRACE_DIR"] = str(TRACE_ROOT)
+    environment.update(REQUIRE_SLOTS)
     environment.pop("MC_TRACE_FILTER", None)
-    traces = sum(
-        1 for source in ("o1", "o2") for _ in (TRACE_ROOT / source).glob("*.trace")
-    )
+    environment.pop("MC_TRACE_DIR", None)
+    environment.pop("MC_TRACE_EXPECT", None)
     with tempfile.TemporaryDirectory(prefix="mcprotocol-sanitize-") as directory:
         build = Path(directory)
         for name in (*LINKED_TESTS, *INTERNAL_TESTS):
@@ -94,10 +117,25 @@ def main() -> None:
                 cwd=ROOT,
                 check=True,
             )
+            test_environment = environment
+            expected = None
+            if name in TRACE_RUNNERS:
+                kind, trace_root, source_dirs = TRACE_RUNNERS[name]
+                traces = sum(
+                    1
+                    for source in source_dirs
+                    for _ in (trace_root / source).glob("*.trace")
+                )
+                if traces == 0:
+                    raise AssertionError(f"{name}: no fixture traces under {trace_root}")
+                test_environment = dict(environment)
+                test_environment["MC_TRACE_DIR"] = str(trace_root)
+                test_environment["MC_TRACE_EXPECT"] = str(traces)
+                expected = f"PASS {kind} traces ({traces})"
             run = subprocess.run(
                 [str(executable)],
                 cwd=ROOT,
-                env=environment,
+                env=test_environment,
                 check=True,
                 stdout=subprocess.PIPE,
                 text=True,
@@ -105,10 +143,9 @@ def main() -> None:
             print(run.stdout, end="", flush=True)
             if name.startswith("medium_") and "SKIP" in run.stdout:
                 raise AssertionError(f"{name} skipped checks under the sanitizers")
-            if name == "medium_trace_test":
-                expected = f"PASS physics traces ({traces})"
-                if expected not in run.stdout:
-                    raise AssertionError(f"{name}: expected '{expected}'")
+            # every fixture file must have been replayed
+            if expected is not None and expected not in run.stdout:
+                raise AssertionError(f"{name}: expected '{expected}'")
     print(f"PASS sanitizer suite ({sanitizers})")
 
 
