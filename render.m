@@ -7150,6 +7150,7 @@ static int cmp_far_first(const void *a, const void *b)
                 if (mesh != NULL) {
                     hud_emit_item_entity(&itm, mesh, (float)(es.x + d[0]), (float)(es.y + d[1]),
                         (float)(es.z + d[2]), (float)ticks + (float)partial, phase);
+                    entsDrawn++;
                     continue;
                 }
             }
@@ -7165,6 +7166,7 @@ static int cmp_far_first(const void *a, const void *b)
             }
             hm_emit_box(mesher, &tmp, box[0] + d[0], box[1] + d[1], box[2] + d[2],
                 box[3] + d[0], box[4] + d[1], box[5] + d[2], r, g, bl, 255, sky, blk);
+            entsDrawn++;
         }
         mc_error_clear(&err);
         if (itemsLocked) pthread_mutex_unlock(&mesher->lock);
