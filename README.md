@@ -1034,6 +1034,35 @@ that goes through `Math.sin` or `Math.cos` can differ in the last bit.
 and follow fdlibm (`StrictMath`) on every platform. The `Math` code in
 `api.c` is derived from fdlibm and keeps its permission notice.
 
+### Aim and block breaking (MEDIUM)
+
+`mc_local_player_pick` returns the block under the crosshair the way
+`Minecraft.pick` does (eye position, `block_interaction_range`, outline
+shapes, fluid handling of `ClipContext`). Setting `McPlayerInput.attack`
+runs `Minecraft.startAttack` and `continueAttack` with `MultiPlayerGameMode`
+(`startDestroyBlock`, `continueDestroyBlock`, destroy progress with tool,
+efficiency, haste, mining fatigue, water and ground, destroy delay) and sends
+`player_action` START, ABORT and STOP with the shared prediction sequence.
+The break is predicted; `block_changed_ack` and block updates confirm it or
+roll it back (`mc_world_is_predicting_block`, `mc_inventory_break_state`).
+It needs the player's `McInventory`. Without one an attack key makes the tick
+fail with `MC_ERROR_INVALID_STATE`.
+
+Not replicated, and refused with `MC_ERROR_INVALID_STATE` before any packet
+is sent: a break whose neighbour updates depend on state MEDIUM does not
+model (redstone ore, creaking heart, moving piston, beds, fire, beehives,
+decorated pots, double plants, doors, shulker boxes, tripwire, TNT, and
+blocks whose break the table marks neighbour sensitive), game master blocks,
+adventure mode with a `can_break` component, items with `attack_range`,
+piercing weapons, and a `tool` component that cannot be decoded. Entities are
+not targeted or attacked (vanilla would attack the entity under the
+crosshair), `Item.isEnabled` and the swing animation are not modelled, and
+a refusal at STOP time after START was sent leaves the server mid-break.
+Checks: the oracle trace compares destroy progress bit for bit with Mojang's
+code; `make live-world` breaks blocks on a local vanilla server. No O2
+(real client) recording exists for breaking: the recorder needs a desktop
+session.
+
 ### Regenerating data and traces
 
 Nothing from Minecraft is committed, neither jars nor decompiled code. The
@@ -1052,6 +1081,9 @@ tools read a reference tree next to the checkout,
 | Expected values of the MEDIUM unit tests (the regions between the GENERATED markers of `tests/medium_inventory_test.c`, `medium_menus_test.c`, `medium_menus_b_test.c`, `medium_hash_test.c`, `medium_light_test.c`, `medium_gamemode_test.c`) | `tools/unit_oracle/<inventory, menus_a, menus_b, hash, light, gamemode>/run.sh`; `--check` compares byte for byte, `--write` rewrites the region | `make test-medium-inventory` |
 | Live check | `make live-physics`, or `make live-physics LIVE_ARGS="--only ice,sprint_key"` | — |
 | Live inventory and light check | `make live-inventory`, or `make live-inventory LIVE_ARGS="--only chest_shift_click,light_torch_mid"` | — |
+| World interaction data (`schema/derived/777-world.json` and the `GENERATED-777-WORLD` region of `api.c`: hardness, tool flags, interaction shapes, neighbour-update masks) | `tools/world_extractor/run.sh` (about 5 to 8 minutes; it measures Mojang's `Level.setBlock` on the real client class) | `make generate-check` |
+| Block breaking oracle (`tests/fixtures/world/destroy.trace`, `mcworld 1`: `getDestroySpeed` and `getDestroyProgress` over blocks, tools, haste, fatigue, efficiency, ground) | `tools/world_oracle/run.sh`; `--check` runs it twice and compares | `make test-medium` (`tests/medium_world_interaction_test.c`); `make world-oracle-check` needs Java |
+| Live aim and break check | `make live-world` (local vanilla server, port 25569) | — |
 
 `make live-physics` builds `tools/live/physics_live.c`, a bot on
 `McSession`. It starts a fresh local vanilla 26.3 server with
