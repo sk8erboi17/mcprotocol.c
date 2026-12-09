@@ -13,6 +13,13 @@
  * - containers open as they did for the real client: use_item_on on the
  *   placed block (chest, dispenser, furnace, anvil, ...) or interact on the
  *   villager, with the recorded hit and the bot's own prediction sequence;
+ *   a menu no vanilla block opens (generic_9x2, _9x4, _9x5) was injected
+ *   into the real client by the recorder ("#@ client inject"): the bot
+ *   applies the same open_screen and container_set_content to its own
+ *   inventory (mc_inventory_apply_packet) at the same point. The server
+ *   never opened that menu and ignores its clicks (container id
+ *   mismatch), so those scenarios check the bot's own predictions and
+ *   sends against the real client's, and that the server corrects nothing;
  * - every recorded action runs through the MEDIUM API on the recorded tick:
  *   mc_inventory_click, _click_button, _close, _select_trade, _rename_item,
  *   _set_beacon, _set_slot_state, _select_hotbar, _swap_offhand, _drop,
@@ -60,7 +67,8 @@
  * --self-check tests the checker itself: every container_click goes out
  * with a wrong state id, so the server answers each one with a full resync
  * (ServerGamePacketListenerImpl.handleContainerClick broadcastFullState) and
- * every scenario that clicks must FAIL with corrections.
+ * every scenario that clicks must FAIL with corrections, except the
+ * injected menus (the server ignores their clicks).
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -752,7 +760,8 @@ typedef enum {
     STEP_ACTION,
     STEP_USE_BLOCK,
     STEP_USE_ENTITY,
-    STEP_SERVER
+    STEP_SERVER,
+    STEP_INJECT
 } StepKind;
 
 typedef struct {
@@ -762,8 +771,9 @@ typedef struct {
     int32_t expected_result;
     bool hold_use;              /* use: the key stays down until a release */
     bool clean;                 /* no packet between the action and its expects */
-    unsigned char *payload;     /* use_block / use_entity: recorded payload */
+    unsigned char *payload;     /* use_block / use_entity / inject: recorded payload */
     size_t payload_size;
+    int32_t packet_id;          /* inject: the clientbound packet id */
     ExpectList expects;         /* the real client's state after the action */
 } Step;
 
@@ -971,6 +981,7 @@ static bool load_trace(Scenario *s, const char *directory, const char *name,
     bool begun = false, in_final = false, ok = true, have_player = false;
     size_t last_action = SIZE_MAX;
     bool pending_use = false;
+    bool injecting = false;     /* packet lines of a "#@ client inject" */
     StepKind pending_kind = STEP_USE_BLOCK;
     int32_t pending_open = -1;
     size_t number = 0U;
@@ -996,7 +1007,10 @@ static bool load_trace(Scenario *s, const char *directory, const char *name,
         if (strncmp(line, "#@ ", 3) == 0) {
             const char *annotation = line + 3;
             if (!begun) continue;
-            if (strncmp(annotation, "client use_block ", 17) == 0) {
+            injecting = false;
+            if (strncmp(annotation, "client inject ", 14) == 0) {
+                injecting = true;
+            } else if (strncmp(annotation, "client use_block ", 17) == 0) {
                 pending_use = true;
                 pending_kind = STEP_USE_BLOCK;
             } else if (strncmp(annotation, "client use_entity ", 18) == 0) {
@@ -1043,6 +1057,18 @@ static bool load_trace(Scenario *s, const char *directory, const char *name,
         char *copy = line;
         const size_t n = split_words(copy, w, LIVE_MAX_WORDS);
         if (n == 0U) continue;
+        if (injecting && strcmp(w[0], "packet") == 0 && n == 3U) {
+            /* built by the recorder for a menu no vanilla server opens: the
+             * bot applies it to its own inventory at the same point */
+            Step *step = scenario_step(s, STEP_INJECT);
+            if (!parse_int(w[1], &step->packet_id)
+                || !parse_hex(w[2], &step->payload, &step->payload_size)) {
+                ok = false;
+                break;
+            }
+            continue;
+        }
+        injecting = false;
         if (!begun) {
             if (strcmp(w[0], "player") == 0 && n == 6U) {
                 have_player = parse_hex_double(w[1], &s->x) && parse_hex_double(w[2], &s->y)
@@ -2483,6 +2509,18 @@ static void run_inventory(Bot *bot, Scenario *s, Result *r)
         case STEP_SERVER:
             if (!console_write(bot, step->text)) result_fail(r, "ERROR", "console write failed");
             break;
+        case STEP_INJECT: {
+            McError mc_error;
+            if (!mc_inventory_apply_packet(bot->inv, step->packet_id, step->payload,
+                    step->payload_size, &mc_error)) {
+                result_fail(r, "ERROR", "injected packet %d refused (error %d)",
+                    (int)step->packet_id, (int)mc_error.code);
+            }
+            McMenuInfo injected;
+            mc_inventory_menu(bot->inv, &injected);
+            note_menu(r, injected.menu_type);
+            break;
+        }
         case STEP_ACTION:
             bot->action_index++;
             perform_action(bot, step, &offhand, r);

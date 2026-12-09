@@ -29,6 +29,18 @@ double click):
     {"do": "widget", "cls": "TradeOfferButton", "index": 0}
     {"do": "type", "text": "abc"} characters into the focused text field
     {"do": "server", "cmd": "..."}  a console command (driver side)
+    {"do": "inject", "menu": "generic_9x2", "id": 101,
+             "items": {"0": "diamond 10"}}
+                                  opens a menu no vanilla block opens: the
+                                  mod builds the open_screen and
+                                  container_set_content a server would send
+                                  (container slots from "items", the
+                                  player's own slots as the client has
+                                  them, state id 1) and hands them to the
+                                  client's packet listener; written as
+                                  packet lines after a "#@ client inject"
+                                  line. The server keeps its inventory menu
+                                  and ignores the clicks for that id.
     {"do": "wait"}
     light only:
     {"do": "set", "pos": [..], "block": "torch"}       client block change
@@ -52,6 +64,7 @@ HOTBAR = {
     "brewing": 32, "beacon": 28, "anvil": 30, "enchanting": 29,
     "grindstone": 30, "stonecutter": 29, "loom": 31, "smithing": 31,
     "cartography": 30, "merchant": 30, "crafting": 37, "inventory": 36,
+    "crafter": 36, "generic_9x2": 45, "generic_9x4": 63, "generic_9x5": 72,
 }
 
 
@@ -840,8 +853,66 @@ def _light() -> list[InvScenario]:
     return s
 
 
+def _inventory_late() -> list[InvScenario]:
+    """Inventory scenarios added after the light ones: a scenario's spot
+    follows its index in the catalog, so new ones go last."""
+    s: list[InvScenario] = []
+    crafter = HOTBAR["crafter"]
+    s.append(InvScenario(
+        "crafter_slot_toggle",
+        "Crafter: clicks on empty grid slots disable and enable them "
+        "(container_slot_state_changed before the container_click), a "
+        "carried stack enables a disabled slot and is placed, a number key "
+        "enables one only with a hotbar item; the server shows the recipe "
+        "result (sticks) in the result slot, a shift click skips disabled "
+        "slots, a redstone block triggers the crafter (no recipe left).",
+        arena=["setblock {x} {y} {z+2} crafter[orientation=north_up]",
+               f"{box(8)} cobblestone 3"],
+        items=[f"{hot(0)} oak_planks 16", f"{hot(1)} cobblestone 8",
+               f"{hot(3)} stone 3"],
+        steps=[use(), click(0), click(2), click(0), click(crafter), click(2),
+               click(2), click(8, shift=True), click(1, "right"),
+               click(4, "right"), wait(10), click(45), click(crafter),
+               click(6), hover(6), key("hotbar3"), hover(6), key("hotbar2"),
+               click(6, shift=True), click(5), click(crafter + 3, shift=True),
+               wait(10),
+               {"do": "server", "cmd": "setblock {x+1} {y} {z+2} redstone_block",
+                "wait": 8},
+               wait(20), click(2), esc()],
+        blocks=[(0, 0, 2), (1, 0, 2)]))
+
+    for rows in (2, 4, 5):
+        menu = f"generic_9x{rows}"
+        hotbar = HOTBAR[menu]
+        last = rows * 9 - 1
+        drag = [1 + 9 * r for r in range(rows)]
+        s.append(InvScenario(
+            f"{menu}_injected",
+            f"Chest-like menu with {rows} rows (no vanilla block opens one; "
+            "the recorder injects open_screen and container_set_content, the "
+            "server ignores the clicks): shift clicks both ways, a drag down "
+            "a column over every row, number key and offhand swaps, Q and "
+            "ctrl+Q, a double click that gathers into the cursor, a drop "
+            "outside the window.",
+            items=[f"{hot(0)} diamond 20", f"{hot(1)} stone 64",
+                   f"{hot(2)} oak_log 5", f"{hot(4)} apple 3",
+                   f"{inv(0)} stone 30", f"{inv(5)} apple 2"],
+            steps=[{"do": "inject", "menu": menu, "id": 101,
+                    "items": {"0": "diamond 10", "4": "stone 40",
+                              str(last): "oak_log 3", "9": "apple 5"}},
+                   click(hotbar, shift=True), click(4, shift=True),
+                   click(last), click(hotbar + 2), click(hotbar + 1),
+                   {"do": "drag", "slots": drag}, click(hotbar + 1),
+                   hover(1), key("hotbar1"), hover(2), key("swapOffhand"),
+                   hover(10), key("drop"), hover(10), key("drop", ctrl=True),
+                   click(9), click(12), {"do": "double", "slot": 12},
+                   click(12), click(hotbar + 2), {"do": "outside"}, esc()]))
+
+    return s
+
+
 def _catalog() -> list[InvScenario]:
-    scenarios = _inventory() + _light()
+    scenarios = _inventory() + _light() + _inventory_late()
     for index, scenario in enumerate(scenarios):
         scenario.index = index
         if scenario.kind == "light" and scenario.start == DEFAULT_START:

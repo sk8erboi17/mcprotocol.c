@@ -33,6 +33,7 @@ import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.multiplayer.prediction.BlockStatePredictionHandler;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
@@ -48,13 +49,16 @@ import net.minecraft.network.PacketEncoder;
 import net.minecraft.network.PacketListener;
 import net.minecraft.network.ProtocolInfo;
 import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.ClientboundUpdateTagsPacket;
 import net.minecraft.network.protocol.configuration.ClientboundRegistryDataPacket;
 import net.minecraft.network.protocol.configuration.ClientboundUpdateEnabledFeaturesPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
+import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
@@ -72,6 +76,7 @@ import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
 import net.minecraft.network.protocol.game.ServerboundSetBeaconPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Abilities;
@@ -79,7 +84,9 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.DataSlot;
 import net.minecraft.world.inventory.HorseInventoryMenu;
 import net.minecraft.world.inventory.InventoryMenu;
+import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Block;
@@ -1183,10 +1190,66 @@ public final class InvRecorder {
                 mc.hitResult = BlockHitResult.miss(player.getEyePosition(), Direction.UP, player.blockPosition());
                 startUseItem(mc, "use_item", isPrep);
             }
+            case "inject" -> inject(mc, step);
             case "set", "fill" -> setBlocks(mc, step, op);
             case "expect" -> writeProbes(mc.level, step.has("note") ? step.get("note").getAsString() : "light");
             default -> throw new IllegalArgumentException("unknown step " + op);
         }
+    }
+
+    /**
+     * Opens a menu no vanilla block or entity opens (generic_9x1, _9x2, _9x4, _9x5): builds the
+     * open_screen and container_set_content a server would send, encodes them with the client's own
+     * PLAY codec and hands them to the ClientPacketListener on the main thread, so they take the
+     * normal client path and are written as packet lines. The server never opened that menu: it
+     * keeps its InventoryMenu (container id 0) and ignores the container_click and container_close
+     * the client sends for this id (ServerGamePacketListenerImpl.handleContainerClick compares the
+     * container id first), so everything after the injection is the client's own prediction.
+     */
+    private void inject(Minecraft mc, JsonObject step) {
+        String menuName = step.get("menu").getAsString();
+        MenuType<?> type = BuiltInRegistries.MENU.getValue(Identifier.withDefaultNamespace(menuName));
+        if (type == null) {
+            throw new IllegalArgumentException("unknown menu type " + menuName);
+        }
+        int containerId = step.get("id").getAsInt();
+        out("#@ client inject " + menuName + " " + containerId
+            + " (open_screen and container_set_content built by the recorder, not sent by the server)");
+        ClientPacketListener listener = mc.getConnection();
+        Channel channel = channel(mc);
+        handleInjected(channel, listener, new ClientboundOpenScreenPacket(containerId, type,
+            Component.literal(step.has("title") ? step.get("title").getAsString() : menuName)));
+        AbstractContainerMenu menu = mc.player.containerMenu;
+        if (menu.containerId != containerId) {
+            throw new IllegalStateException("injected " + menuName + " did not open");
+        }
+        JsonObject contents = step.has("items") ? step.getAsJsonObject("items") : new JsonObject();
+        List<ItemStack> items = new ArrayList<>();
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            if (slot.container == mc.player.getInventory()) {
+                items.add(slot.getItem().copy());
+            } else if (contents.has(Integer.toString(i))) {
+                String[] spec = contents.get(Integer.toString(i)).getAsString().split(" ");
+                Item item = BuiltInRegistries.ITEM.getValue(Identifier.withDefaultNamespace(spec[0]));
+                items.add(new ItemStack(item, spec.length > 1 ? Integer.parseInt(spec[1]) : 1));
+            } else {
+                items.add(ItemStack.EMPTY);
+            }
+        }
+        // AbstractContainerMenu.sendAllDataToRemote after ServerPlayer.initMenu: the first state id is 1
+        handleInjected(channel, listener, new ClientboundContainerSetContentPacket(containerId, 1, items,
+            ItemStack.EMPTY));
+    }
+
+    private static void handleInjected(Channel channel, ClientPacketListener listener,
+        Packet<ClientGamePacketListener> packet) {
+        byte[] bytes = WireOrderMap.wireOrder(() -> encode(channel, "decoder", packet));
+        if (bytes == null) {
+            throw new IllegalStateException("could not encode " + packet.type().id());
+        }
+        DECODED.put(packet, bytes);
+        packet.handle(listener);
     }
 
     private void startUseItem(Minecraft mc, String what, boolean isPrep) {
