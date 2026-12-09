@@ -1,0 +1,390 @@
+/* HIGH mesher tests: block states -> models -> quads, culling, atlas UVs and
+ * light, without a GPU. The test includes render.m with RENDER_NO_METAL (its
+ * pure C part: JSON, PNG, block table, mesher) and links api.c for the world.
+ *
+ * It reads the Mojang assets at run time from $HIGH_ASSETS, ./assets or
+ * $MC_ASSETS (git-ignored; reports/blocks.json comes from `make high-data`)
+ * and is skipped when they are missing. */
+#define RENDER_NO_METAL 1
+#include "../render.m"
+
+#include <stdio.h>
+
+#if !MC_MEDIUM_AVAILABLE
+
+int main(void)
+{
+    puts("SKIP high mesh (MEDIUM unavailable on this target)");
+    return 0;
+}
+
+#else
+
+static int failures = 0;
+
+static void check(bool condition, const char *what)
+{
+    if (!condition) {
+        fprintf(stderr, "FAIL high mesh: %s\n", what);
+        failures++;
+    }
+}
+
+static HBlocks *blocks;
+static HMesher *mesher;
+static McWorld *world;
+
+static int S(const char *name, const char *props)
+{
+    int id = hb_find(blocks, name, props);
+
+    if (id < 0) fprintf(stderr, "unknown state %s [%s]\n", name, props != NULL ? props : "");
+    return id;
+}
+
+static void put(int x, int y, int z, int state)
+{
+    McError err;
+
+    mc_error_clear(&err);
+    if (!mc_world_set_block(world, x, y, z, state, &err)) {
+        fprintf(stderr, "set_block failed at %d %d %d\n", x, y, z);
+        failures++;
+    }
+}
+
+/* Clears a 8x8x8 cube of the test area around (cx, 64, cz). */
+static void clear_area(int cx, int cz)
+{
+    int x, y, z;
+
+    for (y = 60; y < 70; y++) {
+        for (z = cz - 4; z < cz + 4; z++) {
+            for (x = cx - 4; x < cx + 4; x++) put(x, y, z, 0);
+        }
+    }
+}
+
+typedef struct {
+    double x, y, z;
+    float u, v;
+    uint8_t r, g, b, sky, blk;
+    int layer;
+} TV;
+
+static TV tv[100000];
+static size_t ntv;
+static size_t layer_vertices[HM_LAYERS];
+
+/* Meshes the sections around the area and flattens the vertices to tv[]. */
+static size_t mesh_area(int cx, int cz, HMesh *unused)
+{
+    McError err;
+    HMesh part;
+    int sx, sy, sz, layer;
+
+    (void)unused;
+    mc_world_light_update(world, &err);
+    memset(&part, 0, sizeof(part));
+    ntv = 0;
+    memset(layer_vertices, 0, sizeof(layer_vertices));
+    for (sx = (cx - 4) >> 4; sx <= (cx + 3) >> 4; sx++) {
+        for (sz = (cz - 4) >> 4; sz <= (cz + 3) >> 4; sz++) for (sy = 3; sy <= 4; sy++) {
+            if (!hm_mesh_section(mesher, world, sx, sy, sz, &part)) continue;
+            for (layer = 0; layer < HM_LAYERS; layer++) {
+                const HVertexBuf *b = &part.layer[layer];
+                size_t i;
+
+                for (i = 0; i < b->count && ntv < sizeof(tv) / sizeof(tv[0]); i++) {
+                    const HVertex *v = &b->v[i];
+                    TV *t = &tv[ntv++];
+
+                    t->x = hv_x(b, v); t->y = hv_y(b, v); t->z = hv_z(b, v);
+                    t->u = (float)v->u / 65535.0f; t->v = (float)v->v / 65535.0f;
+                    t->r = v->r; t->g = v->g; t->b = v->b; t->sky = v->sky; t->blk = v->blk;
+                    t->layer = layer;
+                    layer_vertices[layer]++;
+                }
+            }
+        }
+    }
+    hm_mesh_free(&part);
+    return ntv / 4U;
+}
+
+static const char *find_assets(void)
+{
+    static char path[1024];
+    const char *candidates[3];
+    int i;
+
+    candidates[0] = getenv("HIGH_ASSETS");
+    candidates[1] = "assets";
+    candidates[2] = getenv("MC_ASSETS");
+    for (i = 0; i < 3; i++) {
+        char probe[1100];
+        FILE *f;
+
+        if (candidates[i] == NULL || candidates[i][0] == '\0') continue;
+        snprintf(probe, sizeof(probe), "%s/reports/blocks.json", candidates[i]);
+        f = fopen(probe, "rb");
+        if (f != NULL) {
+            fclose(f);
+            snprintf(path, sizeof(path), "%s", candidates[i]);
+            return path;
+        }
+    }
+    return NULL;
+}
+
+static void test_blocks(void)
+{
+    int stone = S("stone", NULL);
+    int stairs = S("oak_stairs", "facing=east,half=top,shape=inner_left");
+
+    check(stone > 0, "stone has a state id");
+    check(strcmp(hb_name(blocks, stone), "minecraft:stone") == 0, "stone name");
+    check(stairs > 0 && strcmp(hb_prop(blocks, stairs, "half"), "top") == 0, "stairs half");
+    check(strcmp(hb_prop(blocks, stairs, "shape"), "inner_left") == 0, "stairs shape");
+    check(hb_find(blocks, "air", NULL) == 0, "air is state 0");
+    check(hb_find(blocks, "no_such_block", NULL) < 0, "unknown block");
+    check(hb_state_count(blocks) > 35000, "state count");
+}
+
+static void test_cube_and_culling(void)
+{
+    HMesh mesh;
+    int stone = S("stone", NULL);
+    size_t quads;
+
+    memset(&mesh, 0, sizeof(mesh));
+    (void)mesh;
+    clear_area(0, 0);
+    put(0, 64, 0, stone);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 6U, "a lone stone cube has 6 quads");
+    check(layer_vertices[HM_SOLID] == 24U, "stone is in the solid layer");
+    check(hm_state_occlusion(mesher, stone) == 63, "stone occludes all faces");
+    put(1, 64, 0, stone);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 10U, "two touching cubes hide the shared faces (10 quads)");
+    put(0, 65, 0, stone);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 14U, "an L of three cubes has 14 quads");
+}
+
+static void test_shapes(void)
+{
+    HMesh mesh;
+    int stair = S("oak_stairs", "facing=east,half=bottom,shape=straight");
+    int slab = S("oak_slab", "type=bottom,waterlogged=false");
+    int dslab = S("oak_slab", "type=double,waterlogged=false");
+    int torch = S("torch", NULL);
+    int stone = S("stone", NULL);
+    size_t quads;
+
+    memset(&mesh, 0, sizeof(mesh));
+    (void)mesh;
+    check(hm_state_quads(mesher, stair) == 11, "a straight stair has 11 model quads");
+    check(hm_state_quads(mesher, slab) == 6, "a slab has 6 model quads");
+    check(hm_state_quads(mesher, torch) == 6, "a torch has 6 model quads");
+    check(hm_state_occlusion(mesher, slab) == (1 << D_DOWN), "a bottom slab occludes only its bottom");
+    check(hm_state_occlusion(mesher, dslab) == 63, "a double slab occludes everything");
+    check(hm_state_occlusion(mesher, torch) == 0, "a torch occludes nothing");
+    check(hm_state_occlusion(mesher, stair) != 0 && hm_state_occlusion(mesher, stair) != 63,
+        "a stair occludes some faces");
+
+    clear_area(0, 0);
+    put(0, 64, 0, stair);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 11U, "a lone stair meshes 11 quads");
+    clear_area(0, 0);
+    put(0, 64, 0, torch);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 6U, "a torch meshes 6 quads (nothing to cull)");
+    clear_area(0, 0);
+    put(0, 64, 0, slab);
+    put(0, 63, 0, stone);
+    quads = mesh_area(0, 0, &mesh);
+    /* slab on stone: slab down face hidden by stone top (full face) and the
+     * stone's top face is hidden by the slab's occluding bottom */
+    if (quads != 10U) fprintf(stderr, "slab on stone quads=%zu\n", quads);
+    check(quads == 5U + 5U, "slab on stone hides the touching faces");
+}
+
+static void test_uv_and_atlas(void)
+{
+    HMesh mesh;
+    int stone = S("stone", NULL);
+    float u0, v0, u1, v1;
+    int layer = -1;
+    size_t i;
+    int ok = 1;
+    int w, h;
+    const uint8_t *atlas;
+
+    memset(&mesh, 0, sizeof(mesh));
+    (void)mesh;
+    clear_area(0, 0);
+    put(0, 64, 0, stone);
+    mesh_area(0, 0, &mesh);
+    check(hm_sprite(mesher, "block/stone", &u0, &v0, &u1, &v1, &layer), "stone sprite");
+    check(layer == HM_SOLID, "stone texture is opaque");
+    for (i = 0; i < ntv; i++) {
+        const TV *v = &tv[i];
+
+        if (v->u < u0 - 1e-4f || v->u > u1 + 1e-4f || v->v < v0 - 1e-4f || v->v > v1 + 1e-4f) ok = 0;
+        if (v->u < 0.0f || v->u > 1.0f || v->v < 0.0f || v->v > 1.0f) ok = 0;
+    }
+    check(ok, "stone UVs stay inside the stone sprite and the atlas");
+    atlas = hm_atlas(mesher, &w, &h, NULL);
+    check(w == 2048 && h == 2048, "atlas size");
+    {
+        /* the stone sprite is grey, opaque and not the white placeholder */
+        int px = (int)(u0 * (float)w) + 3, py = (int)(v0 * (float)h) + 3;
+        const uint8_t *p = atlas + ((size_t)py * (size_t)w + (size_t)px) * 4U;
+
+        check(p[3] == 255 && !(p[0] == 255 && p[1] == 255 && p[2] == 255), "stone pixel");
+        check(abs(p[0] - p[1]) < 20 && abs(p[1] - p[2]) < 20, "stone is grey");
+    }
+    check(hm_sprite(mesher, "block/oak_leaves", &u0, &v0, &u1, &v1, &layer) && layer == HM_CUTOUT,
+        "leaves have cut-out texels");
+    check(hm_sprite(mesher, "block/glass", &u0, &v0, &u1, &v1, &layer) && layer != HM_SOLID,
+        "glass is not solid");
+    check(hm_sprite(mesher, "block/water_still", &u0, &v0, &u1, &v1, &layer) && layer == HM_TRANSLUCENT,
+        "water texture is translucent");
+    check(hm_sprite(mesher, "block/no_such_texture_xyz", &u0, &v0, &u1, &v1, &layer),
+        "a missing texture gets the placeholder");
+}
+
+static void test_light(void)
+{
+    HMesh mesh;
+    int stone = S("stone", NULL);
+    int torch = S("torch", NULL);
+    size_t i;
+    int top_sky = 0, east_blk = 0;
+
+    memset(&mesh, 0, sizeof(mesh));
+    (void)mesh;
+    clear_area(0, 0);
+    put(0, 64, 0, stone);
+    mesh_area(0, 0, &mesh);
+    /* top face: vertices at y = 65 */
+    for (i = 0; i < ntv; i++) {
+        const TV *v = &tv[i];
+
+        if (v->y > 64.99) top_sky = v->sky > top_sky ? v->sky : top_sky;
+    }
+    check(top_sky == 255, "the top of a cube in the open has sky light 15");
+    put(1, 64, 0, torch);
+    mesh_area(0, 0, &mesh);
+    for (i = 0; i < ntv; i++) {
+        const TV *v = &tv[i];
+
+        if (v->x > 0.99 && v->x < 1.01 && v->y > 63.99 && v->y < 65.01) {
+            east_blk = v->blk > east_blk ? v->blk : east_blk;
+        }
+    }
+    check(east_blk > 0, "the face next to a torch has block light");
+    check(east_blk < 255, "block light stays below the maximum");
+}
+
+static void test_tint_and_fluid(void)
+{
+    HMesh mesh;
+    int grass = S("grass_block", "snowy=false");
+    int water = S("water", "level=0");
+    size_t quads;
+    size_t i;
+    uint32_t gc = hm_grass_color(mesher);
+    int tinted = 0;
+
+    memset(&mesh, 0, sizeof(mesh));
+    (void)mesh;
+    clear_area(0, 0);
+    put(0, 64, 0, grass);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 6U + 4U, "a grass block has 6 faces + 4 overlay faces");
+    for (i = 0; i < ntv; i++) {
+        const TV *v = &tv[i];
+
+        if (v->y > 64.99 && v->r == (uint8_t)((gc >> 16) & 255U)) tinted = 1;
+    }
+    check(tinted, "the top of grass is tinted with the plains grass colour");
+    check(gc != 0U && ((gc >> 8) & 255U) > ((gc >> 16) & 255U), "grass colour is green");
+
+    clear_area(0, 0);
+    put(0, 64, 0, water);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 6U && layer_vertices[HM_TRANSLUCENT] == 24U, "a lone water block has 6 translucent quads");
+    {
+        double top = 0.0;
+
+        for (i = 0; i < ntv; i++) {
+            if (tv[i].y > top) top = tv[i].y;
+        }
+        check(top < 64.95 && top > 64.8, "a water source is lower than a full block");
+    }
+    put(1, 64, 0, water);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 10U, "touching water blocks share no face");
+}
+
+static void test_glass(void)
+{
+    HMesh mesh;
+    int glass = S("glass", NULL);
+    size_t quads;
+
+    memset(&mesh, 0, sizeof(mesh));
+    (void)mesh;
+    clear_area(0, 0);
+    put(0, 64, 0, glass);
+    put(1, 64, 0, glass);
+    quads = mesh_area(0, 0, &mesh);
+    check(quads == 10U, "two glass blocks hide the face between them");
+    check(hm_state_occlusion(mesher, glass) == 0, "glass does not occlude");
+}
+
+int main(void)
+{
+    const char *assets = find_assets();
+    char path[1200];
+    McError err;
+
+    if (assets == NULL) {
+        puts("SKIP high mesh (no assets: set HIGH_ASSETS or MC_ASSETS, `make high-data`)");
+        return 0;
+    }
+    snprintf(path, sizeof(path), "%s/reports/blocks.json", assets);
+    blocks = hb_load(path);
+    check(blocks != NULL, "blocks.json loads");
+    if (blocks == NULL) return 1;
+    mesher = hm_create(assets, blocks);
+    check(mesher != NULL, "mesher");
+    mc_error_clear(&err);
+    world = mc_world_create(-64, 384, &err);
+    check(world != NULL, "world");
+    if (mesher == NULL || world == NULL) return 1;
+
+    test_blocks();
+    test_cube_and_culling();
+    test_shapes();
+    test_uv_and_atlas();
+    test_light();
+    test_tint_and_fluid();
+    test_glass();
+
+    mc_world_destroy(world);
+    hm_destroy(mesher);
+    hb_free(blocks);
+    if (failures != 0) {
+        fprintf(stderr, "%d high mesh checks failed\n", failures);
+        return 1;
+    }
+    puts("high mesh tests passed");
+    return 0;
+}
+
+#endif

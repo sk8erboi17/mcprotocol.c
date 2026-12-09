@@ -62,7 +62,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics \
 	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity live-place place-oracle-check \
-	fuzz-build fuzz-smoke check
+	fuzz-build fuzz-smoke check high high-data test-high
 
 all: libmcprotocol.a
 
@@ -440,8 +440,45 @@ build/fuzz/%: tests/fuzz/%_fuzz.c tests/fuzz/fuzz_common.h api.c api.h
 	@mkdir -p build/fuzz
 	$(FUZZ_CC) $(CPPFLAGS) $(FUZZ_FLAGS) -I. $< api.c -lz -o $@
 
+# HIGH: the Metal renderer (macOS only, one file: render.m). Not part of
+# `test`, which stays free of graphics: `make test-high` runs the mesher unit
+# tests (render.m with RENDER_NO_METAL, so no Metal or AppKit is involved).
+# Mojang assets are read at run time from HIGH_ASSETS (git-ignored); the
+# block state table comes from the server data generator (`make high-data`).
+HIGH_ASSETS ?= assets
+MC_SERVER_JAR ?= ../mcprotocol-ref/26.3/server.jar
+HIGH_FRAMEWORKS = -framework Metal -framework MetalKit -framework AppKit \
+	-framework QuartzCore -framework Foundation -framework CoreGraphics
+
+build/api_high.o: api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(API_CFLAGS) -c api.c -o $@
+
+high: build/high
+
+build/high: render.m api.h build/api_high.o
+	@if [ "$$(uname -s)" != Darwin ]; then \
+		echo "make high needs macOS (Metal)" >&2; exit 1; fi
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -fobjc-arc -x objective-c \
+		-Wall -Wextra -Wshadow -I. render.m build/api_high.o \
+		$(HIGH_FRAMEWORKS) -lz -o $@
+
+high-data:
+	@mkdir -p "$(HIGH_ASSETS)/reports" build/high-data
+	java -DbundlerMainClass=net.minecraft.data.Main \
+		-jar "$(MC_SERVER_JAR)" --reports --output build/high-data
+	cp build/high-data/reports/blocks.json "$(HIGH_ASSETS)/reports/blocks.json"
+
+tests/high_mesh_test: tests/high_mesh_test.c render.m api.h build/api_high.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
+		tests/high_mesh_test.c build/api_high.o -lz -lm -o $@
+
+test-high: tests/high_mesh_test
+	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP test-high (macOS only)"; exit 0; fi
+	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_mesh_test
+
 clean:
-	rm -f api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
+	rm -f build/high build/api_high.o tests/high_mesh_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \
