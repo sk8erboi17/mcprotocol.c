@@ -3005,10 +3005,14 @@ typedef struct McInventory McInventory;
  *
  * apply_packet consumes protocol 777 PLAY clientbound packets (container
  * contents, slots, data, open/close, cursor, held slot, player inventory,
- * cooldowns, merchant offers, recipes, tags, login and respawn); ids it
- * does not use are accepted and ignored, and a malformed payload fails
- * without changing the inventory. Feed every PLAY packet to both the player
- * and the inventory. apply_configuration_packet consumes CONFIGURATION
+ * cooldowns, merchant offers, recipes, tags, login and respawn, and
+ * add_entity, set_entity_data and remove_entities for the mounts whose
+ * menus mount_screen_open opens); ids it does not use are accepted and
+ * ignored, and a malformed payload fails without changing the inventory.
+ * Feed every PLAY packet to both the player and the inventory: as in
+ * vanilla, mount_screen_open opens nothing for an entity id no add_entity
+ * announced (MC_MENU_HORSE for an AbstractHorse, MC_MENU_NAUTILUS for an
+ * AbstractNautilus). apply_configuration_packet consumes CONFIGURATION
  * clientbound packets (registry_data, update_tags, update_enabled_features):
  * the item component hashes name dynamic registry entries by key.
  *

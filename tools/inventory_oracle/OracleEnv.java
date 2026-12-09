@@ -328,7 +328,8 @@ final class OracleEnv {
 
     /* The parts of ClientLevel the menus and the light engine read: client
      * side, the received registries, the ClientRecipeContainer of
-     * update_recipes, the enabled features; chunks come from an
+     * update_recipes, the enabled features, the entities add_entity created
+     * (getEntity, for mount_screen_open); chunks come from an
      * OracleChunkSource (light oracle) or none (inventory oracle). */
     static final class ClientWorld extends Level {
         private final OracleEnv env;
@@ -337,6 +338,8 @@ final class OracleEnv {
         private final WorldBorder border = new WorldBorder();
         private final Scoreboard scoreboard = new Scoreboard();
         private final TickRateManager tickRateManager = new TickRateManager();
+        // ClientLevel's entity storage, only for getEntity: the entities add_entity created (mount menus)
+        final Map<Integer, Entity> entities = new java.util.HashMap<>();
 
         ClientWorld(final OracleEnv env, final ResourceKey<DimensionType> dimensionType) {
             super(
@@ -421,7 +424,7 @@ final class OracleEnv {
 
         @Override
         public Entity getEntity(final int id) {
-            return null;
+            return this.entities.get(id);
         }
 
         @Override

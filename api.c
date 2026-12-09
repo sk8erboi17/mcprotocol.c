@@ -58570,6 +58570,7 @@ void mc_session_destroy(McSession *session)
 #define MC777_INV_SB_USE_ITEM 67
 #define MC777_INV_SB_USE_ITEM_ON 66
 #define MC777_INV_SB_INTERACT 26
+#define MC777_INV_CB_ADD_ENTITY 1
 #define MC777_INV_CB_BLOCK_UPDATE 8
 #define MC777_INV_CB_CONTAINER_CLOSE 17
 #define MC777_INV_CB_CONTAINER_SET_CONTENT 18
@@ -58584,9 +58585,11 @@ void mc_session_destroy(McSession *session)
 #define MC777_INV_CB_LOGIN 50
 #define MC777_INV_CB_MERCHANT_OFFERS 53
 #define MC777_INV_CB_OPEN_SCREEN 60
+#define MC777_INV_CB_REMOVE_ENTITIES 78
 #define MC777_INV_CB_RESPAWN 84
 #define MC777_INV_CB_SECTION_BLOCKS_UPDATE 86
 #define MC777_INV_CB_SET_CURSOR_ITEM 98
+#define MC777_INV_CB_SET_ENTITY_DATA 101
 #define MC777_INV_CB_SET_HELD_SLOT 107
 #define MC777_INV_CB_SET_PLAYER_INVENTORY 110
 #define MC777_INV_CB_START_CONFIGURATION 120
@@ -58817,6 +58820,8 @@ typedef struct {                   /* AbstractContainerMenu and the client state
     /* subclass state */
     int32_t mount_entity_id;         /* mount_screen_open entity id, -1 otherwise */
     int32_t mount_columns;           /* mount_screen_open inventory columns */
+    int32_t mount_type;              /* AbstractMountInventoryMenu.mount: entity type id, -1 when unknown */
+    uint32_t mount_serial;           /* Mc777InvMount.serial of that mount object */
     bool anvil_has_item_name;        /* AnvilMenu.itemName != null */
     char anvil_item_name[4U * MC777_ANVIL_NAME_MAX + 1U]; /* AnvilMenu.itemName (UTF-8) */
     int32_t merchant_selection;      /* MerchantScreen.shopItem / MerchantMenu selection hint */
@@ -58828,6 +58833,22 @@ typedef struct {                   /* AbstractContainerMenu and the client state
     int32_t *stonecutter_recipes;    /* StonecutterMenu.recipesForInput: indices into McInventory.stonecutter (owned) */
     size_t stonecutter_recipe_count;
 } Mc777Menu;
+
+typedef enum {                     /* the mount classes whose canUseSlot differ */
+    MC777_MOUNT_NONE = 0,            /* not an AbstractHorse or AbstractNautilus */
+    MC777_MOUNT_HORSE_ANY_SLOT,      /* Horse, SkeletonHorse, ZombieHorse, Llama, TraderLlama: canUseSlot always */
+    MC777_MOUNT_HORSE,               /* Donkey, Mule, Camel, CamelHusk: AbstractHorse.canUseSlot */
+    MC777_MOUNT_NAUTILUS             /* Nautilus, ZombieNautilus: AbstractNautilus.canUseSlot */
+} Mc777MountKind;
+
+typedef struct {                   /* an AbstractHorse or AbstractNautilus of the ClientLevel (add_entity) */
+    int32_t entity_id;
+    int32_t type_id;                 /* BuiltInRegistries.ENTITY_TYPE id */
+    uint32_t serial;                 /* the Entity object: ClientLevel.addEntity replaces one with the same id */
+    bool tamed;                      /* AbstractHorse.isTamed / TamableAnimal.isTame (synched flags) */
+    bool baby;                       /* AgeableMob.isBaby (DATA_BABY_ID on the client) */
+    bool dead;                       /* LivingEntity.getHealth() > 0 fails (DATA_HEALTH_ID) */
+} Mc777InvMount;
 
 typedef struct {                   /* one tag of a registry (update_tags) */
     char *name;                      /* "minecraft:beacon_payment_items" (owned) */
@@ -58885,6 +58906,11 @@ struct McInventory {
     Mc777ItemSet recipe_sets[MC777_RECIPE_SET_COUNT];
     Mc777Ingredient *stonecutter;    /* update_recipes stonecutterRecipes inputs, in packet order */
     size_t stonecutter_count;
+    /* ClientLevel: its dimension and the mounts it holds (for mount_screen_open) */
+    char *dimension;                 /* login / respawn dimension key (owned), NULL before login */
+    Mc777InvMount *mounts;
+    size_t mount_count, mount_capacity;
+    uint32_t mount_serial;           /* serial of the last mount added */
     /* packet sinks */
     McPacketOutFn out;               /* McPacketOutFn of the running action */
     void *out_userdata;
@@ -59090,6 +59116,11 @@ static const McItemStack *mc777_inv_carried(const McInventory *inventory) MC777_
 /* [INVENTORY INVENTORY] ContainerData value of Player.containerMenu */
 static bool mc777_inv_data(const McInventory *inventory, int32_t index,
     int32_t *value) MC777_UNUSED;
+/* [INVENTORY INVENTORY] the Mc777MountKind of an entity type id */
+static int32_t mc777_inv_mount_kind(int32_t entity_type) MC777_UNUSED;
+/* [INVENTORY INVENTORY] ClientLevel.getEntity of a mount entity id, NULL when the level holds no such mount */
+static const Mc777InvMount *mc777_inv_mount(const McInventory *inventory,
+    int32_t entity_id) MC777_UNUSED;
 /* [INVENTORY INVENTORY] key of id in a registry: registry_data keys first, then mc777_static_registry_key */
 static const char *mc777_inv_registry_key(const McInventory *inventory,
     const char *registry, int32_t id) MC777_UNUSED;
@@ -79421,11 +79452,40 @@ static bool mc777_hashed_stack_write(const McInventory *inventory,
  *   session gave a sink (a standalone inventory applying respawn).
  * - The riptide spin attack strength reads the vanilla definition of
  *   minecraft:riptide (AddValue(LevelBasedValue.perLevel(1.5F, 0.75F))).
+ * - Of the ClientLevel entities only the mounts are kept (AbstractHorse and
+ *   AbstractNautilus subclasses, from add_entity), with the synched data
+ *   their canUseSlot reads (health, baby, tame flags) and their removal,
+ *   because mount_screen_open opens the menu of the entity the level holds.
+ *   The level (and its entities) is new on login and on a respawn into
+ *   another dimension, as ClientPacketListener does.
  */
 
 #define MC777_INV_ID_MAX 32767U          /* Identifier.STREAM_CODEC string length */
 #define MC777_INV_SLOT_DISPLAY_DEPTH 512 /* recursion bound of nested SlotDisplay values */
 #define MC777_INV_SLOT_DISPLAY_TYPES 11  /* BuiltInRegistries.SLOT_DISPLAY size */
+
+/* BuiltInRegistries.ENTITY_TYPE ids of the 26.3 mounts */
+#define MC777_INV_ENTITY_CAMEL 19
+#define MC777_INV_ENTITY_CAMEL_HUSK 20
+#define MC777_INV_ENTITY_DONKEY 37
+#define MC777_INV_ENTITY_HORSE 67
+#define MC777_INV_ENTITY_LLAMA 79
+#define MC777_INV_ENTITY_MULE 88
+#define MC777_INV_ENTITY_NAUTILUS 89
+#define MC777_INV_ENTITY_SKELETON_HORSE 119
+#define MC777_INV_ENTITY_TRADER_LLAMA 138
+#define MC777_INV_ENTITY_ZOMBIE_HORSE 155
+#define MC777_INV_ENTITY_ZOMBIE_NAUTILUS 156
+/* the synched data the mounts' canUseSlot reads (SynchedEntityData ids,
+ * EntityDataSerializers.getSerializedId) */
+#define MC777_INV_DATA_HEALTH 9U            /* LivingEntity.DATA_HEALTH_ID */
+#define MC777_INV_DATA_BABY 16U             /* AgeableMob.DATA_BABY_ID */
+#define MC777_INV_DATA_TAME_FLAGS 18U       /* AbstractHorse.DATA_ID_FLAGS / TamableAnimal.DATA_FLAGS_ID */
+#define MC777_INV_HORSE_FLAG_TAME 2U        /* AbstractHorse.FLAG_TAME */
+#define MC777_INV_TAMABLE_FLAG_TAME 4U      /* TamableAnimal.isTame bit */
+#define MC777_INV_SERIALIZER_BYTE 0
+#define MC777_INV_SERIALIZER_FLOAT 3
+#define MC777_INV_SERIALIZER_BOOLEAN 8
 
 /* SlotDisplay registry ids (SlotDisplays.bootstrap order) */
 #define MC777_INV_DISPLAY_EMPTY 0
@@ -80683,6 +80743,11 @@ static void mc777_inv_free(McInventory *inventory)
     mc777_inv_cooldowns_free(inventory);
     mc777_inv_registries_free(inventory);
     mc777_inv_recipes_free(inventory);
+    free(inventory->mounts);
+    inventory->mounts = NULL;
+    inventory->mount_count = inventory->mount_capacity = 0U;
+    free(inventory->dimension);
+    inventory->dimension = NULL;
 }
 
 /* MultiPlayerGameMode.createPlayer: a new LocalPlayer, its Inventory, InventoryMenu and ItemCooldowns */
@@ -80865,7 +80930,202 @@ static bool mc777_inv_handle_cooldown(McInventory *inventory, McReader *reader,
     return mc777_inv_add_cooldown(inventory, &group, duration, error);
 }
 
-/* ClientPacketListener.handleMountScreenOpen */
+/* ---- ClientLevel mounts ---- */
+
+/* the Mc777MountKind of an entity type id */
+static int32_t mc777_inv_mount_kind(int32_t entity_type)
+{
+    switch (entity_type) {
+    case MC777_INV_ENTITY_HORSE:          /* Horse.canUseSlot */
+    case MC777_INV_ENTITY_SKELETON_HORSE: /* SkeletonHorse.canUseSlot */
+    case MC777_INV_ENTITY_ZOMBIE_HORSE:   /* ZombieHorse.canUseSlot */
+    case MC777_INV_ENTITY_LLAMA:          /* Llama.canUseSlot */
+    case MC777_INV_ENTITY_TRADER_LLAMA:   /* TraderLlama extends Llama */
+        return MC777_MOUNT_HORSE_ANY_SLOT;
+    case MC777_INV_ENTITY_DONKEY:
+    case MC777_INV_ENTITY_MULE:
+    case MC777_INV_ENTITY_CAMEL:
+    case MC777_INV_ENTITY_CAMEL_HUSK:
+        return MC777_MOUNT_HORSE;
+    case MC777_INV_ENTITY_NAUTILUS:
+    case MC777_INV_ENTITY_ZOMBIE_NAUTILUS:
+        return MC777_MOUNT_NAUTILUS;
+    default:
+        return MC777_MOUNT_NONE;
+    }
+}
+
+/* the index of a mount entity id in McInventory.mounts, SIZE_MAX when absent */
+static size_t mc777_inv_mount_index(const McInventory *inventory,
+    int32_t entity_id)
+{
+    for (size_t i = 0U; i < inventory->mount_count; i++) {
+        if (inventory->mounts[i].entity_id == entity_id) return i;
+    }
+    return SIZE_MAX;
+}
+
+/* ClientLevel.getEntity of a mount entity id */
+static const Mc777InvMount *mc777_inv_mount(const McInventory *inventory,
+    int32_t entity_id)
+{
+    if (inventory == NULL) return NULL;
+    const size_t index = mc777_inv_mount_index(inventory, entity_id);
+    return index == SIZE_MAX ? NULL : &inventory->mounts[index];
+}
+
+/* ClientLevel.removeEntity(id, DISCARDED) of a mount: Entity.setRemoved */
+static void mc777_inv_mount_remove(McInventory *inventory, int32_t entity_id)
+{
+    const size_t index = mc777_inv_mount_index(inventory, entity_id);
+    if (index == SIZE_MAX) return;
+    inventory->mounts[index] = inventory->mounts[inventory->mount_count - 1U];
+    inventory->mount_count--;
+}
+
+/* a new ClientLevel (login, respawn into another dimension): no entities */
+static void mc777_inv_level_reset(McInventory *inventory)
+{
+    inventory->mount_count = 0U;
+}
+
+/* ClientPacketListener.handleLogin / handleRespawn: the level's dimension;
+ * a respawn into another dimension creates a new ClientLevel */
+static bool mc777_inv_set_dimension(McInventory *inventory, McBytes dimension,
+    bool login, McError *error)
+{
+    const bool same = inventory->dimension != NULL
+        && strlen(inventory->dimension) == dimension.size
+        && memcmp(inventory->dimension, dimension.data, dimension.size) == 0;
+    if (login || !same) mc777_inv_level_reset(inventory);
+    if (same) return true;
+    char *copy = mc777_inv_calloc(dimension.size + 1U, 1U, error);
+    if (copy == NULL) return false;
+    if (dimension.size != 0U) memcpy(copy, dimension.data, dimension.size);
+    free(inventory->dimension);
+    inventory->dimension = copy;
+    return true;
+}
+
+/* ClientPacketListener.handleAddEntity: ClientLevel.addEntity removes the
+ * entity with the same id, then adds the new one (a fresh LivingEntity:
+ * health at its maximum, not a baby, not tamed) */
+static bool mc777_inv_handle_add_entity(McInventory *inventory,
+    McReader *reader, McError *error)
+{
+    McClientboundEntitySpawn spawn;
+    memset(&spawn, 0, sizeof(spawn));
+    if (!mc_reader_clientbound_entity_spawn(reader, MC777_PROTOCOL, &spawn)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    mc777_inv_mount_remove(inventory, spawn.entity_id);
+    if (mc777_inv_mount_kind(spawn.entity_type) == MC777_MOUNT_NONE) return true;
+    if (inventory->mount_count == inventory->mount_capacity) {
+        const size_t capacity = inventory->mount_capacity == 0U ? 4U
+            : inventory->mount_capacity * 2U;
+        if (capacity > SIZE_MAX / sizeof(*inventory->mounts)) {
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        Mc777InvMount *grown = realloc(inventory->mounts,
+            capacity * sizeof(*grown));
+        if (grown == NULL) {
+            mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY);
+            return false;
+        }
+        inventory->mounts = grown;
+        inventory->mount_capacity = capacity;
+    }
+    Mc777InvMount *mount = &inventory->mounts[inventory->mount_count++];
+    memset(mount, 0, sizeof(*mount));
+    mount->entity_id = spawn.entity_id;
+    mount->type_id = spawn.entity_type;
+    mount->serial = ++inventory->mount_serial;
+    return true;
+}
+
+/* ClientPacketListener.handleRemoveEntities */
+static bool mc777_inv_handle_remove_entities(McInventory *inventory,
+    McReader *reader)
+{
+    int32_t count = 0;
+    if (!mc777_inv_read_count(reader, &count)) return false;
+    const size_t start = reader->offset;
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0;
+        if (!mc_reader_varint(reader, &id)) return false;
+    }
+    if (mc_reader_remaining(reader) != 0U) return false;
+    McReader again;
+    mc_reader_init(&again, reader->data + start, reader->size - start);
+    for (int32_t i = 0; i < count; i++) {
+        int32_t id = 0;
+        (void)mc_reader_varint(&again, &id);
+        mc777_inv_mount_remove(inventory, id);
+    }
+    return true;
+}
+
+/* ClientPacketListener.handleSetEntityData: SynchedEntityData.assignValues
+ * of the fields a mount's canUseSlot reads; other entities are skipped */
+static bool mc777_inv_handle_set_entity_data(McInventory *inventory,
+    McReader *reader)
+{
+    int32_t id = 0;
+    if (!mc_reader_varint(reader, &id)) return false;
+    const size_t index = mc777_inv_mount_index(inventory, id);
+    if (index == SIZE_MAX) return true;
+    McEntityMetadataPacket packet;
+    McEntityMetadataIterator it;
+    McEntityMetadataEntry entry;
+    memset(&packet, 0, sizeof(packet));
+    reader->offset = 0U;
+    if (!typed_decode_metadata(reader, MC777_PROTOCOL, &packet)
+        || mc_reader_remaining(reader) != 0U) {
+        return false;
+    }
+    /* first pass validates every entry, the second applies them in order */
+    if (!mc_entity_metadata_iterator(&packet, MC777_PROTOCOL, &it)) {
+        return typed_invalid(reader);
+    }
+    for (uint32_t i = 0U; i < packet.entry_count; i++) {
+        if (!mc_entity_metadata_iterator_next(&it, &entry)) {
+            return typed_invalid(reader);
+        }
+    }
+    Mc777InvMount *mount = &inventory->mounts[index];
+    const bool nautilus = mc777_inv_mount_kind(mount->type_id)
+        == MC777_MOUNT_NAUTILUS;
+    (void)mc_entity_metadata_iterator(&packet, MC777_PROTOCOL, &it);
+    while (mc_entity_metadata_iterator_next(&it, &entry)) {
+        McReader value;
+        mc_reader_init(&value, entry.value.data, entry.value.size);
+        if (entry.index == MC777_INV_DATA_HEALTH
+            && entry.serializer == MC777_INV_SERIALIZER_FLOAT) {
+            float health = 0.0F;
+            /* LivingEntity.isAlive: getHealth() > 0.0F */
+            if (mc_reader_float(&value, &health)) mount->dead = !(health > 0.0F);
+        } else if (entry.index == MC777_INV_DATA_BABY
+                   && entry.serializer == MC777_INV_SERIALIZER_BOOLEAN) {
+            bool baby = false;
+            /* AgeableMob.getAge on the client: DATA_BABY_ID ? -1 : 1 */
+            if (mc_reader_bool(&value, &baby)) mount->baby = baby;
+        } else if (entry.index == MC777_INV_DATA_TAME_FLAGS
+                   && entry.serializer == MC777_INV_SERIALIZER_BYTE) {
+            uint8_t flags = 0U;
+            if (mc_reader_u8(&value, &flags)) {
+                mount->tamed = (flags & (nautilus ? MC777_INV_TAMABLE_FLAG_TAME
+                    : MC777_INV_HORSE_FLAG_TAME)) != 0U;
+            }
+        }
+    }
+    return true;
+}
+
+/* ClientPacketListener.handleMountScreenOpen: a HorseInventoryMenu or
+ * NautilusInventoryMenu for the mount the level holds, nothing for any
+ * other entity id */
 static bool mc777_inv_handle_mount_screen_open(McInventory *inventory,
     McReader *reader, McError *error)
 {
@@ -80876,6 +81136,7 @@ static bool mc777_inv_handle_mount_screen_open(McInventory *inventory,
         || mc_reader_remaining(reader) != 0U) {
         return false;
     }
+    if (mc777_inv_mount(inventory, entity_id) == NULL) return true;
     Mc777Menu *menu = mc777_inv_calloc(1U, sizeof(*menu), error);
     if (menu == NULL) return false;
     if (!mc777_menu_open_mount(inventory, menu, container_id, columns,
@@ -81472,15 +81733,15 @@ static bool mc777_inv_handle_update_tags(McInventory *inventory,
 }
 
 /* CommonPlayerSpawnInfo.STREAM_CODEC (read as the LOCAL-PLAYER slot reads it) */
-static bool mc777_inv_read_spawn_info(McReader *reader)
+static bool mc777_inv_read_spawn_info(McReader *reader, McBytes *dimension)
 {
     int32_t dimension_type = 0, game_mode = 0, previous = 0;
     int32_t portal_cooldown = 0, sea_level = 0;
     int64_t seed = 0;
     bool debug = false, flat = false, has_death_location = false;
-    McBytes dimension;
+    McBytes death_dimension;
     if (!mc_reader_varint(reader, &dimension_type)
-        || !mc_reader_string_bounded(reader, MC777_INV_ID_MAX, &dimension)
+        || !mc_reader_string_bounded(reader, MC777_INV_ID_MAX, dimension)
         || !mc_reader_i64(reader, &seed)
         || !mc_reader_varint(reader, &game_mode)
         || !mc_reader_varint(reader, &previous)
@@ -81489,7 +81750,7 @@ static bool mc777_inv_read_spawn_info(McReader *reader)
         return false;
     }
     if (has_death_location
-        && (!mc_reader_string_bounded(reader, MC777_INV_ID_MAX, &dimension)
+        && (!mc_reader_string_bounded(reader, MC777_INV_ID_MAX, &death_dimension)
             || !mc_reader_skip(reader, 8U))) {
         return false;
     }
@@ -81505,6 +81766,7 @@ static bool mc777_inv_handle_login(McInventory *inventory, McReader *reader,
     int32_t chunk_radius = 0, simulation = 0;
     bool hardcore = false, reduced_debug = false, show_death = false;
     bool limited_crafting = false, online_mode = false, secure_chat = false;
+    McBytes dimension;
     if (!mc_reader_i32(reader, &entity_id) || !mc_reader_bool(reader, &hardcore)
         || !mc777_inv_read_count(reader, &level_count)) {
         return false;
@@ -81521,12 +81783,14 @@ static bool mc777_inv_handle_login(McInventory *inventory, McReader *reader,
         || !mc_reader_bool(reader, &reduced_debug)
         || !mc_reader_bool(reader, &show_death)
         || !mc_reader_bool(reader, &limited_crafting)
-        || !mc777_inv_read_spawn_info(reader)
+        || !mc777_inv_read_spawn_info(reader, &dimension)
         || !mc_reader_bool(reader, &online_mode)
         || !mc_reader_bool(reader, &secure_chat)
         || mc_reader_remaining(reader) != 0U) {
         return false;
     }
+    /* the new ClientLevel */
+    if (!mc777_inv_set_dimension(inventory, dimension, true, error)) return false;
     if (!mc777_inv_new_player(inventory, error)) return false;
     mc777_gm_on_login(inventory);
     mc777_inv_recipes_free(inventory);
@@ -81538,10 +81802,14 @@ static bool mc777_inv_handle_respawn(McInventory *inventory, McReader *reader,
     McError *error)
 {
     uint8_t keep_data = 0U;
-    if (!mc777_inv_read_spawn_info(reader) || !mc_reader_u8(reader, &keep_data)
+    McBytes dimension;
+    if (!mc777_inv_read_spawn_info(reader, &dimension)
+        || !mc_reader_u8(reader, &keep_data)
         || mc_reader_remaining(reader) != 0U) {
         return false;
     }
+    /* dimensionKey != oldDimensionKey: a new ClientLevel */
+    if (!mc777_inv_set_dimension(inventory, dimension, false, error)) return false;
     /* oldPlayer.hasContainerOpen() */
     if (inventory->menu_open && !mc777_gm_close_container(inventory, error)) {
         return false;
@@ -81572,6 +81840,9 @@ static bool mc777_inv_apply_packet(McInventory *inventory, int32_t packet_id,
     mc_reader_init(&reader, payload != NULL ? payload : empty_payload,
         payload != NULL ? size : 0U);
     switch (packet_id) {
+    case MC777_INV_CB_ADD_ENTITY:
+        ok = mc777_inv_handle_add_entity(inventory, &reader, error);
+        break;
     case MC777_INV_CB_CONTAINER_CLOSE:
         ok = mc777_inv_handle_container_close(inventory, &reader, error);
         break;
@@ -81599,11 +81870,17 @@ static bool mc777_inv_apply_packet(McInventory *inventory, int32_t packet_id,
     case MC777_INV_CB_OPEN_SCREEN:
         ok = mc777_inv_handle_open_screen(inventory, &reader, error);
         break;
+    case MC777_INV_CB_REMOVE_ENTITIES:
+        ok = mc777_inv_handle_remove_entities(inventory, &reader);
+        break;
     case MC777_INV_CB_RESPAWN:
         ok = mc777_inv_handle_respawn(inventory, &reader, error);
         break;
     case MC777_INV_CB_SET_CURSOR_ITEM:
         ok = mc777_inv_handle_set_cursor_item(inventory, &reader, error);
+        break;
+    case MC777_INV_CB_SET_ENTITY_DATA:
+        ok = mc777_inv_handle_set_entity_data(inventory, &reader);
         break;
     case MC777_INV_CB_SET_HELD_SLOT:
         ok = mc777_inv_handle_set_held_slot(inventory, &reader);
@@ -81761,13 +82038,17 @@ static bool mc777_inv_apply_configuration_packet(McInventory *inventory,
  * - beacon and brewing_stand are built here (with their PaymentSlot,
  *   PotionSlot, IngredientsSlot and FuelSlot); the other workstation types
  *   go to the MENUS-B dispatchers.
- * - Approximations, because MEDIUM tracks no mount entity: a
- *   mount_screen_open always builds a HorseInventoryMenu (with 0 columns its
- *   layout is the NautilusInventoryMenu one; ClientPacketListener opens
- *   nothing for an entity it does not know), and the mount's ArmorSlots
- *   check Equippable.slot only (canUseSlot and allowedEntities need the
- *   entity). EnchantmentHelper.has(..., PREVENT_ARMOR_CHANGE) uses the
- *   effects of the vanilla pack, where only minecraft:binding_curse has it.
+ * - The mount menus read the mount from the INVENTORY slot (the entity
+ *   add_entity created, its synched tame, baby and health data, its
+ *   removal): HorseInventoryMenu for an AbstractHorse, NautilusInventoryMenu
+ *   (no container slots) for an AbstractNautilus, and the ArmorSlots check
+ *   LivingEntity.isEquippableInSlot of that mount (Equippable.slot,
+ *   canUseSlot, allowedEntities). The packet handler opens nothing for an
+ *   entity the level does not hold, as ClientPacketListener; built
+ *   directly for an unknown entity id, mc777_menu_open_mount makes a
+ *   HorseInventoryMenu whose ArmorSlots check Equippable.slot only.
+ *   EnchantmentHelper.has(..., PREVENT_ARMOR_CHANGE) uses the effects of
+ *   the vanilla pack, where only minecraft:binding_curse has it.
  * - Bundles (BundleItem.overrideStackedOnOther/overrideOtherStackedOnMe)
  *   follow BundleContents with apache Fraction arithmetic; the bundle
  *   selection (scroll) is out of scope, so selectedItem is always -1. */
@@ -82037,7 +82318,7 @@ static bool mc777_ma_can_be_equipped_by(const McInventory *inventory,
     const Mc777MaEquippable *equippable, int32_t entity_type)
 {
     if (!equippable->has_allowed) return true;
-    if (entity_type < 0) return true; /* unknown mount type (see the slot header) */
+    if (entity_type < 0) return true; /* unknown mount (see the slot header) */
     if (equippable->allowed_tag) {
         char tag[256];
         if (equippable->tag.size >= sizeof(tag)) return false;
@@ -82415,6 +82696,30 @@ static bool mc777_ma_crafter_slot_disabled(const Mc777Menu *menu, int32_t slot)
         && menu->data[slot] == 1;
 }
 
+/* LivingEntity.canUseSlot of the menu's mount (AbstractMountInventoryMenu.mount) */
+static bool mc777_ma_mount_can_use_slot(const McInventory *inventory,
+    const Mc777Menu *menu, int32_t equipment_slot)
+{
+    const int32_t kind = mc777_inv_mount_kind(menu->mount_type);
+    switch (kind) {
+    case MC777_MOUNT_HORSE:         /* AbstractHorse.canUseSlot */
+        if (equipment_slot != MC777_SLOT_SADDLE) return true;
+        break;
+    case MC777_MOUNT_NAUTILUS:      /* AbstractNautilus.canUseSlot */
+        if (equipment_slot != MC777_SLOT_SADDLE
+            && equipment_slot != MC777_SLOT_BODY) return true;
+        break;
+    default:                        /* Horse, SkeletonHorse, ZombieHorse, Llama; unknown mount */
+        return true;
+    }
+    /* isAlive() && !isBaby() && isTamed(): the Entity object the menu was
+     * built with, still in the level (not setRemoved) with health above 0 */
+    const Mc777InvMount *mount = mc777_inv_mount(inventory,
+        menu->mount_entity_id);
+    return mount != NULL && mount->serial == menu->mount_serial
+        && !mount->dead && !mount->baby && mount->tamed;
+}
+
 /* LivingEntity.isEquippableInSlot of the ArmorSlot owner (the player, or the mount) */
 static bool mc777_ma_armor_may_place(const McInventory *inventory,
     const Mc777Menu *menu, const Mc777MenuSlot *def, const McItemStack *stack)
@@ -82422,11 +82727,14 @@ static bool mc777_ma_armor_may_place(const McInventory *inventory,
     Mc777MaEquippable equippable;
     const bool mount = menu->menu_type == MC_MENU_HORSE
         || menu->menu_type == MC_MENU_NAUTILUS;
-    const int32_t owner = mount ? -1 : MC777_MA_ENTITY_PLAYER; /* mount type unknown */
+    const int32_t owner = mount ? menu->mount_type : MC777_MA_ENTITY_PLAYER;
     if (!mc777_ma_equippable(stack, &equippable)) {
+        /* the player and every mount can use MAINHAND */
         return def->equipment_slot == MC777_SLOT_MAINHAND;
     }
     return def->equipment_slot == equippable.slot
+        && (!mount || mc777_ma_mount_can_use_slot(inventory, menu,
+            equippable.slot))
         && mc777_ma_can_be_equipped_by(inventory, &equippable, owner);
 }
 
@@ -83494,6 +83802,7 @@ static void mc777_ma_menu_reset(Mc777Menu *menu, int32_t container_id,
     menu->menu_type = menu_type;
     menu->quickcraft_type = -1;
     menu->mount_entity_id = -1;
+    menu->mount_type = -1;
 }
 
 /* InventoryMenu constructor (container id 0) */
@@ -83645,9 +83954,18 @@ static bool mc777_menu_open_mount(McInventory *inventory, Mc777Menu *menu,
         mc777_set_error(error, MC_ERROR_INVALID_ARGUMENT);
         return false;
     }
-    mc777_ma_menu_reset(menu, container_id, MC_MENU_HORSE);
+    /* the entity the client level holds (an unknown id: see the slot header) */
+    const Mc777InvMount *mount = mc777_inv_mount(inventory, entity_id);
+    const bool nautilus = mount != NULL
+        && mc777_inv_mount_kind(mount->type_id) == MC777_MOUNT_NAUTILUS;
+    mc777_ma_menu_reset(menu, container_id,
+        nautilus ? MC_MENU_NAUTILUS : MC_MENU_HORSE);
     menu->mount_entity_id = entity_id;
     menu->mount_columns = columns;
+    if (mount != NULL) {
+        menu->mount_type = mount->type_id;
+        menu->mount_serial = mount->serial;
+    }
     menu->containers[0].size = 1;   /* createEquipmentSlotContainer(SADDLE) */
     menu->containers[1].size = 1;   /* createEquipmentSlotContainer(BODY) */
     menu->containers[2].size = 3 * columns; /* SimpleContainer(getInventorySize(columns)) */
@@ -83655,7 +83973,9 @@ static bool mc777_menu_open_mount(McInventory *inventory, Mc777Menu *menu,
         MC777_SLOT_KIND_ARMOR, 0, MC777_SLOT_SADDLE);
     mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_1,
         MC777_SLOT_KIND_ARMOR, 0, MC777_SLOT_BODY);
-    if (columns > 0) {
+    /* NautilusInventoryMenu adds no container slots (quickMoveStack still
+     * counts the container's size) */
+    if (columns > 0 && !nautilus) {
         for (int32_t y = 0; y < 3; y++) {
             for (int32_t x = 0; x < columns; x++) {
                 mc777_ma_add_slot(menu, MC777_SLOT_CONTAINER_MENU_2,

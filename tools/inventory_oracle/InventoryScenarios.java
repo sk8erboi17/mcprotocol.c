@@ -17,11 +17,20 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundMerchantOffersPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundSetExperiencePacket;
 import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
+import net.minecraft.world.entity.animal.equine.AbstractChestedHorse;
+import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.animal.nautilus.AbstractNautilus;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.Item;
+import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.alchemy.PotionContents;
@@ -1112,6 +1121,10 @@ final class InventoryScenarios {
         genericRows(o, "generic_9x4_rows", MenuType.GENERIC_9x4, 4);
         genericRows(o, "generic_9x5_rows", MenuType.GENERIC_9x5, 5);
         crafterSlotState(o);
+        horseMountMenu(o);
+        donkeyChestMountMenu(o);
+        llamaMountMenu(o);
+        nautilusMountMenu(o);
     }
 
     // --------------------------------------------- the other generic rows
@@ -1209,6 +1222,151 @@ final class InventoryScenarios {
         t.quickMove(t.menuSlot(10));
         t.comment("out of the grid: to the inventory, hotbar end first");
         t.quickMove(0);
+        t.close();
+        t.finish();
+    }
+
+    // ------------------------------------------------------------- mounts
+
+    /* the server's mount entity: a fixed id and UUID; spawn() sends it with
+     * its synched data, as ServerEntity.sendPairingData does */
+    static <E extends Entity> E mountEntity(final InventoryOracle.Trace t, final EntityType<E> type, final int id) {
+        E entity = type.create(t.level, EntitySpawnReason.COMMAND);
+        if (entity == null) {
+            throw new IllegalStateException(t.name + ": cannot create " + type);
+        }
+        entity.setId(id);
+        entity.setUUID(new java.util.UUID(0x6d63696e76000000L, id));
+        // some constructors pick a random rotation
+        entity.snapTo(0.5, 64.0, 2.5, 0.0F, 0.0F);
+        entity.setYHeadRot(0.0F);
+        return entity;
+    }
+
+    /* the stacks the mount scenarios move: saddle, armor for every mount, carpet */
+    static void mountItems(final InventoryOracle.Trace t) {
+        t.inv(0, s(Items.SADDLE, 1));
+        t.inv(1, s(Items.IRON_HORSE_ARMOR, 1));
+        t.inv(2, s(Items.CARPET.pick(DyeColor.WHITE), 3));
+        t.inv(3, s(Items.IRON_NAUTILUS_ARMOR, 1));
+        t.inv(9, s(Items.DIAMOND_HORSE_ARMOR, 1));
+        t.inv(10, s(Items.STONE, 20));
+    }
+
+    static void horseMountMenu(final InventoryOracle o) throws Exception {
+        InventoryOracle.Trace t = o.trace("horse_mount_menu");
+        t.tagRegistries.add(Registries.ENTITY_TYPE);
+        t.gamemode(GameType.SURVIVAL);
+        mountItems(t);
+        AbstractHorse horse = mountEntity(t, EntityTypes.HORSE, 1000);
+        horse.setTamed(true);
+        t.spawn(horse);
+        t.comment("AbstractHorse.openCustomInventoryScreen: mount_screen_open with 0 columns, then the content");
+        t.mount(1, 0, 1000);
+        t.content(1, slots());
+        t.begin();
+        t.comment("a carpet is llama armor: no slot takes it, it moves from the hotbar to the main inventory");
+        t.quickMove(t.menuSlot(2));
+        t.comment("horse armor to the body slot, the saddle to the saddle slot");
+        t.quickMove(t.menuSlot(1));
+        t.quickMove(t.menuSlot(0));
+        t.comment("body slot taken: the diamond horse armor moves from the main inventory to the hotbar");
+        t.quickMove(t.menuSlot(9));
+        t.comment("nautilus armor onto the body slot by hand: refused");
+        t.pickup(t.menuSlot(3), 0);
+        t.pickup(1, 0);
+        t.pickup(t.menuSlot(3), 0);
+        t.comment("take the horse armor off, put it back with a right click");
+        t.pickup(1, 0);
+        t.pickup(1, 1);
+        t.comment("the saddle back to the inventory");
+        t.quickMove(0);
+        t.close();
+        t.comment("mount_screen_open for an entity the level does not hold: the client opens nothing");
+        t.mount(5, 0, 4242);
+        t.finish();
+    }
+
+    static void donkeyChestMountMenu(final InventoryOracle o) throws Exception {
+        InventoryOracle.Trace t = o.trace("donkey_chest_mount_menu");
+        t.tagRegistries.add(Registries.ENTITY_TYPE);
+        t.gamemode(GameType.SURVIVAL);
+        mountItems(t);
+        AbstractChestedHorse donkey = mountEntity(t, EntityTypes.DONKEY, 1001);
+        donkey.setTamed(true);
+        donkey.setChest(true);
+        t.spawn(donkey);
+        t.comment("a donkey with a chest: 5 columns, 15 chest slots after the saddle and body slots");
+        t.mount(2, 5, 1001);
+        t.content(1, slots(2, s(Items.STONE, 10), 16, s(Items.BREAD, 3)));
+        t.begin();
+        t.comment("horse armor: only horses and zombie horses wear it, it goes into the chest");
+        t.quickMove(t.menuSlot(1));
+        t.comment("the saddle: a tamed adult donkey can use the saddle slot");
+        t.quickMove(t.menuSlot(0));
+        t.comment("chest to inventory, inventory to chest");
+        t.quickMove(2);
+        t.quickMove(t.menuSlot(10));
+        t.comment("left drag of the bread over chest slots");
+        t.pickup(16, 0);
+        t.drag(0, 3, 4, 8);
+        t.comment("the server removes the donkey: a removed AbstractChestedHorse cannot use the saddle slot");
+        t.packet(new ClientboundRemoveEntitiesPacket(1001));
+        t.pickup(0, 0);
+        t.pickup(0, 0);
+        t.quickMove(t.menuSlot(9));
+        t.pickup(t.menuSlot(5), 0);
+        t.close();
+        t.finish();
+    }
+
+    static void llamaMountMenu(final InventoryOracle o) throws Exception {
+        InventoryOracle.Trace t = o.trace("llama_mount_menu");
+        t.tagRegistries.add(Registries.ENTITY_TYPE);
+        t.gamemode(GameType.SURVIVAL);
+        mountItems(t);
+        AbstractChestedHorse llama = mountEntity(t, EntityTypes.LLAMA, 1002);
+        llama.setTamed(true);
+        llama.setChest(true);
+        t.spawn(llama);
+        t.comment("a llama with a chest: its strength (3 here) is the column count");
+        t.mount(3, 3, 1002);
+        t.content(1, slots());
+        t.begin();
+        t.comment("the carpet goes to the body slot, the saddle into the chest (llamas cannot equip saddles)");
+        t.quickMove(t.menuSlot(2));
+        t.quickMove(t.menuSlot(0));
+        t.comment("horse armor into the chest as well");
+        t.quickMove(t.menuSlot(1));
+        t.comment("take the carpets off, put one back with a right click, shift click it out");
+        t.pickup(1, 0);
+        t.pickup(1, 1);
+        t.quickMove(1);
+        t.close();
+        t.finish();
+    }
+
+    static void nautilusMountMenu(final InventoryOracle o) throws Exception {
+        InventoryOracle.Trace t = o.trace("nautilus_mount_menu");
+        t.tagRegistries.add(Registries.ENTITY_TYPE);
+        t.gamemode(GameType.SURVIVAL);
+        mountItems(t);
+        AbstractNautilus nautilus = mountEntity(t, EntityTypes.NAUTILUS, 1003);
+        nautilus.setTame(true, false);
+        t.spawn(nautilus);
+        t.comment("AbstractNautilus.openCustomInventoryScreen: a NautilusInventoryMenu, 0 columns");
+        t.mount(4, 0, 1003);
+        t.content(1, slots());
+        t.begin();
+        t.comment("horse armor: refused by the body slot, moves to the main inventory");
+        t.quickMove(t.menuSlot(1));
+        t.comment("nautilus armor to the body slot, the saddle to the saddle slot");
+        t.quickMove(t.menuSlot(3));
+        t.quickMove(t.menuSlot(0));
+        t.comment("swap the saddle out with number key 3");
+        t.click(4, 0, 2, ContainerInput.SWAP);
+        t.click(4, 0, 0, ContainerInput.SWAP);
+        t.quickMove(1);
         t.close();
         t.finish();
     }

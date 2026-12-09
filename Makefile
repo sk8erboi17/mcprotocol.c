@@ -192,7 +192,7 @@ test-medium: $(MEDIUM_TEST_BINARIES)
 # exactly this many traces: a trace that disappears, or one added without
 # updating its count here, fails the suite.
 MEDIUM_PHYSICS_TRACES = 61
-MEDIUM_INVENTORY_TRACES = 101
+MEDIUM_INVENTORY_TRACES = 105
 MEDIUM_LIGHT_TRACES = 20
 # The runners read MC_TRACE_DIR and MC_TRACE_FILTER; empty means unset.
 MEDIUM_TRACE_ENV = MC_TRACE_DIR= MC_TRACE_FILTER=

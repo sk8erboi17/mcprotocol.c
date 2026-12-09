@@ -85,8 +85,12 @@ import net.minecraft.network.protocol.game.ClientboundContainerClosePacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetDataPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundMerchantOffersPacket;
+import net.minecraft.network.protocol.game.ClientboundMountScreenOpenPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundRespawnPacket;
 import net.minecraft.network.protocol.game.ClientboundSetCursorItemPacket;
 import net.minecraft.network.protocol.game.ClientboundSetExperiencePacket;
@@ -121,6 +125,15 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AnvilMenu;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.ContainerListener;
+import net.minecraft.world.inventory.AbstractMountInventoryMenu;
+import net.minecraft.world.inventory.HorseInventoryMenu;
+import net.minecraft.world.inventory.NautilusInventoryMenu;
+import net.minecraft.world.SimpleContainer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.EntitySpawnRequest;
+import net.minecraft.world.entity.animal.equine.AbstractHorse;
+import net.minecraft.world.entity.animal.nautilus.AbstractNautilus;
 import net.minecraft.world.inventory.CrafterMenu;
 import net.minecraft.world.inventory.DataSlot;
 import net.minecraft.world.inventory.InventoryMenu;
@@ -194,6 +207,9 @@ public final class InventoryOracle {
         final RegistryOps<HashCode> hashOps;
         final HashedPatchMap.HashGenerator hasher;
         final Set<ResourceKey<? extends Registry<?>>> extraRegistries = new LinkedHashSet<>();
+        // the registries whose tags update_tags carries (Config.MENUS)
+        final List<ResourceKey<? extends Registry<?>>> tagRegistries = new ArrayList<>(
+            List.of(Registries.ITEM, Registries.ENCHANTMENT, Registries.BANNER_PATTERN));
 
         // client state
         final OracleEnv.ClientWorld level;
@@ -410,6 +426,22 @@ public final class InventoryOracle {
             this.packetSetup(new ClientboundContainerSetContentPacket(menu.containerId, stateId, items, menu.getCarried().copy()));
         }
 
+        /* the server pairing a mount with the client (ServerEntity.sendPairingData):
+         * add_entity, then set_entity_data with the entity's non-default
+         * synched data (tamed, chest); the client creates its own entity */
+        void spawn(final Entity serverEntity) {
+            this.packetSetup(new ClientboundAddEntityPacket(serverEntity, 0, serverEntity.blockPosition()));
+            List<net.minecraft.network.syncher.SynchedEntityData.DataValue<?>> values = serverEntity.getEntityData().getNonDefaultValues();
+            if (values != null) {
+                this.packetSetup(new ClientboundSetEntityDataPacket(serverEntity.getId(), values));
+            }
+        }
+
+        /* ServerPlayer.openHorseInventory / openNautilusInventory: mount_screen_open */
+        void mount(final int containerId, final int columns, final int entityId) {
+            this.packetSetup(new ClientboundMountScreenOpenPacket(containerId, columns, entityId));
+        }
+
         /* mc_local_player_reset: position and rotation of the standing player */
         void playerAt(final double x, final double y, final double z, final float yaw, final float pitch) {
             if (this.begun) {
@@ -492,6 +524,34 @@ public final class InventoryOracle {
                 }
                 case ClientboundContainerClosePacket q -> this.clientSideCloseContainer();
                 case ClientboundRespawnPacket q -> this.handleRespawn(q);
+                case ClientboundAddEntityPacket q -> {
+                    // ClientPacketListener.handleAddEntity: EntityType.create, recreateFromPacket, ClientLevel.addEntity
+                    Entity entity = q.getType().create(this.level, new EntitySpawnRequest(EntitySpawnReason.LOAD, true));
+                    if (entity == null) {
+                        throw new IllegalArgumentException(this.name + ": cannot create " + q.getType());
+                    }
+                    entity.recreateFromPacket(q);
+                    // ClientLevel.addEntity: the entity with the same id is removed first
+                    Entity previous = this.level.entities.put(entity.getId(), entity);
+                    if (previous != null) {
+                        previous.setRemoved(Entity.RemovalReason.DISCARDED);
+                    }
+                }
+                case ClientboundSetEntityDataPacket q -> {
+                    // ClientPacketListener.handleSetEntityData
+                    Entity entity = this.level.getEntity(q.id());
+                    if (entity != null) {
+                        entity.getEntityData().assignValues(q.packedItems());
+                    }
+                }
+                case ClientboundRemoveEntitiesPacket q -> q.entityIds().forEach(id -> {
+                    // ClientPacketListener.handleRemoveEntities -> ClientLevel.removeEntity(id, DISCARDED)
+                    Entity entity = this.level.entities.remove(id);
+                    if (entity != null) {
+                        entity.setRemoved(Entity.RemovalReason.DISCARDED);
+                    }
+                });
+                case ClientboundMountScreenOpenPacket q -> this.openMountScreen(q);
                 default -> throw new IllegalArgumentException("no handler for " + packet);
             }
         }
@@ -537,6 +597,26 @@ public final class InventoryOracle {
             this.setScreen(menu);
         }
 
+        /* ClientPacketListener.handleMountScreenOpen: the menu of the mount
+         * entity the client knows, on a SimpleContainer of columns * 3 slots;
+         * nothing for any other entity */
+        void openMountScreen(final ClientboundMountScreenOpenPacket packet) {
+            Entity entity = this.level.getEntity(packet.getEntityId());
+            int columns = packet.getInventoryColumns();
+            SimpleContainer container = new SimpleContainer(AbstractMountInventoryMenu.getInventorySize(columns));
+            AbstractContainerMenu menu;
+            if (entity instanceof AbstractHorse horse) {
+                menu = new HorseInventoryMenu(packet.getContainerId(), this.player.getInventory(), container, horse, columns);
+            } else if (entity instanceof AbstractNautilus nautilus) {
+                menu = new NautilusInventoryMenu(packet.getContainerId(), this.player.getInventory(), container, nautilus, columns);
+            } else {
+                return;
+            }
+            this.player.containerMenu = menu;
+            // HorseInventoryScreen / NautilusInventoryScreen add no listener
+            this.setScreen(menu);
+        }
+
         void setScreen(final AbstractContainerMenu menu) {
             this.screenRemoved();
             this.screenMenu = menu;
@@ -553,6 +633,9 @@ public final class InventoryOracle {
                 ScreenListener listener = new ScreenListener();
                 this.screen = listener;
                 combiner.addSlotListener(listener);
+            } else if (menu instanceof AbstractMountInventoryMenu) {
+                // HorseInventoryScreen / NautilusInventoryScreen: no listener (and no MenuType)
+                return;
             } else if (menu.getType() == MenuType.BEACON || menu.getType() == MenuType.LECTERN) {
                 // BeaconScreen constructor / LecternScreen.init add listeners that only redraw
                 ScreenListener listener = new ScreenListener();
@@ -1023,9 +1106,18 @@ public final class InventoryOracle {
             }
         }
 
+        /* MenuType registry id; the menus without a MenuType get the
+         * MC_MENU_* values of api.h: InventoryMenu -1, HorseInventoryMenu -2,
+         * NautilusInventoryMenu -3 */
         int menuTypeId(final AbstractContainerMenu menu) {
             if (menu instanceof InventoryMenu) {
                 return -1;
+            }
+            if (menu instanceof HorseInventoryMenu) {
+                return -2;
+            }
+            if (menu instanceof NautilusInventoryMenu) {
+                return -3;
             }
             return BuiltInRegistries.MENU.getId(menu.getType());
         }
@@ -1117,7 +1209,7 @@ public final class InventoryOracle {
             registryLines.forEach(l -> head.append(l).append('\n'));
             if (this.config == Config.MENUS) {
                 head.append("cpacket ").append(lineOf(OracleEnv.encodeClientboundConfiguration(InventoryOracle.this.env.tagsPacket(
-                    List.of(Registries.ITEM, Registries.ENCHANTMENT, Registries.BANNER_PATTERN))))).append('\n');
+                    this.tagRegistries)))).append('\n');
             }
             String text = head.toString() + this.setup + this.steps;
             Files.createDirectories(InventoryOracle.this.outDir);
