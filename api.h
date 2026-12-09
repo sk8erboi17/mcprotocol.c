@@ -2704,6 +2704,12 @@ typedef struct {
     bool forward, backward, left, right, jump, shift, sprint;
     float yaw, pitch;
     bool use;
+    /* attack is the attack key (left mouse button): pressing it is a click
+     * (Minecraft.startAttack: starts breaking the targeted block), holding
+     * it keeps breaking (Minecraft.continueAttack). It needs the inventory
+     * attached to the player (mc_inventory_create); without one a held attack
+     * key fails with MC_ERROR_INVALID_STATE. */
+    bool attack;
 } McPlayerInput;
 
 /* Direct Player-level input (the O1 oracle level): the values LivingEntity
@@ -2797,6 +2803,38 @@ void mc_world_set_border(McWorld *world, double center_x, double center_z,
  * restarts at each login and dimension change); set it when the simulation
  * takes over a connection whose level already used some. */
 void mc_world_set_prediction_sequence(McWorld *world, int32_t sequence);
+
+/* The block under the crosshair (Minecraft.hitResult for a block or a miss):
+ * hit is false for a miss, then x/y/z/face are the nearest direction's
+ * block and hit_* the end of the ray. face is the Direction ordinal (0 down,
+ * 1 up, 2 north, 3 south, 4 west, 5 east). Entities are not targeted. */
+typedef struct {
+    bool hit;
+    int32_t x, y, z;
+    int32_t face;
+    double hit_x, hit_y, hit_z;
+    bool inside;
+} McBlockTarget;
+
+/* MultiPlayerGameMode's block breaking state. */
+typedef struct {
+    bool destroying;                 /* isDestroying */
+    int32_t x, y, z;                 /* destroyBlockPos */
+    float progress;                  /* destroyProgress */
+    int32_t delay;                   /* destroyDelay */
+} McBreakState;
+
+/* Minecraft.pick(1.0F) for blocks from the player's current state (eye, rotation,
+ * Player block/entity interaction range attributes, outline shapes, no fluids).
+ * Fails with MC_ERROR_INVALID_STATE when the held item has an ATTACK_RANGE
+ * component. */
+bool mc_local_player_pick(McLocalPlayer *player, McBlockTarget *target,
+    McError *error);
+
+/* True while a predicted block change at x/y/z waits for block_changed_ack
+ * (BlockStatePredictionHandler.serverVerifiedStates). */
+bool mc_world_is_predicting_block(const McWorld *world, int32_t x, int32_t y,
+    int32_t z);
 
 /* Local player. The world must outlive the player. reset places the player
  * at the given state and clears transient movement state; attributes,
@@ -2992,6 +3030,9 @@ typedef struct {
 } McMenuInfo;
 
 typedef struct McInventory McInventory;
+
+/* Block breaking state of the inventory's MultiPlayerGameMode. */
+bool mc_inventory_break_state(const McInventory *inventory, McBreakState *state);
 
 /* Inventory of one local player: Inventory, InventoryMenu, the open menu,
  * the carried stack, ItemCooldowns and the MultiPlayerGameMode state the

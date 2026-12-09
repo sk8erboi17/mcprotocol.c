@@ -790,6 +790,9 @@ static const Mc777AttributeDef expected_attributes[MC777_ATTR_COUNT] = {
     {"minecraft:max_health", 23, 20.0, 1.0, 1024.0},
     {"minecraft:block_interaction_range", 8, 4.5, 0.0, 64.0},
     {"minecraft:entity_interaction_range", 13, 3.0, 0.0, 64.0},
+    {"minecraft:block_break_speed", 7, 1.0, 0.0, 1024.0},
+    {"minecraft:mining_efficiency", 24, 0.0, 0.0, 1024.0},
+    {"minecraft:submerged_mining_speed", 34, 0.2, 0.0, 20.0},
 };
 
 /* MobEffects.* in Mc777EffectId order: key, BuiltInRegistries.MOB_EFFECT id */
@@ -802,6 +805,9 @@ static const Mc777EffectDef expected_effects[MC777_EFFECT_COUNT] = {
     {"minecraft:dolphins_grace", 29},
     {"minecraft:blindness", 14},
     {"minecraft:weaving", 36},
+    {"minecraft:haste", 2},
+    {"minecraft:mining_fatigue", 3},
+    {"minecraft:conduit_power", 28},
 };
 
 /* registry sizes printed by the probe */
@@ -1185,9 +1191,9 @@ static void check_registries(void)
         CHECK(mc777_effect_from_name(e->name + 10) == effect, "effect path %s", e->name + 10);
     }
     CHECK(mc777_effect_def(MC777_EFFECT_COUNT) == NULL, "effect past the enum");
-    CHECK(mc777_effect_from_registry_id(2) == -1 /* minecraft:haste */ && mc777_effect_from_registry_id(-1) == -1
+    CHECK(mc777_effect_from_registry_id(4) == -1 /* minecraft:strength */ && mc777_effect_from_registry_id(-1) == -1
         && mc777_effect_from_registry_id(EXPECTED_EFFECT_COUNT) == -1, "unmodelled effect ids");
-    CHECK(mc777_effect_from_name("minecraft:haste") == -1 && mc777_effect_from_name(NULL) == -1,
+    CHECK(mc777_effect_from_name("minecraft:strength") == -1 && mc777_effect_from_name(NULL) == -1,
         "unmodelled effect names");
 }
 

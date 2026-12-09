@@ -70,6 +70,7 @@ mc_error_clear
 mc_error_name
 mc_inventory_apply_configuration_packet
 mc_inventory_apply_packet
+mc_inventory_break_state
 mc_inventory_carried
 mc_inventory_click
 mc_inventory_click_button
@@ -112,6 +113,7 @@ mc_local_player_add_effect
 mc_local_player_apply_packet
 mc_local_player_create
 mc_local_player_destroy
+mc_local_player_pick
 mc_local_player_reset
 mc_local_player_set_abilities
 mc_local_player_set_attribute_base
@@ -280,6 +282,7 @@ mc_world_apply_packet
 mc_world_create
 mc_world_destroy
 mc_world_get_block
+mc_world_is_predicting_block
 mc_world_light
 mc_world_light_update
 mc_world_set_block
