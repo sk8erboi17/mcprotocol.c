@@ -647,7 +647,8 @@ static void write_container(McPacket *packet, uint8_t bits, const int32_t *palet
 {
     mc_packet_u8(packet, bits);
     if (bits == 0U) {
-        mc_packet_varint(packet, palette[0]);
+        /* single-value palette; every caller passes it (GCC cannot see that) */
+        mc_packet_varint(packet, palette != NULL ? palette[0] : 0);
     } else if (palette != NULL) {
         mc_packet_varint(packet, (int32_t)palette_size);
         for (uint32_t i = 0; i < palette_size; i++) mc_packet_varint(packet, palette[i]);
