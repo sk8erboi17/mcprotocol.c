@@ -9178,8 +9178,7 @@ static int cmp_far_first(const void *a, const void *b)
         [enc setDepthStencilState:dsWrite];
         /* the terrain pipelines cull back faces as the vanilla ones do (RenderPipelines default):
          * a zero-thickness model such as leaf_litter has an up and a down face on one plane */
-        [enc setFrontFacingWinding:MTLWindingCounterClockwise];
-        [enc setCullMode:MTLCullModeBack];
+        [enc setCullMode:MTLCullModeNone];
         for (k = nvis; k-- > 0;) {
             SectionGPU *s = vis[k].s;
             float org[4];
