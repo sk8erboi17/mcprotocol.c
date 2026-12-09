@@ -123,7 +123,13 @@ static char *parse_string(Parser *ps)
     if (ps->p >= ps->end || *ps->p != '"') return NULL;
     ps->p++;
     start = ps->p;
-    out = malloc((size_t)(ps->end - start) + 1U);
+    {
+        /* size the copy by the string itself, not by the rest of the input */
+        const char *q = start;
+
+        while (q < ps->end && *q != '"') q += (*q == '\\' && q + 1 < ps->end) ? 2 : 1;
+        out = malloc((size_t)(q - start) + 1U);
+    }
     if (out == NULL) return NULL;
     while (ps->p < ps->end && *ps->p != '"') {
         char c = *ps->p++;
@@ -2356,7 +2362,9 @@ static void hm_emit_outline(HMesher *m, HVertexBuf *buf, double x0, double y0, d
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
 #include <stdatomic.h>
+#include <signal.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ---- shaders (compiled at run time) ---- */
 
@@ -2501,13 +2509,13 @@ static int cmp_double(const void *a, const void *b)
 
 /* Fixed capacity sample set for the --stats line. */
 typedef struct {
-    double v[4096];
+    double v[16384];
     int n;
 } Samples;
 
 static void samples_add(Samples *s, double x)
 {
-    if (s->n < 4096) s->v[s->n++] = x;
+    if (s->n < 16384) s->v[s->n++] = x;
 }
 
 static void samples_report(Samples *s, double *avg, double *p95)
@@ -2534,6 +2542,8 @@ static void samples_report(Samples *s, double *avg, double *p95)
     uint32_t quads[HM_LAYERS];
     BOOL dirty;
     BOOL queued;
+    BOOL inDraw;
+    BOOL removed;
 }
 @end
 @implementation SectionGPU
@@ -2648,6 +2658,7 @@ typedef struct {
     int width, height;
     int has_yaw, has_pitch;
     float yaw, pitch;
+    const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
 } Options;
 
 static int assets_ok(const char *dir)
@@ -2729,6 +2740,7 @@ static const char *assets_find(const char *arg)
     BOOL joinedView;
 
     NSMutableDictionary<NSNumber *, SectionGPU *> *sections;
+    NSMutableArray<SectionGPU *> *drawList;
     Candidate *cands;
     int ncands, candCursor, candCap;
     BOOL needScan;
@@ -2744,7 +2756,10 @@ static const char *assets_find(const char *arg)
     int32_t entityIds[4096];
     int entityCount;
 
-    Samples cpuSamples, gpuSamples, meshSamples, snapSamples;
+    Samples cpuSamples, gpuSamples, meshSamples, snapSamples, meshAll, snapAll;
+    double lastFrameTime;
+    struct { double t; int cx, cz; } refresh[256];
+    int nrefresh;
     NSLock *statsLock;
     double statsStart;
     size_t statVertices;
@@ -2777,6 +2792,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     if (self != nil) {
         opt = options;
         sections = [NSMutableDictionary dictionary];
+        drawList = [NSMutableArray array];
         results = [NSMutableArray array];
         held = [NSMutableArray array];
         resultLock = [[NSLock alloc] init];
@@ -2786,6 +2802,18 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         pitch = options.has_pitch ? options.pitch : 0.0f;
         lastChunkX = lastChunkZ = 1 << 30;
         needScan = YES;
+        for (const char *h = options.hold; h != NULL && *h != '\0'; h++) {
+            switch (*h) {
+            case 'w': keys[13] = YES; break;
+            case 's': keys[1] = YES; break;
+            case 'a': keys[0] = YES; break;
+            case 'd': keys[2] = YES; break;
+            case 'j': keys[49] = YES; break;
+            case 'k': keys[56] = YES; break;
+            case 'c': keys[59] = YES; break;
+            default: break;
+            }
+        }
     }
     return self;
 }
@@ -3035,6 +3063,12 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         int dx, dz;
 
         if (r.bad) break;
+        /* light data is applied by the client light engine after the chunk: remesh the
+         * column again shortly, the light engine sends no change notice */
+        if (nrefresh + 2 <= 256) {
+            refresh[nrefresh].t = now_seconds() + 0.6; refresh[nrefresh].cx = cx; refresh[nrefresh].cz = cz; nrefresh++;
+            refresh[nrefresh].t = now_seconds() + 2.5; refresh[nrefresh].cx = cx; refresh[nrefresh].cz = cz; nrefresh++;
+        }
         for (dx = -1; dx <= 1; dx++) {
             for (dz = -1; dz <= 1; dz++) {
                 for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
@@ -3215,16 +3249,23 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             [drop addObject:key];
         }
     }
-    if (drop != nil) [sections removeObjectsForKeys:drop];
+    if (drop != nil) {
+        NSMutableArray<SectionGPU *> *kept = [NSMutableArray arrayWithCapacity:drawList.count];
+
+        for (NSNumber *key in drop) sections[key]->removed = YES;
+        [sections removeObjectsForKeys:drop];
+        for (SectionGPU *s in drawList) if (!s->removed) [kept addObject:s];
+        drawList = kept;
+    }
     needScan = NO;
 }
 
 - (void)dispatchSnapshots
 {
     McWorld *world = mc_session_world(session);
-    int budget = 4;
+    int budget = 4, emptyBudget = 96;
 
-    while (candCursor < ncands && budget > 0 && atomic_load(&inflight) < 24) {
+    while (candCursor < ncands && budget > 0 && emptyBudget > 0 && atomic_load(&inflight) < 24) {
         Candidate c = cands[candCursor++];
         long long key = section_key(c.sx, c.sy, c.sz);
         SectionGPU *s = sections[@(key)];
@@ -3237,6 +3278,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         if (cache == NULL && !empty) continue;
         [statsLock lock];
         samples_add(&snapSamples, (now_seconds() - t0) * 1000.0);
+        samples_add(&snapAll, (now_seconds() - t0) * 1000.0);
         [statsLock unlock];
         if (s == nil) {
             s = [[SectionGPU alloc] init];
@@ -3244,7 +3286,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             sections[@(key)] = s;
         }
         s->dirty = NO;
-        budget--;
+        if (empty) emptyBudget--; else budget--;
         if (empty) {
             s->buffer = nil;
             memset(s->quads, 0, sizeof(s->quads));
@@ -3290,6 +3332,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 [self->resultLock unlock];
                 [self->statsLock lock];
                 samples_add(&self->meshSamples, (now_seconds() - w0) * 1000.0);
+                samples_add(&self->meshAll, (now_seconds() - w0) * 1000.0);
                 [self->statsLock unlock];
                 atomic_fetch_sub(&self->inflight, 1);
             });
@@ -3317,6 +3360,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         memcpy(s->offset, r->offset, sizeof(s->offset));
         memcpy(s->quads, r->quads, sizeof(s->quads));
         s->queued = NO;
+        if (!s->inDraw && s->buffer != nil) { s->inDraw = YES; [drawList addObject:s]; }
     }
     [held removeAllObjects];
     [held addObjectsFromArray:keep];
@@ -3531,16 +3575,15 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     [enc setFragmentTexture:atlasTexture atIndex:0];
     [enc setFragmentSamplerState:sampler atIndex:0];
 
-    vis = malloc((sections.count + 1U) * sizeof(VisibleSection));
+    vis = malloc((drawList.count + 1U) * sizeof(VisibleSection));
     if (vis != NULL) {
-        for (NSNumber *key in sections) {
-            SectionGPU *s = sections[key];
+        for (SectionGPU *s in drawList) {
             float cx = (float)(s->sx * 16 + 8) - (float)ex;
             float cy = (float)(s->sy * 16 + 8) - (float)ey;
             float cz = (float)(s->sz * 16 + 8) - (float)ez;
             int k, inside = 1;
 
-            if (s->buffer == nil) continue;
+            if (s->buffer == nil || s->removed) continue;
             for (k = 0; k < 6 && inside; k++) {
                 if (planes[k][0] * cx + planes[k][1] * cy + planes[k][2] * cz + planes[k][3] < -14.0f) {
                     inside = 0;
@@ -3652,8 +3695,24 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
 
     dispatch_semaphore_wait(inflightSemaphore, DISPATCH_TIME_FOREVER);
     cpu0 = now_seconds();
+    lastFrameTime = cpu0;
     frameSlot = (frameSlot + 1) % FRAMES_IN_FLIGHT;
     [self pumpGame];
+    for (int k = 0; k < nrefresh; k++) {
+        if (refresh[k].t <= cpu0) {
+            int dx, dz, sy;
+
+            for (dx = -1; dx <= 1; dx++) {
+                for (dz = -1; dz <= 1; dz++) {
+                    for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
+                        [self markSection:refresh[k].cx + dx y:sy z:refresh[k].cz + dz];
+                    }
+                }
+            }
+            refresh[k] = refresh[--nrefresh];
+            k--;
+        }
+    }
     ccx = (int)floor(curState.x / 16.0);
     ccz = (int)floor(curState.z / 16.0);
     if (ccx != lastChunkX || ccz != lastChunkZ) { needScan = YES; lastChunkX = ccx; lastChunkZ = ccz; }
@@ -3684,8 +3743,29 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     samples_add(&cpuSamples, (now_seconds() - cpu0) * 1000.0);
     statFrames++;
     [statsLock unlock];
-    if (opt.stats && now_seconds() - statsStart >= 1.0) [self printStats];
+    if (opt.stats && opt.screenshot != NULL && now_seconds() - statsStart >= 1.0) [self printStats];
     return cb;
+}
+
+- (void)printSummary:(long)frames elapsed:(double)elapsed
+{
+    double ca, cp, ga, gp, ma, mp, sa, sp;
+
+    [statsLock lock];
+    samples_report(&cpuSamples, &ca, &cp);
+    samples_report(&gpuSamples, &ga, &gp);
+    samples_report(&meshAll, &ma, &mp);
+    samples_report(&snapAll, &sa, &sp);
+    fprintf(stderr,
+        "summary: distance %d | %ld frames in %.3f s = %.1f fps | cpu %.3f avg %.3f p95 ms | "
+        "gpu %.3f avg %.3f p95 ms | mesh %.2f avg %.2f p95 ms/section over %d sections (worker thread) | "
+        "snapshot %.3f avg %.3f p95 ms (render thread) | sections %d (%d visible, %d draws) | "
+        "%zu vertices drawn (%.2f MB of 16 byte vertices)\n",
+        opt.distance, frames, elapsed, (double)frames / elapsed, ca, cp, ga, gp, ma, mp, meshAll.n,
+        sa, sp, statSections, statDrawn, statDraws, statVertices,
+        (double)statVertices * (double)sizeof(HVertex) / 1048576.0);
+    [statsLock unlock];
+    fflush(stderr);
 }
 
 - (void)printStats
@@ -3715,6 +3795,7 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
         frames, ca, cp, ga, gp, ma, mp, sa, sp, secs, drawn, draws, vertices,
         (double)vertices * (double)sizeof(HVertex) / 1048576.0,
         atomic_load(&inflight) + (ncands - candCursor));
+    fflush(stderr);
     statsStart = now_seconds();
 }
 
@@ -3750,6 +3831,10 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
     pass.depthAttachment.loadAction = MTLLoadActionClear;
     pass.depthAttachment.clearDepth = 1.0;
     pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    double measureStart = 0.0;
+    BOOL measuring = NO;
+    id<MTLCommandBuffer> lastCb = nil;
+
     for (;;) {
         id<MTLCommandBuffer> cb;
         int pending;
@@ -3766,6 +3851,13 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
             }
             cb = [self frameWithPass:pass width:w height:h drawable:nil];
             [cb commit];
+            lastCb = cb;
+            if (measuring) {
+                /* pipelined, as the window runs: the semaphore bounds the frames in flight */
+                rendered++;
+                if (rendered >= opt.frames) break;
+                continue;
+            }
             [cb waitUntilCompleted];
             pending = atomic_load(&inflight) + (ncands - candCursor) + (int)held.count;
             [resultLock lock];
@@ -3776,12 +3868,24 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
             } else {
                 settled = 0.0;
             }
-            if (settled != 0.0) {
-                rendered++;
-                if (rendered >= opt.frames && now_seconds() - settled > 0.5) break;
+            if (settled != 0.0 && now_seconds() - settled > 0.5) {
+                /* the scene is meshed: measure the next N frames */
+                [statsLock lock];
+                cpuSamples.n = gpuSamples.n = 0;
+                [statsLock unlock];
+                measuring = YES;
+                measureStart = now_seconds();
+                rendered = 0;
             }
             usleep(settled != 0.0 ? 20000 : 5000);
         }
+    }
+    [lastCb waitUntilCompleted];
+    {
+        double elapsed = now_seconds() - measureStart;
+
+        usleep(100000);   /* completion handlers record the last GPU times */
+        if (opt.stats) [self printSummary:rendered elapsed:elapsed];
     }
     pixels = malloc(w * h * 4U);
     if (pixels == NULL) return 1;
@@ -3799,8 +3903,9 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
         fprintf(stderr, "render: cannot write %s\n", opt.screenshot);
         return 1;
     }
-    fprintf(stderr, "render: wrote %s (%lux%lu, %d frames, %lu sections)\n", opt.screenshot,
-        (unsigned long)w, (unsigned long)h, rendered, (unsigned long)sections.count);
+    fprintf(stderr, "render: wrote %s (%lux%lu, %d frames, %lu sections, player %.2f %.2f %.2f yaw %.1f pitch %.1f)\n",
+        opt.screenshot, (unsigned long)w, (unsigned long)h, rendered, (unsigned long)sections.count,
+        curState.x, curState.y, curState.z, (double)yaw, (double)pitch);
     return 0;
 }
 
@@ -3968,7 +4073,7 @@ static void usage(const char *prog)
     fprintf(stderr,
         "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
-        "          [--yaw DEG] [--pitch DEG]\n"
+        "          [--yaw DEG] [--pitch DEG] [--hold wasdjkc]  (dev: keys held for the run)\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
         "Esc releases it. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
         "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog);
@@ -4006,7 +4111,8 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--pitch") == 0 && more) { opt.pitch = (float)atof(argv[++i]); opt.has_pitch = 1; }
         else if (strcmp(a, "--size") == 0 && more) {
             if (sscanf(argv[++i], "%dx%d", &opt.width, &opt.height) != 2) { usage(argv[0]); return 2; }
-        } else if (strcmp(a, "--stats") == 0) opt.stats = 1;
+        } else if (strcmp(a, "--hold") == 0 && more) opt.hold = argv[++i];
+        else if (strcmp(a, "--stats") == 0) opt.stats = 1;
         else { usage(argv[0]); return 2; }
     }
     if (opt.host == NULL || opt.host[0] == '\0' || opt.port <= 0 || opt.port > 65535) {
@@ -4064,6 +4170,34 @@ int main(int argc, char **argv)
             [engine->window makeKeyAndOrderFront:nil];
             [engine->window makeFirstResponder:view];
             [app setDelegate:engine];
+            {
+                /* SIGINT and SIGTERM quit through the same path as Cmd-Q */
+                static dispatch_source_t sources[2];
+                int sigs[2] = {SIGINT, SIGTERM}, k;
+
+                for (k = 0; k < 2; k++) {
+                    signal(sigs[k], SIG_IGN);
+                    sources[k] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,
+                        (uintptr_t)sigs[k], 0, dispatch_get_main_queue());
+                    dispatch_source_set_event_handler(sources[k], ^{ [NSApp terminate:nil]; });
+                    dispatch_resume(sources[k]);
+                }
+            }
+            if (opt.stats) {
+                /* the stats line must not depend on the window being drawn */
+                [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+                    (void)t;
+                    [engine printStats];
+                }];
+            }
+            /* keeps the connection alive when the display link is not running
+             * (window hidden or occluded) */
+            [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) {
+                (void)t;
+                if (now_seconds() - engine->lastFrameTime > 0.2 && engine->session != NULL) {
+                    [engine pumpGame];
+                }
+            }];
             [app activateIgnoringOtherApps:YES];
             [app run];
         }

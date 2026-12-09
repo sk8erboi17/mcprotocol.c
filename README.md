@@ -1263,6 +1263,30 @@ real client predicts and sends, not what a server answers. `inventory_live`
 applies the same two packets to the bot's inventory at the same point and
 checks the predictions and sends.
 
+## HIGH level: a Metal client (prototype, macOS)
+
+`render.m` (one file, Objective-C) is a first-person renderer on top of the
+MEDIUM API: it connects to a 26.3 server with `McSession`, meshes the loaded
+chunks from the real blockstates and models, and draws them with Metal. It is
+not part of `api.c`, `make test` or the Linux CI.
+
+    make high-data      # once: block state table from the 26.3 server jar
+    make high           # builds build/high (macOS only)
+    build/high --connect 127.0.0.1:25565 --name Bot --assets /path/to/assets
+
+Mojang assets are never committed: `--assets DIR` (or `./assets`, or
+`$MC_ASSETS`) must hold `minecraft/{blockstates,models,textures}` extracted from
+the 26.3 client and `reports/blocks.json` (made by `make high-data`). Click the
+window to capture the mouse; WASD, Space, Shift (sneak), Ctrl (sprint), left and
+right click (attack/use), Esc releases the mouse, Cmd-Q quits. Dev flags:
+`--stats` (one line per second: fps, CPU and GPU ms, mesh ms per section),
+`--screenshot out.png --frames N` (offscreen, no window; with `--stats` it prints
+a summary of the N measured frames), `--distance CHUNKS`, `--yaw`, `--pitch`.
+`make test-high` runs the mesher unit tests (`tests/high_mesh_test.c` includes
+`render.m` with `RENDER_NO_METAL`, so they need no GPU). Not done yet: entity
+models (entities are coloured boxes), particles, sound, GUI, biome colours
+(plains tints only), day/night, block entities (chests, signs, beds).
+
 ## Verification
 
 The local verification gates are:
