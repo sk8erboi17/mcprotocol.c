@@ -5636,6 +5636,12 @@ static void hc_comp_append(HcText *t, const HcNbt *c, HcStyle inh, int depth)
     }
     if (c->type != 10) return;
     st = hc_style_merge(inh, hc_comp_style(c));
+    v = hc_nbt_get(c, "");
+    if (v != NULL && c->nkid == 1) {
+        /* a primitive inside a mixed list is wrapped as { "": value } (ComponentSerialization) */
+        hc_comp_append(t, v, inh, depth + 1);
+        return;
+    }
     v = hc_nbt_get(c, "text");
     if (v != NULL) {
         if (v->type == 8) { if (v->str != NULL) hc_add_literal(t, v->str, (int)strlen(v->str), st); }
@@ -12328,6 +12334,7 @@ typedef struct {
     const char *fake_menu; /* dev: --fake-menu chest|furnace|crafting|dispenser|hopper: injects an open_screen */
     const char *open_screen; /* dev: --open chat|pause|tab: starts with that screen (tab: Tab held) */
     const char *chat_text;   /* dev: --chat-text TEXT: the text typed in the chat input of --open chat */
+    int chat_enter;          /* dev: --chat-enter: press Enter in the chat screen once in the world */
     const char *send[8];     /* dev: --send TEXT (repeatable): sent as chat or command once in the world */
     int nsend;
 } Options;
@@ -14980,14 +14987,31 @@ static int item_id_by_name(const char *name)
     }
 }
 
+/* A chat screen key (already decoded): edits the box, or sends and closes on Enter. */
+- (void)hcApplyKey:(int)key shift:(BOOL)shift word:(BOOL)word
+{
+    char sendbuf[4 * HC_EDIT_MAX + 4], clip[4 * HC_EDIT_MAX + 4];
+    int act = hc_chat_key(&hcUi, &hcChat, key, shift, word, sendbuf, sizeof(sendbuf), clip, sizeof(clip));
+
+    if (clip[0] != '\0') {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+
+        [pb clearContents];
+        [pb setString:[NSString stringWithUTF8String:clip] forType:NSPasteboardTypeString];
+    }
+    if (act == HC_ACT_CLOSE) {
+        if (sendbuf[0] != '\0') [self hcSend:sendbuf];
+        [self hcClose];
+    }
+}
+
 /* Keys while the chat or pause screen is open (ChatScreen.keyPressed, EditBox typing). */
 - (void)hcKey:(NSEvent *)e
 {
     NSEventModifierFlags m = e.modifierFlags;
     BOOL cmd = (m & NSEventModifierFlagCommand) != 0, shift = (m & NSEventModifierFlagShift) != 0;
     BOOL word = (m & (NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagCommand)) != 0;
-    int key = HC_K_NONE, act;
-    char sendbuf[4 * HC_EDIT_MAX + 4], clip[4 * HC_EDIT_MAX + 4];
+    int key = HC_K_NONE;
     NSString *chars;
 
     if (hcScreen == HC_SCREEN_PAUSE) {
@@ -15024,17 +15048,7 @@ static int item_id_by_name(const char *name)
         }
     }
     if (key != HC_K_NONE) {
-        act = hc_chat_key(&hcUi, &hcChat, key, shift, word, sendbuf, sizeof(sendbuf), clip, sizeof(clip));
-        if (clip[0] != '\0') {
-            NSPasteboard *pb = [NSPasteboard generalPasteboard];
-
-            [pb clearContents];
-            [pb setString:[NSString stringWithUTF8String:clip] forType:NSPasteboardTypeString];
-        }
-        if (act == HC_ACT_CLOSE) {
-            if (sendbuf[0] != '\0') [self hcSend:sendbuf];
-            [self hcClose];
-        }
+        [self hcApplyKey:key shift:shift word:word];
         return;
     }
     if (cmd || (m & NSEventModifierFlagControl) != 0) return;
@@ -15248,6 +15262,7 @@ static int item_id_by_name(const char *name)
         fakeDone = YES;
         [self injectFakeMenu];
     }
+    if (opt.chat_enter && hcScreen == HC_SCREEN_CHAT && gotPosition && ticks > 40) [self hcApplyKey:HC_K_ENTER shift:NO word:NO];
     if (hcSendDone < opt.nsend && gotPosition && ticks > 30 + 10 * hcSendDone) {
         [self hcSend:opt.send[hcSendDone]];
         hcSendDone++;
@@ -15783,7 +15798,7 @@ static void usage(const char *prog)
         "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
         "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
-        "       --open chat|pause|tab [--chat-text TEXT] [--send TEXT]...  (dev: start with a screen, send chat)\n"
+        "       --open chat|pause|tab [--chat-text TEXT] [--chat-enter] [--send TEXT]...  (dev: start with a screen, send chat)\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
         "Esc opens the pause menu, T or / the chat, Tab (held) the player list. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
         "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog, prog);
@@ -15840,6 +15855,7 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];
         else if (strcmp(a, "--fake-menu") == 0 && more) opt.fake_menu = argv[++i];
         else if (strcmp(a, "--open") == 0 && more) opt.open_screen = argv[++i];
+        else if (strcmp(a, "--chat-enter") == 0) opt.chat_enter = 1;
         else if (strcmp(a, "--chat-text") == 0 && more) opt.chat_text = argv[++i];
         else if (strcmp(a, "--send") == 0 && more && opt.nsend < 8) opt.send[opt.nsend++] = argv[++i];
         else if (strcmp(a, "--wait") == 0 && more) opt.wait = (float)atof(argv[++i]);
