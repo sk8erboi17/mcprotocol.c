@@ -4126,6 +4126,7 @@ typedef struct {
     float partial;
     float fov;           /* --fov DEG */
     float wait;          /* --wait S: seconds before the screenshot is taken */
+    const char *fake_menu; /* dev: --fake-menu chest|furnace|crafting|dispenser|hopper: injects an open_screen */
 } Options;
 
 static int assets_ok(const char *dir)
@@ -4193,7 +4194,7 @@ static const char *assets_find(const char *arg)
     double lastClickTime;
     int lastClickSlot;
     float crumbleUV[10][4];
-    BOOL crumbleReady, hotbarApplied;
+    BOOL crumbleReady, hotbarApplied, fakeDone;
     id<MTLDepthStencilState> dsWrite, dsNoWrite, dsNone;
     id<MTLSamplerState> sampler;
     id<MTLBuffer> indexBuffer;
@@ -4215,7 +4216,7 @@ static const char *assets_find(const char *arg)
     BOOL keys[256];
     BOOL mouseLeft, mouseRight, captured;
     long ticks;
-    BOOL tickWarned;
+    int tickWarned;
     BOOL joinedView;
 
     NSMutableDictionary<NSNumber *, SectionGPU *> *sections;
@@ -4294,6 +4295,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             case 'j': keys[49] = YES; break;
             case 'k': keys[56] = YES; break;
             case 'c': keys[59] = YES; break;
+            case 'l': mouseLeft = YES; captured = YES; break;   /* attack held */
+            case 'r': mouseRight = YES; captured = YES; break;  /* use held */
             default: break;
             }
         }
@@ -4683,10 +4686,11 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     }
     prevState = curState;
     error[0] = '\0';
-    if (mc_session_tick(session, &in, error, sizeof(error)) != 0 && !tickWarned) {
+    if (mc_session_tick(session, &in, error, sizeof(error)) != 0 && tickWarned < 3) {
         /* a refused use or attack (an item MEDIUM does not model) is not a disconnect */
-        fprintf(stderr, "render: tick: %s\n", error);
-        tickWarned = YES;
+        fprintf(stderr, "render: tick %ld: %s (selected slot %d)\n", ticks, error,
+            mc_inventory_selected_slot(mc_session_inventory(session)));
+        tickWarned++;
     }
     mc_local_player_state(mc_session_player(session), &curState);
     ticks++;
@@ -5255,6 +5259,78 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
 
 /* ---- HUD glue ---- */
 
+/* Dev: injects an open_screen and a container_set_content as a server would, to
+ * look at the container screens MEDIUM cannot open by itself (no block use). */
+static int item_id_by_name(const char *name)
+{
+    int i;
+
+    for (i = 1; i < 1658; i++) {
+        const char *k = mc_item_key(i);
+
+        if (k != NULL && strcmp(k, name) == 0) return i;
+    }
+    return 0;
+}
+
+- (void)injectFakeMenu
+{
+    static const struct { const char *name; int type, size; } menus[] = {
+        {"chest", MC_MENU_GENERIC_9X3, 27}, {"bigchest", MC_MENU_GENERIC_9X6, 54},
+        {"furnace", MC_MENU_FURNACE, 3}, {"crafting", MC_MENU_CRAFTING, 10},
+        {"dispenser", MC_MENU_GENERIC_3X3, 9}, {"hopper", MC_MENU_HOPPER, 5}
+    };
+    McInventory *inv = mc_session_inventory(session);
+    unsigned char buf[8192];
+    size_t n = 0, k;
+    int type = -1, size = 0, i;
+    McError err;
+    const char *title = "Chest";
+    static const char *const fill[] = {"minecraft:diamond", "minecraft:iron_ingot", "minecraft:golden_apple",
+        "minecraft:oak_log", "minecraft:redstone", "minecraft:bread"};
+
+    for (k = 0; k < sizeof(menus) / sizeof(menus[0]); k++) {
+        if (strcmp(menus[k].name, opt.fake_menu) == 0) { type = menus[k].type; size = menus[k].size; }
+    }
+    if (type < 0) return;
+    mc_error_clear(&err);
+    buf[n++] = 5;                    /* container id */
+    buf[n++] = (unsigned char)type;
+    buf[n++] = 8;                    /* nameless NBT string: the title */
+    buf[n++] = 0;
+    buf[n++] = (unsigned char)strlen(title);
+    memcpy(buf + n, title, strlen(title));
+    n += strlen(title);
+    mc_inventory_apply_packet(inv, 60, buf, n, &err);
+    n = 0;
+    buf[n++] = 5;
+    buf[n++] = 1;                    /* state id */
+    buf[n++] = (unsigned char)(size + 36);
+    for (i = 0; i < size + 36; i++) {
+        const McItemStack *st = NULL;
+        int id = 0, count = 0;
+
+        if (i < size) {
+            id = item_id_by_name(fill[i % 6]);
+            count = (i % 3 == 0) ? 1 : 2 + i * 3;
+            if (i % 4 == 3) id = 0;
+        } else {
+            int p = i - size;
+
+            st = mc_inventory_item(inv, p < 27 ? 9 + p : p - 27);
+            if (st != NULL && !mc_item_stack_is_empty(st)) { id = st->item_id; count = st->count; }
+        }
+        if (id == 0) { buf[n++] = 0; continue; }
+        buf[n++] = (unsigned char)count;
+        buf[n++] = (unsigned char)(id & 0x7F) | (id > 127 ? 0x80 : 0);
+        if (id > 127) buf[n++] = (unsigned char)(id >> 7);
+        buf[n++] = 0;
+        buf[n++] = 0;
+    }
+    buf[n++] = 0;                    /* carried */
+    mc_inventory_apply_packet(inv, 18, buf, n, &err);
+}
+
 - (void)closeScreen
 {
     McError err;
@@ -5463,6 +5539,10 @@ static void entity_color(int type, uint8_t *r, uint8_t *g, uint8_t *b)
             scanCountdown = needScan ? 3 : 3;
         }
         [self dispatchSnapshots];
+    }
+    if (opt.fake_menu != NULL && gotPosition && ticks > 60 && !fakeDone) {
+        fakeDone = YES;
+        [self injectFakeMenu];
     }
     if (opt.hotbar >= 1 && opt.hotbar <= 9 && gotPosition && !hotbarApplied) {
         [self selectHotbar:opt.hotbar - 1];
@@ -5858,7 +5938,7 @@ static void usage(const char *prog)
     fprintf(stderr,
         "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
-        "          [--yaw DEG] [--pitch DEG] [--hold wasdjkc]  (dev: keys held for the run)\n"
+        "          [--yaw DEG] [--pitch DEG] [--hold wasdjkclr]  (dev: keys held for the run)\n"
         "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
         "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
@@ -5901,6 +5981,7 @@ int main(int argc, char **argv)
         } else if (strcmp(a, "--hold") == 0 && more) opt.hold = argv[++i];
         else if (strcmp(a, "--stats") == 0) opt.stats = 1;
         else if (strcmp(a, "--no-hud") == 0) opt.no_hud = 1;
+        else if (strcmp(a, "--fake-menu") == 0 && more) opt.fake_menu = argv[++i];
         else if (strcmp(a, "--wait") == 0 && more) opt.wait = (float)atof(argv[++i]);
         else if (strcmp(a, "--inventory") == 0) opt.inventory = 1;
         else if (strcmp(a, "--hotbar") == 0 && more) opt.hotbar = atoi(argv[++i]);
