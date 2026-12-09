@@ -44766,7 +44766,7 @@ static int mc777_math_kernel_rem_pio2(const double *x, double *y, int e0, int nx
     const double twon24 = 0x1p-24;
     int jz, jx, jv, carry, n, i, j, k, m, q0, ih;
     int32_t iq[20];
-    double z, fw, f[20], fq[20], q[20];
+    double z, fw, f[20], fq[20] = {0.0}, q[20];
     jx = nx - 1;
     jv = (e0 - 3) / 24;
     if (jv < 0) jv = 0;
@@ -57862,7 +57862,7 @@ static void mc777_session_send(void *userdata, int32_t packet_id,
             sizeof(text)) != 0) {
         session->failed = true;
         (void)snprintf(session->failure, sizeof(session->failure),
-            "MEDIUM send of packet %d failed: %s", (int)packet_id, text);
+            "MEDIUM send of packet %d failed: %.200s", (int)packet_id, text);
     }
 }
 
@@ -77849,8 +77849,9 @@ static const Mc777HVal *mc777_h_c_container(Mc777HCtx *c, const Mc777HVal *in)
     if (slots == NULL || out == NULL) return NULL;
     memset((void *)by_index, 0, sizeof(by_index));
     for (const Mc777HEntry *entry = slots->first; entry != NULL; entry = entry->next) {
-        const int64_t index = mc777_h_get(entry->val, "slot")->i;
-        by_index[index] = entry->val;
+        const Mc777HVal *slot = mc777_h_get(entry->val, "slot");
+        if (slot == NULL || slot->i < 0 || slot->i >= 256) return NULL;
+        by_index[slot->i] = entry->val;
     }
     for (size_t index = 0U; index < 256U; ++index) {
         if (by_index[index] != NULL && !mc777_h_add(c, out, by_index[index])) return NULL;
@@ -79674,7 +79675,7 @@ static bool mc777_inv_read_tag(McReader *reader)
 /* ItemStack.isEmpty */
 static bool mc777_stack_is_empty(const McItemStack *stack)
 {
-    return stack->item_id == 0 || stack->count <= 0;
+    return stack == NULL || stack->item_id == 0 || stack->count <= 0;
 }
 
 /* releases the patch bytes and leaves ItemStack.EMPTY */
@@ -81711,6 +81712,10 @@ static bool mc777_inv_apply_tags(McInventory *inventory,
     for (size_t i = 0U; i < count; i++) {
         Mc777Registry *registry = mc777_inv_registry_find(inventory,
             &payloads[i].registry);
+        if (registry == NULL) {
+            mc777_set_error(error, MC_ERROR_INTERNAL);
+            return false;
+        }
         mc777_inv_tags_free(registry->tags, registry->tag_count);
         registry->tags = payloads[i].tags;
         registry->tag_count = payloads[i].tag_count;
@@ -92393,7 +92398,7 @@ static void mc777_light_engine_block_changed(Mc777LightEngine *level, Mc777Block
     }
     if (emptiness_changed) {
         column->non_empty[mc777_light_to_section(pos.y) - level->min_section] =
-            section_is_empty ? 0U : 1U;
+            (uint8_t)(section_is_empty ? 0U : 1U);
         mc777_light_level_section_status(level, mc777_light_section(chunk_x,
             mc777_light_to_section(pos.y), chunk_z), section_is_empty);
     }

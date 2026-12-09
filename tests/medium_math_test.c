@@ -4981,7 +4981,7 @@ static void check_suites(void)
             t_fail(SUITE_EXPECT[i].name);
             continue;
         }
-        t_seed(0xC0FFEE00ULL + (uint64_t)i);
+        t_seed(UINT64_C(0xC0FFEE00) + (uint64_t)i);
         g_hash = T_HASH_INIT;
         run(SUITE_EXPECT[i].count);
         if (g_hash != SUITE_EXPECT[i].expect) {

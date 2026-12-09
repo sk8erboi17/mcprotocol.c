@@ -531,7 +531,7 @@ static char *read_file(const char *path, char *message, size_t message_size)
 {
     FILE *file = fopen(path, "rb");
     if (file == NULL) {
-        snprintf(message, message_size, "cannot open %s", path);
+        snprintf(message, message_size, "cannot open %.400s", path);
         return NULL;
     }
     char *buffer = NULL;
@@ -548,7 +548,7 @@ static char *read_file(const char *path, char *message, size_t message_size)
     fclose(file);
     if (failed) {
         free(buffer);
-        snprintf(message, message_size, "cannot read %s", path);
+        snprintf(message, message_size, "cannot read %.400s", path);
         return NULL;
     }
     buffer[length] = '\0';

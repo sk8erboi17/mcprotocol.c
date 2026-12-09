@@ -34,6 +34,18 @@ static int failures = 0;
 static int checks = 0;
 static int skipped = 0;
 
+/* mc_inventory_item for a slot the test expects to exist: a missing slot is
+ * a test failure, and stopping here keeps the checks from reading NULL */
+static const McItemStack *item_must(const McInventory *inventory, int32_t slot)
+{
+    const McItemStack *stack = mc_inventory_item(inventory, slot);
+    if (stack == NULL) {
+        fprintf(stderr, "FAIL medium gamemode: inventory slot %d is missing\n", (int)slot);
+        exit(1);
+    }
+    return stack;
+}
+
 static void check(bool condition, const char *what)
 {
     checks++;
@@ -1299,7 +1311,7 @@ static void test_swap_and_drop(Fixture *f)
         && sent_count == 1U, "drop one sends one packet");
     check_sent(0U, MC777_INV_SB_PLAYER_ACTION, PK_ACTION_DROP_ITEM,
         "drop key: DROP_ITEM");
-    check(mc_inventory_item(inventory, 0)->count == 4, "drop predicts one item");
+    check(item_must(inventory, 0)->count == 4, "drop predicts one item");
     sent_count = 0U;
     put(inventory, 1, ITEM_DIRT, 3);
     check(mc_inventory_select_hotbar(inventory, 1, &error), "select 1");
@@ -1472,7 +1484,7 @@ static void test_use_throwables(Fixture *f)
         && sent_count == 1U, "egg: one use_item, the offhand is not tried");
     check_sent(0U, MC777_INV_SB_USE_ITEM, PK_USE_ITEM_MAIN_1,
         "egg: use_item main hand, sequence 1");
-    check(mc_inventory_item(inventory, 0)->count == THROW_EGG_X16_COUNT
+    check(item_must(inventory, 0)->count == THROW_EGG_X16_COUNT
         && !player->local.started_using_item, "egg: x16 -> x15, nothing in use");
     check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0)) == THROW_EGG_X16_COOLDOWN,
         "egg: no cooldown");
@@ -1497,7 +1509,7 @@ static void test_use_throwables(Fixture *f)
             "ender pearl on cooldown: use_item main hand, sequence 3");
         check_sent(1U, MC777_INV_SB_USE_ITEM, PK_USE_ITEM_OFF_4,
             "ender pearl on cooldown: use_item off hand, sequence 4");
-        check(mc_inventory_item(inventory, 0)->count == 2
+        check(item_must(inventory, 0)->count == 2
             && player->local.started_using_item
             && player->local.using_item_hand == MC777_HAND_OFF,
             "ender pearl on cooldown: kept, the shield is raised");
@@ -1514,7 +1526,7 @@ static void test_use_throwables(Fixture *f)
     player->player.abilities.instabuild = true;
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U
-        && mc_inventory_item(inventory, 0)->count == THROW_ENDER_PEARL_X2_INFINITE_COUNT,
+        && item_must(inventory, 0)->count == THROW_ENDER_PEARL_X2_INFINITE_COUNT,
         "ender pearl with infinite materials: not consumed");
     check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0))
             == THROW_ENDER_PEARL_X2_INFINITE_COOLDOWN,
@@ -1525,7 +1537,7 @@ static void test_use_throwables(Fixture *f)
     sent_count = 0U;
     put(inventory, 0, wind_charge, 5);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
-        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == THROW_WIND_CHARGE_X5_COUNT,
+        && sent_count == 1U && item_must(inventory, 0)->count == THROW_WIND_CHARGE_X5_COUNT,
         "wind charge: x5 -> x4");
     check(!math || cooldown_ticks(inventory, mc_inventory_item(inventory, 0))
             == THROW_WIND_CHARGE_X5_COOLDOWN,
@@ -1535,7 +1547,7 @@ static void test_use_throwables(Fixture *f)
     sent_count = 0U;
     put_patch(inventory, 0, snowball, 2, THROW_SNOWBALL_GROUP_PATCH);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
-        && sent_count == 1U && mc_inventory_item(inventory, 0)->count == THROW_SNOWBALL_GROUP_COUNT,
+        && sent_count == 1U && item_must(inventory, 0)->count == THROW_SNOWBALL_GROUP_COUNT,
         "snowball with a cooldown group: x2 -> x1");
     {
         const McItemStack plain = plain_stack(snowball, 1);
@@ -1551,7 +1563,7 @@ static void test_use_throwables(Fixture *f)
     put_patch(inventory, 0, ender_pearl, 2, THROW_ENDER_PEARL_CONSUMABLE_PATCH);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U
-        && mc_inventory_item(inventory, 0)->count == THROW_ENDER_PEARL_CONSUMABLE_COUNT
+        && item_must(inventory, 0)->count == THROW_ENDER_PEARL_CONSUMABLE_COUNT
         && !player->local.started_using_item,
         "ender pearl with a consumable: thrown, nothing in use");
     check(cooldown_ticks(inventory, mc_inventory_item(inventory, 0))
@@ -1564,14 +1576,14 @@ static void test_use_throwables(Fixture *f)
     mc_error_clear(&error);
     check(!mc_inventory_use_item(inventory, capture, NULL, &error)
         && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
-        && mc_inventory_item(inventory, 0)->count == 2,
+        && item_must(inventory, 0)->count == 2,
         "snowball with use_remainder: refused before sending");
     /* ... but with infinite materials convertIntoRemainder keeps the stack */
     player->player.abilities.instabuild = true;
     mc_error_clear(&error);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U
-        && mc_inventory_item(inventory, 0)->count == THROW_SNOWBALL_REMAINDER_COUNT,
+        && item_must(inventory, 0)->count == THROW_SNOWBALL_REMAINDER_COUNT,
         "snowball with use_remainder and infinite materials: x2 kept");
     player->player.abilities.instabuild = false;
 }
@@ -1616,7 +1628,7 @@ static void test_creative(Fixture *f)
         && sent_count == 1U, "creative slot 36");
     check_sent(0U, MC777_INV_SB_SET_CREATIVE_MODE_SLOT, PK_CREATIVE_SLOT_36_STONE,
         "set_creative_mode_slot 36 stone (Mojang bytes)");
-    check(mc_inventory_item(inventory, 0)->item_id == ITEM_STONE,
+    check(item_must(inventory, 0)->item_id == ITEM_STONE,
         "InventoryMenu slot 36 is Inventory slot 0");
     sent_count = 0U;
     check(mc_inventory_creative_set_slot(inventory, -1, &sword, capture, NULL, &error)
@@ -1736,7 +1748,7 @@ static void test_firework_and_tick_keys(Fixture *f)
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U && sent[0].id == MC777_INV_SB_USE_ITEM
         && sent[0].size > 1U && sent[0].data[1] == 7U
-        && mc_inventory_item(inventory, 0)->count == 3,
+        && item_must(inventory, 0)->count == 3,
         "firework on the ground: PASS with use_item");
     check(player->local.right_click_delay == 4, "startUseItem: rightClickDelay 4");
     /* fall flying: SUCCESS, the rocket and the consume are the server's */
@@ -1744,7 +1756,7 @@ static void test_firework_and_tick_keys(Fixture *f)
     sent_count = 0U;
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U && sent[0].data[1] == 8U
-        && mc_inventory_item(inventory, 0)->count == 3
+        && item_must(inventory, 0)->count == 3
         && !player->local.started_using_item,
         "firework while fall flying: SUCCESS, the stack stays");
     mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING, false);

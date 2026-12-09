@@ -20,10 +20,12 @@
  * The test includes api.c to reach the static generated tables, so the
  * Makefile compiles it alone: api.c is not linked a second time.
  */
+/* api.c first: it sets the feature-test macros (_GNU_SOURCE on Linux),
+ * which must precede every system header. */
+#include "api.c"
+
 #include <stdio.h>
 #include <string.h>
-
-#include "api.c"
 
 #if !MC_MEDIUM_AVAILABLE
 

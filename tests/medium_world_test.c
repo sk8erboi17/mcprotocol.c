@@ -1671,6 +1671,18 @@ static Mc777TrackedEntity *entity_by_id(McWorld *world, int32_t id)
     return NULL;
 }
 
+/* entity_by_id for an entity the test has just created: a missing one is a
+ * test failure, and stopping here keeps the checks below from reading NULL */
+static Mc777TrackedEntity *entity_must(McWorld *world, int32_t id)
+{
+    Mc777TrackedEntity *entity = entity_by_id(world, id);
+    if (entity == NULL) {
+        fprintf(stderr, "FAIL medium world: tracked entity %d is missing\n", (int)id);
+        exit(1);
+    }
+    return entity;
+}
+
 static size_t entity_shapes(McWorld *world, Mc777Aabb box, Mc777Aabb *first)
 {
     Mc777ShapeList list;
@@ -1690,7 +1702,7 @@ static void test_boat(void)
     if (world == NULL) return;
     CHECK(apply_hex(world, PKT_ADD_ENTITY, kPkt_add_boat));
     CHECK(world->entity_count == 1U);
-    Mc777TrackedEntity *boat = entity_by_id(world, 100);
+    Mc777TrackedEntity *boat = entity_must(world, 100);
     CHECK(boat != NULL);
     if (boat == NULL) {
         free_world(world);
@@ -1714,7 +1726,7 @@ static void test_boat(void)
     }
     /* move_entity_pos: interpolation towards the decoded position */
     CHECK(apply_hex(world, PKT_MOVE_ENTITY_POS, kPkt_move_pos));
-    boat = entity_by_id(world, 100);
+    boat = entity_must(world, 100);
     check_vec3(boat->lerp_target, kBoatTarget1, __LINE__);
     CHECK(boat->lerp_steps == 3);
     check_box(boat->bb, kBoatBox0, __LINE__);
@@ -1726,7 +1738,7 @@ static void test_boat(void)
         size_t size = build_forget(body, sizeof(body), 0, -1);
         CHECK(apply(world, PKT_FORGET_LEVEL_CHUNK, body, size, &error));
         mc777_world_tick(world);
-        boat = entity_by_id(world, 100);
+        boat = entity_must(world, 100);
         check_box(boat->bb, kBoatBox0, __LINE__);
         CHECK(entity_shapes(world, boat->bb, NULL) == 1U);
         size = build_chunk(chunk, sizeof(chunk), 0, -1, section_air);
@@ -1734,7 +1746,7 @@ static void test_boat(void)
     }
     for (int t = 0; t < 3; t++) {
         mc777_world_tick(world);
-        boat = entity_by_id(world, 100);
+        boat = entity_must(world, 100);
         check_vec3(boat->position, kBoatTicks[t], __LINE__);
         check_box(boat->bb, kBoatTicks[t] + 3, __LINE__);
     }
@@ -1747,22 +1759,22 @@ static void test_boat(void)
         CHECK_D(mc777_vec3_distance_to_sqr(boat->position, mc777_vec3(10.0, 64.0, 10.0)),
             kBoatSyncDistance);
         CHECK(apply_hex(world, PKT_ENTITY_POSITION_SYNC, kPkt_sync_linear));
-        boat = entity_by_id(world, 100);
+        boat = entity_must(world, 100);
         check_vec3(boat->lerp_target, target, __LINE__);
     }
     for (int t = 3; t < 6; t++) {
         mc777_world_tick(world);
-        boat = entity_by_id(world, 100);
+        boat = entity_must(world, 100);
         check_vec3(boat->position, kBoatTicks[t], __LINE__);
         check_box(boat->bb, kBoatTicks[t] + 3, __LINE__);
     }
     /* move_entity_pos with two steps: the path ends at the second step */
     CHECK(apply_hex(world, PKT_MOVE_ENTITY_POS, kPkt_move_pos_stepped));
-    boat = entity_by_id(world, 100);
+    boat = entity_must(world, 100);
     check_vec3(boat->lerp_target, kBoatStepped + 3, __LINE__);
     /* teleport_entity farther than 64 blocks: setPos without interpolation */
     CHECK(apply_hex(world, PKT_TELEPORT_ENTITY, kPkt_teleport_far));
-    boat = entity_by_id(world, 100);
+    boat = entity_must(world, 100);
     check_box(boat->bb, kBoatFar, __LINE__);
     /* a pig is not collidable and is not tracked */
     CHECK(apply_hex(world, PKT_ADD_ENTITY, kPkt_add_pig));
@@ -1778,7 +1790,7 @@ static void test_boat(void)
         unsigned char body[128];
         size_t size = hex_decode(kPkt_add_boat, body, sizeof(body));
         CHECK(apply(world, PKT_ADD_ENTITY, body, size, &error));
-        boat = entity_by_id(world, 100);
+        boat = entity_must(world, 100);
         CHECK(boat != NULL);
         McPacket packet;
         mc_packet_init(&packet, body, sizeof(body));
@@ -1805,7 +1817,7 @@ static void test_shulker(void)
     CHECK(world != NULL);
     if (world == NULL) return;
     CHECK(apply_hex(world, PKT_ADD_ENTITY, kPkt_add_shulker));
-    Mc777TrackedEntity *shulker = entity_by_id(world, 101);
+    Mc777TrackedEntity *shulker = entity_must(world, 101);
     CHECK(shulker != NULL);
     if (shulker == NULL) {
         free_world(world);
@@ -1819,7 +1831,7 @@ static void test_shulker(void)
     size_t ticks = sizeof(kShulkerTicks) / sizeof(kShulkerTicks[0]);
     for (size_t t = 0; t < ticks; t++) {
         mc777_world_tick(world);
-        shulker = entity_by_id(world, 101);
+        shulker = entity_must(world, 101);
         size_t index = (size_t)(shulker - world->entities);
         float peek = world->chunks->extras[index].current_peek;
         CHECK_F(peek, kShulkerTicks[t].peek);
@@ -1831,23 +1843,23 @@ static void test_shulker(void)
     }
     /* the target is reached: further ticks keep the box */
     mc777_world_tick(world);
-    shulker = entity_by_id(world, 101);
+    shulker = entity_must(world, 101);
     check_box(shulker->bb, kShulkerTicks[ticks - 1U].box, __LINE__);
     /* DATA_ATTACH_FACE_ID north: the box opens towards south */
     CHECK(apply_hex(world, PKT_SET_ENTITY_DATA, kPkt_data_face));
-    shulker = entity_by_id(world, 101);
+    shulker = entity_must(world, 101);
     CHECK(shulker->attach_face == MC777_DIRECTION_NORTH);
     check_box(shulker->bb, kShulkerNorthBox, __LINE__);
     /* relative teleport: Shulker.setPos snaps to the block grid and closes */
     CHECK(apply_hex(world, PKT_TELEPORT_ENTITY, kPkt_teleport_rel));
-    shulker = entity_by_id(world, 101);
+    shulker = entity_must(world, 101);
     check_vec3(shulker->position, kShulkerMovedPos, __LINE__);
     check_box(shulker->bb, kShulkerMovedBox, __LINE__);
     CHECK(shulker->peek == 0U);
     /* DATA_HEALTH_ID 0: a dead shulker no longer collides and stays tracked */
     CHECK(entity_shapes(world, shulker->bb, NULL) == 1U);
     CHECK(apply_hex(world, PKT_SET_ENTITY_DATA, kPkt_data_dead));
-    shulker = entity_by_id(world, 101);
+    shulker = entity_must(world, 101);
     CHECK(!shulker->alive);
     CHECK(entity_shapes(world, shulker->bb, NULL) == 0U);
     mc777_world_tick(world);
@@ -1863,7 +1875,7 @@ static void test_shulker(void)
     /* a second add_entity with the same id replaces the shulker */
     CHECK(apply_hex(world, PKT_ADD_ENTITY, kPkt_add_shulker));
     CHECK(world->entity_count == 1U);
-    shulker = entity_by_id(world, 101);
+    shulker = entity_must(world, 101);
     CHECK(shulker != NULL && shulker->alive);
     check_box(shulker->bb, kShulkerBox0, __LINE__);
     free_world(world);
