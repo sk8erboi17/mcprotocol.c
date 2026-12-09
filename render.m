@@ -1800,6 +1800,7 @@ static int when_cond(const HMesher *m, const HJson *cond, int state)
 
             if (have == NULL) return 0;
             if (val->type == HJ_BOOL) snprintf(want, sizeof(want), "%s", val->num != 0.0 ? "true" : "false");
+            else if (val->type == HJ_NUM) snprintf(want, sizeof(want), "%d", (int)val->num);
             else snprintf(want, sizeof(want), "%s", hjson_str(val, ""));
             for (tok = strtok_r(want, "|", &save); tok != NULL; tok = strtok_r(NULL, "|", &save)) {
                 if (tok[0] == '!' ? strcmp(tok + 1, have) != 0 : strcmp(tok, have) == 0) ok = 1;
@@ -2323,12 +2324,41 @@ static void corner_light(HMesher *m, const Cache *c, int cx, int cy, int cz, int
     *ao = la / 4.0f;
 }
 
-static uint32_t pos_hash(int x, int y, int z)
-{
-    uint32_t h = (uint32_t)x * 3129871U ^ (uint32_t)z * 116129781U ^ (uint32_t)y;
+/* The random choice among the weighted variants of a blockstate, as the game does it:
+ * the generator is java.util.Random (LegacyRandomSource) seeded with
+ * Mth.getSeed(x, y, z) of the block position, and each group of variants with more than
+ * one choice draws nextInt(total weight) in turn. */
+typedef struct { uint64_t seed; } JRand;
 
-    h = h * h * 42317861U + h * 11U;
-    return h >> 16;
+static int64_t mth_get_seed(int x, int y, int z)
+{
+    int64_t l = (int64_t)(int32_t)((uint32_t)x * 3129871U) ^ ((int64_t)z * 116129781LL) ^ (int64_t)y;
+
+    l = (int64_t)((uint64_t)l * (uint64_t)l * 42317861ULL + (uint64_t)l * 11ULL);
+    return l >> 16;
+}
+
+static void jr_seed(JRand *r, int64_t seed)
+{
+    r->seed = ((uint64_t)seed ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1U);
+}
+
+static int32_t jr_next(JRand *r, int bits)
+{
+    r->seed = (r->seed * 0x5DEECE66DULL + 0xBULL) & ((1ULL << 48) - 1U);
+    return (int32_t)(int64_t)(r->seed >> (48 - bits));
+}
+
+static int jr_next_int(JRand *r, int bound)
+{
+    int32_t bits = jr_next(r, 31), val;
+
+    if ((bound & (bound - 1)) == 0) return (int)(((int64_t)bound * (int64_t)bits) >> 31);
+    for (;;) {
+        val = bits % bound;
+        if ((int32_t)((uint32_t)bits - (uint32_t)val + (uint32_t)(bound - 1)) >= 0) return val;
+        bits = jr_next(r, 31);
+    }
 }
 
 static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, int st,
@@ -2337,11 +2367,12 @@ static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, i
     const char *full = hb_name(m->blocks, st);
     const char *name = full != NULL ? strip_ns(full) : "";
     int cx = lx + 1, cy = ly + 1, cz = lz + 1, g;
-    uint32_t h = pos_hash(wx, wy, wz);
+    JRand rnd;
 
+    jr_seed(&rnd, mth_get_seed(wx, wy, wz));
     for (g = 0; g < bs->ng; g++) {
         const Group *grp = &bs->g[g];
-        uint32_t pick = grp->total > 0 ? (h + (uint32_t)g * 7919U) % (uint32_t)grp->total : 0U;
+        uint32_t pick = grp->nalt > 1 && grp->total > 0 ? (uint32_t)jr_next_int(&rnd, grp->total) : 0U;
         const Alt *alt = &grp->alt[0];
         int a, i;
 

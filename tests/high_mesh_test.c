@@ -506,6 +506,25 @@ static void test_entity_boxes(void)
     }
 }
 
+/* The variant choice uses java.util.Random seeded with Mth.getSeed. */
+static void test_variant_random(void)
+{
+    JRand r;
+    int i, hits[4] = {0, 0, 0, 0};
+
+    jr_seed(&r, 42);
+    check(jr_next(&r, 32) == -1170105035, "java.util.Random(42).nextInt() == -1170105035");
+    jr_seed(&r, 42);
+    check(jr_next_int(&r, 10) == 0, "java.util.Random(42).nextInt(10) == 0");
+    check(mth_get_seed(0, 0, 0) == 0, "Mth.getSeed(0,0,0) == 0");
+    check(mth_get_seed(1, 0, 0) != mth_get_seed(0, 0, 1), "Mth.getSeed differs per axis");
+    for (i = 0; i < 400; i++) {
+        jr_seed(&r, mth_get_seed(i, 70, i * 3));
+        hits[jr_next_int(&r, 4)]++;
+    }
+    for (i = 0; i < 4; i++) check(hits[i] > 60, "weighted variants are spread");
+}
+
 /* Every block state of the 26.3 table, one alone in a cell of air, meshed. */
 static void test_audit_all(void)
 {
@@ -589,6 +608,7 @@ int main(void)
     test_empty_section();
     test_light_hash();
     test_entity_boxes();
+    test_variant_random();
     test_audit_all();
 
     mc_world_destroy(world);
