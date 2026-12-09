@@ -25,7 +25,10 @@
  * registries holder sets name, the equality table Objects.equals of decoded
  * values and the stack table HashedStack bytes (HashedPatchMap sorted by
  * type id). Each hash was computed with DataComponents.ENCODER_CACHE
- * cleared, so it is the Codec's own result. */
+ * cleared, so it is the Codec's own result. tools/unit_oracle/hash/run.sh
+ * regenerates every table between the GENERATED markers from the 26.3
+ * client (run.sh --check compares them byte for byte); the samples, the
+ * stacks and the mutated values are its inputs. */
 #include "api.c"
 
 #include <stdio.h>
@@ -81,6 +84,7 @@ typedef struct {
     const char *hashed;
 } StackVector;
 
+/* ---- BEGIN GENERATED hash tables: tools/unit_oracle/hash/run.sh ---- */
 static const HashVector hash_vectors[] = {
     { 0, "0a01000161010200016200020300016300000003040001640000000000000004050001653fc00000060001664004000000000000080001670001780900016803000000020000000100000002070001690000000201fe0b00016a0000000200000001000000020c00016b000000020000000000000001fffffffffffffffe0a00016c0900016d0000000000000900016e0a000000020300016100000001000300016200000002000900016f0a00000003030000000000010008000000056d69786564000100017a010000", "1935149192" },
     { 0, "0a00", "-982207288" },
@@ -6301,6 +6305,7 @@ static const struct { bool single; uint64_t bits; const char *text; } java_fp_ve
 #define HASH_PRIMITIVE_INT5 (645064431)
 #define HASH_PRIMITIVE_EMPTY (-1609117614)
 #define HASH_PRIMITIVE_STR_AB (1228822133)
+/* ---- END GENERATED hash tables ---- */
 
 #define COUNT(array) (sizeof(array) / sizeof((array)[0]))
 

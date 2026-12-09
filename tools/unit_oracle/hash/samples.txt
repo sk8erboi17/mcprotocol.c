@@ -1,0 +1,677 @@
+// Component values of tests/medium_hash_test.c (hash_vectors and
+// equal_vectors), read in order by HashTables.java. One per line:
+//   <component> <SNBT>                a value in its persistent form, parsed
+//                                     by the component Codec; a value the
+//                                     Codec rejects gives no row (logged)
+//   @hex <component> <hex>            stream bytes for the stream codec
+//   @eq <component> <hex> | <hex>     two stream values for Objects.equals
+// Spaces inside hex are ignored; lines starting with // are comments. A
+// value already listed (same type and stream bytes) is not listed again,
+// and the item prototypes read after these lines fill at most 12 rows per
+// type, these samples included. The predicate (lock, can_place_on,
+// can_break) and SNBT text samples near the end were written by small
+// scripts and are kept here as their output.
+custom_data {a:1b,b:2s,c:3,d:4L,e:1.5f,f:2.5d,g:"x",h:[1,2],i:[B;1B,-2B],j:[I;1,2],k:[L;1L,-2L],l:{m:[]},n:[{a:1},{b:2}],o:[1,"mixed",{z:1b}]}
+custom_data {}
+custom_data {"ü":"é",big:[[1,2],[3L]],nan:NaNf}
+max_stack_size 1
+max_stack_size 64
+max_stack_size 99
+max_damage 1
+max_damage 2031
+damage 0
+damage 5
+damage 2147483647
+unbreakable {}
+use_effects {}
+use_effects {can_sprint:1b,interact_vibrations:0b,speed_multiplier:0.5f}
+use_effects {speed_multiplier:0.2f}
+custom_name "plain"
+custom_name ""
+custom_name {text:"hi",color:"#FF00aa",bold:1b,italic:0b}
+custom_name {translate:"item.minecraft.stone",fallback:"Stone",with:["a",{text:"b"},3,1b,2.5d]}
+custom_name ["a","b",{text:"c",underlined:1b}]
+custom_name [{text:"head",extra:["e1"]},"tail"]
+custom_name {keybind:"key.jump"}
+custom_name {score:{name:"@p",objective:"obj"}}
+custom_name {selector:"@a",separator:", "}
+custom_name {nbt:"Items[0]",block:"1 2 3",interpret:1b}
+custom_name {nbt:"a",entity:"@s",separator:{text:"|"}}
+custom_name {nbt:"b",storage:"minecraft:x",plain:1b}
+custom_name {text:"",extra:[{text:"x",shadow_color:-16777216}],font:"minecraft:uniform",insertion:"ins"}
+custom_name {text:"click",click_event:{action:"open_url",url:"https://example.com/a?b=c"}}
+custom_name {text:"c",click_event:{action:"run_command",command:"/say hi"}}
+custom_name {text:"c",click_event:{action:"suggest_command",command:"/tp"}}
+custom_name {text:"c",click_event:{action:"change_page",page:3}}
+custom_name {text:"c",click_event:{action:"copy_to_clipboard",value:"copied"}}
+custom_name {text:"c",click_event:{action:"show_dialog",dialog:"minecraft:server_links"}}
+custom_name {text:"c",click_event:{action:"custom",id:"minecraft:x",payload:{a:1}}}
+custom_name {text:"h",hover_event:{action:"show_text",value:"tip"}}
+custom_name {text:"h",hover_event:{action:"show_item",id:"minecraft:stone",count:2}}
+custom_name {text:"h",hover_event:{action:"show_item",id:"minecraft:stone",components:{"minecraft:damage":1}}}
+custom_name {text:"h",hover_event:{action:"show_entity",id:"minecraft:pig",uuid:[I;1,2,3,4],name:"P"}}
+custom_name {text:"h",hover_event:{action:"show_entity",id:"minecraft:pig",uuid:"00000001-0002-0003-0004-000000000005"}}
+custom_name {type:"text",text:"typed"}
+custom_name {type:"translatable",translate:"t"}
+custom_name {object:"atlas",sprite:"minecraft:item/stone"}
+custom_name {object:"atlas",atlas:"minecraft:gui",sprite:"x"}
+custom_name {player:{name:"Notch"},hat:0b}
+custom_name {object:"player",player:{id:[I;1,2,3,4]}}
+custom_name {text:"x",color:"dark_red",strikethrough:1b,obfuscated:1b,shadow_color:[1.0f,0.5f,0.25f,1.0f]}
+custom_name {text:"x",color:"#00000F"}
+item_name "Name"
+item_name {text:"N",extra:[{text:"x"}]}
+minimum_attack_charge 0.5f
+minimum_attack_charge 0.0f
+minimum_attack_charge 1.0f
+damage_type "minecraft:arrow"
+item_model "minecraft:stone"
+item_model "custom:path/x"
+item_model "stone"
+lore ["a",{text:"b",italic:0b}]
+lore []
+rarity "epic"
+rarity "common"
+enchantments {"minecraft:sharpness":5,"minecraft:unbreaking":3}
+enchantments {}
+enchantments {"minecraft:mending":1,"minecraft:efficiency":255}
+can_place_on {blocks:"minecraft:stone"}
+can_place_on [{blocks:["minecraft:stone","minecraft:dirt"]},{blocks:"#minecraft:logs",state:{axis:"y",age:{min:"1",max:"3"}}}]
+can_place_on {blocks:"minecraft:chest",nbt:"{a:1b,b:[1.5f,2.5d,1.0E10d,1.0E-5f,123456.78d],'c d':\"q'x\",true:1,list:[{x:1s},{y:2L}],arr:[I;1,-2],bytes:[B;1B],longs:[L;5L]}"}
+can_place_on {blocks:"minecraft:chest",nbt:{Items:[],"ünicode":"\ttab\nnl",q:"'",qq:"\"'"}}
+can_place_on {blocks:"minecraft:stone",components:{"minecraft:damage":3,"minecraft:custom_name":"x"}}
+can_place_on {}
+can_break [{blocks:"minecraft:stone"},{blocks:"#minecraft:mineable/axe"}]
+can_break {state:{facing:"north"}}
+attribute_modifiers [{type:"minecraft:attack_damage",id:"minecraft:base_attack_damage",amount:5.0d,operation:"add_value",slot:"mainhand"}]
+attribute_modifiers [{type:"minecraft:movement_speed",id:"x:y",amount:-0.1d,operation:"add_multiplied_total",display:{type:"hidden"}},{type:"minecraft:armor",id:"a:b",amount:2.0d,operation:"add_multiplied_base",slot:"any",display:{type:"override",value:"Custom"}}]
+attribute_modifiers []
+custom_model_data {floats:[1.0f,2.5f],flags:[1b,0b],strings:["a","b"],colors:[16711680,255]}
+custom_model_data {}
+custom_model_data {colors:[[1.0f,0.0f,0.5f]]}
+tooltip_display {hide_tooltip:1b}
+tooltip_display {hidden_components:["minecraft:damage","minecraft:lore","damage"]}
+tooltip_display {}
+repair_cost 0
+repair_cost 7
+enchantment_glint_override 1b
+enchantment_glint_override 0b
+intangible_projectile {}
+food {nutrition:4,saturation:2.4f}
+food {nutrition:0,saturation:0.0f,can_always_eat:1b}
+consumable {}
+consumable {consume_seconds:3.2f,animation:"drink",sound:"minecraft:entity.generic.drink",has_consume_particles:0b,on_consume_effects:[{type:"minecraft:apply_effects",effects:[{id:"minecraft:speed",amplifier:1b,duration:200,show_icon:0b}],probability:0.5f},{type:"minecraft:remove_effects",effects:["minecraft:poison","minecraft:wither"]},{type:"minecraft:clear_all_effects"},{type:"minecraft:teleport_randomly",diameter:8.0f},{type:"minecraft:play_sound",sound:{sound_id:"minecraft:custom.x",range:16.0f}}]}
+consumable {consume_seconds:1.6f}
+consumable {on_consume_effects:[{type:"minecraft:apply_effects",effects:[{id:"minecraft:speed",show_particles:0b},{id:"minecraft:haste",amplifier:-56b,duration:-1,ambient:1b,show_particles:1b,show_icon:1b,hidden_effect:{amplifier:1b,duration:20,hidden_effect:{duration:5}}}]},{type:"minecraft:teleport_randomly",directional_particles:0b},{type:"minecraft:remove_effects",effects:["minecraft:speed"]}]}
+use_remainder {id:"minecraft:bowl"}
+use_remainder {id:"minecraft:bowl",count:2,components:{"minecraft:damage":1,"!minecraft:lore":{}}}
+use_remainder "minecraft:bucket"
+use_cooldown {seconds:1.5f}
+use_cooldown {seconds:0.5f,cooldown_group:"minecraft:ender_pearl"}
+damage_resistant {types:"#minecraft:is_fire"}
+damage_resistant {types:["minecraft:lava","minecraft:in_fire"]}
+tool {rules:[{blocks:"#minecraft:mineable/pickaxe",speed:6.0f,correct_for_drops:1b},{blocks:["minecraft:stone"]}],default_mining_speed:1.5f,damage_per_block:2,can_destroy_blocks_in_creative:0b}
+tool {rules:[]}
+weapon {}
+weapon {item_damage_per_attack:2,disable_blocking_for_seconds:5.0f}
+attack_range {}
+attack_range {min_reach:1.0f,max_reach:4.5f,hitbox_margin:0.5f,mob_factor:0.5f,min_creative_reach:0.5f,max_creative_reach:6.0f}
+enchantable {value:10}
+equippable {slot:"head"}
+equippable {slot:"chest",equip_sound:"minecraft:item.armor.equip_diamond",asset_id:"minecraft:diamond",camera_overlay:"minecraft:misc/pumpkinblur",allowed_entities:"minecraft:player",dispensable:0b,swappable:0b,damage_on_hurt:0b,equip_on_interact:1b,can_be_sheared:1b,shearing_sound:{sound_id:"minecraft:x"}}
+equippable {slot:"saddle",allowed_entities:["minecraft:pig","minecraft:horse"]}
+repairable {items:"#minecraft:planks"}
+repairable {items:["minecraft:iron_ingot"]}
+glider {}
+tooltip_style "minecraft:fancy"
+death_protection {}
+death_protection {death_effects:[{type:"minecraft:clear_all_effects"},{type:"minecraft:apply_effects",effects:[{id:"minecraft:regeneration",amplifier:1b,duration:900}]}]}
+blocks_attacks {}
+blocks_attacks {block_delay_seconds:0.25f,disable_cooldown_scale:2.0f,damage_reductions:[{type:"#minecraft:is_explosion",base:0.0f,factor:0.5f,horizontal_blocking_angle:45.0f}],item_damage:{threshold:3.0f,base:1.0f,factor:1.0f},bypassed_by:"#minecraft:bypasses_shield",block_sound:"minecraft:item.shield.block",disabled_sound:"minecraft:item.shield.break"}
+blocks_attacks {damage_reductions:[{base:0.0f,factor:1.0f}],item_damage:{threshold:1.0f,base:0.0f,factor:1.0f}}
+piercing_weapon {}
+piercing_weapon {deals_knockback:0b,dismounts:1b,sound:"minecraft:entity.player.attack.strong",hit_sound:{sound_id:"x:y"}}
+kinetic_weapon {}
+kinetic_weapon {contact_cooldown_ticks:5,delay_ticks:2,dismount_conditions:{max_duration_ticks:10,min_speed:1.5f},damage_conditions:{max_duration_ticks:20},knockback_conditions:{max_duration_ticks:0,min_relative_speed:-1.0f},forward_movement:0.5f,damage_multiplier:2.0f,sound:"minecraft:entity.player.attack.strong"}
+attack_animation {}
+attack_animation {type:"stab",duration:10}
+interact_animation {type:"none"}
+villager_food {nutrition:3}
+stored_enchantments {"minecraft:mending":1}
+dye "red"
+dyed_color 16711680
+dyed_color [1.0f,0.5f,0.0f]
+dyed_color -1
+map_id 5
+map_id -3
+map_decorations {a:{type:"minecraft:red_x",x:1.5d,z:-2.0d,rotation:180.0f},"b c":{type:"minecraft:player",x:0.0d,z:0.0d,rotation:0.0f}}
+map_decorations {}
+charged_projectiles []
+charged_projectiles [{id:"minecraft:arrow"},{id:"minecraft:firework_rocket",count:1}]
+bundle_contents []
+bundle_contents [{id:"minecraft:stone",count:32},{id:"minecraft:dirt"},"minecraft:diamond"]
+potion_contents "minecraft:swiftness"
+potion_contents {potion:"minecraft:healing",custom_color:-1,custom_effects:[{id:"minecraft:luck",amplifier:-1b,duration:100,ambient:1b,show_particles:0b,hidden_effect:{amplifier:1b,duration:50}}],custom_name:"x"}
+potion_contents {}
+potion_contents {custom_color:255}
+potion_duration_scale 0.25f
+suspicious_stew_effects [{id:"minecraft:night_vision"},{id:"minecraft:blindness",duration:120}]
+suspicious_stew_effects []
+writable_book_content {pages:["page1",{raw:"r",filtered:"f"},{raw:"only"}]}
+writable_book_content {}
+written_book_content {title:"T",author:"A",generation:1,pages:["p1",{raw:{text:"r"},filtered:"f"}],resolved:1b}
+written_book_content {title:{raw:"T",filtered:"t"},author:"A"}
+trim {material:"minecraft:gold",pattern:"minecraft:coast"}
+trim {material:{palette_id:"minecraft:x",description:"X"},pattern:{asset_id:"minecraft:y",description:{text:"Y"},decal:1b}}
+trim {material:"minecraft:iron",pattern:{asset_id:"minecraft:y",description:"Y"}}
+debug_stick_state {"minecraft:oak_log":"axis","minecraft:stone_stairs":"facing"}
+debug_stick_state {}
+entity_data {id:"minecraft:pig",Health:5.0f,NoAI:1b}
+entity_data {id:"pig"}
+bucket_entity_data {NoAI:1b,Health:3.0f}
+bucket_entity_data {}
+block_entity_data {id:"minecraft:chest",Items:[]}
+block_entity_data {id:"minecraft:sign",front_text:{messages:["","","",""]}}
+instrument "minecraft:ponder_goat_horn"
+instrument {sound_event:"minecraft:item.goat_horn.sound.0",use_duration:7.0f,range:256.0f,description:"Desc"}
+instrument {sound_event:{sound_id:"x:y"},use_duration:1.0f,range:2.0f,durability_damage:3,description:{translate:"d"}}
+provides_trim_material "minecraft:iron"
+provides_trim_material {palette_id:"minecraft:p",description:"P"}
+ominous_bottle_amplifier 3
+ominous_bottle_amplifier 0
+jukebox_playable "minecraft:13"
+provides_banner_patterns "#minecraft:pattern_item/flower"
+provides_banner_patterns ["minecraft:creeper"]
+provides_banner_patterns []
+recipes ["minecraft:stone_bricks","minecraft:oak_planks"]
+recipes []
+lodestone_tracker {}
+lodestone_tracker {target:{dimension:"minecraft:overworld",pos:[I;1,-64,3]},tracked:0b}
+lodestone_tracker {target:{dimension:"minecraft:the_nether",pos:[I;-33554432,2047,33554431]}}
+firework_explosion {shape:"star",colors:[I;1,2],fade_colors:[I;3],has_trail:1b,has_twinkle:1b}
+firework_explosion {shape:"small_ball"}
+fireworks {flight_duration:2b,explosions:[{shape:"creeper"}]}
+fireworks {}
+fireworks {flight_duration:-1b}
+profile "Notch"
+profile {name:"Notch",id:[I;1,2,3,4],properties:[{name:"textures",value:"abc",signature:"sig"}]}
+profile {id:[I;1,2,3,4]}
+profile {name:"x",texture:"minecraft:skin",model:"slim",cape:"minecraft:cape",elytra:"minecraft:ely"}
+profile {name:"a",properties:{textures:["v1","v2"],other:["o"]}}
+profile {name:"b",id:[I;0,0,0,7],properties:[{name:"t",value:"1"},{name:"u",value:"2"},{name:"t",value:"3"}]}
+profile {}
+note_block_sound "minecraft:block.note_block.harp"
+banner_patterns [{pattern:"minecraft:creeper",color:"lime"},{pattern:{asset_id:"minecraft:x",translation_key:"t.k"},color:"red"}]
+banner_patterns []
+base_color "blue"
+pot_decorations {}
+pot_decorations {back:{id:"minecraft:brick"},front:"minecraft:angler_pottery_sherd",left:{id:"minecraft:brick",count:2}}
+container []
+container [{slot:0,item:{id:"minecraft:stone",count:3}},{slot:5,item:"minecraft:dirt"},{slot:2,item:{id:"minecraft:diamond_sword",components:{"minecraft:damage":5}}}]
+container [{slot:1,item:{id:"minecraft:stone"}},{slot:1,item:{id:"minecraft:dirt"}}]
+block_state {facing:"north",half:"top"}
+block_state {}
+bees [{entity_data:{id:"minecraft:bee",Health:10.0f},ticks_in_hive:5,min_ticks_in_hive:600}]
+bees []
+sulfur_cube_content {id:"minecraft:stone"}
+lock {items:"minecraft:stone"}
+lock {}
+container_loot {loot_table:"minecraft:chests/simple_dungeon"}
+container_loot {loot_table:"minecraft:chests/simple_dungeon",seed:123456789012L}
+break_sound "minecraft:item.shield.break"
+break_sound {sound_id:"minecraft:x",range:5.0f}
+break_sound {sound_id:"minecraft:y"}
+compostable {layers:3}
+compostable {layers:"minecraft:x"}
+cooking_fuel {burn_time:200,speed_multiplier:1.5f}
+cooking_fuel {burn_time:"minecraft:a",speed_multiplier:"minecraft:b"}
+brewing_fuel {uses:20,speed_multiplier:1.0f}
+mob_visibility {targeting_entity_types:"#minecraft:skeletons",visibility:0.5f}
+mob_visibility {targeting_entity_types:["minecraft:zombie"],visibility:10.0f}
+sign_text_front {messages:["a","b",{text:"c"},""]}
+sign_text_front {messages:["a","b","c","d"],filtered_messages:["a","x","c","d"],color:"red",has_glowing_text:1b}
+sign_text_back {messages:["","","",""],filtered_messages:["","","",""]}
+waxed {}
+lock {items:["minecraft:stone","minecraft:dirt"],count:{min:1,max:5}}
+lock {count:3}
+lock {count:{min:2,max:2},components:{"minecraft:damage":0}}
+lock {count:{min:7}}
+lock {count:{}}
+lock {count:{min:5,max:1}}
+lock {items:"#minecraft:logs",predicates:{}}
+damage 1
+damage 1024
+lore ["",{translate:"item.minecraft.stone"},{text:"x",color:"red",bold:1b,extra:["y"]}]
+lore [{text:"a",underlined:1b,strikethrough:0b,obfuscated:1b,font:"minecraft:uniform",insertion:"ins",shadow_color:-1}]
+can_break {blocks:["minecraft:stone","minecraft:dirt"],state:{facing:"north",half:{min:"bottom",max:"top"}}}
+can_break [{nbt:{a:1b,b:[I;1,2],c:"x y",d:2.5d,e:1.0E10f,f:{},g:[],h:-3L,i:7s}}]
+can_break [{}]
+tooltip_display {hide_tooltip:0b,hidden_components:["minecraft:enchantments","minecraft:trim","minecraft:enchantments"]}
+repair_cost 2147483647
+repair_cost 1025
+damage_resistant {types:"#minecraft:is_explosion"}
+weapon {item_damage_per_attack:0,disable_blocking_for_seconds:0.0f}
+weapon {item_damage_per_attack:1,disable_blocking_for_seconds:-0.0f}
+death_protection {death_effects:[{type:"minecraft:remove_effects",effects:["minecraft:poison","minecraft:wither"]},{type:"minecraft:teleport_randomly",diameter:8.0f},{type:"minecraft:play_sound",sound:"minecraft:item.totem.use"}]}
+blocks_attacks {bypassed_by:"#minecraft:bypasses_shield",block_sound:"minecraft:item.shield.block",disabled_sound:{sound_id:"minecraft:x",range:4.0f}}
+blocks_attacks {damage_reductions:[{type:["minecraft:arrow","minecraft:trident"],base:1.0f,factor:0.25f,horizontal_blocking_angle:90.0f}]}
+interact_animation {type:"whack"}
+interact_animation {type:"stab"}
+interact_animation {type:"none",duration:20}
+villager_food {nutrition:0}
+villager_food {nutrition:12}
+stored_enchantments {}
+stored_enchantments {"minecraft:sharpness":5,"minecraft:unbreaking":3,"minecraft:efficiency":255}
+map_decorations {"":{type:"minecraft:banner_white",x:-1.0E10d,z:3.25d,rotation:-90.5f}}
+charged_projectiles [{id:"minecraft:arrow",components:{"minecraft:potion_contents":{potion:"minecraft:swiftness"}}}]
+bundle_contents [{id:"minecraft:stone",count:99,components:{"minecraft:damage":3,"!minecraft:max_stack_size":{}}}]
+suspicious_stew_effects [{id:"minecraft:saturation",duration:7},{id:"minecraft:saturation",duration:160}]
+written_book_content {title:"",author:"",generation:3,pages:[]}
+trim {material:"minecraft:netherite",pattern:"minecraft:silence"}
+debug_stick_state {"minecraft:redstone_wire":"power"}
+bucket_entity_data {Age:-1,Variant:3,BucketVariantTag:65536,Name:"x"}
+block_entity_data {id:"minecraft:beehive",bees:[]}
+block_entity_data {id:"minecraft:furnace",CookTime:3s,BurnTime:5s,custom:{a:[B;1b,2b]}}
+recipes ["minecraft:a/b"]
+lodestone_tracker {tracked:1b}
+firework_explosion {shape:"burst",colors:[I;16711680],has_trail:0b}
+firework_explosion {shape:"creeper",fade_colors:[I;0,-1]}
+firework_explosion {shape:"large_ball",colors:[I;],fade_colors:[I;]}
+note_block_sound "minecraft:entity.creeper.primed"
+note_block_sound "custom:x/y.z"
+banner_patterns [{pattern:"minecraft:stripe_top",color:"white"},{pattern:"minecraft:flower",color:"black"},{pattern:"minecraft:globe",color:"light_blue"}]
+bees [{entity_data:{id:"minecraft:bee"},ticks_in_hive:0,min_ticks_in_hive:0},{entity_data:{id:"minecraft:bee",CustomName:"b"},ticks_in_hive:-1,min_ticks_in_hive:2147483647}]
+sulfur_cube_content {id:"minecraft:diamond",count:5}
+sulfur_cube_content {id:"minecraft:arrow",count:64,components:{"minecraft:damage":1}}
+container_loot {loot_table:"custom:x",seed:0L}
+container_loot {loot_table:"minecraft:chests/end_city_treasure",seed:-1L}
+brewing_fuel {uses:1,speed_multiplier:2.5f}
+sign_text_back {messages:["a",{text:"b",color:"blue"},"",""],color:"red",has_glowing_text:1b}
+sign_text_back {messages:["","","",""]}
+sign_text_back {messages:["1","2","3","4"],filtered_messages:["","","","5"],color:"black",has_glowing_text:0b}
+tooltip_style "custom:style"
+tooltip_style "a"
+ominous_bottle_amplifier 0
+ominous_bottle_amplifier 3
+ominous_bottle_amplifier 4
+dyed_color 0
+dyed_color -1
+dyed_color [0.5f,0.25f,1.0f]
+map_id -5
+map_id 0
+// direct holders and stream-only shapes
+@hex jukebox_playable 00
+@hex painting/variant 00 01 01 0b6d696e6563726166743a78 00 00
+@hex painting/variant 00 02 03 0b6d696e6563726166743a78 0108000141 0108000142
+@hex break_sound 00 0b6d696e6563726166743a7a 00
+@hex break_sound 00 0b6d696e6563726166743a7a 01 41000000
+@hex instrument 00 00 0b6d696e6563726166743a7a 00 40e00000 43800000 05 08000141
+@hex provides_trim_material 00 0b6d696e6563726166743a7a 08000141
+// fireworks flight durations outside a byte
+@hex fireworks 00 00
+@hex fireworks 8002 00
+@hex fireworks ff01 00
+@hex fireworks ffffffff0f 00
+@hex fireworks 80feffff0f 00
+// effect amplifier clamp
+@hex potion_contents 00 00 01 02 8002 0a 01 01 01 00 00
+@hex potion_contents 00 00 01 02 ffffffff0f 0a 00 01 01 00 00
+// bools: any non-zero byte
+@hex enchantment_glint_override 02
+@hex enchantment_glint_override ff
+// identifiers
+@hex item_model 05 73746f6e65
+@hex item_model 0a 6d696e6563726166743a
+@hex item_model 03 413a42
+// enchantment levels
+@hex enchantments 02 00 05 00 07
+@hex enchantments 01 00 00
+@hex enchantments 01 00 8002
+// profile partial with nothing
+@hex profile 00 00 00 00 00 00 00 00
+@hex profile 01 0000000000000001 0000000000000002 04 41424344 00 00 00 00 00
+// decode errors
+@hex max_stack_size 00 00
+@hex enchantments 01 ffff
+@hex custom_name 00
+@hex lore 8102
+// equality pairs
+@eq enchantments 02 00 05 01 03 | 02 01 03 00 05
+@eq enchantments 01 00 05 | 01 00 04
+@eq block_state 02 0161 0162 0163 0164 | 02 0163 0164 0161 0162
+@eq tooltip_display 00 02 03 0b | 00 02 0b 03
+@eq custom_name 08 0001 41 | 0a 08 0004 74657874 0001 41 00
+@eq lore 01 08 0001 41 | 01 08 0001 42
+@eq fireworks 00 00 | 80feffff0f 00
+// float edge cases: NaN, -0.0, infinities against float ranges
+@hex minimum_attack_charge 7fc00000
+@hex minimum_attack_charge 80000000
+@hex minimum_attack_charge 3f800001
+@hex potion_duration_scale 7f800000
+@hex potion_duration_scale 7f800001
+@hex potion_duration_scale 80000000
+@hex potion_duration_scale 00000001
+@hex use_effects 00 01 7fc00000
+@hex use_effects 00 01 3e4ccccd
+@hex use_effects 00 01 3e4cccce
+@hex attack_range 00000000 40400000 00000000 40a00000 3e99999a 3f800000
+@hex attack_range 80000000 40400000 00000000 40a00000 3e99999a 3f800000
+@hex attack_range 00000000 7fc00000 00000000 40a00000 3e99999a 3f800000
+@hex food 00 7fc00000 00
+@hex food ffffffff0f 00000000 00
+@hex consumable bfcccccd 01 00 00 01 00
+@hex consumable 3fcccccd 01 bf05 01 00
+@hex weapon 01 80000000
+@hex tool 00 7fc00000 01 01
+@hex tool 01 00 01 00 01 bf800000 00 3f800000 01 01
+@hex custom_model_data 01 7f800000 00 00 01 ffffffff
+@hex mob_visibility 00 41200000
+@hex mob_visibility 00 41200001
+@hex dyed_color ffffffff
+@hex map_id ffffffff0f
+// string limits
+@hex writable_book_content 01 0141 00
+@hex writable_book_content 01 0141 01 0142
+@hex written_book_content 0141 00 0142 00 00 00
+@hex written_book_content 21 414141414141414141414141414141414141414141414141414141414141414141 00 0142 00 00 00
+@hex profile 01 0000000000000001 0000000000000002 11 4141414141414141414141414141414141 00 00 00 00 00
+@hex profile 00 01 0820 00 00 00 00 00 00
+// NBT inside components
+@hex custom_data 0a 08 0001 61 08 0001 62 08 0001 61 08 0001 63 00
+@hex custom_data 0a 09 0001 6c 0a 00000002 01 0000 01 00 08 0000 0001 41 00 00
+@hex custom_data 08 0001 41
+@hex custom_data 0a 0b 0001 61 00000002 00000001 00000002 0c 0001 62 00000001 0000000000000005 07 0001 63 00000002 0102 00
+@hex custom_data 0a 05 0001 66 7fc00000 06 0001 64 8000000000000000 00
+@hex custom_name 0a 08 0004 74657874 0001 41 09 0005 6578747261 08 00000001 0001 42 00
+@hex custom_name 09 08 00000002 0001 41 0001 42
+@hex custom_name 0a 08 0009 7472616e736c617465 0001 74 09 0004 77697468 03 00000002 00000001 00000002 00
+@hex custom_name 0a 08 0004 74657874 0000 01 0004 626f6c64 02 00
+@hex custom_name 0a 08 0004 74657874 0000 01 0004 626f6c64 01 08 0005 636f6c6f72 0007 23464630304141 00
+@hex custom_name 0a 08 0004 74657874 0000 08 0005 636f6c6f72 0004 626c7565 00
+@hex custom_name 0a 08 0004 74657874 0000 08 0005 636f6c6f72 0005 626c756578 00
+@hex custom_name 0a 08 0004 74657874 0001 41 08 0004 74657874 0001 42 00
+@hex custom_name 0a 08 0004 74797065 0004 74657874 08 0004 74657874 0001 41 00
+@hex custom_name 0a 08 0004 74797065 0007 6b657962696e64 08 0004 74657874 0001 41 00
+// MobEffectInstance.equals ignores the hidden effect; PotionContents.customEffects() drops it
+@hex potion_contents 00000102010101000001020a0101010000
+@hex potion_contents 00000102010101000001020a0101010100020a01010100 00
+@eq potion_contents 00000102010101000001020a0101010000 | 000001020101010000 00 00
+@eq potion_contents 00000102010101000001020a0101010000 | 000001020101010000 01 030a01010100 00
+@eq potion_contents 000001020101010000 00 00 | 000001020201010000 00 00
+@eq consumable 3fcccccd 01 bf05 01 01 00 01 03 01 01 01 00 00 01 02 0a 01 01 01 00 3f800000 | 3fcccccd 01 bf05 01 01 00 01 03 01 01 01 00 00 00 3f800000
+@hex consumable 3fcccccd 01 bf05 01 01 00 01 03 01 01 01 00 00 01 02 0a 01 01 01 00 3f800000
+@hex consumable 3fcccccd 01 bf05 01 01 00 01 03 01 01 01 00 00 00 3f800000
+// EntityType.STREAM_CODEC: an unknown id is minecraft:pig
+@hex entity_data cf01 0a 00
+@hex entity_data 65 0a 00
+@hex entity_data ffffffff0f 0a 08 0004 4e616d65 0001 41 00
+@hex entity_data a001 0a 01 0002 4e41 01 00
+// ItemEnchantments: a later entry replaces, the constructor checks the final levels
+@hex enchantments 02 00 9405 00 07
+@hex enchantments 02 00 07 00 9405
+@hex enchantments 02 00 00 01 ff01
+// HolderGetter.get: tags update_tags did not bind and keys the registry does not hold
+@hex damage_resistant 00 11 6d696e6563726166743a69735f66697275
+@hex damage_resistant 00 10 6d696e6563726166743a69735f66697265
+@hex repairable 00 1e 6d696e6563726166743a73746f6e655f746f6f6c5f6d6174647269616c73
+@hex repairable 00 1e 6d696e6563726166743a73746f6e655f746f6f6c5f6d6174657269616c73
+@hex provides_banner_patterns 00 1d 6d696e6563726166743a7061747465726e5f6974656d2f666c6f776576
+@hex provides_banner_patterns 00 1d 6d696e6563726166743a7061747465726e5f6974656d2f666c6f776572
+@hex custom_name 0a 0a 000b636c69636b5f6576656e74 08 00066469616c6f67 00166d696e6563726166743a7365727665725f6c696e6b73 08 0006616374696f6e 000b73686f775f6469616c6f67 00 08 000474657874 000163 00
+@hex custom_name 0a 0a 000b636c69636b5f6576656e74 08 00066469616c6f67 00166d696e6563726166743a7365727665725f6c696e6b7a 08 0006616374696f6e 000b73686f775f6469616c6f67 00 08 000474657874 000163 00
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:damage":{durability:{min:1,max:5},damage:3}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:damage":{durability:{min:1,max:5},damage:3}}}
+can_place_on {blocks:"minecraft:chest",predicates:{damage:{}}}
+lock {items:"minecraft:stone",predicates:{damage:{}}}
+can_place_on {blocks:"minecraft:chest",predicates:{damage:{durability:{},damage:{min:2,max:2}}}}
+lock {items:"minecraft:stone",predicates:{damage:{durability:{},damage:{min:2,max:2}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:enchantments":[{enchantments:"minecraft:sharpness",levels:{min:1}},{levels:2},{}],stored_enchantments:[{enchantments:["minecraft:mending","unbreaking"]},{enchantments:"#minecraft:curse"}]}}
+lock {items:"minecraft:stone",predicates:{"minecraft:enchantments":[{enchantments:"minecraft:sharpness",levels:{min:1}},{levels:2},{}],stored_enchantments:[{enchantments:["minecraft:mending","unbreaking"]},{enchantments:"#minecraft:curse"}]}}
+can_place_on {blocks:"minecraft:chest",predicates:{enchantments:[]}}
+lock {items:"minecraft:stone",predicates:{enchantments:[]}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:potion_contents":{potions:["minecraft:swiftness","minecraft:long_swiftness"],effects:{contains:[{"minecraft:speed":{amplifier:1,duration:{min:20,max:200},ambient:1b,visible:0b}}],count:[{test:{"minecraft:poison":{}},count:{min:1}}],size:{max:3}}}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:potion_contents":{potions:["minecraft:swiftness","minecraft:long_swiftness"],effects:{contains:[{"minecraft:speed":{amplifier:1,duration:{min:20,max:200},ambient:1b,visible:0b}}],count:[{test:{"minecraft:poison":{}},count:{min:1}}],size:{max:3}}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{potion_contents:{potions:"#minecraft:tradeable",effects:{}}}}
+lock {items:"minecraft:stone",predicates:{potion_contents:{potions:"#minecraft:tradeable",effects:{}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{potion_contents:{effects:{size:{},contains:[]}}}}
+lock {items:"minecraft:stone",predicates:{potion_contents:{effects:{size:{},contains:[]}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{custom_data:{a:1b,b:"x",c:[1,2,3]}}}
+lock {items:"minecraft:stone",predicates:{custom_data:{a:1b,b:"x",c:[1,2,3]}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:container":{items:{contains:[{items:"minecraft:stone",count:{min:2}},{items:"#minecraft:logs",components:{"minecraft:damage":1},predicates:{"minecraft:damage":{damage:0}}}],count:[{test:{},count:3}],size:{}}}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:container":{items:{contains:[{items:"minecraft:stone",count:{min:2}},{items:"#minecraft:logs",components:{"minecraft:damage":1},predicates:{"minecraft:damage":{damage:0}}}],count:[{test:{},count:3}],size:{}}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{bundle_contents:{items:{size:2}}}}
+lock {items:"minecraft:stone",predicates:{bundle_contents:{items:{size:2}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{bundle_contents:{items:{}},container:{}}}
+lock {items:"minecraft:stone",predicates:{bundle_contents:{items:{}},container:{}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:firework_explosion":{shape:"star",has_twinkle:1b}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:firework_explosion":{shape:"star",has_twinkle:1b}}}
+can_place_on {blocks:"minecraft:chest",predicates:{firework_explosion:{}}}
+lock {items:"minecraft:stone",predicates:{firework_explosion:{}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:fireworks":{explosions:{contains:[{shape:"creeper"},{has_trail:0b}],count:[{test:{shape:"burst"},count:{max:4}}]},flight_duration:{min:1,max:3}}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:fireworks":{explosions:{contains:[{shape:"creeper"},{has_trail:0b}],count:[{test:{shape:"burst"},count:{max:4}}]},flight_duration:{min:1,max:3}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{fireworks:{flight_duration:2}}}
+lock {items:"minecraft:stone",predicates:{fireworks:{flight_duration:2}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:writable_book_content":{pages:{contains:["hello","\u00e9"],count:[{test:"x",count:{}}]}}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:writable_book_content":{pages:{contains:["hello","\u00e9"],count:[{test:"x",count:{}}]}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:written_book_content":{pages:{contains:["plain",{text:"x",color:"red"}]},author:"a",title:"t",generation:{min:0,max:2},resolved:1b}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:written_book_content":{pages:{contains:["plain",{text:"x",color:"red"}]},author:"a",title:"t",generation:{min:0,max:2},resolved:1b}}}
+can_place_on {blocks:"minecraft:chest",predicates:{written_book_content:{generation:{}}}}
+lock {items:"minecraft:stone",predicates:{written_book_content:{generation:{}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:attribute_modifiers":{modifiers:{contains:[{attribute:"minecraft:attack_damage",id:"foo:bar",amount:{min:1.5d,max:3.0d},operation:"add_value",slot:"mainhand"},{amount:2.5d},{amount:{min:-0.0d,max:0.0d}},{amount:{}},{amount:{min:2.0d,max:2.0d}},{amount:{max:7}}],count:[{test:{slot:"armor",operation:"add_multiplied_total"},count:{min:0}}]}}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:attribute_modifiers":{modifiers:{contains:[{attribute:"minecraft:attack_damage",id:"foo:bar",amount:{min:1.5d,max:3.0d},operation:"add_value",slot:"mainhand"},{amount:2.5d},{amount:{min:-0.0d,max:0.0d}},{amount:{}},{amount:{min:2.0d,max:2.0d}},{amount:{max:7}}],count:[{test:{slot:"armor",operation:"add_multiplied_total"},count:{min:0}}]}}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:trim":{material:"minecraft:gold",pattern:["minecraft:coast","minecraft:dune"]}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:trim":{material:"minecraft:gold",pattern:["minecraft:coast","minecraft:dune"]}}}
+can_place_on {blocks:"minecraft:chest",predicates:{trim:{}}}
+lock {items:"minecraft:stone",predicates:{trim:{}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:jukebox_playable":{song:"minecraft:cat"}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:jukebox_playable":{song:"minecraft:cat"}}}
+can_place_on {blocks:"minecraft:chest",predicates:{jukebox_playable:{}}}
+lock {items:"minecraft:stone",predicates:{jukebox_playable:{}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:villager/variant":["minecraft:plains","minecraft:desert"]}}
+lock {items:"minecraft:stone",predicates:{"minecraft:villager/variant":["minecraft:plains","minecraft:desert"]}}
+can_place_on {blocks:"minecraft:chest",predicates:{"villager/variant":"minecraft:taiga"}}
+lock {items:"minecraft:stone",predicates:{"villager/variant":"minecraft:taiga"}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:max_damage":{},"minecraft:enchantment_glint_override":{x:1}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:max_damage":{},"minecraft:enchantment_glint_override":{x:1}}}
+can_place_on {blocks:"minecraft:chest",predicates:{"minecraft:creative_slot_lock":{}}}
+lock {items:"minecraft:stone",predicates:{"minecraft:creative_slot_lock":{}}}
+can_place_on {blocks:"minecraft:chest",predicates:{max_damage:{},damage:{damage:1},"minecraft:custom_name":{}}}
+lock {items:"minecraft:stone",predicates:{max_damage:{},damage:{damage:1},"minecraft:custom_name":{}}}
+can_place_on {blocks:"minecraft:chest",predicates:{}}
+lock {items:"minecraft:stone",predicates:{}}
+can_break [{predicates:{damage:{damage:1}}},{blocks:"minecraft:stone",components:{"minecraft:max_damage":5},predicates:{max_damage:{}}}]
+lock {predicates:{"bundle_contents":{items:{contains:[{predicates:{"container":{items:{size:{min:1,max:1}}}}}]}}}}
+lock {count:{min:1,max:64},predicates:{container:{items:{count:[{test:{items:"#minecraft:logs",predicates:{"minecraft:enchantments":[{levels:{min:1,max:3}}]}},count:{min:1}}]}}}}
+enchantments {"sharpness":1,"minecraft:sharpness":2}
+lock {predicates:{potion_contents:{effects:{contains:[{"speed":{},"minecraft:speed":{amplifier:1}}]}}}}
+lock {predicates:{"damage":{},"minecraft:damage":{damage:1}}}
+lock {predicates:{"minecraft:damage":{durability:{min:5,max:1}}}}
+lock {predicates:{"minecraft:nonexistent":{}}}
+lock {predicates:{"minecraft:max_damage":1}}
+@hex can_place_on 01000000000100030a00
+@hex can_place_on 01000000000100030300000001
+@hex can_place_on 01000000000201000a0001000a00
+@hex can_place_on 010000000001010f0a00
+@hex can_place_on 010000000001007a0a00
+@hex can_place_on 01000000000200020a0000020a00
+@hex can_place_on 01000000000101000a00
+@hex can_place_on 01000000000101000300000001
+@hex can_place_on 01000000000100140a00
+@hex can_place_on 010000000001002a0a030001710000000300
+@hex can_place_on 010000000001010e0800106d696e6563726166743a706c61696e73
+@hex can_place_on 010000000001010e080006706c61696e73
+@hex can_place_on 010000000001010e08000e6d696e6563726166743a6e6f7065
+@hex can_place_on 010000000001010e09080000000100106d696e6563726166743a706c61696e73
+@hex can_place_on 01000000004000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a00
+@hex can_place_on 01000000004100020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a0000020a00
+@hex can_place_on 01000000000200020a00
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a00000001060006616d6f756e743ff0000000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a00000001030006616d6f756e7400000003000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a00000001010006616d6f756e7405000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a00000001050006616d6f756e7440200000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a00000001040006616d6f756e740000010000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696e80000000000000000600036d6178000000000000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696e00000000000000000600036d6178800000000000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696e7ff80000000000000600036d61783ff000000000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696e3ff00000000000000600036d61787ff800000000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696e7ff80000000000000600036d61787ff800000000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696e7ff00000000000000600036d61787ff000000000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696efe37e43c8800759c0600036d61787e37e43c8800759c00000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696e40080000000000000600036d6178400000000000000000000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740800036d696e00017800000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a00000001080006616d6f756e740003312e30000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e740600036d696e40000000000000000300056f746865720000000100000000
+@hex can_place_on 010000000001010b0a0a00096d6f64696669657273090008636f6e7461696e730a000000010a0006616d6f756e7400000000
+@hex can_place_on 01000000000101000a03000664616d6167650000000500
+@hex can_place_on 01000000000101000a06000664616d616765400599999999999a00
+@hex can_place_on 01000000000101000a04000664616d616765000001000000000700
+@hex can_place_on 01000000000101000a0a000664616d6167650300036d696e000000030300036d6178000000030000
+@hex can_place_on 01000000000101000a0a000664616d6167650300036d696e000000040300036d6178000000030000
+@hex can_place_on 01000000000101000a0a000664616d6167650300036d6178ffffffff0000
+@hex can_place_on 01000000000101000a08000664616d61676500013500
+@hex can_place_on 01000000000101000a09000664616d616765030000000000
+@hex can_place_on 01000000000101060a0a00056974656d73090008636f6e7461696e730a000000000000
+@hex can_place_on 01000000000101060a0a00056974656d73090008636f6e7461696e7300000000000000
+@hex can_place_on 01000000000101060a0a00056974656d73090005636f756e740a000000010a00047465737400000000
+@hex can_place_on 01000000000101060a0a00056974656d73090005636f756e740a00000001030005636f756e7400000001000000
+@hex can_place_on 01000000000101060a0a00056974656d73090005636f756e740a000000010a00047465737400030005636f756e7400000001000000
+@hex can_place_on 01000000000101060a0a00056974656d730b0008636f6e7461696e7300000001000000050000
+@hex can_place_on 01000000000101060a0a00056974656d7308000473697a650001780000
+@hex can_place_on 01000000000101060a0300056974656d730000000100
+@hex lock 0a0a000a636f6d706f6e656e747303000664616d616765000000010300106d696e6563726166743a64616d616765000000020000
+@hex lock 0a0a000a636f6d706f6e656e74730a00166d696e6563726166743a656e6368616e746d656e747303000973686172706e657373000000010300136d696e6563726166743a73686172706e65737300000002000000
+@hex lock 0a0a000a636f6d706f6e656e74730a00166d696e6563726166743a656e6368616e746d656e747303000973686172706e6573730000000103000f6d696e6563726166743a736d69746500000002000000
+@hex debug_stick_state 0a0800076f616b5f6c6f670004617869730800116d696e6563726166743a6f616b5f6c6f6700046178697300
+@hex debug_stick_state 0a0800076f616b5f6c6f670004617869730800136d696e6563726166743a62697263685f6c6f6700046178697300
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000664616d616765000000030a00072164616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a00072164616d6167650003000664616d616765000000030000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000664616d616765000000030a0011216d696e6563726166743a64616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0011216d696e6563726166743a64616d6167650003000664616d616765000000030000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300106d696e6563726166743a64616d616765000000030a00072164616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a00072164616d616765000300106d696e6563726166743a64616d616765000000030000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300106d696e6563726166743a64616d616765000000030a0011216d696e6563726166743a64616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0011216d696e6563726166743a64616d616765000300106d696e6563726166743a64616d616765000000030000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000a6d61785f64616d616765000000090a000b216d61785f64616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000b216d61785f64616d6167650003000a6d61785f64616d616765000000090000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000a6d61785f64616d616765000000090a0015216d696e6563726166743a6d61785f64616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0015216d696e6563726166743a6d61785f64616d6167650003000a6d61785f64616d616765000000090000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300146d696e6563726166743a6d61785f64616d616765000000090a000b216d61785f64616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000b216d61785f64616d616765000300146d696e6563726166743a6d61785f64616d616765000000090000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300146d696e6563726166743a6d61785f64616d616765000000090a0015216d696e6563726166743a6d61785f64616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0015216d696e6563726166743a6d61785f64616d616765000300146d696e6563726166743a6d61785f64616d616765000000090000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000b7265706169725f636f7374000000020a000c217265706169725f636f7374000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000c217265706169725f636f73740003000b7265706169725f636f7374000000020000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000b7265706169725f636f7374000000020a0016216d696e6563726166743a7265706169725f636f7374000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0016216d696e6563726166743a7265706169725f636f73740003000b7265706169725f636f7374000000020000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300156d696e6563726166743a7265706169725f636f7374000000020a000c217265706169725f636f7374000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000c217265706169725f636f7374000300156d696e6563726166743a7265706169725f636f7374000000020000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300156d696e6563726166743a7265706169725f636f7374000000020a0016216d696e6563726166743a7265706169725f636f7374000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0016216d696e6563726166743a7265706169725f636f7374000300156d696e6563726166743a7265706169725f636f7374000000020000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800067261726974790004726172650a000721726172697479000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000721726172697479000800067261726974790004726172650000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800067261726974790004726172650a0011216d696e6563726166743a726172697479000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0011216d696e6563726166743a726172697479000800067261726974790004726172650000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800106d696e6563726166743a7261726974790004726172650a000721726172697479000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000721726172697479000800106d696e6563726166743a7261726974790004726172650000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800106d696e6563726166743a7261726974790004726172650a0011216d696e6563726166743a726172697479000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0011216d696e6563726166743a726172697479000800106d696e6563726166743a7261726974790004726172650000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000b756e627265616b61626c65000a000c21756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000c21756e627265616b61626c65000a000b756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000b756e627265616b61626c65000a0016216d696e6563726166743a756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0016216d696e6563726166743a756e627265616b61626c65000a000b756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a00156d696e6563726166743a756e627265616b61626c65000a000c21756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000c21756e627265616b61626c65000a00156d696e6563726166743a756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a00156d696e6563726166743a756e627265616b61626c65000a0016216d696e6563726166743a756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0016216d696e6563726166743a756e627265616b61626c65000a00156d696e6563726166743a756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000e6d61785f737461636b5f73697a65000000050a000f216d61785f737461636b5f73697a65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000f216d61785f737461636b5f73697a650003000e6d61785f737461636b5f73697a65000000050000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000e6d61785f737461636b5f73697a65000000050a0019216d696e6563726166743a6d61785f737461636b5f73697a65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0019216d696e6563726166743a6d61785f737461636b5f73697a650003000e6d61785f737461636b5f73697a65000000050000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300186d696e6563726166743a6d61785f737461636b5f73697a65000000050a000f216d61785f737461636b5f73697a65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000f216d61785f737461636b5f73697a65000300186d696e6563726166743a6d61785f737461636b5f73697a65000000050000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300186d696e6563726166743a6d61785f737461636b5f73697a65000000050a0019216d696e6563726166743a6d61785f737461636b5f73697a65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0019216d696e6563726166743a6d61785f737461636b5f73697a65000300186d696e6563726166743a6d61785f737461636b5f73697a65000000050000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747308000b637573746f6d5f6e616d6500016e0a000c21637573746f6d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000c21637573746f6d5f6e616d650008000b637573746f6d5f6e616d6500016e0000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747308000b637573746f6d5f6e616d6500016e0a0016216d696e6563726166743a637573746f6d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0016216d696e6563726166743a637573746f6d5f6e616d650008000b637573746f6d5f6e616d6500016e0000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800156d696e6563726166743a637573746f6d5f6e616d6500016e0a000c21637573746f6d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000c21637573746f6d5f6e616d65000800156d696e6563726166743a637573746f6d5f6e616d6500016e0000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800156d696e6563726166743a637573746f6d5f6e616d6500016e0a0016216d696e6563726166743a637573746f6d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0016216d696e6563726166743a637573746f6d5f6e616d65000800156d696e6563726166743a637573746f6d5f6e616d6500016e0000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800096974656d5f6e616d650001690a000a216974656d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000a216974656d5f6e616d65000800096974656d5f6e616d650001690000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800096974656d5f6e616d650001690a0014216d696e6563726166743a6974656d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0014216d696e6563726166743a6974656d5f6e616d65000800096974656d5f6e616d650001690000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800136d696e6563726166743a6974656d5f6e616d650001690a000a216974656d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000a216974656d5f6e616d65000800136d696e6563726166743a6974656d5f6e616d650001690000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800136d696e6563726166743a6974656d5f6e616d650001690a0014216d696e6563726166743a6974656d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0014216d696e6563726166743a6974656d5f6e616d65000800136d696e6563726166743a6974656d5f6e616d650001690000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747301001a656e6368616e746d656e745f676c696e745f6f76657272696465010a001b21656e6368616e746d656e745f676c696e745f6f76657272696465000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a001b21656e6368616e746d656e745f676c696e745f6f766572726964650001001a656e6368616e746d656e745f676c696e745f6f76657272696465010000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747301001a656e6368616e746d656e745f676c696e745f6f76657272696465010a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f766572726964650001001a656e6368616e746d656e745f676c696e745f6f76657272696465010000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730100246d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465010a001b21656e6368616e746d656e745f676c696e745f6f76657272696465000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a001b21656e6368616e746d656e745f676c696e745f6f76657272696465000100246d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465010000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730100246d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465010a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465000100246d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465010000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000664616d616765000000010a00072164616d616765000300106d696e6563726166743a64616d616765000000020000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a00072164616d6167650003000664616d616765000000010a0011216d696e6563726166743a64616d616765000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a00072164616d616765000300106d696e6563726166743a64616d616765000000030a0016216d696e6563726166743a756e627265616b61626c650003000a6d61785f64616d616765000000090800096974656d5f6e616d6500016908000b637573746f6d5f6e616d6500016e0300186d696e6563726166743a6d61785f737461636b5f73697a65000000050a000f216d61785f737461636b5f73697a65000a0016216d696e6563726166743a637573746f6d5f6e616d65000a000b756e627265616b61626c650003000b7265706169725f636f7374000000020000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300156d696e6563726166743a7265706169725f636f7374000000020300106d696e6563726166743a64616d6167650000000303000a6d61785f64616d616765000000090a000b216d61785f64616d616765000a0011216d696e6563726166743a64616d616765000800106d696e6563726166743a7261726974790004726172650000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0016216d696e6563726166743a7265706169725f636f7374000a000c21756e627265616b61626c65000800096974656d5f6e616d650001690300156d696e6563726166743a7265706169725f636f7374000000020a00156d696e6563726166743a756e627265616b61626c65000a000a216974656d5f6e616d65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800106d696e6563726166743a7261726974790004726172650a00072164616d616765000300186d696e6563726166743a6d61785f737461636b5f73697a65000000050800156d696e6563726166743a637573746f6d5f6e616d6500016e0a0016216d696e6563726166743a756e627265616b61626c65000a0016216d696e6563726166743a637573746f6d5f6e616d65000a00156d696e6563726166743a756e627265616b61626c65000a0014216d696e6563726166743a6974656d5f6e616d65000800096974656d5f6e616d650001690300106d696e6563726166743a64616d6167650000000303000a6d61785f64616d616765000000090a0011216d696e6563726166743a726172697479000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0011216d696e6563726166743a7261726974790003000e6d61785f737461636b5f73697a65000000050800136d696e6563726166743a6974656d5f6e616d6500016908000b637573746f6d5f6e616d6500016e03000a6d61785f64616d616765000000090a000a216974656d5f6e616d65000a000f216d61785f737461636b5f73697a65000a000c21637573746f6d5f6e616d65000a000b756e627265616b61626c65000a0016216d696e6563726166743a756e627265616b61626c65000800106d696e6563726166743a7261726974790004726172650000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730100246d696e6563726166743a656e6368616e746d656e745f676c696e745f6f766572726964650103000b7265706169725f636f7374000000020a000a216974656d5f6e616d65000a00072164616d6167650003000664616d616765000000030a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465000800096974656d5f6e616d650001690a00156d696e6563726166743a756e627265616b61626c65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000b7265706169725f636f7374000000020300146d696e6563726166743a6d61785f64616d616765000000090a00156d696e6563726166743a756e627265616b61626c65000a000c217265706169725f636f7374000a000c21756e627265616b61626c65000800096974656d5f6e616d650001690a00072164616d616765000300106d696e6563726166743a64616d616765000000030300186d696e6563726166743a6d61785f737461636b5f73697a65000000050000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730800136d696e6563726166743a6974656d5f6e616d650001690a0019216d696e6563726166743a6d61785f737461636b5f73697a65000300186d696e6563726166743a6d61785f737461636b5f73697a65000000050300146d696e6563726166743a6d61785f64616d616765000000090a000721726172697479000800106d696e6563726166743a72617269747900047261726508000b637573746f6d5f6e616d6500016e0000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730100246d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465010a000c21756e627265616b61626c65000a0019216d696e6563726166743a6d61785f737461636b5f73697a65000a000b756e627265616b61626c65000800096974656d5f6e616d6500016903000e6d61785f737461636b5f73697a65000000050800067261726974790004726172650000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747301001a656e6368616e746d656e745f676c696e745f6f76657272696465010300146d696e6563726166743a6d61785f64616d616765000000090300106d696e6563726166743a64616d616765000000030a000b216d61785f64616d616765000300156d696e6563726166743a7265706169725f636f7374000000020000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0016216d696e6563726166743a637573746f6d5f6e616d650008000b637573746f6d5f6e616d6500016e0800067261726974790004726172650a0015216d696e6563726166743a6d61785f64616d616765000a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f766572726964650003000a6d61785f64616d616765000000090100246d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465010000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000664616d616765000000030a0011216d696e6563726166743a64616d6167650008000b637573746f6d5f6e616d6500016e0800106d696e6563726166743a7261726974790004726172650a0016216d696e6563726166743a637573746f6d5f6e616d650001001a656e6368616e746d656e745f676c696e745f6f76657272696465010000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730300186d696e6563726166743a6d61785f737461636b5f73697a65000000050a0014216d696e6563726166743a6974656d5f6e616d65000800096974656d5f6e616d650001690a000b637573746f6d5f646174610300026b30000000000300026b31000000010300026b32000000020300026b33000000030300026b34000000040300026b35000000050300026b36000000060300026b37000000070300026b38000000080300026b39000000090300036b31300000000a0300036b31310000000b0300036b31320000000c0300036b31330000000d0300036b31340000000e0300036b31350000000f0300036b3136000000100300036b3137000000110300036b3138000000120300036b313900000013000a0019216d696e6563726166743a6d61785f737461636b5f73697a650003000664616d616765000000030a000b216d61785f64616d616765000a0011216d696e6563726166743a64616d616765000800067261726974790004726172650800156d696e6563726166743a637573746f6d5f6e616d6500016e0a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f766572726964650003000a6d61785f64616d616765000000090a0016216d696e6563726166743a7265706169725f636f7374000a00156d696e6563726166743a756e627265616b61626c65000a0011216d696e6563726166743a7261726974790001001a656e6368616e746d656e745f676c696e745f6f76657272696465010a0016216d696e6563726166743a637573746f6d5f6e616d65000a0016216d696e6563726166743a756e627265616b61626c650003000b7265706169725f636f7374000000020000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747303000664616d616765000000030800067261726974790004726172650a00156d696e6563726166743a756e627265616b61626c65000800096974656d5f6e616d650001690a000b637573746f6d5f646174610300026b30000000000300026b31000000010300026b32000000020300026b33000000030300026b34000000040300026b35000000050300026b36000000060300026b37000000070300026b38000000080300026b39000000090300036b31300000000a0300036b31310000000b0300036b31320000000c0300036b31330000000d0300036b31340000000e0300036b31350000000f0300036b3136000000100300036b3137000000110300036b3138000000120300036b3139000000130001001a656e6368616e746d656e745f676c696e745f6f76657272696465010a001b21656e6368616e746d656e745f676c696e745f6f76657272696465000300186d696e6563726166743a6d61785f737461636b5f73697a650000000508000b637573746f6d5f6e616d6500016e0a000c21637573746f6d5f6e616d65000a0011216d696e6563726166743a726172697479000a0014216d696e6563726166743a6974656d5f6e616d65000a0015216d696e6563726166743a6d61785f64616d616765000a0016216d696e6563726166743a7265706169725f636f7374000a0016216d696e6563726166743a756e627265616b61626c65000a0011216d696e6563726166743a64616d6167650003000a6d61785f64616d616765000000090300156d696e6563726166743a7265706169725f636f7374000000020a0019216d696e6563726166743a6d61785f737461636b5f73697a65000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a00156d696e6563726166743a756e627265616b61626c65000300146d696e6563726166743a6d61785f64616d616765000000090a001b21656e6368616e746d656e745f676c696e745f6f76657272696465000800156d696e6563726166743a637573746f6d5f6e616d6500016e0800067261726974790004726172650800136d696e6563726166743a6974656d5f6e616d650001690300106d696e6563726166743a64616d616765000000030a0014216d696e6563726166743a6974656d5f6e616d650001001a656e6368616e746d656e745f676c696e745f6f76657272696465010a000b637573746f6d5f646174610300026b30000000000300026b31000000010300026b32000000020300026b33000000030300026b34000000040300026b35000000050300026b36000000060300026b37000000070300026b38000000080300026b39000000090300036b31300000000a0300036b31310000000b0300036b31320000000c0300036b31330000000d0300036b31340000000e0300036b31350000000f0300036b3136000000100300036b3137000000110300036b3138000000120300036b313900000013000300156d696e6563726166743a7265706169725f636f7374000000020a000b216d61785f64616d616765000a000c21637573746f6d5f6e616d65000a000f216d61785f737461636b5f73697a65000a00072164616d616765000a000c21756e627265616b61626c650003000e6d61785f737461636b5f73697a65000000050a0016216d696e6563726166743a7265706169725f636f7374000a000721726172697479000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a000b756e627265616b61626c65000800136d696e6563726166743a6974656d5f6e616d650001690a0011216d696e6563726166743a64616d616765000a001b21656e6368616e746d656e745f676c696e745f6f76657272696465000a000b216d61785f64616d616765000300156d696e6563726166743a7265706169725f636f7374000000020800156d696e6563726166743a637573746f6d5f6e616d6500016e0a000f216d61785f737461636b5f73697a650003000664616d616765000000030a0016216d696e6563726166743a756e627265616b61626c65000a000b637573746f6d5f646174610300026b30000000000300026b31000000010300026b32000000020300026b33000000030300026b34000000040300026b35000000050300026b36000000060300026b37000000070300026b38000000080300026b39000000090300036b31300000000a0300036b31310000000b0300036b31320000000c0300036b31330000000d0300036b31340000000e0300036b31350000000f0300036b3136000000100300036b3137000000110300036b3138000000120300036b313900000013000a0016216d696e6563726166743a637573746f6d5f6e616d65000a000a216974656d5f6e616d650003000a6d61785f64616d616765000000090a000721726172697479000a000c217265706169725f636f73740008000672617269747900047261726501001a656e6368616e746d656e745f676c696e745f6f76657272696465010300186d696e6563726166743a6d61785f737461636b5f73697a65000000050000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e747301001a656e6368616e746d656e745f676c696e745f6f766572726964650103000b7265706169725f636f7374000000020800136d696e6563726166743a6974656d5f6e616d650001690a000b637573746f6d5f646174610300026b30000000000300026b31000000010300026b32000000020300026b33000000030300026b34000000040300026b35000000050300026b36000000060300026b37000000070300026b38000000080300026b39000000090300036b31300000000a0300036b31310000000b0300036b31320000000c0300036b31330000000d0300036b31340000000e0300036b31350000000f0300036b3136000000100300036b3137000000110300036b3138000000120300036b3139000000130003000664616d616765000000030a00156d696e6563726166743a756e627265616b61626c65000a0025216d696e6563726166743a656e6368616e746d656e745f676c696e745f6f76657272696465000a000f216d61785f737461636b5f73697a65000a0016216d696e6563726166743a637573746f6d5f6e616d65000a00072164616d616765000a000721726172697479000a000a216974656d5f6e616d65000800156d696e6563726166743a637573746f6d5f6e616d6500016e0a000b216d61785f64616d6167650003000a6d61785f64616d6167650000000903000e6d61785f737461636b5f73697a65000000050a0016216d696e6563726166743a756e627265616b61626c65000800106d696e6563726166743a7261726974790004726172650a0016216d696e6563726166743a7265706169725f636f7374000000000000
+@hex lock 0a0a000a636f6d706f6e656e74730900136d696e6563726166743a636f6e7461696e65720a00000001030004736c6f74000000000a00046974656d0800026964000f6d696e6563726166743a73746f6e650a000a636f6d706f6e656e74730a0011216d696e6563726166743a64616d616765000a000f216d61785f737461636b5f73697a65000300186d696e6563726166743a6d61785f737461636b5f73697a65000000050a001b21656e6368616e746d656e745f676c696e745f6f76657272696465000800096974656d5f6e616d650001690a0014216d696e6563726166743a6974656d5f6e616d650001001a656e6368616e746d656e745f676c696e745f6f76657272696465010800106d696e6563726166743a72617269747900047261726503000a6d61785f64616d616765000000090300106d696e6563726166743a64616d616765000000030800156d696e6563726166743a637573746f6d5f6e616d6500016e0a0016216d696e6563726166743a7265706169725f636f7374000a000c21756e627265616b61626c65000a000b637573746f6d5f646174610300026b30000000000300026b31000000010300026b32000000020300026b33000000030300026b34000000040300026b35000000050300026b36000000060300026b37000000070300026b38000000080300026b39000000090300036b31300000000a0300036b31310000000b0300036b31320000000c0300036b31330000000d0300036b31340000000e0300036b31350000000f0300036b3136000000100300036b3137000000110300036b3138000000120300036b313900000013000a0011216d696e6563726166743a7261726974790003000b7265706169725f636f7374000000020a000b756e627265616b61626c65000a000b216d61785f64616d616765000a000c21637573746f6d5f6e616d65000000000000
+lock {predicates:{custom_data:{a:1b}}}
+can_place_on {predicates:{custom_data:{a:1b}}}
+lock {predicates:{custom_data:{a:1.0E-5f,b:1.0E7d,c:123456.78d,d:-0.0f,e:-0.0d,f:3.4028235E38f,g:4.9E-324d,h:1.0E-45f,i:0.001d,j:1234567.0f,k:9999999.0d,l:1.0E-4d}}}
+can_place_on {predicates:{custom_data:{a:1.0E-5f,b:1.0E7d,c:123456.78d,d:-0.0f,e:-0.0d,f:3.4028235E38f,g:4.9E-324d,h:1.0E-45f,i:0.001d,j:1234567.0f,k:9999999.0d,l:1.0E-4d}}}
+lock {predicates:{custom_data:{b:-128b,s:-32768s,i:-2147483648,l:-9223372036854775808L,B:127b,S:32767s,I:2147483647,L:9223372036854775807L,z:0}}}
+can_place_on {predicates:{custom_data:{b:-128b,s:-32768s,i:-2147483648,l:-9223372036854775808L,B:127b,S:32767s,I:2147483647,L:9223372036854775807L,z:0}}}
+lock {predicates:{custom_data:{arr:[B;1B,-2B],ints:[I;1,-2,2147483647],longs:[L;5L,-6L],eb:[B;],ei:[I;],el:[L;]}}}
+can_place_on {predicates:{custom_data:{arr:[B;1B,-2B],ints:[I;1,-2,2147483647],longs:[L;5L,-6L],eb:[B;],ei:[I;],el:[L;]}}}
+lock {predicates:{custom_data:{list:[1b,2b],mixed:[1b,"a",{x:1},[I;1]],nested:[[[]],[{}]],empty:[],strs:["a","b"]}}}
+can_place_on {predicates:{custom_data:{list:[1b,2b],mixed:[1b,"a",{x:1},[I;1]],nested:[[[]],[{}]],empty:[],strs:["a","b"]}}}
+lock {predicates:{custom_data:{"true":1,"false":2,"1a":3,"a b":4,"\u00e9":5,_ok:7,".x":8,"a+b":9,"-a":10,"a.b":11,"TRUE":12}}}
+can_place_on {predicates:{custom_data:{"true":1,"false":2,"1a":3,"a b":4,"\u00e9":5,_ok:7,".x":8,"a+b":9,"-a":10,"a.b":11,"TRUE":12}}}
+lock {predicates:{custom_data:{s1:"\u0001\u001f\u007f",s2:"it's",s3:"say \"hi\"",s4:"both ' and \"",s5:"back\\slash",s6:"\b\t\n\f\r",s7:"\ud83d\ude00",s8:""}}}
+can_place_on {predicates:{custom_data:{s1:"\u0001\u001f\u007f",s2:"it's",s3:"say \"hi\"",s4:"both ' and \"",s5:"back\\slash",s6:"\b\t\n\f\r",s7:"\ud83d\ude00",s8:""}}}
+lock {predicates:{custom_data:{deep:{a:{b:{c:{d:[{e:[L;1L]}]}}}}}}}
+can_place_on {predicates:{custom_data:{deep:{a:{b:{c:{d:[{e:[L;1L]}]}}}}}}}
+lock {predicates:{custom_data:{x:1.0f,y:100.0d,z:1.0E10f,w:1.23456789E8d,v:0.1f,u:0.30000000000000004d}}}
+can_place_on {predicates:{custom_data:{x:1.0f,y:100.0d,z:1.0E10f,w:1.23456789E8d,v:0.1f,u:0.30000000000000004d}}}
+lock {predicates:{custom_data:{}}}
+can_place_on {predicates:{custom_data:{}}}
+lock {components:{"minecraft:can_place_on":{nbt:{a:1b,"q r":[1.5f,2.5d]}}}}
+lock {components:{"minecraft:can_break":[{nbt:{}},{nbt:{x:[I;1]}}]}}
+@hex can_place_on 01000000000101040800023162
+@hex can_place_on 01000000000101040800055b312c325d
+@hex can_place_on 0100000000010104080003227822
+@hex can_place_on 01000000000101040800067b613a31627d
+@hex can_place_on 01000000000101040800057b613a317d
+@hex can_place_on 01000000000101040800067b613a30317d
+@hex can_place_on 01000000000101040800087b613a4e614e647d
+@hex can_place_on 01000000000101040800027b7d
+@hex can_place_on 01000000000101040800087b613a4e614e647d
+@hex can_place_on 010000000001010408000d7b613a496e66696e697479667d
+@hex can_place_on 010000000001010408000e7b613a2d496e66696e697479647d
+@hex can_place_on 01000000000101040800197b613a5b4e614e662c31625d2c623a496e66696e697479647d
+@hex can_place_on 01000000000101040800077b22223a31627d
+@hex can_place_on 010000000001010408000b7b613a7b22223a31627d7d
+@hex can_place_on 01000000000101040800067b613a22227d
+@hex can_place_on 01000000000101040800095b7b22223a31627d5d
+@hex can_place_on 010000000001010408000d7b613a5b7b22223a31627d5d7d
+@hex can_place_on 010000000001010408000e7b613a2d496e66696e697479787d
