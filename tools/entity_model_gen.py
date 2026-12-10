@@ -88,6 +88,29 @@ def generate(json_path: Path, layers_path: Path) -> str:
     for short, w, h, first, count in layers:
         out.append('    {"%s", %d, %d, %d, %d},' % (short, w, h, first, count))
     out.append("};")
+    # keyframe animations (AnimationDefinition constants): flat keyframes, channels, definitions
+    keys, chans, anims = [], [], []
+    for name, a in data.get("animations", {}).items():
+        c0 = len(chans)
+        for ch in a["channels"]:
+            k0 = len(keys)
+            for kf in ch["kf"]:
+                keys.append(kf)
+            chans.append((ch["bone"], ch["target"], k0, len(ch["kf"])))
+        anims.append((name, a["len"], a["loop"], c0, len(chans) - c0))
+    out.append("static const EmKey EM_KEYS[] = {")
+    for k in keys:
+        out.append("    {%s, {%s, %s, %s}, {%s, %s, %s}, %d}," % (c_float(k[0]), c_float(k[1]), c_float(k[2]), c_float(k[3]),
+                                                                     c_float(k[4]), c_float(k[5]), c_float(k[6]), int(k[7])))
+    out.append("};")
+    out.append("static const EmChan EM_CHANS[] = {")
+    for bone, target, k0, nk in chans:
+        out.append('    {"%s", %d, %d, %d},' % (bone, target, k0, nk))
+    out.append("};")
+    out.append("static const EmKfAnim EM_KFANIMS[] = {")
+    for name, ln, loop, c0, nc in anims:
+        out.append('    {"%s", %s, %d, %d, %d},' % (name, c_float(ln), int(loop), c0, nc))
+    out.append("};")
     out.append(END)
     return "\n".join(out)
 

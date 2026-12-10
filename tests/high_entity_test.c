@@ -105,6 +105,35 @@ static void set_state(EmState *s, const char *name, const char *val)
     else if (strcmp(name, "tailAngle") == 0) s->tailAngle = f;
     else if (strcmp(name, "headRollAngle") == 0) s->headRollAngle = f;
     else if (strcmp(name, "shakeAnim") == 0) s->shakeAnim = f;
+    else if (strcmp(name, "invulnerableTicks") == 0) s->invulnerableTicks = f;
+    else if (strcmp(name, "isPowered") == 0) s->isPowered = i;
+    else if (strncmp(name, "xHeadRots_", 10) == 0) s->xHeadRots[atoi(name + 10)] = f;
+    else if (strncmp(name, "yHeadRots_", 10) == 0) s->yHeadRots[atoi(name + 10)] = f;
+    else if (strcmp(name, "spikesAnimation") == 0) s->spikesAnimation = f;
+    else if (strcmp(name, "tailAnimation") == 0) s->tailAnimation = f;
+    else if (strcmp(name, "peekAmount") == 0) s->peekAmount = f;
+    else if (strcmp(name, "yHeadRot") == 0) s->yHeadRot = f;
+    else if (strcmp(name, "yBodyRot") == 0) s->yBodyRot = f;
+    else if (strcmp(name, "showsBottom") == 0) s->showsBottom = i;
+    else if (strcmp(name, "partialTicks") == 0) s->partialTicks = f;
+    else if (strcmp(name, "isLandingOrTakingOff") == 0) s->isLandingOrTakingOff = i;
+    else if (strcmp(name, "distanceToEgg") == 0) { uint64_t u = strtoull(val, NULL, 16); memcpy(&s->distanceToEgg, &u, 8); }
+    else if (strncmp(name, "hist_", 5) == 0) {
+        int d = atoi(name + 5);
+        const char *comma = strchr(val, ',');
+        uint64_t u = strtoull(val, NULL, 16);
+
+        memcpy(&s->histY[d], &u, 8);
+        s->histYRot[d] = comma != NULL ? fbits(comma + 1) : 0.0f;
+    }
+    else if (strcmp(name, "tendrilAnimation") == 0) s->tendrilAnimation = f;
+    else if (strcmp(name, "heartAnimation") == 0) s->heartAnimation = f;
+    else if (strcmp(name, "attackAnimationState") == 0) { s->kfOn[0] = i >= 0; s->kfStart[0] = i; }
+    else if (strcmp(name, "sonicBoomAnimationState") == 0) { s->kfOn[1] = i >= 0; s->kfStart[1] = i; }
+    else if (strcmp(name, "diggingAnimationState") == 0) { s->kfOn[2] = i >= 0; s->kfStart[2] = i; }
+    else if (strcmp(name, "emergeAnimationState") == 0) { s->kfOn[3] = i >= 0; s->kfStart[3] = i; }
+    else if (strcmp(name, "roarAnimationState") == 0) { s->kfOn[4] = i >= 0; s->kfStart[4] = i; }
+    else if (strcmp(name, "sniffAnimationState") == 0) { s->kfOn[5] = i >= 0; s->kfStart[5] = i; }
 }
 
 /* the index of the Mojang accessor named like the oracle's meta line */
@@ -123,6 +152,13 @@ static int meta_index(const char *name)
         {"monster.Ghast.DATA_IS_CHARGING", EMD_GHAST_CHARGING}, {"monster.Phantom.ID_SIZE", EMD_PHANTOM_SIZE},
         {"monster.cubemob.AbstractCubeMob.ID_SIZE", EMD_CUBE_SIZE}, {"monster.Enderman.DATA_CREEPY", EMD_ENDERMAN_CREEPY},
         {"animal.polarbear.PolarBear.DATA_STANDING_ID", EMD_POLAR_STANDING},
+        {"boss.wither.WitherBoss.DATA_TARGET_A", EMD_WITHER_TARGET_A}, {"boss.wither.WitherBoss.DATA_TARGET_B", EMD_WITHER_TARGET_A + 1},
+        {"boss.wither.WitherBoss.DATA_TARGET_C", EMD_WITHER_TARGET_A + 2}, {"boss.wither.WitherBoss.DATA_ID_INV", EMD_WITHER_INV},
+        {"monster.Guardian.DATA_ID_MOVING", EMD_GUARDIAN_MOVING}, {"monster.Guardian.DATA_ID_ATTACK_TARGET", EMD_GUARDIAN_TARGET},
+        {"monster.Shulker.DATA_ATTACH_FACE_ID", EMD_SHULKER_FACE}, {"monster.Shulker.DATA_PEEK_ID", EMD_SHULKER_PEEK},
+        {"monster.Shulker.DATA_COLOR_ID", EMD_SHULKER_COLOR}, {"boss.enderdragon.EnderDragon.DATA_PHASE", EMD_DRAGON_PHASE},
+        {"monster.warden.Warden.CLIENT_ANGER_LEVEL", EMD_WARDEN_ANGER}, {"boss.enderdragon.EndCrystal.DATA_BEAM_TARGET", EMD_CRYSTAL_BEAM},
+        {"boss.enderdragon.EndCrystal.DATA_SHOW_BOTTOM", EMD_CRYSTAL_BOTTOM}, {"projectile.hurtingprojectile.WitherSkull.DATA_DANGEROUS", EMD_SKULL_DANGEROUS},
     };
     size_t i;
 

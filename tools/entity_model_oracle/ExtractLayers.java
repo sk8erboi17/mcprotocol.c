@@ -17,6 +17,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import net.minecraft.client.animation.AnimationChannel;
+import net.minecraft.client.animation.AnimationDefinition;
+import net.minecraft.client.animation.Keyframe;
 import java.util.TreeMap;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.model.geom.LayerDefinitions;
@@ -94,6 +97,50 @@ public final class ExtractLayers {
         sb.append("}}");
     }
 
+    /** Every AnimationDefinition constant of the animation classes the renderer uses: length, looping and the channels of each bone
+     *  (target 0 position, 1 rotation, 2 scale; keyframes: time, pre target, post target, interpolation 0 linear 1 catmullrom). */
+    private static void animations(final StringBuilder sb, final Class<?>... classes) throws Exception {
+        TreeMap<String, AnimationDefinition> all = new TreeMap<>();
+        for (Class<?> c : classes) {
+            for (Field f : c.getDeclaredFields()) {
+                if (f.getType() == AnimationDefinition.class) {
+                    f.setAccessible(true);
+                    all.put(c.getSimpleName().replace("Animation", "").toLowerCase() + "_" + f.getName().toLowerCase(), (AnimationDefinition)f.get(null));
+                }
+            }
+        }
+        sb.append("\"animations\":{\n");
+        boolean first = true;
+        for (Map.Entry<String, AnimationDefinition> e : all.entrySet()) {
+            AnimationDefinition d = e.getValue();
+            if (!first) sb.append(",\n");
+            first = false;
+            sb.append('"').append(e.getKey()).append("\":{\"len\":").append(n(d.lengthInSeconds())).append(",\"loop\":").append(d.looping() ? 1 : 0)
+                .append(",\"channels\":[");
+            boolean fc = true;
+            for (Map.Entry<String, List<AnimationChannel>> b : new TreeMap<>(d.boneAnimations()).entrySet()) {
+                for (AnimationChannel ch : b.getValue()) {
+                    int target = ch.target() == AnimationChannel.Targets.POSITION ? 0 : ch.target() == AnimationChannel.Targets.ROTATION ? 1 : 2;
+                    if (!fc) sb.append(',');
+                    fc = false;
+                    sb.append("{\"bone\":\"").append(b.getKey()).append("\",\"target\":").append(target).append(",\"kf\":[");
+                    boolean fk = true;
+                    for (Keyframe k : ch.keyframes()) {
+                        if (!fk) sb.append(',');
+                        fk = false;
+                        sb.append('[').append(n(k.timestamp())).append(',').append(n(k.preTarget().x())).append(',').append(n(k.preTarget().y()))
+                            .append(',').append(n(k.preTarget().z())).append(',').append(n(k.postTarget().x())).append(',')
+                            .append(n(k.postTarget().y())).append(',').append(n(k.postTarget().z())).append(',')
+                            .append(k.interpolation() == AnimationChannel.Interpolations.CATMULLROM ? 1 : 0).append(']');
+                    }
+                    sb.append("]}");
+                }
+            }
+            sb.append("]}");
+        }
+        sb.append("\n}\n");
+    }
+
     public static void main(final String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -114,7 +161,9 @@ public final class ExtractLayers {
             part(sb, mesh.getRoot());
             sb.append('}');
         }
-        sb.append("\n}\n}\n");
+        sb.append("\n},\n");
+        animations(sb, net.minecraft.client.animation.definitions.WardenAnimation.class);
+        sb.append("}\n");
         Files.writeString(Path.of(args[0]), sb.toString(), StandardCharsets.UTF_8);
         System.out.println("layers: " + sorted.size());
     }
