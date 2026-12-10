@@ -15342,6 +15342,3438 @@ static const HItemMesh *pj_mesh(HMesher *m, int item, int locked)
 
 /* ===== PROJECTILES END ===== */
 
+/* ===== PARTICLES BEGIN ===== */
+/* The client particle system of 26.3: ParticleEngine (one group of single quad particles, 16384 at most),
+ * Particle / SingleQuadParticle (tick, collision, billboard quad, light), the particle classes of
+ * net.minecraft.client.particle, the options of the level_particles packet, and the drivers that spawn
+ * particles (level_particles, level_event, entity_event, explode, Block.animateTick, block break, sprint).
+ * Pure C: the world is reached through PkWorld callbacks; tests/high_particle_test.c checks the tick rules
+ * against the real classes (tools/particle_oracle) and the packet and event drivers. The Metal side only
+ * uploads pk_build's quads and draws them (one new pipeline pair, see "particles" in the renderer).
+ * Names follow vanilla; `Class.method` comments name what is ported. */
+
+enum { PKO_NONE, PKO_BLOCK, PKO_DUST, PKO_DUST_TRANSITION, PKO_SPELL, PKO_COLOR, PKO_POWER, PKO_SCULK_CHARGE,
+    PKO_SHRIEK, PKO_ITEM, PKO_VIBRATION, PKO_TRAIL, PKO_GEYSER, PKO_GEYSER_BASE };
+
+/* the ParticleTypes registry of protocol 777 (tools/particle_gen.py from schema/derived/777-particles.json) */
+/* PK_GENERATED_BEGIN */
+enum {
+    PKP_ANGRY_VILLAGER = 0,
+    PKP_BLOCK = 1,
+    PKP_BLOCK_MARKER = 2,
+    PKP_BUBBLE = 3,
+    PKP_SULFUR_BUBBLES = 4,
+    PKP_NOXIOUS_GAS = 5,
+    PKP_NOXIOUS_GAS_CLOUD = 6,
+    PKP_GEYSER = 7,
+    PKP_GEYSER_BASE = 8,
+    PKP_GEYSER_POOF = 9,
+    PKP_GEYSER_PLUME = 10,
+    PKP_CLOUD = 11,
+    PKP_COPPER_FIRE_FLAME = 12,
+    PKP_CRIT = 13,
+    PKP_DAMAGE_INDICATOR = 14,
+    PKP_DRAGON_BREATH = 15,
+    PKP_DRIPPING_LAVA = 16,
+    PKP_FALLING_LAVA = 17,
+    PKP_LANDING_LAVA = 18,
+    PKP_DRIPPING_WATER = 19,
+    PKP_FALLING_WATER = 20,
+    PKP_DUST = 21,
+    PKP_DUST_COLOR_TRANSITION = 22,
+    PKP_EFFECT = 23,
+    PKP_ELDER_GUARDIAN = 24,
+    PKP_ENCHANTED_HIT = 25,
+    PKP_ENCHANT = 26,
+    PKP_END_ROD = 27,
+    PKP_ENTITY_EFFECT = 28,
+    PKP_EXPLOSION_EMITTER = 29,
+    PKP_EXPLOSION = 30,
+    PKP_GUST = 31,
+    PKP_SMALL_GUST = 32,
+    PKP_GUST_EMITTER_LARGE = 33,
+    PKP_GUST_EMITTER_SMALL = 34,
+    PKP_SONIC_BOOM = 35,
+    PKP_FALLING_DUST = 36,
+    PKP_FIREWORK = 37,
+    PKP_FISHING = 38,
+    PKP_FLAME = 39,
+    PKP_INFESTED = 40,
+    PKP_CHERRY_LEAVES = 41,
+    PKP_PALE_OAK_LEAVES = 42,
+    PKP_RED_POPLAR_LEAVES = 43,
+    PKP_ORANGE_POPLAR_LEAVES = 44,
+    PKP_YELLOW_POPLAR_LEAVES = 45,
+    PKP_TINTED_LEAVES = 46,
+    PKP_SCULK_SOUL = 47,
+    PKP_SCULK_CHARGE = 48,
+    PKP_SCULK_CHARGE_POP = 49,
+    PKP_SOUL_FIRE_FLAME = 50,
+    PKP_SOUL = 51,
+    PKP_FLASH = 52,
+    PKP_HAPPY_VILLAGER = 53,
+    PKP_COMPOSTER = 54,
+    PKP_HEART = 55,
+    PKP_INSTANT_EFFECT = 56,
+    PKP_ITEM = 57,
+    PKP_VIBRATION = 58,
+    PKP_TRAIL = 59,
+    PKP_PAUSE_MOB_GROWTH = 60,
+    PKP_RESET_MOB_GROWTH = 61,
+    PKP_ITEM_SLIME = 62,
+    PKP_ITEM_COBWEB = 63,
+    PKP_ITEM_SNOWBALL = 64,
+    PKP_LARGE_SMOKE = 65,
+    PKP_LAVA = 66,
+    PKP_MYCELIUM = 67,
+    PKP_NOTE = 68,
+    PKP_POOF = 69,
+    PKP_PORTAL = 70,
+    PKP_RAIN = 71,
+    PKP_SMOKE = 72,
+    PKP_WHITE_SMOKE = 73,
+    PKP_SNEEZE = 74,
+    PKP_SPIT = 75,
+    PKP_SQUID_INK = 76,
+    PKP_SWEEP_ATTACK = 77,
+    PKP_TOTEM_OF_UNDYING = 78,
+    PKP_UNDERWATER = 79,
+    PKP_SPLASH = 80,
+    PKP_WITCH = 81,
+    PKP_BUBBLE_POP = 82,
+    PKP_CURRENT_DOWN = 83,
+    PKP_BUBBLE_COLUMN_UP = 84,
+    PKP_NAUTILUS = 85,
+    PKP_DOLPHIN = 86,
+    PKP_CAMPFIRE_COSY_SMOKE = 87,
+    PKP_CAMPFIRE_SIGNAL_SMOKE = 88,
+    PKP_DRIPPING_HONEY = 89,
+    PKP_FALLING_HONEY = 90,
+    PKP_LANDING_HONEY = 91,
+    PKP_FALLING_NECTAR = 92,
+    PKP_FALLING_SPORE_BLOSSOM = 93,
+    PKP_ASH = 94,
+    PKP_CRIMSON_SPORE = 95,
+    PKP_WARPED_SPORE = 96,
+    PKP_SPORE_BLOSSOM_AIR = 97,
+    PKP_DRIPPING_OBSIDIAN_TEAR = 98,
+    PKP_FALLING_OBSIDIAN_TEAR = 99,
+    PKP_LANDING_OBSIDIAN_TEAR = 100,
+    PKP_REVERSE_PORTAL = 101,
+    PKP_WHITE_ASH = 102,
+    PKP_SMALL_FLAME = 103,
+    PKP_SNOWFLAKE = 104,
+    PKP_DRIPPING_DRIPSTONE_LAVA = 105,
+    PKP_FALLING_DRIPSTONE_LAVA = 106,
+    PKP_DRIPPING_DRIPSTONE_WATER = 107,
+    PKP_FALLING_DRIPSTONE_WATER = 108,
+    PKP_GLOW_SQUID_INK = 109,
+    PKP_GLOW = 110,
+    PKP_WAX_ON = 111,
+    PKP_WAX_OFF = 112,
+    PKP_ELECTRIC_SPARK = 113,
+    PKP_SCRAPE = 114,
+    PKP_SHRIEK = 115,
+    PKP_EGG_CRACK = 116,
+    PKP_DUST_PLUME = 117,
+    PKP_TRIAL_SPAWNER_DETECTION = 118,
+    PKP_TRIAL_SPAWNER_DETECTION_OMINOUS = 119,
+    PKP_VAULT_CONNECTION = 120,
+    PKP_DUST_PILLAR = 121,
+    PKP_OMINOUS_SPAWNING = 122,
+    PKP_RAID_OMEN = 123,
+    PKP_TRIAL_OMEN = 124,
+    PKP_BLOCK_CRUMBLE = 125,
+    PKP_FIREFLY = 126,
+    PKP_SULFUR_CUBE_GOO = 127,
+    PKP_COUNT = 128
+};
+
+static const struct { const char *name; uint8_t override_limiter; uint8_t options; } PK_TYPES[PKP_COUNT] = {
+    {"angry_villager", 0, PKO_NONE},
+    {"block", 0, PKO_BLOCK},
+    {"block_marker", 1, PKO_BLOCK},
+    {"bubble", 0, PKO_NONE},
+    {"sulfur_bubbles", 0, PKO_NONE},
+    {"noxious_gas", 0, PKO_NONE},
+    {"noxious_gas_cloud", 0, PKO_NONE},
+    {"geyser", 1, PKO_GEYSER},
+    {"geyser_base", 1, PKO_GEYSER_BASE},
+    {"geyser_poof", 1, PKO_GEYSER_BASE},
+    {"geyser_plume", 1, PKO_GEYSER},
+    {"cloud", 0, PKO_NONE},
+    {"copper_fire_flame", 0, PKO_NONE},
+    {"crit", 0, PKO_NONE},
+    {"damage_indicator", 1, PKO_NONE},
+    {"dragon_breath", 0, PKO_POWER},
+    {"dripping_lava", 0, PKO_NONE},
+    {"falling_lava", 0, PKO_NONE},
+    {"landing_lava", 0, PKO_NONE},
+    {"dripping_water", 0, PKO_NONE},
+    {"falling_water", 0, PKO_NONE},
+    {"dust", 0, PKO_DUST},
+    {"dust_color_transition", 0, PKO_DUST_TRANSITION},
+    {"effect", 0, PKO_SPELL},
+    {"elder_guardian", 1, PKO_NONE},
+    {"enchanted_hit", 0, PKO_NONE},
+    {"enchant", 0, PKO_NONE},
+    {"end_rod", 0, PKO_NONE},
+    {"entity_effect", 0, PKO_COLOR},
+    {"explosion_emitter", 1, PKO_NONE},
+    {"explosion", 1, PKO_NONE},
+    {"gust", 1, PKO_NONE},
+    {"small_gust", 0, PKO_NONE},
+    {"gust_emitter_large", 1, PKO_NONE},
+    {"gust_emitter_small", 1, PKO_NONE},
+    {"sonic_boom", 1, PKO_NONE},
+    {"falling_dust", 0, PKO_BLOCK},
+    {"firework", 0, PKO_NONE},
+    {"fishing", 0, PKO_NONE},
+    {"flame", 0, PKO_NONE},
+    {"infested", 0, PKO_NONE},
+    {"cherry_leaves", 0, PKO_NONE},
+    {"pale_oak_leaves", 0, PKO_NONE},
+    {"red_poplar_leaves", 0, PKO_NONE},
+    {"orange_poplar_leaves", 0, PKO_NONE},
+    {"yellow_poplar_leaves", 0, PKO_NONE},
+    {"tinted_leaves", 0, PKO_COLOR},
+    {"sculk_soul", 0, PKO_NONE},
+    {"sculk_charge", 1, PKO_SCULK_CHARGE},
+    {"sculk_charge_pop", 1, PKO_NONE},
+    {"soul_fire_flame", 0, PKO_NONE},
+    {"soul", 0, PKO_NONE},
+    {"flash", 0, PKO_COLOR},
+    {"happy_villager", 0, PKO_NONE},
+    {"composter", 0, PKO_NONE},
+    {"heart", 0, PKO_NONE},
+    {"instant_effect", 0, PKO_SPELL},
+    {"item", 0, PKO_ITEM},
+    {"vibration", 1, PKO_VIBRATION},
+    {"trail", 0, PKO_TRAIL},
+    {"pause_mob_growth", 0, PKO_NONE},
+    {"reset_mob_growth", 0, PKO_NONE},
+    {"item_slime", 0, PKO_NONE},
+    {"item_cobweb", 0, PKO_NONE},
+    {"item_snowball", 0, PKO_NONE},
+    {"large_smoke", 0, PKO_NONE},
+    {"lava", 0, PKO_NONE},
+    {"mycelium", 0, PKO_NONE},
+    {"note", 0, PKO_NONE},
+    {"poof", 1, PKO_NONE},
+    {"portal", 0, PKO_NONE},
+    {"rain", 0, PKO_NONE},
+    {"smoke", 0, PKO_NONE},
+    {"white_smoke", 0, PKO_NONE},
+    {"sneeze", 0, PKO_NONE},
+    {"spit", 1, PKO_NONE},
+    {"squid_ink", 1, PKO_NONE},
+    {"sweep_attack", 1, PKO_NONE},
+    {"totem_of_undying", 0, PKO_NONE},
+    {"underwater", 0, PKO_NONE},
+    {"splash", 0, PKO_NONE},
+    {"witch", 0, PKO_NONE},
+    {"bubble_pop", 0, PKO_NONE},
+    {"current_down", 0, PKO_NONE},
+    {"bubble_column_up", 0, PKO_NONE},
+    {"nautilus", 0, PKO_NONE},
+    {"dolphin", 0, PKO_NONE},
+    {"campfire_cosy_smoke", 1, PKO_NONE},
+    {"campfire_signal_smoke", 1, PKO_NONE},
+    {"dripping_honey", 0, PKO_NONE},
+    {"falling_honey", 0, PKO_NONE},
+    {"landing_honey", 0, PKO_NONE},
+    {"falling_nectar", 0, PKO_NONE},
+    {"falling_spore_blossom", 0, PKO_NONE},
+    {"ash", 0, PKO_NONE},
+    {"crimson_spore", 0, PKO_NONE},
+    {"warped_spore", 0, PKO_NONE},
+    {"spore_blossom_air", 0, PKO_NONE},
+    {"dripping_obsidian_tear", 0, PKO_NONE},
+    {"falling_obsidian_tear", 0, PKO_NONE},
+    {"landing_obsidian_tear", 0, PKO_NONE},
+    {"reverse_portal", 0, PKO_NONE},
+    {"white_ash", 0, PKO_NONE},
+    {"small_flame", 0, PKO_NONE},
+    {"snowflake", 0, PKO_NONE},
+    {"dripping_dripstone_lava", 0, PKO_NONE},
+    {"falling_dripstone_lava", 0, PKO_NONE},
+    {"dripping_dripstone_water", 0, PKO_NONE},
+    {"falling_dripstone_water", 0, PKO_NONE},
+    {"glow_squid_ink", 1, PKO_NONE},
+    {"glow", 1, PKO_NONE},
+    {"wax_on", 1, PKO_NONE},
+    {"wax_off", 1, PKO_NONE},
+    {"electric_spark", 1, PKO_NONE},
+    {"scrape", 1, PKO_NONE},
+    {"shriek", 0, PKO_SHRIEK},
+    {"egg_crack", 0, PKO_NONE},
+    {"dust_plume", 0, PKO_NONE},
+    {"trial_spawner_detection", 1, PKO_NONE},
+    {"trial_spawner_detection_ominous", 1, PKO_NONE},
+    {"vault_connection", 1, PKO_NONE},
+    {"dust_pillar", 0, PKO_BLOCK},
+    {"ominous_spawning", 1, PKO_NONE},
+    {"raid_omen", 0, PKO_NONE},
+    {"trial_omen", 0, PKO_NONE},
+    {"block_crumble", 0, PKO_BLOCK},
+    {"firefly", 0, PKO_NONE},
+    {"sulfur_cube_goo", 0, PKO_NONE},
+};
+/* PK_GENERATED_END */
+
+/* ---- RandomSource.create(seed): LegacyRandomSource with the Marsaglia polar gaussian ---- */
+
+typedef struct { uint64_t seed; double next_gauss; int have_gauss; unsigned long draws; } PkRand;
+
+#define PK_MASK48 ((1ULL << 48) - 1ULL)
+
+static void pkr_set_seed(PkRand *r, int64_t seed)
+{
+    r->seed = ((uint64_t)seed ^ 0x5DEECE66DULL) & PK_MASK48;
+    r->have_gauss = 0;
+    r->draws = 0;
+}
+
+/* the internal 48 bit state (the oracle gives the state it read from a real RandomSource) */
+static void pkr_set_state(PkRand *r, uint64_t state)
+{
+    r->seed = state & PK_MASK48;
+    r->have_gauss = 0;
+    r->draws = 0;
+}
+
+static int32_t pkr_next(PkRand *r, int bits)
+{
+    r->seed = (r->seed * 0x5DEECE66DULL + 0xBULL) & PK_MASK48;
+    r->draws++;
+    return (int32_t)(int64_t)(r->seed >> (48 - bits));
+}
+
+/* the inverse of one step: the state before the draw that produced `state` (the multiplier is odd) */
+static uint64_t pkr_prev_state(uint64_t state)
+{
+    /* 0xDFE05BCB1365 is the inverse of 0x5DEECE66D modulo 2^48 */
+    return ((state - 0xBULL) * 0xDFE05BCB1365ULL) & PK_MASK48;
+}
+
+static int pkr_next_int(PkRand *r, int bound)
+{
+    int32_t bits = pkr_next(r, 31), val;
+
+    if ((bound & (bound - 1)) == 0) return (int)(((int64_t)bound * (int64_t)bits) >> 31);
+    for (;;) {
+        val = bits % bound;
+        if ((int32_t)((uint32_t)bits - (uint32_t)val + (uint32_t)(bound - 1)) >= 0) return val;
+        bits = pkr_next(r, 31);
+    }
+}
+
+static int pkr_next_bool(PkRand *r) { return pkr_next(r, 1) != 0; }
+static float pkr_next_float(PkRand *r) { return (float)pkr_next(r, 24) * 5.9604645E-8f; }
+
+static double pkr_next_double(PkRand *r)
+{
+    int64_t upper = pkr_next(r, 26), lower = pkr_next(r, 27);
+
+    return (double)((upper << 27) + lower) * 1.1102230246251565E-16;
+}
+
+static double pkr_next_gauss(PkRand *r)
+{
+    double x, y, rr, mul;
+
+    if (r->have_gauss) { r->have_gauss = 0; return r->next_gauss; }
+    do {
+        x = 2.0 * pkr_next_double(r) - 1.0;
+        y = 2.0 * pkr_next_double(r) - 1.0;
+        rr = x * x + y * y;
+    } while (rr >= 1.0 || rr == 0.0);
+    mul = sqrt(-2.0 * log(rr) / rr);
+    r->next_gauss = y * mul;
+    r->have_gauss = 1;
+    return x * mul;
+}
+
+/* RandomSource.nextIntBetweenInclusive / Mth.randomBetween / Mth.nextFloat */
+static int pkr_between_incl(PkRand *r, int lo, int hi) { return pkr_next_int(r, hi - lo + 1) + lo; }
+static float pkr_between_f(PkRand *r, float lo, float hi) { return pkr_next_float(r) * (hi - lo) + lo; }
+static float pkr_nextf_range(PkRand *r, float lo, float hi) { return lo >= hi ? lo : pkr_next_float(r) * (hi - lo) + lo; }
+
+/* ---- Mth ---- */
+
+static float pk_sin_table[65536];
+static int pk_sin_ready;
+
+static float pk_mth_sin(double x)
+{
+    if (!pk_sin_ready) {
+        int i;
+
+        for (i = 0; i < 65536; i++) pk_sin_table[i] = (float)sin((double)i / 10430.378350470453);
+        pk_sin_ready = 1;
+    }
+    return pk_sin_table[(int)((uint64_t)(int64_t)(x * 10430.378350470453) & 65535U)];
+}
+
+static float pk_mth_cos(double x)
+{
+    pk_mth_sin(0.0);
+    return pk_sin_table[(int)((uint64_t)(int64_t)(x * 10430.378350470453 + 16384.0) & 65535U)];
+}
+
+static float pk_clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* ---- sprites ---- */
+
+#define PK_MAX_SPRITES 1024
+#define PK_MAX_SET 32
+
+typedef struct { float u0, v0, u1, v1; uint8_t translucent; } PkSpr;
+
+typedef struct { int n; int spr[PK_MAX_SET]; } PkSet;
+
+/* what the world gives the engine for a block state (TerrainParticle: the particle material and the tint;
+ * ClientLevel.addDestroyBlockEffect: the shape) */
+typedef struct {
+    PkSpr spr;
+    float tint[3];             /* colorAsTerrainParticle, 1 when the block has no tint */
+    float bmin[3], bmax[3];    /* the bounds of the shape, in the block */
+    int ok;                    /* shouldSpawnTerrainParticles and not air */
+    int invisible;             /* RenderShape.INVISIBLE */
+    float top;                 /* the highest point of the collision shape (WaterDropParticle) */
+    uint8_t dust_rgb[3];       /* FallingBlock.getDustColor / MapColor of the state */
+} PkBlockInfo;
+
+typedef struct PkWorld {
+    void *ctx;
+    /* Entity.collideBoundingBox without entities; NULL: free movement */
+    int (*collide)(void *ctx, const double box[6], const double mv[3], double out[3]);
+    /* the block state id at a position: 0 air, -1 not loaded */
+    int (*block)(void *ctx, int x, int y, int z);
+    /* the fluid of a block position: 0 none, 1 water, 2 lava; *height = FluidState.getHeight; *source = is a source */
+    int (*fluid)(void *ctx, int x, int y, int z, float *height, int *source);
+    int (*light)(void *ctx, int x, int y, int z, int *sky, int *blk);
+    int (*block_info)(void *ctx, int state, PkBlockInfo *out);
+    /* the name and a property value of a block state (hb_name / hb_prop) */
+    const char *(*name)(void *ctx, int state);
+    const char *(*prop)(void *ctx, int state, const char *key);
+    /* BlockState.isSolidRender at a position (a full opaque block) */
+    int (*solid)(void *ctx, int x, int y, int z);
+    /* the sprite of an item's model for a BreakingItemParticle */
+    int (*item_sprite)(void *ctx, int item, PkSpr *out);
+    /* Level.getNearestPlayer: y and the vertical velocity of the player when it is closer than r */
+    int (*player_near)(void *ctx, double x, double y, double z, double r, double *py, double *pvy);
+} PkWorld;
+
+/* ---- the particle ---- */
+
+enum {
+    PKK_NONE = 0,
+    PKK_FLAME,          /* FlameParticle (RisingParticle) */
+    PKK_ASHSMOKE,       /* BaseAshSmokeParticle: smoke, large smoke, white smoke, ash, white ash, dust plume */
+    PKK_LAVA, PKK_BUBBLE, PKK_CRIT, PKK_HEART, PKK_EXPLODE, PKK_HUGE_EXPLOSION, PKK_SONIC_BOOM, PKK_SWEEP,
+    PKK_NOTE, PKK_TOTEM, PKK_END_ROD, PKK_SQUID_INK, PKK_DUST, PKK_DUST_TRANSITION, PKK_SPELL,
+    PKK_SUSPENDED, PKK_TOWN, PKK_PORTAL, PKK_REVERSE_PORTAL, PKK_FLY_TOWARDS, PKK_GLOW, PKK_CAMPFIRE,
+    PKK_FALLING_DUST, PKK_TERRAIN, PKK_BREAKING_ITEM, PKK_DRIP, PKK_WAKE, PKK_SNOWFLAKE, PKK_WATER_DROP,
+    PKK_CLOUD, PKK_BUBBLE_POP, PKK_BUBBLE_COLUMN, PKK_CURRENT_DOWN, PKK_VERTICAL, PKK_SCULK_CHARGE,
+    PKK_SCULK_POP, PKK_SHRIEK, PKK_DRAGON_BREATH, PKK_LEAVES, PKK_FIREFLY, PKK_FLASH, PKK_SPARK, PKK_GUST,
+    PKK_EMISSIVE_RISING, PKK_BLOCK_MARKER, PKK_FLY_STRAIGHT, PKK_TRIAL_DETECT, PKK_SULFUR_BUBBLE,
+    PKK_EMITTER_EXPLOSION, PKK_EMITTER_GUST, PKK_EMITTER_TRACK, PKK_VIBRATION, PKK_TRAIL, PKK_ELDER_GUARDIAN
+};
+
+/* Particle.LifetimeAlpha, SingleQuadParticle.Layer */
+enum { PKL_OPAQUE = 0, PKL_TRANSLUCENT = 1 };
+
+/* DripParticle variants */
+enum { DRP_HANG, DRP_COOLING_HANG, DRP_FALL, DRP_FALL_LAND, DRP_LAND, DRP_DRIPSTONE_FALL, DRP_HONEY_FALL };
+enum { FL_NONE = 0, FL_WATER = 1, FL_LAVA = 2 };
+
+typedef struct Pk {
+    uint8_t kind, layer;
+    uint8_t removed, on_ground, has_physics, stopped, speed_up_blocked, glowing, twinkle, trail, has_fade, flag0;
+    uint8_t light_mode;               /* PKLM_* */
+    int16_t type;                     /* the particle type id (PKP_*) */
+    int set;                          /* the sprite set index (type), -1 none */
+    int spr;                          /* the current sprite (index into PkEngine.spr), -1: sprite in own_spr */
+    PkSpr own_spr;                    /* terrain and item particles: their own sprite */
+    float bb_w, bb_h;
+    double bb[6];
+    double x, y, z, xo, yo, zo, xd, yd, zd;
+    int age, lifetime;
+    float gravity, friction;
+    float quad_size, r, g, b, alpha, roll, oroll;
+    PkRand rnd;
+    /* per class state */
+    double xs, ys, zs;                /* portal and fly towards: the start; drip: unused */
+    double yend, yprev;               /* sulfur bubble */
+    float f0, f1, f2, f3;             /* rot speed, angle, uo/vo, wind... */
+    float fade[3], to[3];             /* fade colour (spark, end rod); dust transition target (from = r g b ) */
+    float from[3];
+    int i0, i1, i2, i3;
+    int state;                        /* terrain particle: the block state */
+    int bx, by, bz;
+    uint8_t sky, blk;                 /* light of the block the particle is in: 0..15 */
+    uint8_t size_mode;                /* PKS_*: the getQuadSize rule */
+    float quad_scale;
+} Pk;
+
+enum { PKS_PLAIN = 0, PKS_GROW, PKS_FLAME, PKS_LAVA, PKS_PORTAL, PKS_REVERSE_PORTAL, PKS_SHRIEK, PKS_FLASH, PKS_BLOCK_MARKER };
+enum { PKLM_BASE = 0, PKLM_FULL, PKLM_WITH_BLOCK15, PKLM_EMIT_AGE, PKLM_EMIT_AGE4, PKLM_FIREFLY, PKLM_GLOW_FLAG };
+
+#define PK_GROUP_MAX 16384
+#define PK_RESERVOIR_START 12288
+#define PK_RESERVOIR_SIZE 4096.0f
+#define PK_SPORE_BLOSSOM_LIMIT 1000
+
+typedef struct {
+    int pending_n, pending_cap;
+    Pk *pending;
+} PkQueue;
+
+typedef struct PkEmitterTrack { double x, y, z, w, h; int entity, type, age, life; int active; } PkEmitterTrack;
+
+static int pk_item_by_name(const char *name);
+static int pk_block_at(const PkWorld *w, double x, double y, double z);
+
+typedef struct PkEngine {
+    Pk *p;                      /* the group, in tick order */
+    int n, cap;
+    PkQueue q;
+    PkRand rnd;                 /* ParticleEngine.random: sprite choice of the providers, the reservoir */
+    PkRand level_rnd;           /* ClientLevel.random */
+    uint64_t seed_ctr;          /* seeds of the particles' own generators */
+    PkSpr spr[PK_MAX_SPRITES];
+    int nspr;
+    PkSet set[PKP_COUNT];
+    int sets_ready;
+    double cam[3];              /* the camera, for the 32 block limit of ClientLevel.doAddParticle */
+    int status;                 /* ParticleStatus: 0 all, 1 decreased, 2 minimal */
+    int spore_blossoms;         /* ParticleLimit.SPORE_BLOSSOM */
+    struct { double x, y, z; float radius; int blocks; int particle, nparts; struct { int type; float scaling, speed, weight; int state; } parts[4]; } explosions[8];
+    int nexplosions;
+    PkEmitterTrack track[32];
+    PkRand arnd;                /* the animateTick random (RandomSource.createThreadLocalInstance) */
+    uint8_t *anim;              /* the animateTick class of each block state, PKA_UNKNOWN when not resolved yet */
+    int anim_n;
+    unsigned long created, dropped;
+    const PkWorld *w;
+} PkEngine;
+
+/* ---- the options of a particle (ParticleOptions) ---- */
+
+typedef struct {
+    int state;                 /* BlockParticleOption */
+    int item;                  /* ItemParticleOption: the item id (0 none) */
+    uint32_t argb;             /* ColorParticleOption, SpellParticleOption */
+    float from[3], to[3];      /* DustParticleOptions colour (from), DustColorTransitionOptions (to) */
+    float scale;               /* dust scale */
+    float power;               /* PowerParticleOption, SpellParticleOption */
+    float roll;                /* SculkChargeParticleOptions */
+    int delay;                 /* ShriekParticleOption */
+    int override_limiter;
+    int always_show;
+} PkOpts;
+
+static void pko_init(PkOpts *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->scale = 1.0f;
+    o->power = 1.0f;
+    o->argb = 0xFFFFFFFFU;
+}
+
+/* ARGB.redFloat and friends */
+static float pk_argb_r(uint32_t c) { return (float)((c >> 16) & 255U) / 255.0f; }
+static float pk_argb_g(uint32_t c) { return (float)((c >> 8) & 255U) / 255.0f; }
+static float pk_argb_b(uint32_t c) { return (float)(c & 255U) / 255.0f; }
+static float pk_argb_a(uint32_t c) { return (float)(c >> 24) / 255.0f; }
+
+/* ---- the base classes ---- */
+
+static void pk_set_bb(Pk *p)
+{
+    float w = p->bb_w / 2.0f, h = p->bb_h;
+
+    p->bb[0] = p->x - (double)w; p->bb[1] = p->y; p->bb[2] = p->z - (double)w;
+    p->bb[3] = p->x + (double)w; p->bb[4] = p->y + (double)h; p->bb[5] = p->z + (double)w;
+}
+
+/* Particle.setPos */
+static void pk_set_pos(Pk *p, double x, double y, double z)
+{
+    p->x = x; p->y = y; p->z = z;
+    pk_set_bb(p);
+}
+
+/* Particle.setSize */
+static void pk_set_size(Pk *p, float w, float h)
+{
+    if (w != p->bb_w || h != p->bb_h) {
+        double nminx, nminz;
+
+        p->bb_w = w;
+        p->bb_h = h;
+        nminx = (p->bb[0] + p->bb[3] - (double)w) / 2.0;
+        nminz = (p->bb[2] + p->bb[5] - (double)w) / 2.0;
+        p->bb[0] = nminx; p->bb[2] = nminz;
+        p->bb[3] = nminx + (double)p->bb_w;
+        p->bb[5] = nminz + (double)p->bb_w;
+        p->bb[4] = p->bb[1] + (double)p->bb_h;
+    }
+}
+
+static void pk_set_location_from_bb(Pk *p)
+{
+    p->x = (p->bb[0] + p->bb[3]) / 2.0;
+    p->y = p->bb[1];
+    p->z = (p->bb[2] + p->bb[5]) / 2.0;
+}
+
+static uint64_t pk_splitmix(uint64_t *s)
+{
+    uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
+
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+/* Particle(level, x, y, z); the generator is a fresh RandomSource */
+static void pk_particle(Pk *p, PkEngine *e, double x, double y, double z)
+{
+    memset(p, 0, sizeof(*p));
+    pkr_set_seed(&p->rnd, (int64_t)pk_splitmix(&e->seed_ctr));
+    p->has_physics = 1;
+    p->bb_w = 0.6f;
+    p->bb_h = 1.8f;
+    p->friction = 0.98f;
+    p->set = -1;
+    p->spr = -1;
+    p->r = p->g = p->b = p->alpha = 1.0f;
+    p->bb[0] = p->bb[1] = p->bb[2] = p->bb[3] = p->bb[4] = p->bb[5] = 0.0;
+    pk_set_size(p, 0.2f, 0.2f);
+    pk_set_pos(p, x, y, z);
+    p->xo = x; p->yo = y; p->zo = z;
+    p->lifetime = (int)(4.0f / (pkr_next_float(&p->rnd) * 0.9f + 0.1f));
+    p->quad_scale = 1.0f;
+}
+
+/* Particle(level, x, y, z, xa, ya, za) */
+static void pk_particle_v(Pk *p, PkEngine *e, double x, double y, double z, double xa, double ya, double za)
+{
+    double speed, dd;
+    PkRand *r;
+
+    pk_particle(p, e, x, y, z);
+    r = &p->rnd;
+    p->xd = xa + (double)((pkr_next_float(r) * 2.0f - 1.0f) * 0.4f);
+    p->yd = ya + (double)((pkr_next_float(r) * 2.0f - 1.0f) * 0.4f);
+    p->zd = za + (double)((pkr_next_float(r) * 2.0f - 1.0f) * 0.4f);
+    speed = (double)((pkr_next_float(r) + pkr_next_float(r) + 1.0f) * 0.15f);
+    dd = sqrt(p->xd * p->xd + p->yd * p->yd + p->zd * p->zd);
+    p->xd = p->xd / dd * speed * (double)0.4f;
+    p->yd = p->yd / dd * speed * (double)0.4f + 0.1;
+    p->zd = p->zd / dd * speed * (double)0.4f;
+}
+
+/* SingleQuadParticle(level, x, y, z, sprite) */
+static void pk_quad(Pk *p, PkEngine *e, double x, double y, double z, int spr)
+{
+    pk_particle(p, e, x, y, z);
+    p->spr = spr;
+    p->quad_size = 0.1f * (pkr_next_float(&p->rnd) * 0.5f + 0.5f) * 2.0f;
+}
+
+/* SingleQuadParticle(level, x, y, z, xa, ya, za, sprite) */
+static void pk_quad_v(Pk *p, PkEngine *e, double x, double y, double z, double xa, double ya, double za, int spr)
+{
+    pk_particle_v(p, e, x, y, z, xa, ya, za);
+    p->spr = spr;
+    p->quad_size = 0.1f * (pkr_next_float(&p->rnd) * 0.5f + 0.5f) * 2.0f;
+}
+
+/* Particle.setPower */
+static void pk_set_power(Pk *p, float power)
+{
+    p->xd *= (double)power;
+    p->yd = (p->yd - (double)0.1f) * (double)power + (double)0.1f;
+    p->zd *= (double)power;
+}
+
+/* Particle.scale (SingleQuadParticle.scale) */
+static void pk_scale(Pk *p, float s)
+{
+    p->quad_size *= s;
+    pk_set_size(p, 0.2f * s, 0.2f * s);
+}
+
+/* the sprite of a SpriteSet */
+static int pk_set_first(const PkEngine *e, int type)
+{
+    return type >= 0 && type < PKP_COUNT && e->set[type].n > 0 ? e->set[type].spr[0] : 0;
+}
+
+static int pk_set_pick(const PkEngine *e, int type, PkRand *r)
+{
+    const PkSet *s = &e->set[type];
+
+    if (s->n <= 0) return 0;
+    return s->spr[pkr_next_int(r, s->n)];
+}
+
+/* SpriteSet.get(age, max) */
+static void pk_sprite_from_age(Pk *p, const PkEngine *e)
+{
+    const PkSet *s;
+
+    if (p->removed || p->set < 0) return;
+    s = &e->set[p->set];
+    if (s->n <= 0) return;
+    p->spr = s->spr[(int)((int64_t)p->age * (int64_t)(s->n - 1) / (int64_t)(p->lifetime == 0 ? 1 : p->lifetime))];
+}
+
+/* Particle.move */
+static void pk_move(const PkWorld *w, Pk *p, double xa, double ya, double za)
+{
+    if (!p->stopped) {
+        double oxa = xa, oya = ya, oza = za;
+
+        if (p->has_physics && (xa != 0.0 || ya != 0.0 || za != 0.0) && xa * xa + ya * ya + za * za < 10000.0) {
+            double mv[3] = {xa, ya, za}, out[3];
+
+            if (w != NULL && w->collide != NULL && w->collide(w->ctx, p->bb, mv, out)) {
+                xa = out[0]; ya = out[1]; za = out[2];
+            }
+        }
+        if (xa != 0.0 || ya != 0.0 || za != 0.0) {
+            p->bb[0] += xa; p->bb[3] += xa;
+            p->bb[1] += ya; p->bb[4] += ya;
+            p->bb[2] += za; p->bb[5] += za;
+            pk_set_location_from_bb(p);
+        }
+        if (fabs(oya) >= (double)1.0E-5f && fabs(ya) < (double)1.0E-5f) p->stopped = 1;
+        p->on_ground = oya != ya && oya < 0.0;
+        if (oxa != xa) p->xd = 0.0;
+        if (oza != za) p->zd = 0.0;
+    }
+}
+
+/* the move of the classes that override it with a plain translation */
+static void pk_move_free(Pk *p, double xa, double ya, double za)
+{
+    p->bb[0] += xa; p->bb[3] += xa;
+    p->bb[1] += ya; p->bb[4] += ya;
+    p->bb[2] += za; p->bb[5] += za;
+    pk_set_location_from_bb(p);
+}
+
+/* Particle.tick */
+static void pk_base_tick(const PkWorld *w, Pk *p)
+{
+    p->xo = p->x; p->yo = p->y; p->zo = p->z;
+    if (p->age++ >= p->lifetime) {
+        p->removed = 1;
+    } else {
+        p->yd = p->yd - 0.04 * (double)p->gravity;
+        if (p->kind == PKK_FLAME || p->kind == PKK_END_ROD || p->kind == PKK_TOWN || p->kind == PKK_PORTAL) {
+            pk_move_free(p, p->xd, p->yd, p->zd);
+        } else {
+            pk_move(w, p, p->xd, p->yd, p->zd);
+        }
+        if (p->speed_up_blocked && p->y == p->yo) {
+            p->xd *= 1.1;
+            p->zd *= 1.1;
+        }
+        p->xd = p->xd * (double)p->friction;
+        p->yd = p->yd * (double)p->friction;
+        p->zd = p->zd * (double)p->friction;
+        if (p->on_ground) {
+            p->xd *= (double)0.7f;
+            p->zd *= (double)0.7f;
+        }
+    }
+}
+
+/* ---- adding to the engine ---- */
+
+static int pk_queue_add(PkEngine *e, const Pk *p)
+{
+    if (e->q.pending_n == e->q.pending_cap) {
+        int cap = e->q.pending_cap == 0 ? 256 : e->q.pending_cap * 2;
+        Pk *g = (Pk *)realloc(e->q.pending, (size_t)cap * sizeof(Pk));
+
+        if (g == NULL) return 0;
+        e->q.pending = g;
+        e->q.pending_cap = cap;
+    }
+    e->q.pending[e->q.pending_n++] = *p;
+    return 1;
+}
+
+/* ParticleEngine.add: a particle with a limit (the spore blossom ones) is dropped when the limit is reached */
+static int pk_add(PkEngine *e, const Pk *p)
+{
+    if (p->type == PKP_SPORE_BLOSSOM_AIR) {
+        if (e->spore_blossoms >= PK_SPORE_BLOSSOM_LIMIT) return 0;
+        e->spore_blossoms++;
+    }
+    return pk_queue_add(e, p);
+}
+
+/* ---- the providers: ParticleResources.registerProviders ---- */
+
+static int pk_emit_ex(PkEngine *e, const PkWorld *w, int type, const PkOpts *o, double x, double y, double z,
+    double xa, double ya, double za);
+
+static void pk_emit_simple(PkEngine *e, const PkWorld *w, int type, double x, double y, double z, double xa,
+    double ya, double za)
+{
+    pk_emit_ex(e, w, type, NULL, x, y, z, xa, ya, za);
+}
+
+/* SimpleAnimatedParticle(level, x, y, z, sprites, gravity) */
+static void pk_simple_animated(Pk *p, PkEngine *e, int type, double x, double y, double z, float gravity)
+{
+    pk_quad(p, e, x, y, z, pk_set_first(e, type));
+    p->set = type;
+    p->friction = 0.91f;
+    p->gravity = gravity;
+    p->layer = PKL_TRANSLUCENT;
+    p->light_mode = PKLM_FULL;
+}
+
+/* BaseAshSmokeParticle */
+static void pk_ash_smoke(Pk *p, PkEngine *e, int type, double x, double y, double z, float dx, float dy, float dz,
+    double xa, double ya, double za, float scale, float color_random, int max_lifetime, float gravity, int physics)
+{
+    float col;
+
+    pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, pk_set_first(e, type));
+    p->kind = PKK_ASHSMOKE;
+    p->set = type;
+    p->friction = 0.96f;
+    p->gravity = gravity;
+    p->speed_up_blocked = 1;
+    p->xd *= (double)dx; p->yd *= (double)dy; p->zd *= (double)dz;
+    p->xd += xa; p->yd += ya; p->zd += za;
+    col = pkr_next_float(&p->rnd) * color_random;
+    p->r = p->g = p->b = col;
+    p->quad_size *= 0.75f * scale;
+    p->lifetime = (int)((double)max_lifetime / (double)(pkr_next_float(&p->rnd) * 0.8 + 0.2) * (double)scale);
+    if (p->lifetime < 1) p->lifetime = 1;
+    pk_sprite_from_age(p, e);
+    p->has_physics = (uint8_t)physics;
+    p->size_mode = PKS_GROW;
+}
+
+/* RisingParticle */
+static void pk_rising(Pk *p, PkEngine *e, double x, double y, double z, double xd, double yd, double zd, int spr)
+{
+    PkRand *r;
+
+    pk_quad_v(p, e, x, y, z, xd, yd, zd, spr);
+    r = &p->rnd;
+    p->friction = 0.96f;
+    p->xd = p->xd * (double)0.01f + xd;
+    p->yd = p->yd * (double)0.01f + yd;
+    p->zd = p->zd * (double)0.01f + zd;
+    p->x = p->x + (double)((pkr_next_float(r) - pkr_next_float(r)) * 0.05f);
+    p->y = p->y + (double)((pkr_next_float(r) - pkr_next_float(r)) * 0.05f);
+    p->z = p->z + (double)((pkr_next_float(r) - pkr_next_float(r)) * 0.05f);
+    p->lifetime = (int)(8.0 / (pkr_next_float(r) * 0.8 + 0.2)) + 4;
+}
+
+/* DustParticleBase */
+static void pk_dust_base(Pk *p, PkEngine *e, int type, double x, double y, double z, double xa, double ya,
+    double za, float scale)
+{
+    int base;
+
+    pk_quad_v(p, e, x, y, z, xa, ya, za, pk_set_first(e, type));
+    p->set = type;
+    p->friction = 0.96f;
+    p->speed_up_blocked = 1;
+    p->xd *= (double)0.1f; p->yd *= (double)0.1f; p->zd *= (double)0.1f;
+    p->quad_size = p->quad_size * (0.75f * scale);
+    base = (int)(8.0 / (pkr_next_double(&p->rnd) * 0.8 + 0.2));
+    {
+        float lt = (float)base * scale;
+
+        p->lifetime = (int)(lt > 1.0f ? lt : 1.0f);
+    }
+    pk_sprite_from_age(p, e);
+    p->size_mode = PKS_GROW;
+}
+
+static float pk_dust_randomize(Pk *p, float color, float base)
+{
+    return (pkr_next_float(&p->rnd) * 0.2f + 0.8f) * color * base;
+}
+
+/* DripParticle */
+static void pk_drip_base(Pk *p, PkEngine *e, int type, double x, double y, double z, int fluid)
+{
+    pk_quad(p, e, x, y, z, pk_set_pick(e, type, &e->rnd));
+    p->kind = PKK_DRIP;
+    p->set = type;
+    pk_set_size(p, 0.01f, 0.01f);
+    p->gravity = 0.06f;
+    p->i0 = fluid;
+}
+
+/* FallingParticle (FallingLeavesParticle's base) */
+static void pk_leaves(Pk *p, PkEngine *e, int type, double x, double y, double z, float fall, float side,
+    int swirl, int flow_away, float scale, float start_velocity)
+{
+    float size, particle_random;
+    PkRand *r;
+
+    pk_quad(p, e, x, y, z, pk_set_pick(e, type, &e->rnd));
+    p->kind = PKK_LEAVES;
+    p->set = type;
+    r = &p->rnd;
+    p->f0 = (float)(pkr_next_bool(r) ? -30.0 : 30.0) * 0.017453292519943295f;       /* rotSpeed (toRadians: (float)) */
+    p->f0 = (float)((pkr_next_bool(r) ? -30.0 : 30.0) * 0.017453292519943295);
+    p->f1 = (float)((pkr_next_bool(r) ? -5.0 : 5.0) * 0.017453292519943295);       /* spinAcceleration */
+    p->f2 = side;                                                                  /* windBig */
+    p->i0 = swirl; p->i1 = flow_away;
+    p->lifetime = 300;
+    p->gravity = fall * 1.2f * 0.0025f;
+    size = scale * (pkr_next_bool(r) ? 0.05f : 0.075f);
+    p->quad_size = size;
+    pk_set_size(p, size, size);
+    p->friction = 1.0f;
+    p->yd = (double)-start_velocity;
+    particle_random = pkr_next_float(r);
+    p->xs = cos((double)(particle_random * 60.0f) * 0.017453292519943295) * (double)side;     /* xaFlowScale */
+    p->zs = sin((double)(particle_random * 60.0f) * 0.017453292519943295) * (double)side;
+    p->ys = (double)(1000.0f + particle_random * 3000.0f) * 0.017453292519943295;            /* swirlPeriod */
+}
+
+/* the spawn of one particle of a type; false when the type has no provider or declines (terrain of air) */
+static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts *o, double x, double y, double z,
+    double xa, double ya, double za)
+{
+    PkOpts none;
+    PkRand *rnd = &e->rnd;
+    int spr;
+
+    if (o == NULL) { pko_init(&none); o = &none; }
+    if (type < 0 || type >= PKP_COUNT) return 0;
+    switch (type) {
+    case PKP_FLAME: case PKP_SMALL_FLAME: case PKP_SOUL_FIRE_FLAME: case PKP_COPPER_FIRE_FLAME:
+        spr = pk_set_pick(e, type, rnd);
+        pk_rising(p, e, x, y, z, xa, ya, za, spr);
+        p->kind = PKK_FLAME; p->set = type; p->size_mode = PKS_FLAME; p->light_mode = PKLM_EMIT_AGE;
+        if (type == PKP_SMALL_FLAME) pk_scale(p, 0.5f);
+        break;
+    case PKP_SMOKE:
+        pk_ash_smoke(p, e, type, x, y, z, 0.1f, 0.1f, 0.1f, xa, ya, za, 1.0f, 0.3f, 8, -0.1f, 1);
+        break;
+    case PKP_LARGE_SMOKE:
+        pk_ash_smoke(p, e, type, x, y, z, 0.1f, 0.1f, 0.1f, xa, ya, za, 2.5f, 0.3f, 8, -0.1f, 1);
+        break;
+    case PKP_WHITE_SMOKE:
+        pk_ash_smoke(p, e, type, x, y, z, 0.1f, 0.1f, 0.1f, xa, ya, za, 1.0f, 0.3f, 8, -0.1f, 1);
+        p->r = 0.7294118f; p->g = 0.69411767f; p->b = 0.7607843f;
+        break;
+    case PKP_ASH:
+        pk_ash_smoke(p, e, type, x, y, z, 0.1f, -0.1f, 0.1f, 0.0, 0.0, 0.0, 1.0f, 0.5f, 20, 0.1f, 0);
+        break;
+    case PKP_WHITE_ASH: {
+        double wxa = (double)pkr_next_float(rnd) * -1.9 * (double)pkr_next_float(rnd) * 0.1;
+        double wya = (double)pkr_next_float(rnd) * -0.5 * (double)pkr_next_float(rnd) * 0.1 * 5.0;
+        double wza = (double)pkr_next_float(rnd) * -1.9 * (double)pkr_next_float(rnd) * 0.1;
+
+        pk_ash_smoke(p, e, type, x, y, z, 0.1f, -0.1f, 0.1f, wxa, wya, wza, 1.0f, 0.0f, 20, 0.0125f, 0);
+        p->r = (float)((12235202 >> 16) & 255) / 255.0f; p->g = (float)((12235202 >> 8) & 255) / 255.0f;
+        p->b = (float)(12235202 & 255) / 255.0f;
+        break;
+    }
+    case PKP_DUST_PLUME: {
+        float shift;
+
+        pk_ash_smoke(p, e, type, x, y, z, 0.7f, 0.6f, 0.7f, xa, ya + (double)0.15f, za, 1.0f, 0.5f, 7, 0.5f, 0);
+        shift = pkr_next_float(&p->rnd) * 0.2f;
+        p->r = (float)((12235202 >> 16) & 255) / 255.0f - shift;
+        p->g = (float)((12235202 >> 8) & 255) / 255.0f - shift;
+        p->b = (float)(12235202 & 255) / 255.0f - shift;
+        p->f3 = 1.0f;     /* marks the plume: tick scales gravity and friction */
+        break;
+    }
+    case PKP_LAVA:
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, spr);
+        p->kind = PKK_LAVA; p->set = type;
+        p->gravity = 0.75f; p->friction = 0.999f;
+        p->xd *= (double)0.8f; p->yd *= (double)0.8f; p->zd *= (double)0.8f;
+        p->yd = (double)(pkr_next_float(&p->rnd) * 0.4f + 0.05f);
+        p->quad_size = p->quad_size * (pkr_next_float(&p->rnd) * 2.0f + 0.2f);
+        p->lifetime = (int)(16.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        p->size_mode = PKS_LAVA; p->light_mode = PKLM_WITH_BLOCK15;
+        break;
+    case PKP_BUBBLE:
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_BUBBLE; p->set = type;
+        pk_set_size(p, 0.02f, 0.02f);
+        p->quad_size = p->quad_size * (pkr_next_float(&p->rnd) * 0.6f + 0.2f);
+        p->xd = xa * (double)0.2f + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.02f);
+        p->yd = ya * (double)0.2f + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.02f);
+        p->zd = za * (double)0.2f + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.02f);
+        p->lifetime = (int)(8.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        break;
+    case PKP_CRIT: case PKP_ENCHANTED_HIT: case PKP_DAMAGE_INDICATOR: {
+        float col;
+
+        spr = pk_set_pick(e, type, rnd);
+        if (type == PKP_DAMAGE_INDICATOR) ya += 1.0;
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, spr);
+        p->kind = PKK_CRIT; p->set = type;
+        p->friction = 0.7f; p->gravity = 0.5f;
+        p->xd *= (double)0.1f; p->yd *= (double)0.1f; p->zd *= (double)0.1f;
+        p->xd += xa * 0.4; p->yd += ya * 0.4; p->zd += za * 0.4;
+        col = pkr_next_float(&p->rnd) * 0.3f + 0.6f;
+        p->r = p->g = p->b = col;
+        p->quad_size *= 0.75f;
+        p->lifetime = (int)(6.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.6));
+        if (p->lifetime < 1) p->lifetime = 1;
+        p->has_physics = 0;
+        p->size_mode = PKS_GROW;
+        break;
+    }
+    case PKP_HEART: case PKP_ANGRY_VILLAGER:
+        spr = pk_set_pick(e, type, rnd);
+        if (type == PKP_ANGRY_VILLAGER) y += 0.5;
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, spr);
+        p->kind = PKK_HEART; p->set = type;
+        p->speed_up_blocked = 1; p->friction = 0.86f;
+        p->xd *= (double)0.01f; p->yd *= (double)0.01f; p->zd *= (double)0.01f;
+        p->yd += 0.1;
+        p->quad_size *= 1.5f;
+        p->lifetime = 16;
+        p->has_physics = 0;
+        p->size_mode = PKS_GROW;
+        break;
+    case PKP_POOF: case PKP_SPIT: {
+        float col;
+
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->kind = PKK_EXPLODE; p->set = type;
+        p->gravity = -0.1f; p->friction = 0.9f;
+        p->xd = xa + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.05f);
+        p->yd = ya + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.05f);
+        p->zd = za + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.05f);
+        col = pkr_next_float(&p->rnd) * 0.3f + 0.7f;
+        p->r = p->g = p->b = col;
+        p->quad_size = 0.1f * (pkr_next_float(&p->rnd) * pkr_next_float(&p->rnd) * 6.0f + 1.0f);
+        p->lifetime = (int)(16.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2)) + 2;
+        pk_sprite_from_age(p, e);
+        if (type == PKP_SPIT) p->gravity = 0.5f;
+        break;
+    }
+    case PKP_EXPLOSION: case PKP_SONIC_BOOM: case PKP_SWEEP_ATTACK: {
+        float col;
+
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->set = type;
+        p->light_mode = PKLM_FULL;
+        if (type == PKP_SWEEP_ATTACK) {
+            p->kind = PKK_SWEEP;
+            p->lifetime = 4;
+            col = pkr_next_float(&p->rnd) * 0.6f + 0.4f;
+            p->r = p->g = p->b = col;
+            p->quad_size = 1.0f - (float)xa * 0.5f;
+        } else {
+            p->kind = type == PKP_SONIC_BOOM ? PKK_SONIC_BOOM : PKK_HUGE_EXPLOSION;
+            p->lifetime = 6 + pkr_next_int(&p->rnd, 4);
+            col = pkr_next_float(&p->rnd) * 0.6f + 0.4f;
+            p->r = p->g = p->b = col;
+            p->quad_size = 2.0f * (1.0f - (float)xa * 0.5f);
+            if (type == PKP_SONIC_BOOM) { p->lifetime = 16; p->quad_size = 1.5f; }
+        }
+        pk_sprite_from_age(p, e);
+        break;
+    }
+    case PKP_NOTE: {
+        float c = (float)xa;
+        const float two_pi = (float)(3.141592653589793 * 2.0);
+
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, spr);
+        p->kind = PKK_NOTE; p->set = type;
+        p->friction = 0.66f; p->speed_up_blocked = 1;
+        p->xd *= (double)0.01f; p->yd *= (double)0.01f; p->zd *= (double)0.01f;
+        p->yd += 0.2;
+        p->r = fmaxf(0.0f, pk_mth_sin((double)((c + 0.0f) * two_pi)) * 0.65f + 0.35f);
+        p->g = fmaxf(0.0f, pk_mth_sin((double)((c + 0.33333334f) * two_pi)) * 0.65f + 0.35f);
+        p->b = fmaxf(0.0f, pk_mth_sin((double)((c + 0.6666667f) * two_pi)) * 0.65f + 0.35f);
+        p->quad_size *= 1.5f;
+        p->lifetime = 6;
+        p->size_mode = PKS_GROW;
+        break;
+    }
+    case PKP_TOTEM_OF_UNDYING: {
+        float r1, r2, r3;
+
+        pk_simple_animated(p, e, type, x, y, z, 1.25f);
+        p->kind = PKK_TOTEM;
+        p->friction = 0.6f;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        p->quad_size *= 0.75f;
+        p->lifetime = 60 + pkr_next_int(&p->rnd, 12);
+        pk_sprite_from_age(p, e);
+        if (pkr_next_int(&p->rnd, 4) == 0) {
+            r1 = 0.6f + pkr_next_float(&p->rnd) * 0.2f; r2 = 0.6f + pkr_next_float(&p->rnd) * 0.3f; r3 = pkr_next_float(&p->rnd) * 0.2f;
+        } else {
+            r1 = 0.1f + pkr_next_float(&p->rnd) * 0.2f; r2 = 0.4f + pkr_next_float(&p->rnd) * 0.3f; r3 = pkr_next_float(&p->rnd) * 0.2f;
+        }
+        p->r = r1; p->g = r2; p->b = r3;
+        break;
+    }
+    case PKP_END_ROD:
+        pk_simple_animated(p, e, type, x, y, z, 0.0125f);
+        p->kind = PKK_END_ROD;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        p->quad_size *= 0.75f;
+        p->lifetime = 60 + pkr_next_int(&p->rnd, 12);
+        p->has_fade = 1;
+        p->fade[0] = (float)((15916745 >> 16) & 255) / 255.0f; p->fade[1] = (float)((15916745 >> 8) & 255) / 255.0f;
+        p->fade[2] = (float)(15916745 & 255) / 255.0f;
+        pk_sprite_from_age(p, e);
+        break;
+    case PKP_SQUID_INK: case PKP_GLOW_SQUID_INK:
+        pk_simple_animated(p, e, type, x, y, z, 0.0f);
+        p->kind = PKK_SQUID_INK;
+        p->friction = 0.92f;
+        p->quad_size = 0.5f;
+        p->alpha = 1.0f;
+        if (type == PKP_GLOW_SQUID_INK) { p->r = 0.2f; p->g = 0.8f; p->b = 0.6f; } else { p->r = p->g = p->b = 0.0f; }
+        p->lifetime = (int)(p->quad_size * 12.0f / (pkr_next_float(&p->rnd) * 0.8f + 0.2f));
+        pk_sprite_from_age(p, e);
+        p->has_physics = 0;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        break;
+    case PKP_DUST: {
+        float base;
+
+        pk_dust_base(p, e, type, x, y, z, xa, ya, za, o->scale);
+        p->kind = PKK_DUST;
+        base = pkr_next_float(&p->rnd) * 0.4f + 0.6f;
+        p->r = pk_dust_randomize(p, o->from[0], base);
+        p->g = pk_dust_randomize(p, o->from[1], base);
+        p->b = pk_dust_randomize(p, o->from[2], base);
+        break;
+    }
+    case PKP_DUST_COLOR_TRANSITION: {
+        float base;
+        int k;
+
+        pk_dust_base(p, e, type, x, y, z, xa, ya, za, o->scale);
+        p->kind = PKK_DUST_TRANSITION;
+        base = pkr_next_float(&p->rnd) * 0.4f + 0.6f;
+        for (k = 0; k < 3; k++) p->from[k] = pk_dust_randomize(p, o->from[k], base);
+        for (k = 0; k < 3; k++) p->to[k] = pk_dust_randomize(p, o->to[k], base);
+        break;
+    }
+    case PKP_EFFECT: case PKP_INSTANT_EFFECT: case PKP_ENTITY_EFFECT: case PKP_INFESTED: case PKP_WITCH:
+    case PKP_RAID_OMEN: case PKP_TRIAL_OMEN: {
+        double sxa = 0.5 - pkr_next_double(rnd), sza = 0.5 - pkr_next_double(rnd);
+
+        spr = pk_set_first(e, type);
+        pk_quad_v(p, e, x, y, z, sxa, ya, sza, spr);
+        p->kind = PKK_SPELL; p->set = type;
+        p->friction = 0.96f; p->gravity = -0.1f; p->speed_up_blocked = 1;
+        p->yd *= (double)0.2f;
+        if (xa == 0.0 && za == 0.0) { p->xd *= (double)0.1f; p->zd *= (double)0.1f; }
+        p->quad_size *= 0.75f;
+        p->lifetime = (int)(8.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        p->has_physics = 0;
+        p->layer = PKL_TRANSLUCENT;
+        pk_sprite_from_age(p, e);
+        p->f0 = 1.0f;                /* originalAlpha */
+        if (type == PKP_EFFECT || type == PKP_INSTANT_EFFECT) {
+            p->r = pk_argb_r(o->argb); p->g = pk_argb_g(o->argb); p->b = pk_argb_b(o->argb);
+            pk_set_power(p, o->power);
+        } else if (type == PKP_ENTITY_EFFECT) {
+            p->r = pk_argb_r(o->argb); p->g = pk_argb_g(o->argb); p->b = pk_argb_b(o->argb);
+            p->alpha = p->f0 = pk_argb_a(o->argb);
+        } else if (type == PKP_WITCH) {
+            float rb = pkr_next_float(rnd) * 0.5f + 0.35f;
+
+            p->r = 1.0f * rb; p->g = 0.0f * rb; p->b = 1.0f * rb;
+        }
+        break;
+    }
+    case PKP_UNDERWATER: case PKP_CRIMSON_SPORE: case PKP_WARPED_SPORE: case PKP_SPORE_BLOSSOM_AIR: {
+        double sa = 0.0, sb = 0.0, sc = 0.0;
+        int vel = 0;
+
+        if (type == PKP_CRIMSON_SPORE) {
+            sa = pkr_next_gauss(rnd) * (double)1.0E-6f; sb = pkr_next_gauss(rnd) * (double)1.0E-4f;
+            sc = pkr_next_gauss(rnd) * (double)1.0E-6f; vel = 1;
+        } else if (type == PKP_WARPED_SPORE) {
+            sb = (double)pkr_next_float(rnd) * -1.9 * (double)pkr_next_float(rnd) * 0.1; vel = 1;
+        } else if (type == PKP_SPORE_BLOSSOM_AIR) {
+            sb = (double)-0.8f; vel = 1;
+        }
+        spr = pk_set_pick(e, type, rnd);
+        if (vel) {
+            pk_quad_v(p, e, x, y - 0.125, z, sa, sb, sc, spr);
+            pk_set_size(p, 0.01f, 0.01f);
+            p->quad_size = p->quad_size * (pkr_next_float(&p->rnd) * 0.6f + 0.6f);
+        } else {
+            pk_quad(p, e, x, y - 0.125, z, spr);
+            pk_set_size(p, 0.01f, 0.01f);
+            p->quad_size = p->quad_size * (pkr_next_float(&p->rnd) * 0.6f + 0.2f);
+        }
+        p->kind = PKK_SUSPENDED; p->set = type;
+        p->lifetime = (int)(16.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        p->has_physics = 0; p->friction = 1.0f; p->gravity = 0.0f;
+        if (type == PKP_UNDERWATER) { p->r = 0.4f; p->g = 0.4f; p->b = 0.7f; }
+        else if (type == PKP_CRIMSON_SPORE) { p->r = 0.9f; p->g = 0.4f; p->b = 0.5f; }
+        else if (type == PKP_WARPED_SPORE) { p->r = 0.1f; p->g = 0.1f; p->b = 0.3f; pk_set_size(p, 0.001f, 0.001f); }
+        else {
+            p->lifetime = pkr_between_incl(rnd, 500, 1000);
+            p->gravity = 0.01f;
+            p->r = 0.32f; p->g = 0.5f; p->b = 0.22f;
+        }
+        break;
+    }
+    case PKP_MYCELIUM: case PKP_HAPPY_VILLAGER: case PKP_COMPOSTER: case PKP_DOLPHIN: case PKP_EGG_CRACK: {
+        float br;
+
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad_v(p, e, x, y, z, xa, ya, za, spr);
+        p->kind = PKK_TOWN; p->set = type;
+        br = pkr_next_float(&p->rnd) * 0.1f + 0.2f;
+        p->r = p->g = p->b = br;
+        pk_set_size(p, 0.02f, 0.02f);
+        p->quad_size = p->quad_size * (pkr_next_float(&p->rnd) * 0.6f + 0.5f);
+        p->xd *= (double)0.02f; p->yd *= (double)0.02f; p->zd *= (double)0.02f;
+        p->lifetime = (int)(20.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        if (type == PKP_HAPPY_VILLAGER || type == PKP_EGG_CRACK) { p->r = p->g = p->b = 1.0f; }
+        else if (type == PKP_COMPOSTER) {
+            p->r = p->g = p->b = 1.0f;
+            p->lifetime = 3 + pkr_next_int(&e->level_rnd, 5);
+        } else if (type == PKP_DOLPHIN) {
+            p->r = 0.3f; p->g = 0.5f; p->b = 1.0f;
+            p->alpha = p->f0 = 1.0f - pkr_next_float(rnd) * 0.7f;
+            p->lifetime = p->lifetime / 2;
+            p->layer = PKL_OPAQUE;
+        }
+        break;
+    }
+    case PKP_PORTAL: case PKP_REVERSE_PORTAL: {
+        float br;
+
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = type == PKP_PORTAL ? PKK_PORTAL : PKK_REVERSE_PORTAL; p->set = type;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        p->x = x; p->y = y; p->z = z;
+        p->xs = p->x; p->ys = p->y; p->zs = p->z;
+        p->quad_size = 0.1f * (pkr_next_float(&p->rnd) * 0.2f + 0.5f);
+        br = pkr_next_float(&p->rnd) * 0.6f + 0.4f;
+        p->r = br * 0.9f; p->g = br * 0.3f; p->b = br;
+        p->lifetime = (int)(pkr_next_float(&p->rnd) * 10.0f) + 40;
+        p->size_mode = PKS_PORTAL; p->light_mode = PKLM_EMIT_AGE4;
+        if (type == PKP_REVERSE_PORTAL) {
+            p->quad_size *= 1.5f;
+            p->lifetime = (int)(pkr_next_float(&p->rnd) * 2.0f) + 60;
+            p->size_mode = PKS_REVERSE_PORTAL;
+        }
+        break;
+    }
+    case PKP_ENCHANT: case PKP_NAUTILUS: case PKP_VAULT_CONNECTION: {
+        float br;
+        int glowing = type == PKP_VAULT_CONNECTION;
+
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_FLY_TOWARDS; p->set = type;
+        p->glowing = (uint8_t)glowing;
+        p->f1 = glowing ? 0.0f : 1.0f;                  /* lifetime alpha: start */
+        p->f2 = glowing ? 0.6f : 1.0f;                  /* end */
+        p->alpha = p->f1;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        p->xs = x; p->ys = y; p->zs = z;
+        p->xo = x + xa; p->yo = y + ya; p->zo = z + za;
+        p->x = p->xo; p->y = p->yo; p->z = p->zo;
+        p->quad_size = 0.1f * (pkr_next_float(&p->rnd) * 0.5f + 0.2f);
+        br = pkr_next_float(&p->rnd) * 0.6f + 0.4f;
+        p->r = 0.9f * br; p->g = 0.9f * br; p->b = br;
+        p->has_physics = 0;
+        p->lifetime = (int)(pkr_next_float(&p->rnd) * 10.0f) + 30;
+        p->layer = glowing ? PKL_TRANSLUCENT : PKL_OPAQUE;
+        p->light_mode = glowing ? PKLM_WITH_BLOCK15 : PKLM_EMIT_AGE4;
+        if (glowing) pk_scale(p, 1.5f);
+        break;
+    }
+    case PKP_GLOW: case PKP_WAX_ON: case PKP_WAX_OFF: case PKP_SCRAPE: case PKP_ELECTRIC_SPARK: {
+        double gxa = 0.0, gza = 0.0, gya = 0.0;
+        int gsw = type == PKP_GLOW;
+
+        if (gsw) { gxa = 0.5 - pkr_next_double(rnd); gza = 0.5 - pkr_next_double(rnd); gya = ya; }
+        pk_quad_v(p, e, x, y, z, gxa, gya, gza, pk_set_first(e, type));
+        p->kind = PKK_GLOW; p->set = type;
+        p->friction = 0.96f; p->speed_up_blocked = 1;
+        p->quad_size *= 0.75f;
+        p->has_physics = 0;
+        p->light_mode = PKLM_EMIT_AGE;
+        pk_sprite_from_age(p, e);
+        switch (type) {
+        case PKP_ELECTRIC_SPARK:
+            p->r = 1.0f; p->g = 0.9f; p->b = 1.0f;
+            p->xd = xa * 0.25; p->yd = ya * 0.25; p->zd = za * 0.25;
+            p->lifetime = pkr_next_int(rnd, 2) + 2;
+            break;
+        case PKP_GLOW:
+            if (pkr_next_bool(rnd)) { p->r = 0.6f; p->g = 1.0f; p->b = 0.8f; } else { p->r = 0.08f; p->g = 0.4f; p->b = 0.4f; }
+            p->yd *= (double)0.2f;
+            if (xa == 0.0 && za == 0.0) { p->xd *= (double)0.1f; p->zd *= (double)0.1f; }
+            p->lifetime = (int)(8.0 / (pkr_next_double(rnd) * 0.8 + 0.2));
+            break;
+        case PKP_SCRAPE:
+            if (pkr_next_bool(rnd)) { p->r = 0.29f; p->g = 0.58f; p->b = 0.51f; } else { p->r = 0.43f; p->g = 0.77f; p->b = 0.62f; }
+            p->xd = xa * 0.01; p->yd = ya * 0.01; p->zd = za * 0.01;
+            p->lifetime = pkr_next_int(rnd, 30) + 10;
+            break;
+        case PKP_WAX_OFF:
+            p->r = 1.0f; p->g = 0.9f; p->b = 1.0f;
+            p->xd = xa * 0.01 / 2.0; p->yd = ya * 0.01; p->zd = za * 0.01 / 2.0;
+            p->lifetime = pkr_next_int(rnd, 30) + 10;
+            break;
+        default:
+            p->r = 0.91f; p->g = 0.55f; p->b = 0.08f;
+            p->xd = xa * 0.01 / 2.0; p->yd = ya * 0.01; p->zd = za * 0.01 / 2.0;
+            p->lifetime = pkr_next_int(rnd, 30) + 10;
+            break;
+        }
+        break;
+    }
+    case PKP_CAMPFIRE_COSY_SMOKE: case PKP_CAMPFIRE_SIGNAL_SMOKE: {
+        int signal = type == PKP_CAMPFIRE_SIGNAL_SMOKE;
+
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_CAMPFIRE; p->set = type;
+        pk_scale(p, 3.0f);
+        pk_set_size(p, 0.25f, 0.25f);
+        p->lifetime = pkr_next_int(&p->rnd, 50) + (signal ? 280 : 80);
+        p->gravity = 3.0E-6f;
+        p->xd = xa; p->yd = ya + (double)(pkr_next_float(&p->rnd) / 500.0f); p->zd = za;
+        p->layer = PKL_TRANSLUCENT;
+        p->alpha = signal ? 0.95f : 0.9f;
+        break;
+    }
+    case PKP_FALLING_DUST: {
+        PkBlockInfo bi;
+        float rr, gg, bb;
+
+        if (w == NULL || w->block_info == NULL || !w->block_info(w->ctx, o->state, &bi)) return 0;
+        if (bi.invisible) return 0;
+        rr = (float)bi.dust_rgb[0] / 255.0f; gg = (float)bi.dust_rgb[1] / 255.0f; bb = (float)bi.dust_rgb[2] / 255.0f;
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->kind = PKK_FALLING_DUST; p->set = type;
+        p->r = rr; p->g = gg; p->b = bb;
+        p->quad_size *= 0.67499995f;
+        {
+            int base = (int)(32.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+            float lt = (float)base * 0.9f;
+
+            p->lifetime = (int)(lt > 1.0f ? lt : 1.0f);
+        }
+        pk_sprite_from_age(p, e);
+        p->f0 = (pkr_next_float(&p->rnd) - 0.5f) * 0.1f;          /* rotSpeed */
+        p->roll = pkr_next_float(&p->rnd) * (float)(3.141592653589793 * 2.0);
+        p->size_mode = PKS_GROW;
+        break;
+    }
+    case PKP_BLOCK: case PKP_BLOCK_CRUMBLE: case PKP_DUST_PILLAR: case PKP_BLOCK_MARKER: {
+        PkBlockInfo bi;
+
+        if (w == NULL || w->block_info == NULL || !w->block_info(w->ctx, o->state, &bi) || !bi.ok) return 0;
+        if (type == PKP_BLOCK_MARKER) {
+            pk_quad(p, e, x, y, z, 0);
+            p->kind = PKK_BLOCK_MARKER; p->own_spr = bi.spr; p->spr = -1;
+            p->gravity = 0.0f; p->lifetime = 80; p->has_physics = 0;
+            p->layer = bi.spr.translucent ? PKL_TRANSLUCENT : PKL_OPAQUE;
+            p->size_mode = PKS_BLOCK_MARKER;
+            break;
+        }
+        pk_quad_v(p, e, x, y, z, xa, ya, za, 0);
+        p->kind = PKK_TERRAIN; p->type = (int16_t)type; p->own_spr = bi.spr; p->spr = -1;
+        p->gravity = 1.0f;
+        p->r = 0.6f * bi.tint[0]; p->g = 0.6f * bi.tint[1]; p->b = 0.6f * bi.tint[2];
+        p->quad_size /= 2.0f;
+        p->f0 = pkr_next_float(&p->rnd) * 3.0f;
+        p->f1 = pkr_next_float(&p->rnd) * 3.0f;
+        p->layer = bi.spr.translucent ? PKL_TRANSLUCENT : PKL_OPAQUE;
+        p->state = o->state;
+        if (type == PKP_BLOCK_CRUMBLE) {
+            p->xd = p->yd = p->zd = 0.0;
+            p->lifetime = pkr_next_int(rnd, 10) + 1;
+        } else if (type == PKP_DUST_PILLAR) {
+            p->xd = pkr_next_gauss(rnd) / 30.0;
+            p->yd = ya + pkr_next_gauss(rnd) / 2.0;
+            p->zd = pkr_next_gauss(rnd) / 30.0;
+            p->lifetime = pkr_next_int(rnd, 20) + 20;
+        }
+        break;
+    }
+    case PKP_ITEM: case PKP_ITEM_SLIME: case PKP_ITEM_SNOWBALL: case PKP_ITEM_COBWEB: {
+        PkSpr s;
+        int item = o->item;
+
+        if (w == NULL || w->item_sprite == NULL || !w->item_sprite(w->ctx, item, &s)) return 0;
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, 0);
+        p->kind = PKK_BREAKING_ITEM; p->type = (int16_t)type;
+        p->own_spr = s; p->spr = -1;
+        if (type == PKP_ITEM) {
+            p->xd *= (double)0.1f; p->yd *= (double)0.1f; p->zd *= (double)0.1f;
+            p->xd += xa; p->yd += ya; p->zd += za;
+        }
+        p->gravity = 1.0f;
+        p->quad_size /= 2.0f;
+        p->f0 = pkr_next_float(&p->rnd) * 3.0f;
+        p->f1 = pkr_next_float(&p->rnd) * 3.0f;
+        p->layer = s.translucent ? PKL_TRANSLUCENT : PKL_OPAQUE;
+        break;
+    }
+    case PKP_DRIPPING_LAVA: case PKP_DRIPPING_DRIPSTONE_LAVA: case PKP_DRIPPING_WATER:
+    case PKP_DRIPPING_DRIPSTONE_WATER: case PKP_DRIPPING_HONEY: case PKP_DRIPPING_OBSIDIAN_TEAR: {
+        int lava = type == PKP_DRIPPING_LAVA || type == PKP_DRIPPING_DRIPSTONE_LAVA;
+        int water = type == PKP_DRIPPING_WATER || type == PKP_DRIPPING_DRIPSTONE_WATER;
+
+        pk_drip_base(p, e, type, x, y, z, lava ? FL_LAVA : (water ? FL_WATER : FL_NONE));
+        p->i1 = lava ? DRP_COOLING_HANG : DRP_HANG;
+        p->gravity *= 0.02f;
+        p->lifetime = 40;
+        p->i2 = type == PKP_DRIPPING_LAVA ? PKP_FALLING_LAVA : type == PKP_DRIPPING_DRIPSTONE_LAVA ? PKP_FALLING_DRIPSTONE_LAVA :
+            type == PKP_DRIPPING_WATER ? PKP_FALLING_WATER : type == PKP_DRIPPING_DRIPSTONE_WATER ? PKP_FALLING_DRIPSTONE_WATER :
+            type == PKP_DRIPPING_HONEY ? PKP_FALLING_HONEY : PKP_FALLING_OBSIDIAN_TEAR;
+        if (water) { p->r = 0.2f; p->g = 0.3f; p->b = 1.0f; }
+        else if (type == PKP_DRIPPING_HONEY) { p->gravity *= 0.01f; p->lifetime = 100; p->r = 0.622f; p->g = 0.508f; p->b = 0.082f; }
+        else if (type == PKP_DRIPPING_OBSIDIAN_TEAR) {
+            p->glowing = 1; p->gravity *= 0.01f; p->lifetime = 100; p->r = 0.51171875f; p->g = 0.03125f; p->b = 0.890625f;
+        }
+        break;
+    }
+    case PKP_FALLING_LAVA: case PKP_FALLING_DRIPSTONE_LAVA: case PKP_FALLING_WATER: case PKP_FALLING_DRIPSTONE_WATER:
+    case PKP_FALLING_HONEY: case PKP_FALLING_OBSIDIAN_TEAR: case PKP_FALLING_NECTAR: case PKP_FALLING_SPORE_BLOSSOM: {
+        int lava = type == PKP_FALLING_LAVA || type == PKP_FALLING_DRIPSTONE_LAVA;
+        int water = type == PKP_FALLING_WATER || type == PKP_FALLING_DRIPSTONE_WATER;
+
+        pk_drip_base(p, e, type, x, y, z, lava ? FL_LAVA : (water ? FL_WATER : FL_NONE));
+        if (type == PKP_FALLING_NECTAR || type == PKP_FALLING_SPORE_BLOSSOM) {
+            p->i1 = DRP_FALL;
+        } else {
+            p->i1 = (type == PKP_FALLING_DRIPSTONE_LAVA || type == PKP_FALLING_DRIPSTONE_WATER) ? DRP_DRIPSTONE_FALL :
+                type == PKP_FALLING_HONEY ? DRP_HONEY_FALL : DRP_FALL_LAND;
+            p->lifetime = (int)(64.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+            p->i2 = lava ? PKP_LANDING_LAVA : water ? PKP_SPLASH : type == PKP_FALLING_HONEY ? PKP_LANDING_HONEY :
+                PKP_LANDING_OBSIDIAN_TEAR;
+        }
+        if (lava) { p->r = 1.0f; p->g = 0.2857143f; p->b = 0.083333336f; }
+        else if (water) { p->r = 0.2f; p->g = 0.3f; p->b = 1.0f; }
+        else if (type == PKP_FALLING_HONEY) { p->gravity = 0.01f; p->r = 0.582f; p->g = 0.448f; p->b = 0.082f; }
+        else if (type == PKP_FALLING_OBSIDIAN_TEAR) {
+            p->glowing = 1; p->gravity = 0.01f; p->r = 0.51171875f; p->g = 0.03125f; p->b = 0.890625f;
+        } else if (type == PKP_FALLING_NECTAR) {
+            p->lifetime = (int)(16.0 / (pkr_next_float(rnd) * 0.8 + 0.2)); p->gravity = 0.007f;
+            p->r = 0.92f; p->g = 0.782f; p->b = 0.72f;
+        } else {
+            p->lifetime = (int)(64.0f / pkr_between_f(&p->rnd, 0.1f, 0.9f)); p->gravity = 0.005f;
+            p->r = 0.32f; p->g = 0.5f; p->b = 0.22f;
+        }
+        break;
+    }
+    case PKP_LANDING_LAVA: case PKP_LANDING_HONEY: case PKP_LANDING_OBSIDIAN_TEAR:
+        pk_drip_base(p, e, type, x, y, z, type == PKP_LANDING_LAVA ? FL_LAVA : FL_NONE);
+        p->i1 = DRP_LAND;
+        p->lifetime = (int)(16.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        if (type == PKP_LANDING_LAVA) { p->r = 1.0f; p->g = 0.2857143f; p->b = 0.083333336f; }
+        else if (type == PKP_LANDING_HONEY) {
+            p->lifetime = (int)(128.0 / (pkr_next_float(rnd) * 0.8 + 0.2)); p->r = 0.522f; p->g = 0.408f; p->b = 0.082f;
+        } else {
+            p->glowing = 1; p->lifetime = (int)(28.0 / (pkr_next_float(rnd) * 0.8 + 0.2));
+            p->r = 0.51171875f; p->g = 0.03125f; p->b = 0.890625f;
+        }
+        break;
+    case PKP_FISHING:
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->kind = PKK_WAKE; p->set = type;
+        p->xd *= (double)0.3f;
+        p->yd = (double)(pkr_next_float(&p->rnd) * 0.2f + 0.1f);
+        p->zd *= (double)0.3f;
+        pk_set_size(p, 0.01f, 0.01f);
+        p->lifetime = (int)(8.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        pk_sprite_from_age(p, e);
+        p->gravity = 0.0f;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        break;
+    case PKP_SNOWFLAKE:
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->kind = PKK_SNOWFLAKE; p->set = type;
+        p->gravity = 0.225f; p->friction = 1.0f;
+        p->xd = xa + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.05f);
+        p->yd = ya + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.05f);
+        p->zd = za + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.05f);
+        p->quad_size = 0.1f * (pkr_next_float(&p->rnd) * pkr_next_float(&p->rnd) * 1.0f + 1.0f);
+        p->lifetime = (int)(16.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2)) + 2;
+        pk_sprite_from_age(p, e);
+        p->r = 0.923f; p->g = 0.964f; p->b = 0.999f;
+        break;
+    case PKP_RAIN: case PKP_SPLASH:
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_WATER_DROP; p->set = type;
+        p->xd = 0.0; p->yd = 0.0; p->zd = 0.0;
+        p->xd *= (double)0.3f;
+        p->yd = (double)(pkr_next_float(&p->rnd) * 0.2f + 0.1f);
+        p->zd *= (double)0.3f;
+        pk_set_size(p, 0.01f, 0.01f);
+        p->gravity = 0.06f;
+        p->lifetime = (int)(8.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        if (type == PKP_SPLASH) {
+            p->gravity = 0.04f;
+            if (ya == 0.0 && (xa != 0.0 || za != 0.0)) { p->xd = xa; p->yd = 0.1; p->zd = za; }
+        }
+        break;
+    case PKP_CLOUD: case PKP_SNEEZE: {
+        float col;
+        int baseLife;
+
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->kind = PKK_CLOUD; p->set = type;
+        p->friction = 0.96f;
+        p->xd *= (double)0.1f; p->yd *= (double)0.1f; p->zd *= (double)0.1f;
+        p->xd += xa; p->yd += ya; p->zd += za;
+        col = 1.0f - pkr_next_float(&p->rnd) * 0.3f;
+        p->r = p->g = p->b = col;
+        p->quad_size *= 1.875f;
+        baseLife = (int)(8.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.3));
+        {
+            float lt = (float)baseLife * 2.5f;
+
+            p->lifetime = (int)(lt > 1.0f ? lt : 1.0f);
+        }
+        p->has_physics = 0;
+        pk_sprite_from_age(p, e);
+        p->layer = PKL_TRANSLUCENT;
+        p->size_mode = PKS_GROW;
+        if (type == PKP_SNEEZE) { p->r = 0.22f; p->g = 1.0f; p->b = 0.53f; p->alpha = 0.4f; }
+        break;
+    }
+    case PKP_BUBBLE_POP:
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->kind = PKK_BUBBLE_POP; p->set = type;
+        p->lifetime = 4; p->gravity = 0.008f;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        pk_sprite_from_age(p, e);
+        break;
+    case PKP_BUBBLE_COLUMN_UP:
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_BUBBLE_COLUMN; p->set = type;
+        p->gravity = -0.125f; p->friction = 0.85f;
+        pk_set_size(p, 0.02f, 0.02f);
+        p->quad_size = p->quad_size * (pkr_next_float(&p->rnd) * 0.6f + 0.2f);
+        p->xd = xa * (double)0.2f + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.02f);
+        p->yd = ya * (double)0.2f + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.02f);
+        p->zd = za * (double)0.2f + (double)((pkr_next_float(&p->rnd) * 2.0f - 1.0f) * 0.02f);
+        p->lifetime = (int)(40.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        break;
+    case PKP_CURRENT_DOWN:
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_CURRENT_DOWN; p->set = type;
+        p->lifetime = (int)(pkr_next_float(&p->rnd) * 60.0f) + 30;
+        p->has_physics = 0;
+        p->xd = 0.0; p->yd = -0.05; p->zd = 0.0;
+        pk_set_size(p, 0.02f, 0.02f);
+        p->quad_size = p->quad_size * (pkr_next_float(&p->rnd) * 0.6f + 0.2f);
+        p->gravity = 0.002f;
+        break;
+    case PKP_PAUSE_MOB_GROWTH: case PKP_RESET_MOB_GROWTH:
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad_v(p, e, x, y, z, xa, ya, za, spr);
+        p->kind = PKK_VERTICAL; p->set = type;
+        p->xd = xa; p->zd = za; p->yd = ya;
+        p->gravity = 0.0f;
+        p->yd += type == PKP_RESET_MOB_GROWTH ? 0.03 : -0.03;
+        p->quad_size = p->quad_size * (pkr_next_float(&p->rnd) * 0.6f + 0.5f);
+        p->lifetime = 8;
+        break;
+    case PKP_SCULK_CHARGE: case PKP_SCULK_CHARGE_POP: {
+        int pop = type == PKP_SCULK_CHARGE_POP;
+
+        pk_quad_v(p, e, x, y, z, xa, ya, za, pk_set_first(e, type));
+        p->kind = pop ? PKK_SCULK_POP : PKK_SCULK_CHARGE; p->set = type;
+        p->friction = 0.96f;
+        pk_scale(p, pop ? 1.0f : 1.5f);
+        p->has_physics = 0;
+        pk_sprite_from_age(p, e);
+        p->layer = PKL_TRANSLUCENT; p->light_mode = PKLM_WITH_BLOCK15;
+        p->alpha = 1.0f;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        if (pop) p->lifetime = pkr_next_int(rnd, 4) + 6;
+        else { p->oroll = p->roll = o->roll; p->lifetime = pkr_next_int(rnd, 12) + 8; }
+        break;
+    }
+    case PKP_SHRIEK:
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_SHRIEK; p->set = type;
+        p->quad_size = 0.85f;
+        p->i0 = o->delay;
+        p->lifetime = 30; p->gravity = 0.0f;
+        p->xd = 0.0; p->yd = 0.1; p->zd = 0.0;
+        p->layer = PKL_TRANSLUCENT; p->light_mode = PKLM_WITH_BLOCK15;
+        p->size_mode = PKS_SHRIEK;
+        p->alpha = 1.0f;
+        break;
+    case PKP_DRAGON_BREATH:
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->kind = PKK_DRAGON_BREATH; p->set = type;
+        p->friction = 0.96f;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        p->r = pkr_nextf_range(&p->rnd, 0.7176471f, 0.8745098f);
+        p->g = pkr_nextf_range(&p->rnd, 0.0f, 0.0f);
+        p->b = pkr_nextf_range(&p->rnd, 0.8235294f, 0.9764706f);
+        p->quad_size *= 0.75f;
+        p->lifetime = (int)(20.0 / (pkr_next_float(&p->rnd) * 0.8 + 0.2));
+        p->i0 = 0;
+        p->has_physics = 0;
+        pk_sprite_from_age(p, e);
+        p->size_mode = PKS_GROW;
+        pk_set_power(p, o->power);
+        break;
+    case PKP_CHERRY_LEAVES:
+        pk_leaves(p, e, type, x, y, z, 0.25f, 2.0f, 0, 1, 1.0f, 0.0f);
+        break;
+    case PKP_PALE_OAK_LEAVES: case PKP_RED_POPLAR_LEAVES: case PKP_ORANGE_POPLAR_LEAVES: case PKP_YELLOW_POPLAR_LEAVES:
+        pk_leaves(p, e, type, x, y, z, 0.07f, 10.0f, 1, 0, 2.0f, 0.021f);
+        break;
+    case PKP_TINTED_LEAVES:
+        pk_leaves(p, e, type, x, y, z, 0.07f, 10.0f, 1, 0, 2.0f, 0.021f);
+        p->r = pk_argb_r(o->argb); p->g = pk_argb_g(o->argb); p->b = pk_argb_b(o->argb);
+        break;
+    case PKP_FIREFLY:
+        spr = pk_set_pick(e, type, rnd);
+        {
+            double fxa = 0.5 - pkr_next_double(rnd);
+            double fya = pkr_next_bool(rnd) ? ya : -ya;
+            double fza = 0.5 - pkr_next_double(rnd);
+
+            pk_quad_v(p, e, x, y, z, fxa, fya, fza, spr);
+        }
+        p->kind = PKK_FIREFLY; p->set = type;
+        p->speed_up_blocked = 1; p->friction = 0.96f;
+        p->quad_size *= 0.75f;
+        p->yd *= (double)0.8f; p->xd *= (double)0.8f; p->zd *= (double)0.8f;
+        p->lifetime = pkr_between_incl(rnd, 200, 300);
+        pk_scale(p, 1.5f);
+        p->alpha = 0.0f;
+        p->layer = PKL_TRANSLUCENT; p->light_mode = PKLM_FIREFLY;
+        break;
+    case PKP_FLASH:
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_FLASH; p->set = type;
+        p->lifetime = 4;
+        p->r = pk_argb_r(o->argb); p->g = pk_argb_g(o->argb); p->b = pk_argb_b(o->argb); p->alpha = pk_argb_a(o->argb);
+        p->layer = PKL_TRANSLUCENT; p->size_mode = PKS_FLASH;
+        break;
+    case PKP_FIREWORK:
+        pk_simple_animated(p, e, type, x, y, z, 0.1f);
+        p->kind = PKK_SPARK;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        p->quad_size *= 0.75f;
+        p->lifetime = 48 + pkr_next_int(&p->rnd, 12);
+        pk_sprite_from_age(p, e);
+        p->alpha = 0.99f;
+        break;
+    case PKP_GUST: case PKP_SMALL_GUST:
+        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        p->kind = PKK_GUST; p->set = type;
+        pk_sprite_from_age(p, e);
+        p->lifetime = 12 + pkr_next_int(&p->rnd, 4);
+        p->quad_size = 1.0f;
+        pk_set_size(p, 1.0f, 1.0f);
+        p->light_mode = PKLM_FULL;
+        if (type == PKP_SMALL_GUST) pk_scale(p, 0.15f);
+        break;
+    case PKP_SOUL: case PKP_SCULK_SOUL:
+        pk_rising(p, e, x, y, z, xa, ya, za, pk_set_first(e, type));
+        p->kind = PKK_EMISSIVE_RISING; p->set = type;
+        pk_scale(p, 1.5f);
+        pk_sprite_from_age(p, e);
+        p->layer = PKL_TRANSLUCENT;
+        p->alpha = 1.0f;
+        if (type == PKP_SCULK_SOUL) p->glowing = 1;
+        break;
+    case PKP_EXPLOSION_EMITTER: case PKP_GUST_EMITTER_LARGE: case PKP_GUST_EMITTER_SMALL:
+        pk_particle_v(p, e, x, y, z, 0.0, 0.0, 0.0);
+        p->kind = type == PKP_EXPLOSION_EMITTER ? PKK_EMITTER_EXPLOSION : PKK_EMITTER_GUST;
+        p->layer = 255;
+        if (type == PKP_EXPLOSION_EMITTER) p->lifetime = 8;
+        else if (type == PKP_GUST_EMITTER_LARGE) { p->f0 = 3.0f; p->lifetime = 7; p->i0 = 0; }
+        else { p->f0 = 1.0f; p->lifetime = 3; p->i0 = 2; }
+        break;
+    default:
+        return 0;     /* no provider: the particle is dropped */
+    }
+    p->type = (int16_t)type;
+    if (p->kind == PKK_NONE) return 0;
+    pk_set_bb(p);
+    return 1;
+}
+
+/* ---- the ticks of the rarer classes ---- */
+
+static void pk_tick_more(PkEngine *e, const PkWorld *w, Pk *p)
+{
+    switch (p->kind) {
+    case PKK_LEAVES: {      /* FallingParticle.tick */
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->lifetime-- <= 0) p->removed = 1;
+        if (!p->removed) {
+            float alive = (float)(300 - p->lifetime);
+            float rel = alive / 300.0f < 1.0f ? alive / 300.0f : 1.0f;
+            double xa = 0.0, za = 0.0;
+
+            if (p->i1) {
+                xa += p->xs * pow((double)rel, 1.25);
+                za += p->zs * pow((double)rel, 1.25);
+            }
+            if (p->i0) {
+                xa += (double)rel * cos((double)rel * p->ys) * (double)p->f2;
+                za += (double)rel * sin((double)rel * p->ys) * (double)p->f2;
+            }
+            p->xd += xa * (double)0.0025f;
+            p->zd += za * (double)0.0025f;
+            p->yd = p->yd - (double)p->gravity;
+            p->f0 = p->f0 + p->f1 / 20.0f;
+            p->oroll = p->roll;
+            p->roll = p->roll + p->f0 / 20.0f;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            if (p->on_ground || (p->lifetime < 299 && (p->xd == 0.0 || p->zd == 0.0))) p->removed = 1;
+            if (!p->removed) {
+                p->xd = p->xd * (double)p->friction;
+                p->yd = p->yd * (double)p->friction;
+                p->zd = p->zd * (double)p->friction;
+            }
+        }
+        break;
+    }
+    case PKK_FIREFLY: {     /* FireflyParticle.tick */
+        pk_base_tick(w, p);
+        if (pk_block_at(w, p->x, p->y, p->z) != 0) {
+            p->removed = 1;
+        } else {
+            float t = pk_clampf((float)p->age / (float)p->lifetime, 0.0f, 1.0f), fa;
+
+            fa = t >= 1.0f - 0.3f ? (1.0f - t) / 0.3f : (t <= 0.5f ? t / 0.5f : 1.0f);
+            p->alpha = fa;
+            if (pkr_next_float(&p->rnd) > 0.95f || p->age == 1) {
+                p->xd = (double)(-0.05f + 0.1f * pkr_next_float(&p->rnd));
+                p->yd = (double)(-0.05f + 0.1f * pkr_next_float(&p->rnd));
+                p->zd = (double)(-0.05f + 0.1f * pkr_next_float(&p->rnd));
+            }
+        }
+        break;
+    }
+    case PKK_DRAGON_BREATH:
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) {
+            p->removed = 1;
+        } else {
+            pk_sprite_from_age(p, e);
+            if (p->on_ground) { p->yd = 0.0; p->i0 = 1; }
+            if (p->i0) p->yd += 0.002;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            if (p->y == p->yo) { p->xd *= 1.1; p->zd *= 1.1; }
+            p->xd = p->xd * (double)p->friction;
+            p->zd = p->zd * (double)p->friction;
+            if (p->i0) p->yd = p->yd * (double)p->friction;
+        }
+        break;
+    case PKK_SHRIEK:
+        if (p->i0 > 0) p->i0--; else pk_base_tick(w, p);
+        break;
+    case PKK_SCULK_CHARGE: case PKK_SCULK_POP:
+        pk_base_tick(w, p);
+        pk_sprite_from_age(p, e);
+        break;
+    case PKK_GUST:
+        if (p->age++ >= p->lifetime) p->removed = 1; else pk_sprite_from_age(p, e);
+        break;
+    case PKK_EMISSIVE_RISING:
+        pk_base_tick(w, p);
+        pk_sprite_from_age(p, e);
+        break;
+    case PKK_EMITTER_EXPLOSION: {       /* HugeExplosionSeedParticle.tick */
+        int i;
+
+        for (i = 0; i < 6; i++) {
+            double xx = p->x + (pkr_next_double(&p->rnd) - pkr_next_double(&p->rnd)) * 4.0;
+            double yy = p->y + (pkr_next_double(&p->rnd) - pkr_next_double(&p->rnd)) * 4.0;
+            double zz = p->z + (pkr_next_double(&p->rnd) - pkr_next_double(&p->rnd)) * 4.0;
+
+            pk_emit_simple(e, w, PKP_EXPLOSION, xx, yy, zz, (double)((float)p->age / (float)p->lifetime), 0.0, 0.0);
+        }
+        if (p->age++ == p->lifetime) p->removed = 1;
+        break;
+    }
+    case PKK_EMITTER_GUST: {            /* GustSeedParticle.tick */
+        if (p->age % (p->i0 + 1) == 0) {
+            int i;
+
+            for (i = 0; i < 3; i++) {
+                double xx = p->x + (pkr_next_double(&p->rnd) - pkr_next_double(&p->rnd)) * (double)p->f0;
+                double yy = p->y + (pkr_next_double(&p->rnd) - pkr_next_double(&p->rnd)) * (double)p->f0;
+                double zz = p->z + (pkr_next_double(&p->rnd) - pkr_next_double(&p->rnd)) * (double)p->f0;
+
+                pk_emit_simple(e, w, PKP_GUST, xx, yy, zz, (double)((float)p->age / (float)p->lifetime), 0.0, 0.0);
+            }
+        }
+        if (p->age++ == p->lifetime) p->removed = 1;
+        break;
+    }
+    default:
+        pk_base_tick(w, p);
+        break;
+    }
+}
+
+/* ---- the tick of each class ---- */
+
+static int pk_block_at(const PkWorld *w, double x, double y, double z)
+{
+    if (w == NULL || w->block == NULL) return 0;
+    return w->block(w->ctx, (int)floor(x), (int)floor(y), (int)floor(z));
+}
+
+static int pk_fluid_at(const PkWorld *w, double x, double y, double z, float *height, int *source)
+{
+    float h = 0.0f;
+    int s = 0, f;
+
+    if (w == NULL || w->fluid == NULL) return 0;
+    f = w->fluid(w->ctx, (int)floor(x), (int)floor(y), (int)floor(z), &h, &s);
+    if (height != NULL) *height = h;
+    if (source != NULL) *source = s;
+    return f;
+}
+
+/* SimpleAnimatedParticle.tick tail: the sprite and the fade */
+static void pk_animated_tail(PkEngine *e, Pk *p)
+{
+    pk_sprite_from_age(p, e);
+    if (p->age > p->lifetime / 2) {
+        p->alpha = 1.0f - ((float)p->age - (float)(p->lifetime / 2)) / (float)p->lifetime;
+        if (p->has_fade) {
+            p->r = p->r + (p->fade[0] - p->r) * 0.2f;
+            p->g = p->g + (p->fade[1] - p->g) * 0.2f;
+            p->b = p->b + (p->fade[2] - p->b) * 0.2f;
+        }
+    }
+}
+
+static void pk_remove_with(PkEngine *e, const PkWorld *w, Pk *p, int type)
+{
+    p->removed = 1;
+    pk_emit_simple(e, w, type, p->x, p->y, p->z, 0.0, 0.0, 0.0);
+}
+
+/* Particle.tick of every class; the spawns of a tick go to the queue (ParticleEngine.add) */
+static void pk_tick_one(PkEngine *e, const PkWorld *w, Pk *p)
+{
+    switch (p->kind) {
+    case PKK_ASHSMOKE:
+        if (p->f3 > 0.0f) { p->gravity = 0.88f * p->gravity; p->friction = 0.92f * p->friction; }  /* DustPlumeParticle.tick */
+        pk_base_tick(w, p);
+        pk_sprite_from_age(p, e);
+        break;
+    case PKK_LAVA:
+        pk_base_tick(w, p);
+        if (!p->removed) {
+            float odds = (float)p->age / (float)p->lifetime;
+
+            if (pkr_next_float(&p->rnd) > odds) pk_emit_simple(e, w, PKP_SMOKE, p->x, p->y, p->z, p->xd, p->yd, p->zd);
+        }
+        break;
+    case PKK_BUBBLE:        /* BubbleParticle.tick */
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->lifetime-- <= 0) {
+            p->removed = 1;
+        } else {
+            p->yd += 0.002;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            p->xd *= (double)0.85f; p->yd *= (double)0.85f; p->zd *= (double)0.85f;
+            if (pk_fluid_at(w, p->x, p->y, p->z, NULL, NULL) != FL_WATER) p->removed = 1;
+        }
+        break;
+    case PKK_CRIT:          /* CritParticle.tick */
+        pk_base_tick(w, p);
+        p->g *= 0.96f; p->b *= 0.9f;
+        break;
+    case PKK_TOTEM: case PKK_END_ROD: case PKK_SPARK:
+        pk_base_tick(w, p);
+        pk_animated_tail(e, p);
+        if (p->kind == PKK_SPARK && p->trail && p->age < p->lifetime / 2 && (p->age + p->lifetime) % 2 == 0) {
+            Pk c;
+            PkOpts o;
+
+            pko_init(&o);
+            pk_make(&c, e, w, PKP_FIREWORK, &o, p->x, p->y, p->z, 0.0, 0.0, 0.0);
+            c.alpha = 0.99f; c.r = p->r; c.g = p->g; c.b = p->b;
+            c.age = c.lifetime / 2;
+            if (p->has_fade) { c.has_fade = 1; c.fade[0] = p->fade[0]; c.fade[1] = p->fade[1]; c.fade[2] = p->fade[2]; }
+            c.twinkle = p->twinkle;
+            c.kind = PKK_SPARK;
+            pk_add(e, &c);
+        }
+        break;
+    case PKK_SQUID_INK:     /* SquidInkParticle.tick */
+        pk_base_tick(w, p);
+        pk_animated_tail(e, p);
+        if (!p->removed) {
+            pk_sprite_from_age(p, e);
+            if (p->age > p->lifetime / 2) p->alpha = 1.0f - ((float)p->age - (float)(p->lifetime / 2)) / (float)p->lifetime;
+            if (pk_block_at(w, p->x, p->y, p->z) == 0) p->yd -= (double)0.0074f;
+        }
+        break;
+    case PKK_EXPLODE: case PKK_DUST: case PKK_DUST_TRANSITION: case PKK_GLOW: case PKK_SNOWFLAKE:
+        pk_base_tick(w, p);
+        pk_sprite_from_age(p, e);
+        if (p->kind == PKK_SNOWFLAKE) { p->xd *= (double)0.95f; p->yd *= (double)0.9f; p->zd *= (double)0.95f; }
+        break;
+    case PKK_HUGE_EXPLOSION: case PKK_SWEEP: case PKK_SONIC_BOOM:     /* age, sprite; no movement */
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) p->removed = 1; else pk_sprite_from_age(p, e);
+        break;
+    case PKK_SPELL:         /* SpellParticle.tick: the lifetime alpha fade */
+        pk_base_tick(w, p);
+        pk_sprite_from_age(p, e);
+        break;
+    case PKK_TOWN:          /* SuspendedTownParticle.tick */
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->lifetime-- <= 0) {
+            p->removed = 1;
+        } else {
+            pk_move_free(p, p->xd, p->yd, p->zd);
+            p->xd *= 0.99; p->yd *= 0.99; p->zd *= 0.99;
+        }
+        break;
+    case PKK_PORTAL: {
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) {
+            p->removed = 1;
+        } else {
+            float pos = (float)p->age / (float)p->lifetime;
+            float v3 = -pos + pos * pos * 2.0f;
+            float v4 = 1.0f - v3;
+
+            p->x = p->xs + p->xd * (double)v4;
+            p->y = p->ys + p->yd * (double)v4 + (double)(1.0f - pos);
+            p->z = p->zs + p->zd * (double)v4;
+        }
+        break;
+    }
+    case PKK_REVERSE_PORTAL:
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) {
+            p->removed = 1;
+        } else {
+            float m = (float)p->age / (float)p->lifetime;
+
+            p->x = p->x + p->xd * (double)m;
+            p->y = p->y + p->yd * (double)m;
+            p->z = p->z + p->zd * (double)m;
+        }
+        break;
+    case PKK_FLY_TOWARDS:
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) {
+            p->removed = 1;
+        } else {
+            float pos = (float)p->age / (float)p->lifetime, pp;
+
+            pos = 1.0f - pos;
+            pp = 1.0f - pos;
+            pp *= pp; pp *= pp;
+            p->x = p->xs + p->xd * (double)pos;
+            p->y = p->ys + p->yd * (double)pos - (double)(pp * 1.2f);
+            p->z = p->zs + p->zd * (double)pos;
+        }
+        break;
+    case PKK_CAMPFIRE:
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ < p->lifetime && !(p->alpha <= 0.0f)) {
+            p->xd = p->xd + (double)(pkr_next_float(&p->rnd) / 5000.0f * (pkr_next_bool(&p->rnd) ? 1.0f : -1.0f));
+            p->zd = p->zd + (double)(pkr_next_float(&p->rnd) / 5000.0f * (pkr_next_bool(&p->rnd) ? 1.0f : -1.0f));
+            p->yd = p->yd - (double)p->gravity;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            if (p->age >= p->lifetime - 60 && p->alpha > 0.01f) p->alpha -= 0.015f;
+        } else {
+            p->removed = 1;
+        }
+        break;
+    case PKK_FALLING_DUST: {
+        /* FallingDustParticle.tick */
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) {
+            p->removed = 1;
+        } else {
+            p->oroll = p->roll;
+            p->roll += (float)3.141592653589793 * p->f0 * 2.0f;
+            if (p->on_ground) { p->oroll = 0.0f; p->roll = 0.0f; }
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            p->yd -= (double)0.003f;
+            p->yd = fmax(p->yd, (double)-0.14f);
+        }
+        break;
+    }
+    case PKK_TERRAIN: case PKK_BREAKING_ITEM:
+        pk_base_tick(w, p);
+        break;
+    case PKK_DRIP: {
+        int fall_land, hang = p->i1 == DRP_HANG || p->i1 == DRP_COOLING_HANG;
+
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        /* preMoveUpdate */
+        if (p->i1 == DRP_COOLING_HANG) {
+            p->r = 1.0f;
+            p->g = 16.0f / (float)(40 - p->lifetime + 16);
+            p->b = 4.0f / (float)(40 - p->lifetime + 8);
+        }
+        if (p->lifetime-- <= 0) {
+            p->removed = 1;
+            if (hang) pk_emit_simple(e, w, p->i2, p->x, p->y, p->z, p->xd, p->yd, p->zd);
+        }
+        if (!p->removed) {
+            p->yd = p->yd - (double)p->gravity;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            /* postMoveUpdate */
+            fall_land = p->i1 == DRP_FALL_LAND || p->i1 == DRP_DRIPSTONE_FALL || p->i1 == DRP_HONEY_FALL;
+            if (hang) {
+                p->xd *= 0.02; p->yd *= 0.02; p->zd *= 0.02;
+            } else if (p->i1 == DRP_FALL || fall_land) {
+                if (p->on_ground) {
+                    p->removed = 1;
+                    if (fall_land) pk_emit_simple(e, w, p->i2, p->x, p->y, p->z, 0.0, 0.0, 0.0);
+                }
+            }
+            if (!p->removed) {
+                p->xd *= (double)0.98f; p->yd *= (double)0.98f; p->zd *= (double)0.98f;
+                if (p->i0 != FL_NONE) {
+                    float h;
+                    int f = pk_fluid_at(w, p->x, p->y, p->z, &h, NULL);
+
+                    if (f == p->i0 && p->y < floor(p->y) + (double)h) p->removed = 1;
+                }
+            }
+        }
+        break;
+    }
+    case PKK_WAKE: {
+        int life = 60 - p->lifetime;
+
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->lifetime-- <= 0) {
+            p->removed = 1;
+        } else {
+            p->yd = p->yd - (double)p->gravity;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            p->xd *= (double)0.98f; p->yd *= (double)0.98f; p->zd *= (double)0.98f;
+            pk_set_size(p, (float)life * 0.001f, (float)life * 0.001f);
+            if (e->set[p->set].n > 0) p->spr = e->set[p->set].spr[(life % 4) * (e->set[p->set].n - 1) / 4];
+        }
+        break;
+    }
+    case PKK_WATER_DROP: {
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->lifetime-- <= 0) {
+            p->removed = 1;
+        } else {
+            p->yd = p->yd - (double)p->gravity;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            p->xd *= (double)0.98f; p->yd *= (double)0.98f; p->zd *= (double)0.98f;
+            if (p->on_ground) {
+                if (pkr_next_float(&p->rnd) < 0.5f) p->removed = 1;
+                p->xd *= (double)0.7f; p->zd *= (double)0.7f;
+            }
+            {
+                int bx = (int)floor(p->x), by = (int)floor(p->y), bz = (int)floor(p->z);
+                float fh = 0.0f, top = 0.0f;
+                double off;
+                PkBlockInfo bi;
+                int st = pk_block_at(w, p->x, p->y, p->z);
+
+                pk_fluid_at(w, p->x, p->y, p->z, &fh, NULL);
+                if (st > 0 && w != NULL && w->block_info != NULL && w->block_info(w->ctx, st, &bi)) top = bi.top;
+                off = fmax((double)top, (double)fh);
+                if (off > 0.0 && p->y < (double)by + off) p->removed = 1;
+                (void)bx; (void)bz;
+            }
+        }
+        break;
+    }
+    case PKK_CLOUD:
+        pk_base_tick(w, p);
+        if (!p->removed) {
+            double py, pvy;
+
+            pk_sprite_from_age(p, e);
+            if (w != NULL && w->player_near != NULL && w->player_near(w->ctx, p->x, p->y, p->z, 2.0, &py, &pvy)) {
+                if (p->y > py) {
+                    p->y = p->y + (py - p->y) * 0.2;
+                    p->yd = p->yd + (pvy - p->yd) * 0.2;
+                    pk_set_pos(p, p->x, p->y, p->z);
+                }
+            }
+        }
+        break;
+    case PKK_BUBBLE_POP:
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) {
+            p->removed = 1;
+        } else {
+            p->yd = p->yd - (double)p->gravity;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            pk_sprite_from_age(p, e);
+        }
+        break;
+    case PKK_BUBBLE_COLUMN:
+        pk_base_tick(w, p);
+        if (!p->removed && pk_fluid_at(w, p->x, p->y, p->z, NULL, NULL) != FL_WATER) p->removed = 1;
+        break;
+    case PKK_CURRENT_DOWN:
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) {
+            p->removed = 1;
+        } else {
+            p->xd = p->xd + (double)(0.6f * pk_mth_cos((double)p->f0));
+            p->zd = p->zd + (double)(0.6f * pk_mth_sin((double)p->f0));
+            p->xd *= 0.07; p->zd *= 0.07;
+            pk_move(w, p, p->xd, p->yd, p->zd);
+            if (pk_fluid_at(w, p->x, p->y, p->z, NULL, NULL) != FL_WATER || p->on_ground) p->removed = 1;
+            p->f0 += 0.08f;
+        }
+        break;
+    case PKK_SUSPENDED:
+        pk_base_tick(w, p);
+        break;
+    default:
+        pk_tick_more(e, w, p);
+        break;
+    }
+}
+
+/* ---- ClientLevel.addParticle -> ParticleEngine.createParticle ---- */
+
+static int pk_create(PkEngine *e, const PkWorld *w, int type, const PkOpts *o, double x, double y, double z,
+    double xa, double ya, double za)
+{
+    Pk p;
+    PkOpts item_opts;
+
+    /* the legacy item particles carry their item in the type */
+    if (type == PKP_ITEM_SLIME || type == PKP_ITEM_SNOWBALL || type == PKP_ITEM_COBWEB) {
+        item_opts = o != NULL ? *o : (PkOpts){0};
+        if (o == NULL) pko_init(&item_opts);
+        item_opts.item = pk_item_by_name(type == PKP_ITEM_SLIME ? "slime_ball" : type == PKP_ITEM_SNOWBALL ? "snowball" : "cobweb");
+        o = &item_opts;
+    }
+    if (!pk_make(&p, e, w, type, o, x, y, z, xa, ya, za)) return 0;
+    if (p.kind == PKK_CRIT) {
+        if (type == PKP_ENCHANTED_HIT) { p.r *= 0.3f; p.g *= 0.8f; }
+        if (type == PKP_DAMAGE_INDICATOR) p.lifetime = 20;
+        pk_tick_one(e, w, &p);            /* CritParticle's constructor ticks once */
+    }
+    {
+        double cx = (double)(int)floor(p.x), cy = (double)(int)floor(p.y), cz = (double)(int)floor(p.z);
+
+        p.bx = (int)cx; p.by = (int)cy; p.bz = (int)cz;
+    }
+    return pk_add(e, &p);
+}
+
+/* ClientLevel.doAddParticle */
+static int pk_emit_ex(PkEngine *e, const PkWorld *w, int type, const PkOpts *o, double x, double y, double z,
+    double xa, double ya, double za)
+{
+    int override_l = 0;
+    double dx, dy, dz;
+
+    if (type < 0 || type >= PKP_COUNT) return 0;
+    override_l = PK_TYPES[type].override_limiter || (o != NULL && o->override_limiter);
+    if (!override_l) {
+        dx = e->cam[0] - x; dy = e->cam[1] - y; dz = e->cam[2] - z;
+        if (dx * dx + dy * dy + dz * dz > 1024.0) return 0;
+        if (e->status == 2) return 0;
+    }
+    return pk_create(e, w, type, o, x, y, z, xa, ya, za);
+}
+
+/* the internal API of the other agents: a particle of a type at a place with a velocity */
+static void pk_emit(PkEngine *e, const PkWorld *w, int type, double x, double y, double z, double vx, double vy, double vz)
+{
+    pk_emit_ex(e, w, type, NULL, x, y, z, vx, vy, vz);
+}
+
+/* ---- the engine ---- */
+
+static void pk_engine_free(PkEngine *e)
+{
+    free(e->p);
+    free(e->q.pending);
+    memset(e, 0, sizeof(*e));
+}
+
+static void pk_engine_clear(PkEngine *e)
+{
+    e->n = 0;
+    e->q.pending_n = 0;
+    e->spore_blossoms = 0;
+    e->nexplosions = 0;
+    memset(e->track, 0, sizeof(e->track));
+}
+
+static void pk_engine_init(PkEngine *e, uint64_t seed)
+{
+    memset(e, 0, sizeof(*e));
+    pkr_set_seed(&e->rnd, (int64_t)seed);
+    pkr_set_seed(&e->level_rnd, (int64_t)seed + 17);
+    e->seed_ctr = seed * 0x9E3779B97F4A7C15ULL + 1ULL;
+}
+
+/* ParticleGroup.add */
+static int pk_group_add(PkEngine *e, const Pk *p)
+{
+    if (e->n >= PK_GROUP_MAX) return 0;
+    if (e->n >= PK_RESERVOIR_START) {
+        float free_space = (float)(PK_GROUP_MAX - e->n) / PK_RESERVOIR_SIZE;
+
+        if (pkr_next_float(&e->rnd) >= free_space * free_space) return 0;
+    }
+    if (e->n == e->cap) {
+        int cap = e->cap == 0 ? 1024 : e->cap * 2;
+        Pk *g = (Pk *)realloc(e->p, (size_t)cap * sizeof(Pk));
+
+        if (g == NULL) return 0;
+        e->p = g;
+        e->cap = cap;
+    }
+    e->p[e->n++] = *p;
+    return 1;
+}
+
+/* ParticleEngine.tick: the group, the tracking emitters, then the add queue */
+static void pk_engine_tick(PkEngine *e, const PkWorld *w)
+{
+    int i, j = 0, n = e->n, k;
+
+    for (i = 0; i < n; i++) {
+        Pk *p = &e->p[i];
+
+        pk_tick_one(e, w, p);
+        if (!p->removed) {
+            if (i != j) e->p[j] = *p;
+            j++;
+        } else if (p->type == PKP_SPORE_BLOSSOM_AIR && e->spore_blossoms > 0) {
+            e->spore_blossoms--;
+        }
+    }
+    e->n = j;
+    for (k = 0; k < 32; k++) {
+        PkEmitterTrack *t = &e->track[k];
+
+        if (!t->active) continue;
+        /* TrackingEmitter.tick: 16 tries inside a unit ball around the entity, then the lifetime */
+        {
+            int a;
+            double w_ = t->w, h_ = t->h;
+
+            for (a = 0; a < 16; a++) {
+                double xa = (double)(pkr_next_float(&e->level_rnd) * 2.0f - 1.0f);
+                double ya = (double)(pkr_next_float(&e->level_rnd) * 2.0f - 1.0f);
+                double za = (double)(pkr_next_float(&e->level_rnd) * 2.0f - 1.0f);
+
+                if (!(xa * xa + ya * ya + za * za > 1.0)) {
+                    pk_emit(e, w, t->type, t->x + w_ * xa / 4.0, t->y + h_ * (0.5 + ya / 4.0), t->z + w_ * za / 4.0, xa, ya + 0.2, za);
+                }
+            }
+            t->age++;
+            if (t->age >= t->life) t->active = 0;
+        }
+    }
+    /* the queue */
+    for (i = 0; i < e->q.pending_n; i++) {
+        if (!pk_group_add(e, &e->q.pending[i])) {
+            if (e->q.pending[i].type == PKP_SPORE_BLOSSOM_AIR && e->spore_blossoms > 0) e->spore_blossoms--;
+            e->dropped++;
+        }
+    }
+    e->created += (unsigned long)e->q.pending_n;
+    e->q.pending_n = 0;
+}
+
+/* ---- the quads ---- */
+
+typedef struct { float x, y, z; float u, v; uint8_t r, g, b, a; uint8_t sky, blk; } PkVert;
+
+typedef struct {
+    PkVert *v;
+    int n, cap;
+    int layer;
+} PkMesh;
+
+static int pk_mesh_push(PkMesh *m, const PkVert *vt)
+{
+    if (m->n == m->cap) {
+        int cap = m->cap == 0 ? 4096 : m->cap * 2;
+        PkVert *g = (PkVert *)realloc(m->v, (size_t)cap * sizeof(PkVert));
+
+        if (g == NULL) return 0;
+        m->v = g;
+        m->cap = cap;
+    }
+    m->v[m->n++] = *vt;
+    return 1;
+}
+
+/* SingleQuadParticle.getQuadSize of every class */
+static float pk_quad_size_at(const Pk *p, float a)
+{
+    float t = ((float)p->age + a) / (float)(p->lifetime > 0 ? p->lifetime : 1), s;
+
+    switch (p->size_mode) {
+    case PKS_GROW:
+        return p->quad_size * pk_clampf(t * 32.0f, 0.0f, 1.0f);
+    case PKS_FLAME:
+        s = t;
+        return p->quad_size * (1.0f - s * s * 0.5f);
+    case PKS_LAVA:
+        s = t;
+        return p->quad_size * (1.0f - s * s);
+    case PKS_PORTAL:
+        s = 1.0f - t; s *= s; s = 1.0f - s;
+        return p->quad_size * s;
+    case PKS_REVERSE_PORTAL:
+        return p->quad_size * (1.0f - ((float)p->age + a) / ((float)p->lifetime * 1.5f));
+    case PKS_SHRIEK:
+        return p->quad_size * pk_clampf(t * 0.75f, 0.0f, 1.0f);
+    case PKS_FLASH:
+        return 7.1f * pk_mth_sin((double)(((float)p->age + a - 1.0f) * 0.25f * (float)3.141592653589793));
+    case PKS_BLOCK_MARKER:
+        return 0.5f;
+    default:
+        return p->quad_size;
+    }
+}
+
+/* LightCoordsUtil.addSmoothBlockEmission */
+static int pk_add_emission(int blk, float emit)
+{
+    int add = (int)(pk_clampf(emit, 0.0f, 1.0f) * 240.0f);
+
+    return blk + add > 240 ? 240 : blk + add;
+}
+
+typedef struct { double pos[3]; float right[3], up[3]; double frustum_dot; } PkView;
+
+/* the colour and light of a particle at partial tick a */
+static void pk_final_light(const PkEngine *e, const PkWorld *w, const Pk *p, float a, int *sky, int *blk)
+{
+    int s = 15, b = 0;
+
+    if (w != NULL && w->light != NULL && w->light(w->ctx, (int)floor(p->x), (int)floor(p->y), (int)floor(p->z), &s, &b)) {
+        /* loaded */
+    } else {
+        s = 15; b = 0;                       /* hasChunkAt false: 15728640 */
+    }
+    s *= 16; b *= 16;
+    switch (p->light_mode) {
+    case PKLM_FULL: s = 240; b = 240; break;
+    case PKLM_WITH_BLOCK15: b = 240; break;
+    case PKLM_EMIT_AGE: {
+        float l = pk_clampf(((float)p->age + a) / (float)p->lifetime, 0.0f, 1.0f);
+
+        b = b + (int)(l * 15.0f * 16.0f);
+        if (b > 240) b = 240;
+        break;
+    }
+    case PKLM_EMIT_AGE4: {
+        float br = (float)p->age / (float)p->lifetime;
+
+        br *= br; br *= br;
+        b = pk_add_emission(b, br);
+        break;
+    }
+    case PKLM_FIREFLY: {
+        float t = pk_clampf(((float)p->age + a) / (float)p->lifetime, 0.0f, 1.0f), f;
+
+        f = t >= 1.0f - 0.1f ? (1.0f - t) / 0.1f : (t <= 0.3f ? t / 0.3f : 1.0f);
+        s = b = (int)(255.0f * f);
+        if (s > 240) { s = 240; b = 240; }
+        break;
+    }
+    default: break;
+    }
+    if (p->glowing && p->light_mode == PKLM_BASE) b = 240;
+    (void)e;
+    *sky = s; *blk = b;
+}
+
+static void pk_corner(PkMesh *m, const PkView *v, const double c[3], float lx, float ly, float roll_cos, float roll_sin,
+    float size, float u, float vv, const PkVert *base)
+{
+    PkVert vt = *base;
+    float rx = lx * roll_cos - ly * roll_sin, ry = lx * roll_sin + ly * roll_cos;
+    int k;
+    float off[3];
+
+    for (k = 0; k < 3; k++) off[k] = (-v->right[k] * rx + v->up[k] * ry) * size;
+    vt.x = (float)(c[0] - v->pos[0]) + off[0];
+    vt.y = (float)(c[1] - v->pos[1]) + off[1];
+    vt.z = (float)(c[2] - v->pos[2]) + off[2];
+    vt.u = u; vt.v = vv;
+    pk_mesh_push(m, &vt);
+}
+
+static uint8_t pk_u8(float f) { int i = (int)(f * 255.0f + 0.5f); return (uint8_t)(i < 0 ? 0 : i > 255 ? 255 : i); }
+
+/* SingleQuadParticle.extract: the quad of every particle of a layer; mesh[0] opaque, mesh[1] translucent */
+static void pk_build(const PkEngine *e, const PkWorld *w, const PkView *v, float a, PkMesh meshes[2])
+{
+    int i;
+
+    meshes[0].n = 0; meshes[1].n = 0;
+    for (i = 0; i < e->n; i++) {
+        const Pk *p = &e->p[i];
+        PkMesh *m;
+        PkSpr s;
+        PkVert base;
+        double c[3];
+        float size, roll, rc, rs, r = p->r, g = p->g, b = p->b, al = p->alpha, t;
+        int sky, blk, nrot, rot;
+        float u0, u1, v0, v1;
+
+        if (p->layer > PKL_TRANSLUCENT || p->removed) continue;
+        if (p->kind == PKK_SPARK && p->twinkle && !(p->age < p->lifetime / 3 || (p->age + p->lifetime) / 3 % 2 == 0)) continue;
+        if (p->kind == PKK_SHRIEK && p->i0 > 0) continue;
+        s = p->spr >= 0 ? e->spr[p->spr] : p->own_spr;
+        c[0] = p->xo + (p->x - p->xo) * (double)a;
+        c[1] = p->yo + (p->y - p->yo) * (double)a;
+        c[2] = p->zo + (p->z - p->zo) * (double)a;
+        {
+            double dx = c[0] - v->pos[0], dy = c[1] - v->pos[1], dz = c[2] - v->pos[2];
+
+            if (dx * dx + dy * dy + dz * dz > 65536.0 * 4.0) continue;
+        }
+        size = pk_quad_size_at(p, a);
+        t = ((float)p->age + a) / (float)(p->lifetime + 1);
+        if (p->kind == PKK_DUST_TRANSITION) {
+            r = p->from[0] + (p->to[0] - p->from[0]) * t;
+            g = p->from[1] + (p->to[1] - p->from[1]) * t;
+            b = p->from[2] + (p->to[2] - p->from[2]) * t;
+        }
+        if (p->kind == PKK_FLASH) al = 0.6f - ((float)p->age + a - 1.0f) * 0.25f * 0.5f;
+        if (p->kind == PKK_FLY_TOWARDS && p->glowing) {
+            float lt = ((float)p->age + a) / (float)p->lifetime;      /* Particle.LifetimeAlpha(0, 0.6, 0.25, 1) */
+
+            al = lt <= 0.25f ? lt / 0.25f * 0.6f : (lt >= 1.0f ? 0.0f : 0.6f + (1.0f - (lt - 0.25f) / 0.75f) * 0.0f);
+            if (lt > 0.25f) al = 0.6f;
+        }
+        if (p->kind == PKK_SHRIEK) al = 1.0f - pk_clampf(((float)p->age + a) / (float)p->lifetime, 0.0f, 1.0f);
+        if (p->kind == PKK_SPELL && p->age > p->lifetime / 2) {
+            /* SimpleAnimated style fade is not used by SpellParticle; the alpha stays */
+        }
+        roll = p->oroll + (p->roll - p->oroll) * a;
+        rc = cosf(roll); rs = sinf(roll);
+        pk_final_light(e, w, p, a, &sky, &blk);
+        m = &meshes[p->layer == PKL_TRANSLUCENT ? 1 : 0];
+        base.r = pk_u8(r); base.g = pk_u8(g); base.b = pk_u8(b); base.a = pk_u8(al);
+        base.sky = (uint8_t)sky; base.blk = (uint8_t)blk;
+        u0 = s.u0; u1 = s.u1; v0 = s.v0; v1 = s.v1;
+        if (p->kind == PKK_TERRAIN || p->kind == PKK_BREAKING_ITEM || p->kind == PKK_BLOCK_MARKER) {
+            /* TerrainParticle.getU0.. : a quarter of the sprite, picked by uo and vo */
+            if (p->kind != PKK_BLOCK_MARKER) {
+                float du = s.u1 - s.u0, dv = s.v1 - s.v0;
+
+                u0 = s.u0 + du * ((p->f0 + 1.0f) / 4.0f); u1 = s.u0 + du * (p->f0 / 4.0f);
+                v0 = s.v0 + dv * (p->f1 / 4.0f); v1 = s.v0 + dv * ((p->f1 + 1.0f) / 4.0f);
+            }
+        }
+        nrot = p->kind == PKK_SHRIEK ? 2 : 1;
+        for (rot = 0; rot < nrot; rot++) {
+            if (nrot == 2) {
+                /* ShriekParticle: two flat quads tilted by 60 degrees (rotationX(-1.0472), YXZ(-pi, 1.0472, 0)) */
+                float ang = rot == 0 ? -1.0472f : 1.0472f;
+                float ca = cosf(ang), sa = sinf(ang);
+                static const float cx[4] = {-1, -1, 1, 1}, cy[4] = {-1, 1, 1, -1};
+                static const int order[6] = {0, 1, 2, 0, 2, 3};
+                float px[4], py[4], pz[4];
+                int q;
+
+                for (q = 0; q < 4; q++) {
+                    float lx = cx[q] * size, ly = cy[q] * size;
+
+                    if (rot == 0) { px[q] = lx; py[q] = ly * ca; pz[q] = ly * sa; }       /* about x */
+                    else { px[q] = -lx; py[q] = ly * ca; pz[q] = -ly * sa; }              /* yaw pi, then pitch */
+                }
+                for (q = 0; q < 6; q++) {
+                    PkVert vt = base;
+                    int k = order[q];
+
+                    vt.x = (float)(c[0] - v->pos[0]) + px[k];
+                    vt.y = (float)(c[1] - v->pos[1]) + py[k];
+                    vt.z = (float)(c[2] - v->pos[2]) + pz[k];
+                    vt.u = cx[k] < 0 ? u1 : u0;
+                    vt.v = cy[k] < 0 ? v1 : v0;
+                    pk_mesh_push(m, &vt);
+                }
+            } else {
+                static const float cx[4] = {-1, -1, 1, 1}, cy[4] = {-1, 1, 1, -1};
+                static const int order[6] = {0, 1, 2, 0, 2, 3};
+                int q;
+
+                for (q = 0; q < 6; q++) {
+                    int k = order[q];
+
+                    pk_corner(m, v, c, cx[k], cy[k], rc, rs, size, cx[k] < 0 ? u1 : u0, cy[k] < 0 ? v1 : v0, &base);
+                }
+            }
+        }
+    }
+}
+
+/* ---- the drivers ---- */
+
+static int pk_item_by_name(const char *name)
+{
+    int i;
+
+    for (i = 1; i < 1658; i++) {
+        const char *k = mc_item_key(i);
+
+        if (k != NULL && strcmp(k, name) == 0) return i;
+        if (k != NULL && strncmp(k, "minecraft:", 10) == 0 && strcmp(k + 10, name) == 0) return i;
+    }
+    return 0;
+}
+
+/* the options of a level_particles packet: the wire form of each ParticleOptions codec */
+static int pk_parse_opts(int type, const uint8_t *data, size_t len, int protocol, PkOpts *o)
+{
+    McReader r;
+    int32_t iv;
+    float fv;
+
+    pko_init(o);
+    if (type < 0 || type >= PKP_COUNT) return 0;
+    mc_reader_init(&r, data, len);
+    switch (PK_TYPES[type].options) {
+    case PKO_NONE: return 1;
+    case PKO_BLOCK:
+        if (!mc_reader_varint(&r, &iv)) return 0;
+        o->state = iv;
+        return 1;
+    case PKO_DUST: {
+        int32_t col;
+
+        if (!mc_reader_i32(&r, &col) || !mc_reader_float(&r, &fv)) return 0;
+        o->from[0] = pk_argb_r((uint32_t)col); o->from[1] = pk_argb_g((uint32_t)col); o->from[2] = pk_argb_b((uint32_t)col);
+        o->scale = pk_clampf(fv, 0.01f, 4.0f);
+        return 1;
+    }
+    case PKO_DUST_TRANSITION: {
+        int32_t a, b;
+
+        if (!mc_reader_i32(&r, &a) || !mc_reader_i32(&r, &b) || !mc_reader_float(&r, &fv)) return 0;
+        o->from[0] = pk_argb_r((uint32_t)a); o->from[1] = pk_argb_g((uint32_t)a); o->from[2] = pk_argb_b((uint32_t)a);
+        o->to[0] = pk_argb_r((uint32_t)b); o->to[1] = pk_argb_g((uint32_t)b); o->to[2] = pk_argb_b((uint32_t)b);
+        o->scale = pk_clampf(fv, 0.01f, 4.0f);
+        return 1;
+    }
+    case PKO_SPELL: {
+        int32_t col;
+
+        if (!mc_reader_i32(&r, &col) || !mc_reader_float(&r, &fv)) return 0;
+        o->argb = (uint32_t)col; o->power = fv;
+        return 1;
+    }
+    case PKO_COLOR: {
+        int32_t col;
+
+        if (!mc_reader_i32(&r, &col)) return 0;
+        o->argb = (uint32_t)col;
+        return 1;
+    }
+    case PKO_POWER: if (!mc_reader_float(&r, &fv)) return 0; o->power = fv; return 1;
+    case PKO_SCULK_CHARGE: if (!mc_reader_float(&r, &fv)) return 0; o->roll = fv; return 1;
+    case PKO_SHRIEK: if (!mc_reader_varint(&r, &iv)) return 0; o->delay = iv; return 1;
+    case PKO_ITEM: {
+        McItemStackView item;
+
+        if (!mc_reader_item_stack(&r, protocol, MC_ITEM_WIRE_FULL, &item)) return 0;
+        o->item = item.present ? item.item_id : 0;
+        return 1;
+    }
+    default: return 1;      /* vibration, trail, geyser: no provider here, the packet is still valid */
+    }
+}
+
+/* ClientPacketListener.handleParticleEvent; the generator is ClientPacketListener.random */
+static void pk_level_particles(PkEngine *e, const PkWorld *w, int type, PkOpts *o, int override_l, int always,
+    double x, double y, double z, float xd, float yd, float zd, float sx, float sy, float sz, int count, int rtype)
+{
+    PkRand *r = &e->level_rnd;
+    int i;
+
+    if (o == NULL) return;
+    o->override_limiter = override_l;
+    o->always_show = always;
+    if (count == 0) {
+        pk_emit_ex(e, w, type, o, x, y, z, (double)sx * (double)xd, (double)sy * (double)yd, (double)sz * (double)zd);
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        if (rtype != 0) {
+            double xv = pkr_next_double(r) * (double)xd, yv = pkr_next_double(r) * (double)yd, zv = pkr_next_double(r) * (double)zd;
+            double xa = sx, ya = sy, za = sz;
+
+            if (rtype == 2) { xa *= pkr_next_double(r); ya *= pkr_next_double(r); za *= pkr_next_double(r); }
+            pk_emit_ex(e, w, type, o, x + xv, y + yv, z + zv, xa, ya, za);
+        } else {
+            double xv = pkr_next_gauss(r) * (double)xd, yv = pkr_next_gauss(r) * (double)yd, zv = pkr_next_gauss(r) * (double)zd;
+            double xa = pkr_next_gauss(r) * (double)sx, ya = pkr_next_gauss(r) * (double)sy, za = pkr_next_gauss(r) * (double)sz;
+
+            pk_emit_ex(e, w, type, o, x + xv, y + yv, z + zv, xa, ya, za);
+        }
+    }
+}
+
+/* ---- block break and crack effects: ClientLevel.addDestroyBlockEffect / addBreakingBlockEffects ---- */
+
+static void pk_destroy_block(PkEngine *e, const PkWorld *w, int bx, int by, int bz, int state)
+{
+    PkBlockInfo bi;
+    PkOpts o;
+    float lo[3], hi[3];
+    int xx, yy, zz, cx, cy, cz;
+    double wx, wy, wz;
+
+    if (w == NULL || w->block_info == NULL || !w->block_info(w->ctx, state, &bi) || !bi.ok) return;
+    pko_init(&o);
+    o.state = state;
+    memcpy(lo, bi.bmin, sizeof lo);
+    memcpy(hi, bi.bmax, sizeof hi);
+    wx = (double)hi[0] - (double)lo[0]; if (wx > 1.0) wx = 1.0;
+    wy = (double)hi[1] - (double)lo[1]; if (wy > 1.0) wy = 1.0;
+    wz = (double)hi[2] - (double)lo[2]; if (wz > 1.0) wz = 1.0;
+    cx = (int)ceil(wx / 0.25); if (cx < 2) cx = 2;
+    cy = (int)ceil(wy / 0.25); if (cy < 2) cy = 2;
+    cz = (int)ceil(wz / 0.25); if (cz < 2) cz = 2;
+    for (xx = 0; xx < cx; xx++) {
+        for (yy = 0; yy < cy; yy++) {
+            for (zz = 0; zz < cz; zz++) {
+                double rx = ((double)xx + 0.5) / cx, ry = ((double)yy + 0.5) / cy, rz = ((double)zz + 0.5) / cz;
+                double px = rx * wx + (double)lo[0], py = ry * wy + (double)lo[1], pz = rz * wz + (double)lo[2];
+                Pk p;
+
+                if (!pk_make(&p, e, w, PKP_BLOCK, &o, (double)bx + px, (double)by + py, (double)bz + pz, rx - 0.5, ry - 0.5, rz - 0.5)) return;
+                p.bx = bx; p.by = by; p.bz = bz;
+                pk_add(e, &p);
+            }
+        }
+    }
+}
+
+/* the crack particle of the block being mined: direction 0 down 1 up 2 north 3 south 4 west 5 east */
+static void pk_crack_block(PkEngine *e, const PkWorld *w, int bx, int by, int bz, int dir, int state)
+{
+    PkBlockInfo bi;
+    PkOpts o;
+    PkRand *r = &e->level_rnd;
+    double xp, yp, zp;
+    Pk p;
+
+    if (w == NULL || w->block_info == NULL || state <= 0 || !w->block_info(w->ctx, state, &bi) || !bi.ok || bi.invisible) return;
+    pko_init(&o);
+    o.state = state;
+    xp = (double)bx + pkr_next_double(r) * ((double)bi.bmax[0] - (double)bi.bmin[0] - (double)0.2f) + (double)0.1f + (double)bi.bmin[0];
+    yp = (double)by + pkr_next_double(r) * ((double)bi.bmax[1] - (double)bi.bmin[1] - (double)0.2f) + (double)0.1f + (double)bi.bmin[1];
+    zp = (double)bz + pkr_next_double(r) * ((double)bi.bmax[2] - (double)bi.bmin[2] - (double)0.2f) + (double)0.1f + (double)bi.bmin[2];
+    if (dir == 0) yp = (double)by + (double)bi.bmin[1] - (double)0.1f;
+    if (dir == 1) yp = (double)by + (double)bi.bmax[1] + (double)0.1f;
+    if (dir == 2) zp = (double)bz + (double)bi.bmin[2] - (double)0.1f;
+    if (dir == 3) zp = (double)bz + (double)bi.bmax[2] + (double)0.1f;
+    if (dir == 4) xp = (double)bx + (double)bi.bmin[0] - (double)0.1f;
+    if (dir == 5) xp = (double)bx + (double)bi.bmax[0] + (double)0.1f;
+    if (!pk_make(&p, e, w, PKP_BLOCK, &o, xp, yp, zp, 0.0, 0.0, 0.0)) return;
+    pk_set_power(&p, 0.2f);
+    pk_scale(&p, 0.6f);
+    p.bx = bx; p.by = by; p.bz = bz;
+    pk_add(e, &p);
+}
+
+/* ---- ParticleUtils ---- */
+
+static const int PK_STEP[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
+
+/* ParticleUtils.spawnParticlesOnBlockFaces: UniformInt(lo, hi) particles on each face, speeds in -0.5..0.5 on the face's plane */
+static void pk_on_block_faces(PkEngine *e, const PkWorld *w, int bx, int by, int bz, int type, int lo, int hi)
+{
+    PkRand *r = &e->level_rnd;
+    int d;
+
+    for (d = 0; d < 6; d++) {
+        int n = lo + pkr_next_int(r, hi - lo + 1), i;
+
+        for (i = 0; i < n; i++) {
+            double sx, sy, sz, x, y, z;
+
+            /* Mth.nextDouble(random, -0.5, 0.5) */
+            sx = -0.5 + pkr_next_double(r);
+            sy = -0.5 + pkr_next_double(r);
+            sz = -0.5 + pkr_next_double(r);
+            x = (double)bx + 0.5 + (PK_STEP[d][0] == 0 ? -0.5 + pkr_next_double(r) : PK_STEP[d][0] * 0.55);
+            y = (double)by + 0.5 + (PK_STEP[d][1] == 0 ? -0.5 + pkr_next_double(r) : PK_STEP[d][1] * 0.55);
+            z = (double)bz + 0.5 + (PK_STEP[d][2] == 0 ? -0.5 + pkr_next_double(r) : PK_STEP[d][2] * 0.55);
+            pk_emit(e, w, type, x, y, z, PK_STEP[d][0] == 0 ? sx : 0.0, PK_STEP[d][1] == 0 ? sy : 0.0, PK_STEP[d][2] == 0 ? sz : 0.0);
+        }
+    }
+}
+
+/* ---- LevelEventHandler.levelEvent: the particle side of each event ---- */
+
+static void pk_shoot(PkEngine *e, const PkWorld *w, int bx, int by, int bz, int dir, int type)
+{
+    PkRand *r = &e->level_rnd;
+    int nx, ny, nz, i;
+
+    if (dir < 0 || dir > 5) dir = 0;
+    nx = PK_STEP[dir][0]; ny = PK_STEP[dir][1]; nz = PK_STEP[dir][2];
+    for (i = 0; i < 10; i++) {
+        double pw = pkr_next_double(r) * 0.2 + 0.01;
+        double x = (double)bx + nx * 0.6 + 0.5 + nx * 0.01 + (pkr_next_double(r) - 0.5) * nz * 0.5;
+        double y = (double)by + ny * 0.6 + 0.5 + ny * 0.01 + (pkr_next_double(r) - 0.5) * ny * 0.5;
+        double z = (double)bz + nz * 0.6 + 0.5 + nz * 0.01 + (pkr_next_double(r) - 0.5) * nx * 0.5;
+        double vx = nx * pw + pkr_next_gauss(r) * 0.01, vy = ny * pw + pkr_next_gauss(r) * 0.01, vz = nz * pw + pkr_next_gauss(r) * 0.01;
+
+        pk_emit(e, w, type, x, y, z, vx, vy, vz);
+    }
+}
+
+static void pk_potion(PkEngine *e, const PkWorld *w, int bx, int by, int bz, int data, int type)
+{
+    PkRand *r = &e->level_rnd;
+    PkOpts o;
+    int i;
+    float red = (float)((data >> 16) & 255) / 255.0f, green = (float)((data >> 8) & 255) / 255.0f, blue = (float)(data & 255) / 255.0f;
+    double px = (double)bx + 0.5, py = (double)by, pz = (double)bz + 0.5;
+
+    pko_init(&o);
+    o.item = pk_item_by_name("splash_potion");
+    for (i = 0; i < 8; i++) {
+        double xa = pkr_next_gauss(r) * 0.15, ya = pkr_next_double(r) * 0.2, za = pkr_next_gauss(r) * 0.15;
+
+        pk_emit_ex(e, w, PKP_ITEM, &o, px, py, pz, xa, ya, za);
+    }
+    for (i = 0; i < 100; i++) {
+        double dist = pkr_next_double(r) * 4.0, angle = pkr_next_double(r) * 3.141592653589793 * 2.0;
+        double vx = cos(angle) * dist, vy = 0.01 + pkr_next_double(r) * 0.5, vz = sin(angle) * dist;
+        float br = 0.75f + pkr_next_float(r) * 0.25f;
+        uint32_t c;
+
+        pko_init(&o);
+        c = 0xFF000000U | ((uint32_t)(pk_clampf(red * br, 0, 1) * 255.0f) << 16) | ((uint32_t)(pk_clampf(green * br, 0, 1) * 255.0f) << 8) |
+            (uint32_t)(pk_clampf(blue * br, 0, 1) * 255.0f);
+        o.argb = c; o.power = (float)dist;
+        pk_emit_ex(e, w, type, &o, px + vx * 0.1, py + 0.3, pz + vz * 0.1, vx, vy, vz);
+    }
+}
+
+/* returns 1 when the event had a particle side */
+static int pk_level_event(PkEngine *e, const PkWorld *w, int event, int bx, int by, int bz, int data)
+{
+    PkRand *r = &e->level_rnd;
+    int i;
+
+    switch (event) {
+    case 1501:
+        for (i = 0; i < 8; i++) pk_emit(e, w, PKP_LARGE_SMOKE, (double)bx + pkr_next_double(r), (double)by + 1.2, (double)bz + pkr_next_double(r), 0, 0, 0);
+        return 1;
+    case 1502:
+        for (i = 0; i < 5; i++) {
+            double x = (double)bx + pkr_next_double(r) * 0.6 + 0.2, y = (double)by + pkr_next_double(r) * 0.6 + 0.2, z = (double)bz + pkr_next_double(r) * 0.6 + 0.2;
+
+            pk_emit(e, w, PKP_SMOKE, x, y, z, 0, 0, 0);
+        }
+        return 1;
+    case 1503:
+        for (i = 0; i < 16; i++) {
+            double x = (double)bx + (5.0 + pkr_next_double(r) * 6.0) / 16.0, y = (double)by + 0.8125, z = (double)bz + (5.0 + pkr_next_double(r) * 6.0) / 16.0;
+
+            pk_emit(e, w, PKP_SMOKE, x, y, z, 0, 0, 0);
+        }
+        return 1;
+    case 2000: pk_shoot(e, w, bx, by, bz, data, PKP_SMOKE); return 1;
+    case 2010: pk_shoot(e, w, bx, by, bz, data, PKP_WHITE_SMOKE); return 1;
+    case 2001: pk_destroy_block(e, w, bx, by, bz, data); return 1;
+    case 2014: pk_destroy_block(e, w, bx, by, bz, data); return 1;
+    case 2002: pk_potion(e, w, bx, by, bz, data, PKP_EFFECT); return 1;
+    case 2007: pk_potion(e, w, bx, by, bz, data, PKP_INSTANT_EFFECT); return 1;
+    case 2003: {
+        PkOpts o;
+        double x = (double)bx + 0.5, y = (double)by, z = (double)bz + 0.5, a;
+
+        pko_init(&o);
+        o.item = pk_item_by_name("ender_eye");
+        for (i = 0; i < 8; i++) {
+            double xa = pkr_next_gauss(r) * 0.15, ya = pkr_next_double(r) * 0.2, za = pkr_next_gauss(r) * 0.15;
+
+            pk_emit_ex(e, w, PKP_ITEM, &o, x, y, z, xa, ya, za);
+        }
+        for (a = 0.0; a < 3.141592653589793 * 2.0; a += 3.141592653589793 / 20.0) {
+            pk_emit(e, w, PKP_PORTAL, x + cos(a) * 5.0, y - 0.4, z + sin(a) * 5.0, cos(a) * -5.0, 0.0, sin(a) * -5.0);
+            pk_emit(e, w, PKP_PORTAL, x + cos(a) * 5.0, y - 0.4, z + sin(a) * 5.0, cos(a) * -7.0, 0.0, sin(a) * -7.0);
+        }
+        return 1;
+    }
+    case 2004:
+        for (i = 0; i < 20; i++) {
+            double x = (double)bx + 0.5 + (pkr_next_double(r) - 0.5) * 2.0;
+            double y = (double)by + 0.5 + (pkr_next_double(r) - 0.5) * 2.0;
+            double z = (double)bz + 0.5 + (pkr_next_double(r) - 0.5) * 2.0;
+
+            pk_emit(e, w, PKP_SMOKE, x, y, z, 0, 0, 0);
+            pk_emit(e, w, PKP_FLAME, x, y, z, 0, 0, 0);
+        }
+        return 1;
+    case 2006:
+        for (i = 0; i < 200; i++) {
+            float dist = pkr_next_float(r) * 4.0f, angle = pkr_next_float(r) * (float)(3.141592653589793 * 2.0);
+            double vx = (double)(pk_mth_cos((double)angle) * dist), vy = 0.01 + pkr_next_double(r) * 0.5, vz = (double)(pk_mth_sin((double)angle) * dist);
+            PkOpts o;
+
+            pko_init(&o);
+            o.power = dist;
+            pk_emit_ex(e, w, PKP_DRAGON_BREATH, &o, (double)bx + vx * 0.1, (double)by + 0.3, (double)bz + vz * 0.1, vx, vy, vz);
+        }
+        return 1;
+    case 2008: pk_emit(e, w, PKP_EXPLOSION, (double)bx + 0.5, (double)by + 0.5, (double)bz + 0.5, 0, 0, 0); return 1;
+    case 2009:
+        for (i = 0; i < 8; i++) pk_emit(e, w, PKP_CLOUD, (double)bx + pkr_next_double(r), (double)by + 1.2, (double)bz + pkr_next_double(r), 0, 0, 0);
+        return 1;
+    case 2011: case 2012: {
+        /* ParticleUtils.spawnParticleInBlock(level, pos, data, HAPPY_VILLAGER): spawnParticles(width 0.5, height of the shape) */
+        double height = 1.0;
+        PkBlockInfo bi;
+        int st = w != NULL && w->block != NULL ? w->block(w->ctx, bx, by, bz) : 0;
+
+        if (st > 0 && w->block_info != NULL && w->block_info(w->ctx, st, &bi)) height = (double)bi.top;
+        for (i = 0; i < data; i++) {
+            double xa = pkr_next_gauss(r) * 0.02, ya = pkr_next_gauss(r) * 0.02, za = pkr_next_gauss(r) * 0.02;
+            double x = (double)bx + 0.0 + pkr_next_double(r) * 0.5 * 2.0;
+            double y = (double)by + pkr_next_double(r) * height;
+            double z = (double)bz + 0.0 + pkr_next_double(r) * 0.5 * 2.0;
+
+            pk_emit(e, w, PKP_HAPPY_VILLAGER, x, y, z, xa, ya, za);
+        }
+        return 1;
+    }
+    case 3000:
+        {
+            PkOpts o;
+
+            pko_init(&o);
+            o.override_limiter = 1;
+            pk_emit_ex(e, w, PKP_EXPLOSION_EMITTER, &o, (double)bx + 0.5, (double)by + 0.5, (double)bz + 0.5, 0, 0, 0);
+        }
+        return 1;
+    case 3002: pk_on_block_faces(e, w, bx, by, bz, PKP_ELECTRIC_SPARK, 3, 5); return 1;
+    case 3003: pk_on_block_faces(e, w, bx, by, bz, PKP_WAX_ON, 3, 5); return 1;
+    case 3004: pk_on_block_faces(e, w, bx, by, bz, PKP_WAX_OFF, 3, 5); return 1;
+    case 3005: pk_on_block_faces(e, w, bx, by, bz, PKP_SCRAPE, 3, 5); return 1;
+    case 3006: {
+        int count = data >> 6;
+
+        if (count <= 0) {
+            int solid = w != NULL && w->solid != NULL && w->solid(w->ctx, bx, by, bz);
+            int n = solid ? 40 : 20;
+            float spread = solid ? 0.45f : 0.25f;
+
+            for (i = 0; i < n; i++) {
+                float vx = 2.0f * pkr_next_float(r) - 1.0f, vy = 2.0f * pkr_next_float(r) - 1.0f, vz = 2.0f * pkr_next_float(r) - 1.0f;
+
+                pk_emit(e, w, PKP_SCULK_CHARGE_POP, (double)bx + 0.5 + (double)(vx * spread), (double)by + 0.5 + (double)(vy * spread),
+                    (double)bz + 0.5 + (double)(vz * spread), (double)(vx * 0.07f), (double)(vy * 0.07f), (double)(vz * 0.07f));
+            }
+        } else if ((data & 63) == 0) {
+            int d;
+
+            for (d = 0; d < 6; d++) {
+                float rot = d == 0 ? (float)3.141592653589793 : 0.0f;
+                double factor = PK_STEP[d][1] != 0 ? 0.65 : 0.57;
+                int n = pkr_next_int(r, count + 1), k;
+
+                for (k = 0; k < n; k++) {
+                    PkOpts o;
+                    double px = (double)bx + 0.5 + PK_STEP[d][0] * factor + (PK_STEP[d][0] == 0 ? (double)pkr_between_f(r, -0.5f, 0.5f) : 0.0);
+                    double py = (double)by + 0.5 + PK_STEP[d][1] * factor + (PK_STEP[d][1] == 0 ? (double)pkr_between_f(r, -0.5f, 0.5f) : 0.0);
+                    double pz = (double)bz + 0.5 + PK_STEP[d][2] * factor + (PK_STEP[d][2] == 0 ? (double)pkr_between_f(r, -0.5f, 0.5f) : 0.0);
+                    double sx = (double)pkr_between_f(r, -0.005f, 0.005f), sy = (double)pkr_between_f(r, -0.005f, 0.005f), sz = (double)pkr_between_f(r, -0.005f, 0.005f);
+
+                    pko_init(&o);
+                    o.roll = rot;
+                    pk_emit_ex(e, w, PKP_SCULK_CHARGE, &o, px, py, pz, sx, sy, sz);
+                }
+            }
+        }
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
+/* ---- entity events and tracking emitters ---- */
+
+/* ParticleEngine.createTrackingEmitter(entity, type, lifetime) */
+static int pk_tracking_emitter(PkEngine *e, int entity, int type, int life, double x, double y, double z, double w, double h)
+{
+    int k;
+
+    for (k = 0; k < 32; k++) {
+        if (!e->track[k].active) {
+            e->track[k] = (PkEmitterTrack){x, y, z, w, h, entity, type, 0, life, 1};
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* the entity moved: the emitters of that entity follow it (TrackingEmitter reads the entity each tick) */
+static void pk_tracking_move(PkEngine *e, int entity, double x, double y, double z, double w, double h)
+{
+    int k;
+
+    for (k = 0; k < 32; k++) {
+        if (e->track[k].active && e->track[k].entity == entity) {
+            e->track[k].x = x; e->track[k].y = y; e->track[k].z = z; e->track[k].w = w; e->track[k].h = h;
+        }
+    }
+}
+
+/* Entity.getRandomX(1.0) and friends */
+static double pk_rand_x(PkRand *r, double x, double w) { return x + w * (2.0 * pkr_next_double(r) - 1.0); }
+static double pk_rand_y(PkRand *r, double y, double h) { return y + h * pkr_next_double(r); }
+
+/* handleEntityEvent: the particle side; x y z is the entity's position, w h its bounding box size */
+static int pk_entity_event(PkEngine *e, const PkWorld *w, int entity, int event, double x, double y, double z, double bw, double bh)
+{
+    PkRand *r = &e->level_rnd;
+    int i;
+
+    switch (event) {
+    case 20:                       /* Mob.makePoofParticles */
+        for (i = 0; i < 20; i++) {
+            double xa = pkr_next_gauss(r) * 0.02, ya = pkr_next_gauss(r) * 0.02, za = pkr_next_gauss(r) * 0.02;
+            double px = pk_rand_x(r, x, bw), py = pk_rand_y(r, y, bh), pz = pk_rand_x(r, z, bw);
+
+            pk_emit(e, w, PKP_POOF, px, py, pz, xa, ya, za);
+        }
+        return 1;
+    case 6: case 7:                /* TamableAnimal.spawnTamingParticles */
+        for (i = 0; i < 7; i++) {
+            double xa = pkr_next_gauss(r) * 0.02, ya = pkr_next_gauss(r) * 0.02, za = pkr_next_gauss(r) * 0.02;
+            double px = pk_rand_x(r, x, bw), py = pk_rand_y(r, y, bh) + 0.5, pz = pk_rand_x(r, z, bw);
+
+            pk_emit(e, w, event == 7 ? PKP_HEART : PKP_SMOKE, px, py, pz, xa, ya, za);
+        }
+        return 1;
+    case 18:                       /* Animal.handleEntityEvent: love hearts */
+        for (i = 0; i < 7; i++) {
+            double xa = pkr_next_gauss(r) * 0.02, ya = pkr_next_gauss(r) * 0.02, za = pkr_next_gauss(r) * 0.02;
+            double px = pk_rand_x(r, x, bw), py = pk_rand_y(r, y, bh) + 0.5, pz = pk_rand_x(r, z, bw);
+
+            pk_emit(e, w, PKP_HEART, px, py, pz, xa, ya, za);
+        }
+        return 1;
+    case 12: case 13: case 14:     /* AbstractVillager.addParticlesAroundSelf: hearts, angry, happy */
+        for (i = 0; i < 5; i++) {
+            double xa = pkr_next_gauss(r) * 0.02, ya = pkr_next_gauss(r) * 0.02, za = pkr_next_gauss(r) * 0.02;
+            double px = pk_rand_x(r, x, bw), py = pk_rand_y(r, y, bh) + 1.0, pz = pk_rand_x(r, z, bw);
+
+            pk_emit(e, w, event == 12 ? PKP_HEART : event == 13 ? PKP_ANGRY_VILLAGER : PKP_HAPPY_VILLAGER, px, py, pz, xa, ya, za);
+        }
+        return 1;
+    case 35:                       /* LivingEntity: totem of undying */
+        return pk_tracking_emitter(e, entity, PKP_TOTEM_OF_UNDYING, 30, x, y, z, bw, bh);
+    default: return 0;
+    }
+}
+
+/* Player.crit and Player.magicCrit: the animate packet's action 4 and 5 */
+static int pk_crit_effect(PkEngine *e, int entity, int magic, double x, double y, double z, double bw, double bh)
+{
+    return pk_tracking_emitter(e, entity, magic ? PKP_ENCHANTED_HIT : PKP_CRIT, 3, x, y, z, bw, bh);
+}
+
+/* ---- the explosion packet: ClientLevel.trackExplosionEffects and ClientExplosionTracker.tick ---- */
+
+static void pk_explosion_track(PkEngine *e, double x, double y, double z, float radius, int blocks, int ntypes, const int *types,
+    const float *scaling, const float *speed)
+{
+    int k;
+
+    if (ntypes <= 0 || e->nexplosions >= 8) return;
+    e->explosions[e->nexplosions].x = x; e->explosions[e->nexplosions].y = y; e->explosions[e->nexplosions].z = z;
+    e->explosions[e->nexplosions].radius = radius;
+    e->explosions[e->nexplosions].blocks = blocks;
+    e->explosions[e->nexplosions].nparts = ntypes > 4 ? 4 : ntypes;
+    for (k = 0; k < e->explosions[e->nexplosions].nparts; k++) {
+        e->explosions[e->nexplosions].parts[k].type = types[k];
+        e->explosions[e->nexplosions].parts[k].scaling = scaling[k];
+        e->explosions[e->nexplosions].parts[k].speed = speed[k];
+    }
+    e->nexplosions++;
+}
+
+static void pk_explosion_tick(PkEngine *e, const PkWorld *w)
+{
+    int total = 0, i, n, count;
+    PkRand *r = &e->level_rnd;
+
+    if (e->nexplosions == 0) return;
+    for (i = 0; i < e->nexplosions; i++) total += e->explosions[i].blocks;
+    count = total < 512 ? total : 512;
+    for (n = 0; n < count; n++) {
+        int pick = pkr_next_int(r, total), k = 0, acc = 0;
+        double dx, dy, dz, len, rad, lx, ly, lz;
+        float fx, fy, fz, sp;
+        int part;
+
+        for (k = 0; k < e->nexplosions; k++) { acc += e->explosions[k].blocks; if (pick < acc) break; }
+        if (k >= e->nexplosions) continue;
+        fx = pkr_next_float(r) * 2.0f - 1.0f; fy = pkr_next_float(r) * 2.0f - 1.0f; fz = pkr_next_float(r) * 2.0f - 1.0f;
+        len = sqrt((double)fx * fx + (double)fy * fy + (double)fz * fz);
+        if (len < 1.0E-5) continue;
+        dx = fx / len; dy = fy / len; dz = fz / len;
+        rad = (double)((float)cbrt((double)pkr_next_float(r)) * e->explosions[k].radius);
+        lx = dx * rad; ly = dy * rad; lz = dz * rad;
+        if (pk_block_at(w, e->explosions[k].x + lx, e->explosions[k].y + ly, e->explosions[k].z + lz) == 0) {
+            sp = 0.5f / ((float)rad / e->explosions[k].radius + 0.1f) * pkr_next_float(r) * pkr_next_float(r) + 0.3f;
+            part = pkr_next_int(r, e->explosions[k].nparts);
+            {
+                double sc = (double)e->explosions[k].parts[part].scaling, vs = (double)(sp * e->explosions[k].parts[part].speed);
+
+                pk_emit(e, w, e->explosions[k].parts[part].type, e->explosions[k].x + lx * sc, e->explosions[k].y + ly * sc,
+                    e->explosions[k].z + lz * sc, dx * vs, dy * vs, dz * vs);
+            }
+        }
+    }
+    e->nexplosions = 0;
+}
+
+/* ---- Block.animateTick ---- */
+
+enum { PKA_UNKNOWN = 0xFF, PKA_NONE = 0, PKA_TORCH, PKA_WALL_TORCH, PKA_REDSTONE_TORCH, PKA_REDSTONE_WALL_TORCH, PKA_FIRE, PKA_CAMPFIRE,
+    PKA_PORTAL, PKA_REDSTONE_ORE, PKA_FURNACE, PKA_END_ROD, PKA_CANDLE, PKA_ENCHANTING, PKA_CRYING, PKA_REDSTONE_WIRE, PKA_MAGMA_LAVA };
+
+static int pk_name_ends(const char *s, const char *suffix)
+{
+    size_t a = strlen(s), b = strlen(suffix);
+
+    return a >= b && strcmp(s + a - b, suffix) == 0;
+}
+
+static int pk_anim_class_of(const PkWorld *w, int state)
+{
+    const char *n = w->name != NULL ? w->name(w->ctx, state) : NULL;
+
+    if (n == NULL) return PKA_NONE;
+    if (strncmp(n, "minecraft:", 10) == 0) n += 10;
+    if (strcmp(n, "torch") == 0 || strcmp(n, "soul_torch") == 0 || strcmp(n, "copper_torch") == 0) return PKA_TORCH;
+    if (strcmp(n, "wall_torch") == 0 || strcmp(n, "soul_wall_torch") == 0 || strcmp(n, "copper_wall_torch") == 0) return PKA_WALL_TORCH;
+    if (strcmp(n, "redstone_torch") == 0) return PKA_REDSTONE_TORCH;
+    if (strcmp(n, "redstone_wall_torch") == 0) return PKA_REDSTONE_WALL_TORCH;
+    if (strcmp(n, "fire") == 0 || strcmp(n, "soul_fire") == 0) return PKA_FIRE;
+    if (strcmp(n, "campfire") == 0 || strcmp(n, "soul_campfire") == 0) return PKA_CAMPFIRE;
+    if (strcmp(n, "nether_portal") == 0) return PKA_PORTAL;
+    if (strcmp(n, "redstone_ore") == 0 || strcmp(n, "deepslate_redstone_ore") == 0) return PKA_REDSTONE_ORE;
+    if (strcmp(n, "furnace") == 0 || strcmp(n, "blast_furnace") == 0 || strcmp(n, "smoker") == 0) return PKA_FURNACE;
+    if (strcmp(n, "end_rod") == 0) return PKA_END_ROD;
+    if (pk_name_ends(n, "candle")) return PKA_CANDLE;
+    if (strcmp(n, "enchanting_table") == 0) return PKA_ENCHANTING;
+    if (strcmp(n, "crying_obsidian") == 0) return PKA_CRYING;
+    if (strcmp(n, "redstone_wire") == 0) return PKA_REDSTONE_WIRE;
+    return PKA_NONE;
+}
+
+static int pk_prop_is(const PkWorld *w, int state, const char *key, const char *val)
+{
+    const char *v = w->prop != NULL ? w->prop(w->ctx, state, key) : NULL;
+
+    return v != NULL && strcmp(v, val) == 0;
+}
+
+static int pk_facing_dir(const PkWorld *w, int state)
+{
+    const char *v = w->prop != NULL ? w->prop(w->ctx, state, "facing") : NULL;
+
+    if (v == NULL) return 2;
+    if (strcmp(v, "north") == 0) return 2;
+    if (strcmp(v, "south") == 0) return 3;
+    if (strcmp(v, "west") == 0) return 4;
+    if (strcmp(v, "east") == 0) return 5;
+    if (strcmp(v, "up") == 0) return 1;
+    if (strcmp(v, "down") == 0) return 0;
+    return 2;
+}
+
+/* BlockBehaviour.BlockStateBase.isSolidRender / canBurn stand-ins come from the world callbacks */
+static int pk_flammable(const PkWorld *w, int state)
+{
+    const char *n = w->name != NULL && state > 0 ? w->name(w->ctx, state) : NULL;
+
+    if (n == NULL) return 0;
+    if (strncmp(n, "minecraft:", 10) == 0) n += 10;
+    return strstr(n, "planks") != NULL || strstr(n, "log") != NULL || strstr(n, "wood") != NULL || strstr(n, "leaves") != NULL ||
+        strstr(n, "wool") != NULL || strstr(n, "carpet") != NULL || strstr(n, "hay_block") != NULL || strstr(n, "bookshelf") != NULL ||
+        strstr(n, "fence") != NULL || strstr(n, "stairs") != NULL || strstr(n, "slab") != NULL || strcmp(n, "tnt") == 0 ||
+        strstr(n, "vine") != NULL || strstr(n, "grass") != NULL || strstr(n, "flower") != NULL;
+}
+
+static void pk_animate_block(PkEngine *e, const PkWorld *w, int cls, int state, int x, int y, int z)
+{
+    PkRand *r = &e->arnd;
+    PkOpts red;
+    int d;
+
+    switch (cls) {
+    case PKA_TORCH: case PKA_WALL_TORCH: {
+        const char *n = w->name(w->ctx, state);
+        int soul, copper;
+        double px = (double)x + 0.5, py = (double)y + 0.7, pz = (double)z + 0.5;
+        int flame;
+
+        if (strncmp(n, "minecraft:", 10) == 0) n += 10;
+        soul = strncmp(n, "soul", 4) == 0; copper = strncmp(n, "copper", 6) == 0;
+        flame = soul ? PKP_SOUL_FIRE_FLAME : copper ? PKP_COPPER_FIRE_FLAME : PKP_FLAME;
+        if (cls == PKA_WALL_TORCH) {
+            int opp = pk_facing_dir(w, state) ^ 1;        /* Direction.getOpposite for the horizontal order N S W E */
+
+            opp = pk_facing_dir(w, state);
+            opp = (opp == 2) ? 3 : (opp == 3) ? 2 : (opp == 4) ? 5 : 4;
+            px += 0.27 * PK_STEP[opp][0]; pz += 0.27 * PK_STEP[opp][2]; py += 0.22;
+        }
+        pk_emit(e, w, PKP_SMOKE, px, py, pz, 0, 0, 0);
+        pk_emit(e, w, flame, px, py, pz, 0, 0, 0);
+        break;
+    }
+    case PKA_REDSTONE_TORCH: case PKA_REDSTONE_WALL_TORCH:
+        if (pk_prop_is(w, state, "lit", "true")) {
+            double px = (double)x + 0.5 + (pkr_next_double(r) - 0.5) * 0.2;
+            double py = (double)y + 0.7 + (pkr_next_double(r) - 0.5) * 0.2;
+            double pz = (double)z + 0.5 + (pkr_next_double(r) - 0.5) * 0.2;
+
+            if (cls == PKA_REDSTONE_WALL_TORCH) {
+                int opp = pk_facing_dir(w, state);
+
+                opp = (opp == 2) ? 3 : (opp == 3) ? 2 : (opp == 4) ? 5 : 4;
+                px += 0.27 * PK_STEP[opp][0]; pz += 0.27 * PK_STEP[opp][2]; py += 0.22;
+            }
+            pko_init(&red);
+            red.from[0] = 1.0f; red.from[1] = 0.0f; red.from[2] = 0.0f;       /* DustParticleOptions.REDSTONE: 0xFF0000, scale 1 */
+            pk_emit_ex(e, w, PKP_DUST, &red, px, py, pz, 0, 0, 0);
+        }
+        break;
+    case PKA_FIRE: {
+        int below = w->block != NULL ? w->block(w->ctx, x, y - 1, z) : 0;
+
+        if (!pk_flammable(w, below) && !(w->solid != NULL && w->solid(w->ctx, x, y - 1, z))) {
+            static const int sides[4][3] = {{-1, 0, 0}, {1, 0, 0}, {0, 0, -1}, {0, 0, 1}};
+            int s, k;
+
+            for (s = 0; s < 4; s++) {
+                int nb = w->block != NULL ? w->block(w->ctx, x + sides[s][0], y, z + sides[s][2]) : 0;
+
+                if (!pk_flammable(w, nb)) continue;
+                for (k = 0; k < 2; k++) {
+                    double xx = (double)x, yy = (double)y + pkr_next_double(r), zz = (double)z;
+
+                    if (sides[s][0] == -1) { xx = (double)x + pkr_next_double(r) * (double)0.1f; zz = (double)z + pkr_next_double(r); }
+                    else if (sides[s][0] == 1) { xx = (double)x + 1 - pkr_next_double(r) * (double)0.1f; zz = (double)z + pkr_next_double(r); }
+                    else if (sides[s][2] == -1) { zz = (double)z + pkr_next_double(r) * (double)0.1f; xx = (double)x + pkr_next_double(r); }
+                    else { zz = (double)z + 1 - pkr_next_double(r) * (double)0.1f; xx = (double)x + pkr_next_double(r); }
+                    pk_emit(e, w, PKP_LARGE_SMOKE, xx, yy, zz, 0, 0, 0);
+                }
+            }
+            if (pk_flammable(w, w->block != NULL ? w->block(w->ctx, x, y + 1, z) : 0)) {
+                for (k = 0; k < 2; k++) {
+                    double xx = (double)x + pkr_next_double(r), yy = (double)y + 1 - pkr_next_double(r) * (double)0.1f, zz = (double)z + pkr_next_double(r);
+
+                    pk_emit(e, w, PKP_LARGE_SMOKE, xx, yy, zz, 0, 0, 0);
+                }
+            }
+        }
+        break;
+    }
+    case PKA_CAMPFIRE:
+        if (pk_prop_is(w, state, "lit", "true")) {
+            if (pkr_next_int(r, 10) == 0) { /* sound */ (void)pkr_next_float(r); (void)pkr_next_float(r); }
+            if (pkr_next_int(r, 5) == 0) {
+                int n = pkr_next_int(r, 1) + 1, k;
+
+                for (k = 0; k < n; k++) {
+                    double xa = (double)(pkr_next_float(r) / 2.0f), za = (double)(pkr_next_float(r) / 2.0f);
+
+                    pk_emit(e, w, PKP_LAVA, (double)x + 0.5, (double)y + 0.5, (double)z + 0.5, xa, 5.0E-5, za);
+                }
+            }
+        }
+        break;
+    case PKA_PORTAL: {
+        int i;
+
+        if (pkr_next_int(r, 100) == 0) { /* sound */ (void)pkr_next_float(r); }
+        for (i = 0; i < 4; i++) {
+            double px = (double)x + pkr_next_double(r), py = (double)y + pkr_next_double(r), pz = (double)z + pkr_next_double(r);
+            double xa = (pkr_next_float(r) - 0.5) * 0.5, ya = (pkr_next_float(r) - 0.5) * 0.5, za = (pkr_next_float(r) - 0.5) * 0.5;
+            int flip = pkr_next_int(r, 2) * 2 - 1;
+            int west = w->block != NULL ? w->block(w->ctx, x - 1, y, z) : 0, east = w->block != NULL ? w->block(w->ctx, x + 1, y, z) : 0;
+
+            if (west != state && east != state) {
+                px = (double)x + 0.5 + 0.25 * flip;
+                xa = (double)(pkr_next_float(r) * 2.0f * (float)flip);
+            } else {
+                pz = (double)z + 0.5 + 0.25 * flip;
+                za = (double)(pkr_next_float(r) * 2.0f * (float)flip);
+            }
+            pk_emit(e, w, PKP_PORTAL, px, py, pz, xa, ya, za);
+        }
+        break;
+    }
+    case PKA_REDSTONE_ORE:
+        if (pk_prop_is(w, state, "lit", "true")) {
+            for (d = 0; d < 6; d++) {
+                if (!(w->solid != NULL && w->solid(w->ctx, x + PK_STEP[d][0], y + PK_STEP[d][1], z + PK_STEP[d][2]))) {
+                    double dx = PK_STEP[d][0] != 0 ? 0.5 + 0.5625 * PK_STEP[d][0] : (double)pkr_next_float(r);
+                    double dy = PK_STEP[d][1] != 0 ? 0.5 + 0.5625 * PK_STEP[d][1] : (double)pkr_next_float(r);
+                    double dz = PK_STEP[d][2] != 0 ? 0.5 + 0.5625 * PK_STEP[d][2] : (double)pkr_next_float(r);
+
+                    pko_init(&red);
+                    red.from[0] = 1.0f; red.from[1] = 0.0f; red.from[2] = 0.0f;
+                    pk_emit_ex(e, w, PKP_DUST, &red, (double)x + dx, (double)y + dy, (double)z + dz, 0, 0, 0);
+                }
+            }
+        }
+        break;
+    case PKA_FURNACE:
+        if (pk_prop_is(w, state, "lit", "true")) {
+            int dir = pk_facing_dir(w, state);
+            double px = (double)x + 0.5, py = (double)y, pz = (double)z + 0.5, ss, dx, dy, dz;
+
+            if (pkr_next_double(r) < 0.1) { /* sound */ }
+            ss = pkr_next_double(r) * 0.6 - 0.3;
+            dx = PK_STEP[dir][0] != 0 ? PK_STEP[dir][0] * 0.52 : ss;
+            dy = pkr_next_double(r) * 6.0 / 16.0;
+            dz = PK_STEP[dir][2] != 0 ? PK_STEP[dir][2] * 0.52 : ss;
+            pk_emit(e, w, PKP_SMOKE, px + dx, py + dy, pz + dz, 0, 0, 0);
+            pk_emit(e, w, PKP_FLAME, px + dx, py + dy, pz + dz, 0, 0, 0);
+        }
+        break;
+    case PKA_END_ROD: {
+        int dir = pk_facing_dir(w, state);
+        double px = (double)x + 0.55 - (double)(pkr_next_float(r) * 0.1f);
+        double py = (double)y + 0.55 - (double)(pkr_next_float(r) * 0.1f);
+        double pz = (double)z + 0.55 - (double)(pkr_next_float(r) * 0.1f);
+        double rr = (double)(0.4f - (pkr_next_float(r) + pkr_next_float(r)) * 0.4f);
+
+        if (pkr_next_int(r, 5) == 0) {
+            double xa = pkr_next_gauss(r) * 0.005, ya = pkr_next_gauss(r) * 0.005, za = pkr_next_gauss(r) * 0.005;
+
+            pk_emit(e, w, PKP_END_ROD, px + PK_STEP[dir][0] * rr, py + PK_STEP[dir][1] * rr, pz + PK_STEP[dir][2] * rr, xa, ya, za);
+        }
+        break;
+    }
+    case PKA_CANDLE:
+        if (pk_prop_is(w, state, "lit", "true")) {
+            /* CandleBlock.PARTICLE_OFFSETS by candle count */
+            static const float off1[1][3] = {{0.5f, 0.5f, 0.5f}};
+            static const float off2[2][3] = {{0.375f, 0.44f, 0.5f}, {0.625f, 0.5f, 0.44f}};
+            static const float off3[3][3] = {{0.5f, 0.313f, 0.625f}, {0.375f, 0.44f, 0.5f}, {0.56f, 0.5f, 0.44f}};
+            static const float off4[4][3] = {{0.44f, 0.313f, 0.56f}, {0.625f, 0.44f, 0.56f}, {0.375f, 0.44f, 0.375f}, {0.56f, 0.5f, 0.375f}};
+            const char *cv = w->prop != NULL ? w->prop(w->ctx, state, "candles") : NULL;
+            int cnt = cv != NULL ? atoi(cv) : 1, k;
+            const float (*off)[3] = cnt <= 1 ? off1 : cnt == 2 ? off2 : cnt == 3 ? off3 : off4;
+            int n = cnt <= 1 ? 1 : cnt > 4 ? 4 : cnt;
+
+            for (k = 0; k < n; k++) {
+                double px = (double)x + (double)off[k][0], py = (double)y + (double)off[k][1], pz = (double)z + (double)off[k][2];
+                float chance = pkr_next_float(r);
+
+                if (chance < 0.3f) {
+                    pk_emit(e, w, PKP_SMOKE, px, py, pz, 0, 0, 0);
+                    if (chance < 0.17f) { (void)pkr_next_float(r); (void)pkr_next_float(r); }
+                }
+                pk_emit(e, w, PKP_SMALL_FLAME, px, py, pz, 0, 0, 0);
+            }
+        }
+        break;
+    case PKA_CRYING:
+        if (pkr_next_int(r, 5) == 0) {
+            int dir = pkr_next_int(r, 6);
+
+            if (dir != 1) {
+                int nb = w->block != NULL ? w->block(w->ctx, x + PK_STEP[dir][0], y + PK_STEP[dir][1], z + PK_STEP[dir][2]) : 0;
+                int sturdy = w->solid != NULL && w->solid(w->ctx, x + PK_STEP[dir][0], y + PK_STEP[dir][1], z + PK_STEP[dir][2]);
+
+                (void)nb;
+                if (!sturdy) {
+                    double xo = PK_STEP[dir][0] == 0 ? pkr_next_double(r) : 0.5 + PK_STEP[dir][0] * 0.6;
+                    double yo = PK_STEP[dir][1] == 0 ? pkr_next_double(r) : 0.5 + PK_STEP[dir][1] * 0.6;
+                    double zo = PK_STEP[dir][2] == 0 ? pkr_next_double(r) : 0.5 + PK_STEP[dir][2] * 0.6;
+
+                    pk_emit(e, w, PKP_DRIPPING_OBSIDIAN_TEAR, (double)x + xo, (double)y + yo, (double)z + zo, 0, 0, 0);
+                }
+            }
+        }
+        break;
+    case PKA_ENCHANTING: {
+        /* BOOKSHELF_OFFSETS: the ring at distance 2, two blocks high; EnchantingTableBlock.isValidBookShelf */
+        int dx, dy, dz;
+
+        for (dz = -2; dz <= 2; dz++) {
+            for (dy = 0; dy <= 1; dy++) {
+                for (dx = -2; dx <= 2; dx++) {
+                    if (abs(dx) != 2 && abs(dz) != 2) continue;
+                    if (pkr_next_int(r, 16) == 0) {
+                        int mid = w->block != NULL ? w->block(w->ctx, x + dx / 2, y + dy, z + dz / 2) : -1;
+                        int bs = w->block != NULL ? w->block(w->ctx, x + dx, y + dy, z + dz) : 0;
+                        const char *n = w->name != NULL && bs > 0 ? w->name(w->ctx, bs) : NULL;
+
+                        if (mid == 0 && n != NULL && strstr(n, "bookshelf") != NULL) {
+                            double xa = (double)((float)dx + pkr_next_float(r) - 0.5f);
+                            double ya = (double)((float)dy - pkr_next_float(r) - 1.0f);
+                            double za = (double)((float)dz + pkr_next_float(r) - 0.5f);
+
+                            pk_emit(e, w, PKP_ENCHANT, (double)x + 0.5, (double)y + 2.0, (double)z + 0.5, xa, ya, za);
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    case PKA_REDSTONE_WIRE: {
+        const char *pv = w->prop != NULL ? w->prop(w->ctx, state, "power") : NULL;
+        int power = pv != NULL ? atoi(pv) : 0;
+
+        if (power != 0) {
+            /* COLORS[power]: ARGB of the redstone wire gradient (RedStoneWireBlock) */
+            float f = (float)power / 15.0f, rr = f * 0.6f + (f > 0.0f ? 0.4f : 0.3f), gg = pk_clampf(f * f * 0.7f - 0.5f, 0.0f, 1.0f), bb = pk_clampf(f * f * 0.6f - 0.7f, 0.0f, 1.0f);
+            static const int hs[4][3] = {{2, 0, 0}, {3, 0, 0}, {4, 0, 0}, {5, 0, 0}};
+            int s;
+
+            for (s = 0; s < 4; s++) {
+                int side = hs[s][0];
+                float span = 0.3f, pos;
+                double px, py, pz;
+
+                if (pkr_next_float(r) >= 0.2f * span) continue;
+                pos = 0.0f + span * pkr_next_float(r);
+                px = 0.5 + 0.4375 * 0.0 + (double)pos * PK_STEP[side][0];
+                py = 0.5 + 0.4375f * -1.0;
+                pz = 0.5 + (double)pos * PK_STEP[side][2];
+                pko_init(&red);
+                red.from[0] = rr; red.from[1] = gg; red.from[2] = bb;
+                pk_emit_ex(e, w, PKP_DUST, &red, (double)x + px, (double)y + py, (double)z + pz, 0, 0, 0);
+            }
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+/* ClientLevel.animateTick(xt, yt, zt): 667 samples at range 16 and at 32 around the player */
+static void pk_animate_tick(PkEngine *e, const PkWorld *w, int xt, int yt, int zt)
+{
+    int i, pass;
+
+    if (w == NULL || w->block == NULL) return;
+    for (i = 0; i < 667; i++) {
+        for (pass = 0; pass < 2; pass++) {
+            int rng = pass == 0 ? 16 : 32;
+            PkRand *lr = &e->level_rnd;
+            int x = xt + pkr_next_int(lr, rng) - pkr_next_int(lr, rng);
+            int y = yt + pkr_next_int(lr, rng) - pkr_next_int(lr, rng);
+            int z = zt + pkr_next_int(lr, rng) - pkr_next_int(lr, rng);
+            int st = w->block(w->ctx, x, y, z);
+            float fh = 0.0f;
+            int src = 0, fl;
+
+            if (st > 0) {
+                int cls;
+
+                if (st >= e->anim_n) {
+                    int nn = st + 4096;
+                    uint8_t *g = (uint8_t *)realloc(e->anim, (size_t)nn);
+
+                    if (g == NULL) continue;
+                    memset(g + e->anim_n, PKA_UNKNOWN, (size_t)(nn - e->anim_n));
+                    e->anim = g;
+                    e->anim_n = nn;
+                }
+                if (e->anim[st] == PKA_UNKNOWN) e->anim[st] = (uint8_t)pk_anim_class_of(w, st);
+                cls = e->anim[st];
+                if (cls != PKA_NONE) pk_animate_block(e, w, cls, st, x, y, z);
+            }
+            fl = pk_fluid_at(w, x, y, z, &fh, &src);
+            if (fl == FL_LAVA) {
+                /* LavaFluid.animateTick */
+                int above = w->block(w->ctx, x, y + 1, z);
+
+                if (above == 0) {
+                    PkRand *r = &e->arnd;
+
+                    if (pkr_next_int(r, 100) == 0) {
+                        double xx = (double)x + pkr_next_double(r), zz = (double)z + pkr_next_double(r);
+
+                        pk_emit(e, w, PKP_LAVA, xx, (double)y + 1.0, zz, 0, 0, 0);
+                        (void)pkr_next_float(r); (void)pkr_next_float(r);
+                    }
+                    if (pkr_next_int(r, 200) == 0) { (void)pkr_next_float(r); (void)pkr_next_float(r); }
+                }
+            }
+            if (fl != FL_NONE && pkr_next_int(lr, 10) == 0) {
+                /* ClientLevel.trySpawnDripParticles for the block under a fluid: drips hang under the fluid's block */
+                int below = w->block(w->ctx, x, y - 1, z);
+
+                if (below == 0 || (w->solid != NULL && !w->solid(w->ctx, x, y - 1, z))) {
+                    int dt = fl == FL_LAVA ? PKP_DRIPPING_LAVA : PKP_DRIPPING_WATER;
+                    int top_solid = w->solid != NULL && w->solid(w->ctx, x, y, z);
+
+                    if (below == 0 && (top_solid || fl == FL_LAVA)) {
+                        double xx = (double)x + pkr_next_double(lr), zz = (double)z + pkr_next_double(lr);
+
+                        pk_emit(e, w, dt, xx, (double)y - 0.05, zz, 0, 0, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ===== PARTICLES END ===== */
+
 /* END PURE C */
 
 #ifndef RENDER_NO_METAL

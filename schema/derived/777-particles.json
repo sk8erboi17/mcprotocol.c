@@ -1,0 +1,770 @@
+[
+ {
+  "id": 0,
+  "name": "angry_villager",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 1,
+  "name": "block",
+  "override_limiter": false,
+  "options": "block"
+ },
+ {
+  "id": 2,
+  "name": "block_marker",
+  "override_limiter": true,
+  "options": "block"
+ },
+ {
+  "id": 3,
+  "name": "bubble",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 4,
+  "name": "sulfur_bubbles",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 5,
+  "name": "noxious_gas",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 6,
+  "name": "noxious_gas_cloud",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 7,
+  "name": "geyser",
+  "override_limiter": true,
+  "options": "geyser"
+ },
+ {
+  "id": 8,
+  "name": "geyser_base",
+  "override_limiter": true,
+  "options": "geyser_base"
+ },
+ {
+  "id": 9,
+  "name": "geyser_poof",
+  "override_limiter": true,
+  "options": "geyser_base"
+ },
+ {
+  "id": 10,
+  "name": "geyser_plume",
+  "override_limiter": true,
+  "options": "geyser"
+ },
+ {
+  "id": 11,
+  "name": "cloud",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 12,
+  "name": "copper_fire_flame",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 13,
+  "name": "crit",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 14,
+  "name": "damage_indicator",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 15,
+  "name": "dragon_breath",
+  "override_limiter": false,
+  "options": "power"
+ },
+ {
+  "id": 16,
+  "name": "dripping_lava",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 17,
+  "name": "falling_lava",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 18,
+  "name": "landing_lava",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 19,
+  "name": "dripping_water",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 20,
+  "name": "falling_water",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 21,
+  "name": "dust",
+  "override_limiter": false,
+  "options": "dust"
+ },
+ {
+  "id": 22,
+  "name": "dust_color_transition",
+  "override_limiter": false,
+  "options": "dust_transition"
+ },
+ {
+  "id": 23,
+  "name": "effect",
+  "override_limiter": false,
+  "options": "spell"
+ },
+ {
+  "id": 24,
+  "name": "elder_guardian",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 25,
+  "name": "enchanted_hit",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 26,
+  "name": "enchant",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 27,
+  "name": "end_rod",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 28,
+  "name": "entity_effect",
+  "override_limiter": false,
+  "options": "color"
+ },
+ {
+  "id": 29,
+  "name": "explosion_emitter",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 30,
+  "name": "explosion",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 31,
+  "name": "gust",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 32,
+  "name": "small_gust",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 33,
+  "name": "gust_emitter_large",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 34,
+  "name": "gust_emitter_small",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 35,
+  "name": "sonic_boom",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 36,
+  "name": "falling_dust",
+  "override_limiter": false,
+  "options": "block"
+ },
+ {
+  "id": 37,
+  "name": "firework",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 38,
+  "name": "fishing",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 39,
+  "name": "flame",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 40,
+  "name": "infested",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 41,
+  "name": "cherry_leaves",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 42,
+  "name": "pale_oak_leaves",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 43,
+  "name": "red_poplar_leaves",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 44,
+  "name": "orange_poplar_leaves",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 45,
+  "name": "yellow_poplar_leaves",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 46,
+  "name": "tinted_leaves",
+  "override_limiter": false,
+  "options": "color"
+ },
+ {
+  "id": 47,
+  "name": "sculk_soul",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 48,
+  "name": "sculk_charge",
+  "override_limiter": true,
+  "options": "sculk_charge"
+ },
+ {
+  "id": 49,
+  "name": "sculk_charge_pop",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 50,
+  "name": "soul_fire_flame",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 51,
+  "name": "soul",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 52,
+  "name": "flash",
+  "override_limiter": false,
+  "options": "color"
+ },
+ {
+  "id": 53,
+  "name": "happy_villager",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 54,
+  "name": "composter",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 55,
+  "name": "heart",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 56,
+  "name": "instant_effect",
+  "override_limiter": false,
+  "options": "spell"
+ },
+ {
+  "id": 57,
+  "name": "item",
+  "override_limiter": false,
+  "options": "item"
+ },
+ {
+  "id": 58,
+  "name": "vibration",
+  "override_limiter": true,
+  "options": "vibration"
+ },
+ {
+  "id": 59,
+  "name": "trail",
+  "override_limiter": false,
+  "options": "trail"
+ },
+ {
+  "id": 60,
+  "name": "pause_mob_growth",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 61,
+  "name": "reset_mob_growth",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 62,
+  "name": "item_slime",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 63,
+  "name": "item_cobweb",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 64,
+  "name": "item_snowball",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 65,
+  "name": "large_smoke",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 66,
+  "name": "lava",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 67,
+  "name": "mycelium",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 68,
+  "name": "note",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 69,
+  "name": "poof",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 70,
+  "name": "portal",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 71,
+  "name": "rain",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 72,
+  "name": "smoke",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 73,
+  "name": "white_smoke",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 74,
+  "name": "sneeze",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 75,
+  "name": "spit",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 76,
+  "name": "squid_ink",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 77,
+  "name": "sweep_attack",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 78,
+  "name": "totem_of_undying",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 79,
+  "name": "underwater",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 80,
+  "name": "splash",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 81,
+  "name": "witch",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 82,
+  "name": "bubble_pop",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 83,
+  "name": "current_down",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 84,
+  "name": "bubble_column_up",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 85,
+  "name": "nautilus",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 86,
+  "name": "dolphin",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 87,
+  "name": "campfire_cosy_smoke",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 88,
+  "name": "campfire_signal_smoke",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 89,
+  "name": "dripping_honey",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 90,
+  "name": "falling_honey",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 91,
+  "name": "landing_honey",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 92,
+  "name": "falling_nectar",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 93,
+  "name": "falling_spore_blossom",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 94,
+  "name": "ash",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 95,
+  "name": "crimson_spore",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 96,
+  "name": "warped_spore",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 97,
+  "name": "spore_blossom_air",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 98,
+  "name": "dripping_obsidian_tear",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 99,
+  "name": "falling_obsidian_tear",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 100,
+  "name": "landing_obsidian_tear",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 101,
+  "name": "reverse_portal",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 102,
+  "name": "white_ash",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 103,
+  "name": "small_flame",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 104,
+  "name": "snowflake",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 105,
+  "name": "dripping_dripstone_lava",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 106,
+  "name": "falling_dripstone_lava",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 107,
+  "name": "dripping_dripstone_water",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 108,
+  "name": "falling_dripstone_water",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 109,
+  "name": "glow_squid_ink",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 110,
+  "name": "glow",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 111,
+  "name": "wax_on",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 112,
+  "name": "wax_off",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 113,
+  "name": "electric_spark",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 114,
+  "name": "scrape",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 115,
+  "name": "shriek",
+  "override_limiter": false,
+  "options": "shriek"
+ },
+ {
+  "id": 116,
+  "name": "egg_crack",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 117,
+  "name": "dust_plume",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 118,
+  "name": "trial_spawner_detection",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 119,
+  "name": "trial_spawner_detection_ominous",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 120,
+  "name": "vault_connection",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 121,
+  "name": "dust_pillar",
+  "override_limiter": false,
+  "options": "block"
+ },
+ {
+  "id": 122,
+  "name": "ominous_spawning",
+  "override_limiter": true,
+  "options": "none"
+ },
+ {
+  "id": 123,
+  "name": "raid_omen",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 124,
+  "name": "trial_omen",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 125,
+  "name": "block_crumble",
+  "override_limiter": false,
+  "options": "block"
+ },
+ {
+  "id": 126,
+  "name": "firefly",
+  "override_limiter": false,
+  "options": "none"
+ },
+ {
+  "id": 127,
+  "name": "sulfur_cube_goo",
+  "override_limiter": false,
+  "options": "none"
+ }
+]
