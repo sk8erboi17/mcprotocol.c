@@ -15470,6 +15470,7 @@ static const char *assets_find(const char *arg)
     int lastClickSlot;
     int dragButton, dragN, dragSlots[96];   /* AbstractContainerScreen quick craft (drag a carried stack over slots) */
     BOOL dragOn;
+    BOOL ctrlLeft;           /* the left button is held as a Ctrl click (macOS reports it as a right click) */
     float crumbleUV[10][4];
     float shadowUV[4];     /* textures/misc/shadow.png in the atlas */
     BOOL shadowReady;
@@ -17330,6 +17331,7 @@ static int cmp_far_first(const void *a, const void *b)
                     continue;
                 }
             }
+            if (es.type_id == ENTITY_TYPE_ITEM) continue;   /* the mesher is busy or the model is not ready for a frame: never the box */
             hm_entity_color(es.type_id, &r, &g, &bl);
             bb[0] = es.min_x; bb[1] = es.min_y; bb[2] = es.min_z;
             bb[3] = es.max_x; bb[4] = es.max_y; bb[5] = es.max_z;
@@ -18997,13 +18999,26 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     [self track:e];
     if (self.engine->hcScreen != HC_SCREEN_NONE) return;
+    /* macOS reports Ctrl+left click as a right click: with Ctrl as the sprint key a running player who
+     * digs would place instead; while the mouse is captured it is the left button */
+    if (!self.engine->guiOpen && self.engine->captured && (e.modifierFlags & NSEventModifierFlagControl) != 0) {
+        self.engine->ctrlLeft = YES;
+        self.engine->mouseLeft = YES;
+        return;
+    }
     if (self.engine->guiOpen) {
         [self.engine guiClick:1 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0];
     } else if (self.engine->captured) {
         self.engine->mouseRight = YES;
     }
 }
-- (void)rightMouseUp:(NSEvent *)e { (void)e; self.engine->mouseRight = NO; [self.engine guiRelease]; }
+- (void)rightMouseUp:(NSEvent *)e
+{
+    (void)e;
+    if (self.engine->ctrlLeft) { self.engine->ctrlLeft = NO; self.engine->mouseLeft = NO; return; }
+    self.engine->mouseRight = NO;
+    [self.engine guiRelease];
+}
 
 @end
 
