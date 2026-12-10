@@ -104601,6 +104601,7 @@ static bool mc777_wi_stop_destroy_block(McInventory *inventory, McError *error)
         inventory->destroy_pos, MC777_DIRECTION_DOWN, 0, error);
     inventory->destroying = false;
     inventory->destroy_progress = 0.0F;
+    mc777_ent_reset_attack_strength(inventory->player);   /* stopDestroyBlock: Player.resetAttackStrengthTicker */
     return ok;
 }
 
