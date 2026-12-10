@@ -6445,7 +6445,8 @@ static void hc_draw_text(int x, int y, const HcText *t, int alpha, int shadow)
 #define HC_CHAT_MAX_LINES 100
 #define HC_CHAT_HISTORY 100
 
-typedef struct { HcText t; int added; int end; } HcLine;
+/* a line may carry click buttons (the F2 screenshot line: Copy and Open): byte ranges of the text and the action */
+typedef struct { HcText t; int added; int end; char path[600]; int nbtn, bfrom[2], bto[2], bact[2]; } HcLine;
 
 typedef struct {
     HcLine *line;               /* trimmedMessages: index 0 is the newest line */
@@ -6507,6 +6508,8 @@ static void hc_chat_add(HcChat *c, const HcText *msg, int tick, int focused)
         memset(&w.line[i], 0, sizeof(HcText));
         c->line[0].added = tick;
         c->line[0].end = i == w.n - 1;
+        c->line[0].path[0] = '\0';
+        c->line[0].nbtn = 0;
         c->n++;
         while (c->n > HC_CHAT_MAX_LINES) hc_text_free(&c->line[--c->n].t);
     }
@@ -6584,6 +6587,52 @@ static void hc_chat_draw(const HcChat *c, int gw, int gh, int tick, int focused)
             hud_fill((float)(x + 1), (float)(-y - h), (float)(x + 2), (float)(-y), ((uint32_t)alpha << 24) | 13421772U);
         }
     }
+}
+
+/* The line the F2 screenshot posts: [Copy] and [Open] (underlined, green), clicked in the chat screen. */
+enum { HC_SHOT_NONE, HC_SHOT_COPY, HC_SHOT_OPEN };
+
+static void hc_chat_add_shot_buttons(HcChat *c, const char *path, int tick)
+{
+    HcText t;
+    HcStyle st;
+
+    memset(&t, 0, sizeof(t));
+    st.color = 0x55FF55U; st.set = HC_ALLFLAGS; st.val = HC_UNDERLINE;
+    hc_add_literal(&t, "[Copy]", 6, st);
+    st.color = HC_NOCOLOR; st.set = HC_ALLFLAGS; st.val = 0;
+    hc_add_literal(&t, "  ", 2, st);
+    st.color = 0x55FF55U; st.set = HC_ALLFLAGS; st.val = HC_UNDERLINE;
+    hc_add_literal(&t, "[Open]", 6, st);
+    hc_chat_add(c, &t, tick, 0);
+    hc_text_free(&t);
+    if (c->n == 0) return;
+    snprintf(c->line[0].path, sizeof(c->line[0].path), "%s", path);
+    c->line[0].nbtn = 2;
+    c->line[0].bfrom[0] = 0; c->line[0].bto[0] = 6; c->line[0].bact[0] = HC_SHOT_COPY;
+    c->line[0].bfrom[1] = 8; c->line[0].bto[1] = 14; c->line[0].bact[1] = HC_SHOT_OPEN;
+}
+
+/* ChatComponent.getClickedComponentStyleAt: the button under the GUI position (mx, my), 0 when none;
+ * path is the file of that line */
+static int hc_chat_button_at(const HcChat *c, int gh, float mx, float my, const char **path)
+{
+    const int per_page = hc_lines_per_page(1), bottom = gh - 40;
+    int i, n = c->n - c->scroll < per_page ? c->n - c->scroll : per_page, b;
+
+    for (i = 0; i < n; i++) {
+        const HcLine *l = &c->line[i + c->scroll];
+        int eb = bottom - i * 9;
+
+        if (l->nbtn == 0 || my < (float)(eb - 9) || my >= (float)eb) continue;
+        for (b = 0; b < l->nbtn; b++) {
+            float x0 = 4.0f + (float)hc_text_width_range(&l->t, 0, l->bfrom[b]);
+            float x1 = 4.0f + (float)hc_text_width_range(&l->t, 0, l->bto[b]);
+
+            if (mx >= x0 && mx < x1) { *path = l->path; return l->bact[b]; }
+        }
+    }
+    return HC_SHOT_NONE;
 }
 
 /* ---- EditBox and the ChatScreen input ---- */
@@ -22970,6 +23019,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     HudBatch hudMain, hudCross;
     HudResult hudRes;
     BOOL screenRequested, guiOpen, recapture;
+    int shotPending;         /* F2: frames to wait (the view turns readable) before the grab */
     float mouseX, mouseY;
     float scrollAcc;
     double lastClickTime;
@@ -26279,6 +26329,115 @@ static int item_id_by_name(const char *name)
 }
 
 /* A click on the pause menu (the buttons that are active). */
+/* F2: Screenshot.grab. The view is made readable first (framebufferOnly off), then the frame after is read
+ * back and saved as screenshots/yyyy-MM-dd_HH.mm.ss.png; the chat gets "Saved screenshot as <name>" and the
+ * [Copy] [Open] line. */
+- (void)shotRequest
+{
+    if (shotPending > 0 || view == nil) return;
+    view.framebufferOnly = NO;
+    shotPending = 4;
+}
+
+- (void)shotPostChat:(NSString *)path error:(NSString *)err
+{
+    char buf[700];
+    HcText t;
+
+    hud_mesher = mesher;
+    if (path == nil) {
+        snprintf(buf, sizeof(buf), "Couldn't save screenshot: %s", err != nil ? err.UTF8String : "unknown");
+        hc_text_plain_set(&t, buf, hc_style_none());
+        hc_chat_add(&hcChat, &t, (int)ticks, hcScreen == HC_SCREEN_CHAT);
+        hc_text_free(&t);
+        return;
+    }
+    snprintf(buf, sizeof(buf), "Saved screenshot as \xC2\xA7n%s", path.lastPathComponent.UTF8String);
+    memset(&t, 0, sizeof(t));
+    hc_add_literal(&t, buf, (int)strlen(buf), hc_style_none());
+    hc_chat_add(&hcChat, &t, (int)ticks, hcScreen == HC_SCREEN_CHAT);
+    hc_text_free(&t);
+    hc_chat_add_shot_buttons(&hcChat, path.UTF8String, (int)ticks);
+}
+
+/* reads the drawable of this frame once the GPU is done, writes the PNG, then reports in the chat */
+- (void)shotGrab:(id<MTLCommandBuffer>)cb drawable:(id<MTLDrawable>)drawable
+{
+    id<MTLTexture> tex = [(id<CAMetalDrawable>)drawable texture];
+    HighEngine *me = self;
+
+    shotPending = 0;
+    view.framebufferOnly = YES;
+    if (tex == nil || tex.framebufferOnly) {
+        [self shotPostChat:nil error:@"the view is not readable"];
+        return;
+    }
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        NSUInteger w = tex.width, h = tex.height, i;
+        uint8_t *px = malloc(w * h * 4U);
+        NSString *result = nil, *err = nil;
+
+        (void)done;
+        if (px == NULL) err = @"out of memory";
+        else {
+            NSString *dir = [[[NSFileManager defaultManager] currentDirectoryPath] stringByAppendingPathComponent:@"screenshots"];
+            char stamp[64];
+            time_t tt = time(NULL);
+            struct tm lt;
+            int n = 1;
+            NSString *file;
+
+            [tex getBytes:px bytesPerRow:w * 4U fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+            for (i = 0; i < w * h; i++) {      /* BGRA to RGBA, opaque */
+                uint8_t t2 = px[i * 4U];
+
+                px[i * 4U] = px[i * 4U + 2U];
+                px[i * 4U + 2U] = t2;
+                px[i * 4U + 3U] = 255;
+            }
+            localtime_r(&tt, &lt);
+            strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H.%M.%S", &lt);
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            /* Screenshot.getFile: a counter when the name is taken */
+            file = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.png", stamp]];
+            while ([[NSFileManager defaultManager] fileExistsAtPath:file] && n < 1000) {
+                n++;
+                file = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%s_%d.png", stamp, n]];
+            }
+            if (hpng_write(file.UTF8String, px, (int)w, (int)h) == 0) result = file;
+            else err = @"could not write the file";
+            free(px);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ [me shotPostChat:result error:err]; });
+    }];
+}
+
+/* a click in the chat screen: the [Copy] and [Open] buttons of a screenshot line */
+- (void)hcChatClick
+{
+    const char *path = NULL;
+    int act;
+
+    if (hcScreen != HC_SCREEN_CHAT || hudRes.scale <= 0) return;
+    act = hc_chat_button_at(&hcChat, hudRes.gh, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale, &path);
+    if (act == HC_SHOT_NONE || path == NULL) return;
+    {
+        NSString *p = [NSString stringWithUTF8String:path];
+
+        if (act == HC_SHOT_OPEN) {
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:p]];
+        } else {
+            NSImage *img = [[NSImage alloc] initWithContentsOfFile:p];
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+
+            if (img != nil) {
+                [pb clearContents];
+                [pb writeObjects:@[img]];
+            }
+        }
+    }
+}
+
 - (void)hcClick
 {
     HcButton b[HC_PAUSE_BUTTONS];
@@ -26913,6 +27072,8 @@ static int item_id_by_name(const char *name)
         if (pass == nil || drawable == nil) return;
         cb = [self frameWithPass:pass width:(NSUInteger)v.drawableSize.width
             height:(NSUInteger)v.drawableSize.height drawable:drawable];
+        if (shotPending > 1) shotPending--;
+        else if (shotPending == 1) [self shotGrab:cb drawable:drawable];
         [cb commit];
         if (disconnected) {
             fprintf(stderr, "render: %s\n", disconnectReason);
@@ -26980,6 +27141,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     HighEngine *en = self.engine;
 
+    if (e.keyCode == 120) {                               /* F2: the screenshot, in every screen */
+        if (!e.isARepeat) [en shotRequest];
+        return;
+    }
     if (en->hcScreen != HC_SCREEN_NONE) { [en hcKey:e]; return; }
     if (en->guiOpen) { [en guiKey:e]; return; }
     if (e.keyCode == 53) {                                /* Esc: the pause menu */
@@ -27061,6 +27226,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
     [self track:e];
     if (en->hcScreen == HC_SCREEN_PAUSE) { [en hcClick]; return; }
+    if (en->hcScreen == HC_SCREEN_CHAT) { [en hcChatClick]; return; }
     if (en->hcScreen != HC_SCREEN_NONE) return;
     if (en->guiOpen) { [en guiClick:0 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0]; return; }
     if (!en->captured) { [en captureMouse]; return; }

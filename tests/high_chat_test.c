@@ -400,6 +400,25 @@ static void test_tab(void)
     hc_tab_free(&tl);
 }
 
+static void test_shot_buttons(void)
+{
+    HcChat c;
+    const char *path = NULL;
+    int gh = 240, eb = gh - 40;      /* the newest line: its strip is eb-9 .. eb */
+
+    memset(&c, 0, sizeof(c));
+    hc_chat_add_shot_buttons(&c, "/tmp/x.png", 0);
+    check(c.n == 1 && c.line[0].nbtn == 2, "the screenshot line has two buttons");
+    check(hc_chat_button_at(&c, gh, 6.0f, (float)(eb - 4), &path) == HC_SHOT_COPY && path != NULL &&
+        strcmp(path, "/tmp/x.png") == 0, "a click on [Copy]");
+    check(hc_chat_button_at(&c, gh, 4.0f + (float)hc_text_width_range(&c.line[0].t, 0, 8) + 2.0f, (float)(eb - 4), &path) == HC_SHOT_OPEN,
+        "a click on [Open]");
+    check(hc_chat_button_at(&c, gh, 4.0f + (float)hc_text_width_range(&c.line[0].t, 0, 7), (float)(eb - 4), &path) == HC_SHOT_NONE,
+        "a click between the buttons");
+    check(hc_chat_button_at(&c, gh, 6.0f, (float)(eb + 3), &path) == HC_SHOT_NONE, "a click below the line");
+    hc_chat_free(&c);
+}
+
 int main(void)
 {
     char assets[1100], path[1200];
@@ -424,6 +443,7 @@ int main(void)
         test_edit();
         test_pause();
         test_tab();
+        test_shot_buttons();
         hm_destroy(m);
     }
     if (blocks != NULL) hb_free(blocks);
