@@ -5225,6 +5225,9 @@ static void hh_draw(const HHandIn *in, const int item_id[2], const HHandsView *v
 
 /* ---- the frame: hotbar, status bars, container screens ---- */
 
+/* InventoryScreen.extractEntityInInventoryFollowsMouse: draws the player into the HUD batch (GUI pixels) */
+typedef void (*HudPreviewFn)(void *ctx, int x0, int y0, int x1, int y1, float size, float offsetY, float mouseX, float mouseY);
+
 typedef struct {
     int w, h;                /* framebuffer pixels */
     float mx, my;            /* cursor in framebuffer pixels, top-left origin */
@@ -5239,6 +5242,8 @@ typedef struct {
     int hand_item[2];
     HHandsView hand_view;
     const HF3Lines *f3_left, *f3_right;   /* the F3 screen, NULL when off */
+    HudPreviewFn preview;    /* the player of the inventory screen, NULL when not drawn */
+    void *preview_ctx;
 } HudFrame;
 
 typedef struct {
@@ -5448,6 +5453,9 @@ static void hud_draw_container(const HudFrame *f, HudResult *r, McInventory *inv
             hud_blit_sub("gui/sprites/container/furnace/burn_progress", (float)(l->left + 79),
                 (float)(l->top + 34), (float)w, 16.0f, 0, 0, (float)w, 16.0f, 0xFFFFFFFFU);
         }
+    }
+    if (l->armor_icons && f->preview != NULL) {   /* InventoryScreen.extractBackground: box 26,8 to 75,78, size 30 */
+        f->preview(f->preview_ctx, l->left + 26, l->top + 8, l->left + 75, l->top + 78, 30.0f, 0.0625f, gx, gy);
     }
     r->hover_slot = hud_screen_hit(l, gx, gy);
     if (r->hover_slot < 0) r->hover_slot = -1;
@@ -7174,8 +7182,12 @@ static void pm_frame_point(const PmFrame *f, const float p[3], double out[3], in
     else { out[0] = f->pos[0] + x; out[1] = f->pos[1] + y; out[2] = f->pos[2] + z; }
 }
 
+static int pm_flat;        /* the inventory preview lights the model itself: the shade functions return 1 */
+static int pm_lock_held;   /* the caller already holds the mesher lock (the HUD build) */
+
 static float pm_normal_shade(const double n[3])
 {
+    if (pm_flat) return 1.0f;
     double ax = fabs(n[0]), ay = fabs(n[1]), az = fabs(n[2]);
 
     if (ay >= ax && ay >= az) return n[1] > 0.0 ? 1.0f : 0.5f;
@@ -7276,7 +7288,7 @@ static void pm_emit_held(HVertexBuf *itm, const HItemMesh *mesh, const PmPart *a
 /* One player for this frame. live yaw/pitch (degrees) replace the ticked head rotation of the local
  * player so that the mouse turns the head without waiting for the next tick. */
 static void pm_emit_player(HVertexBuf *buf, HVertexBuf *itm, HMesher *mesher, PmCtx *pm, PmEnt *e, float partial, const double pos[3],
-    int isLocal, float liveYaw, float livePitch, int inWater, int sky, int blk)
+    int isLocal, float liveYaw, float livePitch, int inWater, int sky, int blk, const float *ov)
 {
     PmRender r;
     PmPose pose;
@@ -7298,6 +7310,7 @@ static void pm_emit_player(HVertexBuf *buf, HVertexBuf *itm, HMesher *mesher, Pm
         r.st.xRot = livePitch;
         r.st.yRot = pm_wrap_degrees(liveYaw - body);
     }
+    if (ov != NULL) { r.bodyRot = ov[0]; r.st.yRot = ov[1]; r.st.xRot = ov[2]; }   /* bodyRot, yRot, xRot of the inventory preview */
     if (e->pose == MC_POSE_SLEEPING) return;
     pm_setup_anim(&r.st, &pose);
     memset(&fr, 0, sizeof(fr));
@@ -7331,6 +7344,137 @@ static void pm_emit_player(HVertexBuf *buf, HVertexBuf *itm, HMesher *mesher, Pm
             if (mesh != NULL) pm_emit_held(itm, mesh, &pose.p[arm == 0 ? PM_RARM : PM_LARM], &fr, arm == 1, pm_skin_slim(e->skin), sky, blk);
         }
     }
+}
+
+/* ---- the player of the inventory screen ---- */
+
+typedef struct { PmCtx *pm; HMesher *mesher; } PmPreview;
+
+typedef struct { float x, y, u, v; } PvVert;
+
+/* Sutherland-Hodgman against one side of the box: keeps x >= lim (axis 0, ge) or x <= lim, the same for y */
+static int pv_clip(const PvVert *in, int n, PvVert *out, int axis, float lim, int ge)
+{
+    int i, m = 0;
+
+    for (i = 0; i < n; i++) {
+        const PvVert *a = &in[i], *b = &in[(i + 1) % n];
+        float va = axis == 0 ? a->x : a->y, vb = axis == 0 ? b->x : b->y;
+        int ina = ge ? va >= lim : va <= lim, inb = ge ? vb >= lim : vb <= lim;
+
+        if (ina && m < 12) out[m++] = *a;
+        if (ina != inb && m < 12) {
+            float t = (lim - va) / (vb - va);
+
+            out[m].x = a->x + t * (b->x - a->x); out[m].y = a->y + t * (b->y - a->y);
+            out[m].u = a->u + t * (b->u - a->u); out[m].v = a->v + t * (b->v - a->v);
+            m++;
+        }
+    }
+    return m;
+}
+
+typedef struct { float z; PvVert p[4]; uint32_t argb; } PvQuad;
+
+static int pv_cmp(const void *a, const void *b)
+{
+    float za = ((const PvQuad *)a)->z, zb = ((const PvQuad *)b)->z;
+
+    return za < zb ? 1 : za > zb ? -1 : 0;   /* far first */
+}
+
+/* InventoryScreen.extractEntityInInventoryFollowsMouse + GuiEntityRenderer: the player model (body, armour, held items)
+ * under translate(0, height / 2 + offsetY) * Rz(180) * Rx(yAngle * 20), orthographic at `size` pixels per block, lit by the
+ * ENTITY_IN_UI lights, clipped to the box (the scissor). The polygons are projected on the CPU and painted far to near. */
+static void pm_preview(void *vctx, int x0, int y0, int x1, int y1, float size, float offsetY, float mouseX, float mouseY)
+{
+    static const float L0[3] = {0.2f, -1.0f, 1.0f}, L1[3] = {-0.2f, -1.0f, 0.0f};
+    PmPreview *pc = (PmPreview *)vctx;
+    PmEnt *e = &pc->pm->local;
+    HVertexBuf bufs[2];
+    PvQuad *quads = NULL;
+    size_t nq = 0, cap = 0, b, i;
+    const double pos0[3] = {0.0, 0.0, 0.0};
+    float cx = (float)(x0 + x1) * 0.5f, cy = (float)(y0 + y1) * 0.5f;
+    float xAngle = atanf((cx - mouseX) / 40.0f), yAngle = atanf((cy - mouseY) / 40.0f);
+    float ov[3], ca, sa, boxH;
+    float n0 = sqrtf(0.2f * 0.2f + 1.0f + 1.0f), n1 = sqrtf(0.2f * 0.2f + 1.0f);
+
+    if (!pc->pm->hasLocal || !e->hasSprite || !e->a.init) return;
+    ov[0] = 180.0f + xAngle * 20.0f; ov[1] = xAngle * 20.0f;
+    ov[2] = e->pose == MC_POSE_FALL_FLYING ? 0.0f : -yAngle * 20.0f;
+    memset(bufs, 0, sizeof(bufs));
+    pm_flat = 1; pm_lock_held = 1;
+    pm_emit_player(&bufs[0], &bufs[1], pc->mesher, pc->pm, e, 1.0f, pos0, 0, 0.0f, 0.0f, 0, 15, 0, ov);
+    pm_flat = 0; pm_lock_held = 0;
+    ca = cosf(yAngle * 20.0f * (float)(3.14159265358979323846 / 180.0)); sa = sinf(yAngle * 20.0f * (float)(3.14159265358979323846 / 180.0));
+    boxH = e->pose == MC_POSE_CROUCHING ? 1.5f : 1.8f;
+    for (b = 0; b < 2; b++) {
+        for (i = 0; i + 4 <= bufs[b].count; i += 4) {
+            const HVertex *v = &bufs[b].v[i];
+            float P[4][3], e1[3], e2[3], nrm[3], len, nl[3], d0, d1, shade, zc = 0.0f;
+            PvQuad *q;
+            int k;
+
+            if (nq == cap) {
+                size_t nc = cap == 0 ? 512 : cap * 2;
+                PvQuad *g = realloc(quads, nc * sizeof(*g));
+
+                if (g == NULL) break;
+                quads = g; cap = nc;
+            }
+            for (k = 0; k < 4; k++) {
+                float x = (float)v[k].x / 512.0f, y = (float)v[k].y / 512.0f, z = (float)v[k].z / 512.0f, yy;
+
+                yy = y * ca - z * sa; z = y * sa + z * ca; y = yy;   /* Rx(yAngle * 20) */
+                x = -x; y = -y;                                       /* Rz(180) */
+                y += boxH * 0.5f + offsetY;
+                P[k][0] = x; P[k][1] = y; P[k][2] = z;
+                zc += z;
+            }
+            for (k = 0; k < 3; k++) { e1[k] = P[1][k] - P[0][k]; e2[k] = P[2][k] - P[1][k]; }
+            nrm[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            nrm[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            nrm[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrtf(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+            if (len < 1e-9f) continue;
+            if (nrm[2] > 0.0f) for (k = 0; k < 3; k++) nrm[k] = -nrm[k];   /* toward the viewer (at -z) */
+            nl[0] = nrm[0] / len; nl[1] = nrm[1] / len; nl[2] = -nrm[2] / len;   /* the light space has +z toward the viewer */
+            d0 = (L0[0] * nl[0] + L0[1] * nl[1] + L0[2] * nl[2]) / n0;
+            d1 = (L1[0] * nl[0] + L1[1] * nl[1] + L1[2] * nl[2]) / n1;
+            shade = (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f);
+            shade = shade * 0.6f + 0.4f;
+            if (shade > 1.0f) shade = 1.0f;
+            q = &quads[nq++];
+            q->z = zc * 0.25f;
+            for (k = 0; k < 4; k++) {
+                q->p[k].x = cx + size * P[k][0]; q->p[k].y = cy + size * P[k][1];
+                q->p[k].u = (float)v[k].u / 65535.0f; q->p[k].v = (float)v[k].v / 65535.0f;
+            }
+            q->argb = ((uint32_t)v[0].a << 24) | ((uint32_t)((float)v[0].r * shade + 0.5f) << 16) |
+                ((uint32_t)((float)v[0].g * shade + 0.5f) << 8) | (uint32_t)((float)v[0].b * shade + 0.5f);
+        }
+    }
+    qsort(quads, nq, sizeof(*quads), pv_cmp);
+    for (i = 0; i < nq; i++) {
+        PvVert a[12], c[12];
+        int n = 4, k;
+
+        memcpy(a, quads[i].p, sizeof(quads[i].p));
+        n = pv_clip(a, n, c, 0, (float)x0, 1);
+        if (n > 0) n = pv_clip(c, n, a, 0, (float)x1, 0);
+        if (n > 0) n = pv_clip(a, n, c, 1, (float)y0, 1);
+        if (n > 0) n = pv_clip(c, n, a, 1, (float)y1, 0);
+        for (k = 1; k + 1 < n; k++) {
+            hud_vert(a[0].x, a[0].y, 0.0f, a[0].u, a[0].v, quads[i].argb);
+            hud_vert(a[k].x, a[k].y, 0.0f, a[k].u, a[k].v, quads[i].argb);
+            hud_vert(a[k + 1].x, a[k + 1].y, 0.0f, a[k + 1].u, a[k + 1].v, quads[i].argb);
+            hud_vert(a[k + 1].x, a[k + 1].y, 0.0f, a[k + 1].u, a[k + 1].v, quads[i].argb);
+        }
+    }
+    free(quads);
+    hm_buf_free(&bufs[0]);
+    hm_buf_free(&bufs[1]);
 }
 
 /* ===== PLAYER MODEL END ===== */
@@ -10766,6 +10910,7 @@ typedef struct {
 /* Lighting.Entry.LEVEL: entity.vsh's minecraft_mix_light with the two fixed directions, on a world normal */
 static float em_light(const double n[3])
 {
+    if (pm_flat) return 1.0f;
     static const double l0[3] = {0.2, 1.0, -0.7}, l1[3] = {-0.2, 1.0, 0.7};
     double a = (l0[0] * n[0] + l0[1] * n[1] + l0[2] * n[2]) / sqrt(0.2 * 0.2 + 1.0 + 0.7 * 0.7);
     double b = (l1[0] * n[0] + l1[1] * n[1] + l1[2] * n[2]) / sqrt(0.2 * 0.2 + 1.0 + 0.7 * 0.7);
@@ -11774,9 +11919,9 @@ static const EmSprite *em_sprite(EmSpriteCache *c, HMesher *mesher, const char *
 
     for (i = 0; i < c->n; i++) if (strcmp(c->s[i].path, path) == 0) return &c->s[i];
     if (c->n >= EM_MAX_SPRITES || mesher == NULL) return NULL;
-    pthread_mutex_lock(&mesher->lock);
+    if (!pm_lock_held) pthread_mutex_lock(&mesher->lock);
     sp = get_sprite(mesher, path);
-    pthread_mutex_unlock(&mesher->lock);
+    if (!pm_lock_held) pthread_mutex_unlock(&mesher->lock);
     if (sp == NULL) return NULL;
     snprintf(c->s[c->n].path, sizeof(c->s[c->n].path), "%s", path);
     c->s[c->n].u0 = sp->u0; c->s[c->n].v0 = sp->v0; c->s[c->n].u1 = sp->u1; c->s[c->n].v1 = sp->v1;
@@ -11832,9 +11977,9 @@ static const HItemMesh *em_item_mesh(HMesher *mesher, int item, int ctx)
 
     if (item > 0 && item < HUD_ITEM_CACHE && hud_cache[ctx] != NULL && hud_cache[ctx][item].state == 1) return &hud_cache[ctx][item].mesh;
     if (mesher == NULL || item <= 0) return NULL;
-    pthread_mutex_lock(&mesher->lock);
+    if (!pm_lock_held) pthread_mutex_lock(&mesher->lock);
     mesh = hud_item_cached(mesher, item, ctx);
-    pthread_mutex_unlock(&mesher->lock);
+    if (!pm_lock_held) pthread_mutex_unlock(&mesher->lock);
     return mesh;
 }
 
@@ -14830,7 +14975,7 @@ static int cmp_far_first(const void *a, const void *b)
                 mc_world_light(world, (int32_t)floor(pos[0]), (int32_t)floor(pos[1] + 1.0), (int32_t)floor(pos[2]),
                     &psky, &pblk);
                 pm_emit_player(&tmp, &itm, mesher, &pm, pe, (float)partial, pos, 0, 0.0f, 0.0f, pe->pose == MC_POSE_SWIMMING, (int)psky,
-                    (int)pblk);
+                    (int)pblk, NULL);
                 entsDrawn++;
             }
             for (k = 0; k < em_ctx.n; k++) {
@@ -14859,7 +15004,7 @@ static int cmp_far_first(const void *a, const void *b)
                 mc_world_light(world, (int32_t)floor(playerPos[0]), (int32_t)floor(playerPos[1] + 1.0),
                     (int32_t)floor(playerPos[2]), &psky, &pblk);
                 pm_emit_player(&tmp, &itm, mesher, &pm, &pm.local, (float)partial, playerPos, 1, yaw, pitch,
-                    (b.flags & MC_PLAYER_FLAG_IN_WATER) != 0U, (int)psky, (int)pblk);
+                    (b.flags & MC_PLAYER_FLAG_IN_WATER) != 0U, (int)psky, (int)pblk, NULL);
                 entsDrawn++;
             }
         }
@@ -15426,6 +15571,12 @@ static int item_id_by_name(const char *name)
             if (colon != NULL) { *colon = '\0'; f.hand_view.slim = 1; }
             f.hand_view.skin = skinName;
         }
+    }
+    {
+        static PmPreview pvCtx;
+
+        pvCtx.pm = &pm; pvCtx.mesher = mesher;
+        f.preview = pm_preview; f.preview_ctx = &pvCtx;
     }
     if (pthread_mutex_trylock(&mesher->lock) != 0) { free(f3Left); free(f3Right); return; }
     if (!crumbleReady) {
