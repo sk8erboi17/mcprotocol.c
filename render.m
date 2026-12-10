@@ -2827,8 +2827,11 @@ static int quad_covered_by_later(const Quad *alt_q, int nq, int i)
     return 0;
 }
 
-static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, int st,
-    int lx, int ly, int lz, int wx, int wy, int wz)
+/* The quads of one block state at the cell (lx, ly, lz) of the cache. (wx, wy, wz) is the block
+ * position (the model variant seed); the quads go to (ox, oy, oz) + the model position: the cell
+ * itself for a placed block, an entity position for a moving block. */
+static void emit_state_at(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, int st,
+    int lx, int ly, int lz, int wx, int wy, int wz, double ox, double oy, double oz)
 {
     const char *full = hb_name(m->blocks, st);
     const char *name = full != NULL ? strip_ns(full) : "";
@@ -2882,8 +2885,8 @@ static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, i
                     sky = (float)c->sky[CI(cx, cy, cz)];
                     blk = (float)c->blk[CI(cx, cy, cz)];
                 }
-                hv_set(&out->layer[q->layer], &vt[k], (double)wx + (double)q->p[k][0],
-                    (double)wy + (double)q->p[k][1], (double)wz + (double)q->p[k][2],
+                hv_set(&out->layer[q->layer], &vt[k], ox + (double)q->p[k][0],
+                    oy + (double)q->p[k][1], oz + (double)q->p[k][2],
                     q->uv[k][0], q->uv[k][1], tint[0] * shade * ao * 255.0f,
                     tint[1] * shade * ao * 255.0f, tint[2] * shade * ao * 255.0f, 255,
                     sky * 17.0f, blk * 17.0f);
@@ -2891,6 +2894,12 @@ static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, i
             vbuf_push(&out->layer[q->layer], vt);
         }
     }
+}
+
+static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, int st,
+    int lx, int ly, int lz, int wx, int wy, int wz)
+{
+    emit_state_at(m, out, c, bs, st, lx, ly, lz, wx, wy, wz, (double)wx, (double)wy, (double)wz);
 }
 
 /* FluidRenderer.getHeight for the cell (x, y, z) of the cache: the fluid's own height (1 under the same
@@ -3328,6 +3337,127 @@ static int hm_state_occlusion(HMesher *m, int state)
     BakedState *bs = state_get(m, state);
 
     return bs != NULL ? bs->occ : 0;
+}
+
+/* ---- falling blocks: FallingBlockRenderer ----
+ * minecraft:falling_block carries its block state id in the data field of the add entity packet
+ * (FallingBlockEntity.getAddEntityPacket: Block.getId(blockState)). The renderer draws that state's
+ * model through the moving block feature: the pose is the entity position, translated by
+ * (-0.5, 0, -0.5), the block model is tesselated at the origin of that pose in a world whose only
+ * block is the state itself (every neighbour is air: no face is culled by a neighbour, the smooth
+ * light and the occlusion read air around it, the light is the real one of the cells around the
+ * block position BlockPos.containing(x, bb.maxY, z)). */
+#define HM_ET_FALLING_BLOCK 52
+
+static int pm_read_varint(const uint8_t **p, const uint8_t *end, int32_t *out);
+
+/* ClientboundAddEntityPacket: the entity id, the type, the position and the data field. Returns 0
+ * when the payload is shorter than the fixed fields. */
+typedef struct { int32_t id, type, data; double pos[3]; } FbAdd;
+
+static int fb_parse_add(const unsigned char *payload, size_t size, FbAdd *out)
+{
+    const uint8_t *p = payload, *end = payload + size;
+    int k;
+
+    memset(out, 0, sizeof(*out));
+    if (!pm_read_varint(&p, end, &out->id) || (size_t)(end - p) < 16U) return 0;
+    p += 16;   /* the uuid */
+    if (!pm_read_varint(&p, end, &out->type) || (size_t)(end - p) < 25U) return 0;
+    for (k = 0; k < 3; k++) {
+        uint64_t bits = 0;
+        int i;
+
+        for (i = 0; i < 8; i++) bits = (bits << 8) | p[i];
+        memcpy(&out->pos[k], &bits, sizeof(double));
+        p += 8;
+    }
+    if (p[0] == 0) {
+        p += 1;   /* LpVec3 zero */
+    } else {
+        uint8_t first = p[0];
+
+        if ((size_t)(end - p) < 6U) return 0;
+        p += 6;
+        if (first & 4U) { int32_t skip; if (!pm_read_varint(&p, end, &skip)) return 0; }
+    }
+    if ((size_t)(end - p) < 4U) return 0;
+    p += 3;   /* xRot, yRot, yHeadRot */
+    return pm_read_varint(&p, end, &out->data);
+}
+
+/* The model origin of a falling block: poseStack.translate(-0.5, 0.0, -0.5) at the entity position */
+static void fb_model_origin(const double pos[3], double out[3])
+{
+    out[0] = pos[0] - 0.5; out[1] = pos[1]; out[2] = pos[2] - 0.5;
+}
+
+/* FallingBlockRenderer.extractRenderState: BlockPos.containing(entity.getX(), bb.maxY, entity.getZ()),
+ * the cell whose light and block the moving block sees */
+static void fb_block_pos(double x, double max_y, double z, int out[3])
+{
+    out[0] = (int)floor(x); out[1] = (int)floor(max_y); out[2] = (int)floor(z);
+}
+
+/* FallingBlockRenderer.shouldRender: a block that already stands where the entity is is not drawn
+ * a second time (the entity has landed and the block update came first) */
+static int fb_should_render(int entity_state, int world_state_at_feet)
+{
+    return entity_state != world_state_at_feet;
+}
+
+/* FallingBlockRenderer.submit + MovingBlockFeatureRenderer: the quads of the state, in the world
+ * positions of the interpolated entity position pos. seed is the start position of the entity (the
+ * variant seed), light the sky and block light of the 3x3x3 cells around the block position
+ * (index (dy * 3 + dz) * 3 + dx, offsets -1..1). A translucent model goes whole to trans, else
+ * solid and cut-out to solid (both buffers share the origin). Returns the quads emitted. */
+static size_t fb_emit(HMesher *m, int st, const double pos[3], const int seed[3], const uint8_t sky[27],
+    const uint8_t blk[27], HVertexBuf *solid, HVertexBuf *trans)
+{
+    BakedState *bs = st > 0 ? state_get(m, st) : NULL;
+    Cache *c;
+    HMesh mesh;
+    double org[3];
+    size_t quads;
+    int i, x, y, z, translucent;
+
+    if (bs == NULL || bs->empty || bs->fluid != 0) return 0;   /* RenderShape is not MODEL */
+    c = malloc(sizeof(*c));
+    if (c == NULL) return 0;
+    memset(c->st, 0xFF, sizeof(c->st));
+    memset(c->sky, 0, sizeof(c->sky));
+    memset(c->blk, 0, sizeof(c->blk));
+    for (y = 0; y < 3; y++) {
+        for (z = 0; z < 3; z++) {
+            for (x = 0; x < 3; x++) {
+                int idx = CI(x, y, z), k = (y * 3 + z) * 3 + x;
+
+                c->st[idx] = (x == 1 && y == 1 && z == 1) ? st : 0;   /* MovingBlockRenderState: air elsewhere */
+                c->sky[idx] = sky[k];
+                c->blk[idx] = blk[k];
+            }
+        }
+    }
+    memset(&mesh, 0, sizeof(mesh));
+    for (i = 0; i < HM_LAYERS; i++) {
+        mesh.layer[i].origin[0] = solid->origin[0];
+        mesh.layer[i].origin[1] = solid->origin[1];
+        mesh.layer[i].origin[2] = solid->origin[2];
+    }
+    fb_model_origin(pos, org);
+    emit_state_at(m, &mesh, c, bs, st, 0, 0, 0, seed[0], seed[1], seed[2], org[0], org[1], org[2]);
+    free(c);
+    translucent = mesh.layer[HM_TRANSLUCENT].count > 0U;
+    quads = hm_mesh_quads(&mesh);
+    for (i = 0; i < HM_LAYERS; i++) {
+        HVertexBuf *dst = (translucent && trans != NULL) ? trans : (i == HM_TRANSLUCENT ? trans : solid);
+        size_t q;
+
+        if (dst == NULL) continue;
+        for (q = 0; q + 4U <= mesh.layer[i].count; q += 4U) vbuf_push(dst, mesh.layer[i].v + q);
+    }
+    hm_mesh_free(&mesh);
+    return quads;
 }
 
 /* ---- block state audit ----
@@ -23084,6 +23214,8 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     long entityBorn[4096];         /* the client tick the entity was added: tickCount = ticks - born */
     PjMeta entityPj[4096];         /* the projectile fields of the entity data (parallel to entityIds) */
     PjTrack pjTrack[4096];         /* the client tick state of a projectile */
+    int32_t entityData[4096];      /* the data field of the add entity packet: the block state id of a falling block */
+    int32_t entityStart[4096][3];  /* FallingBlockEntity.getStartPos: the block position the entity was added at */
     int32_t localEntityId;         /* the entity id of the local player (Login) */
     /* ItemPickupParticle: a picked-up item flies to its collector for 3 ticks. The render state is
      * frozen when the packet arrives (EntityRenderDispatcher.extractEntity at partial 1) */
@@ -23699,6 +23831,16 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             memset(&entityPj[entityCount], 0, sizeof(entityPj[0]));
             entityPj[entityCount].color = -1;
             memset(&pjTrack[entityCount], 0, sizeof(pjTrack[0]));
+            {
+                FbAdd fa;
+
+                entityData[entityCount] = 0;
+                memset(entityStart[entityCount], 0, sizeof(entityStart[0]));
+                if (fb_parse_add(payload, size, &fa)) {
+                    entityData[entityCount] = fa.data;
+                    fb_block_pos(fa.pos[0], fa.pos[1], fa.pos[2], entityStart[entityCount]);
+                }
+            }
             entityIds[entityCount++] = eid;
         }
         break;
@@ -23776,6 +23918,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                     entityBorn[k] = entityBorn[entityCount];
                     entityPj[k] = entityPj[entityCount];
                     pjTrack[k] = pjTrack[entityCount];
+                    entityData[k] = entityData[entityCount];
+                    memcpy(entityStart[k], entityStart[entityCount], sizeof(entityStart[0]));
                     break;
                 }
             }
@@ -25168,6 +25312,8 @@ static int cmp_far_first(const void *a, const void *b)
                 entityBorn[i] = entityBorn[entityCount];
                 entityPj[i] = entityPj[entityCount];
                 pjTrack[i] = pjTrack[entityCount];
+                entityData[i] = entityData[entityCount];
+                memcpy(entityStart[i], entityStart[entityCount], sizeof(entityStart[0]));
                 i--;
                 continue;
             }
@@ -25249,6 +25395,50 @@ static int cmp_far_first(const void *a, const void *b)
                     }
                     continue;
                 }
+            }
+            if (es.type_id == HM_ET_FALLING_BLOCK) {
+                /* FallingBlockRenderer: the model of the block state of the add entity data, at the
+                 * interpolated position; nothing for a state without a model (never the box) */
+                int fst = entityData[i], fx = (int)floor(es.x), fy = (int)floor(es.y), fz = (int)floor(es.z);
+
+                if (!itemsLocked && pthread_mutex_lock(&mesher->lock) == 0) {
+                    /* the mesher is busy: wait for it rather than let the block blink out */
+                    itemsLocked = 1;
+                    hud_mesher = mesher;
+                }
+                if (itemsLocked && fst > 0 && fb_should_render(fst, mc_world_get_block(world, fx, fy, fz))) {
+                    uint8_t fsky[27], fblk[27];
+                    double fpos[3] = {es.x + d[0], es.y + d[1], es.z + d[2]};
+                    int bp[3], dx, dy, dz;
+
+                    fb_block_pos(es.x, es.max_y, es.z, bp);
+                    for (dy = 0; dy < 3; dy++) {
+                        for (dz = 0; dz < 3; dz++) {
+                            for (dx = 0; dx < 3; dx++) {
+                                int32_t ls, lb;
+
+                                hm_light_at(world, bp[0] + dx - 1, bp[1] + dy - 1, bp[2] + dz - 1, &ls, &lb);
+                                fsky[(dy * 3 + dz) * 3 + dx] = (uint8_t)ls;
+                                fblk[(dy * 3 + dz) * 3 + dx] = (uint8_t)lb;
+                            }
+                        }
+                    }
+                    if (fb_emit(mesher, fst, fpos, entityStart[i], fsky, fblk, &itm, &etr) > 0) {
+                        if (shadowReady) {
+                            HShadowPiece sp[16];
+                            int ns = hud_shadow_pieces(mesher, world, fpos[0], fpos[1], fpos[2],
+                                (fpos[0] - ex) * (fpos[0] - ex) + (fpos[1] - ey) * (fpos[1] - ey) +
+                                (fpos[2] - ez) * (fpos[2] - ez), 0.5f, 1.0f, sp, 16), si;
+
+                            for (si = 0; si < ns; si++) {
+                                hud_emit_shadow_piece(&shd, fpos[0], fpos[1], fpos[2], sp[si].x0, sp[si].x1, sp[si].y,
+                                    sp[si].z0, sp[si].z1, 0.5f, sp[si].alpha, shadowUV);
+                            }
+                        }
+                        entsDrawn++;
+                    }
+                }
+                continue;
             }
             if (es.type_id == ENTITY_TYPE_ITEM && itemsLocked) {
                 /* a dropped item: its model, or a generic sprite while the stack is unknown;
