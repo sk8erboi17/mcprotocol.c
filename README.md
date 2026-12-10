@@ -1354,7 +1354,13 @@ not part of `api.c`, `make test` or the Linux CI.
 
 Mojang assets are never committed: `--assets DIR` (or `./assets`, or
 `$MC_ASSETS`) must hold `minecraft/{blockstates,models,textures}` extracted from
-the 26.3 client and `reports/blocks.json` (made by `make high-data`). Click the
+the 26.3 client and `reports/blocks.json` (made by `make high-data`). The Unifont
+data (`font/unifont.zip`, `unifont_jp.zip`, `unifont_pua.zip` and the real
+`font/include/unifont.json`, `unifont_pua.json`) is not in `client.jar`: `make high-fonts`
+(`tools/fetch_unifont_assets.sh [ASSETS_DIR]`) copies it from the official launcher
+asset store on this machine (`~/Library/Application Support/minecraft/assets`, read
+only, newest index that lists it; nothing is downloaded). Without it HIGH draws only
+the bitmap fonts and the missing-glyph box for the rest. Click the
 window to capture the mouse; WASD, Space, Shift (sneak), Ctrl (sprint), left and
 right click (attack/use), Esc releases the mouse, Cmd-Q quits. F3 toggles the
 debug screen (also while the mouse is free; on a laptop keyboard it may need

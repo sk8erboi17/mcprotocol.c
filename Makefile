@@ -55,7 +55,7 @@ MEDIUM_INVENTORY_TEST_BINARIES = \
 MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	tests/medium_light_trace_test
 
-.PHONY: all clean shared benchmark benchmark-codec benchmark-network \
+.PHONY: all clean high-fonts shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
@@ -550,6 +550,10 @@ build/high: render.m api.h build/api_high.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -fobjc-arc -x objective-c \
 		-Wall -Wextra -Wshadow -I. render.m -x none build/api_high.o \
 		$(HIGH_FRAMEWORKS) -lz -o $@
+
+# The Unifont data is not in client.jar: copy it from the local launcher asset store.
+high-fonts:
+	tools/fetch_unifont_assets.sh "$(HIGH_ASSETS)"
 
 high-data:
 	@mkdir -p "$(HIGH_ASSETS)/reports" build/high-data
