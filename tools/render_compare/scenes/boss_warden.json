@@ -1,0 +1,21 @@
+{
+  "description": "Warden",
+  "setup": [
+    "difficulty easy",
+    "summon warden {x}.5 {y} {z+6}.5 {NoAI:1b,Rotation:[180f,0f]}"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": -3
+  },
+  "time": 6000,
+  "thresholds": {
+    "max_mae": 70,
+    "min_ssim": 0.1
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "description": "Wither (full health) and a wither below half health with the energy swirl",
+  "setup": [
+    "difficulty easy",
+    "summon wither {x-4}.5 {y} {z+9}.5 {NoAI:1b,Invul:0,Rotation:[180f,0f]}",
+    "summon wither {x+4}.5 {y} {z+9}.5 {NoAI:1b,Invul:0,Health:100f,Rotation:[180f,0f]}"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": -5
+  },
+  "time": 6000,
+  "thresholds": {
+    "max_mae": 70,
+    "min_ssim": 0.1
+  }
+}

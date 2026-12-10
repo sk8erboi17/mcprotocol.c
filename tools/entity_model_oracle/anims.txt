@@ -38,3 +38,17 @@ hoglin_baby minecraft:hoglin_baby#main monster.hoglin.BabyHoglinModel HoglinRend
 witch minecraft:witch#main monster.witch.WitchModel WitchRenderState
 wolf minecraft:wolf#main animal.wolf.AdultWolfModel WolfRenderState
 wolf_baby minecraft:wolf_baby#main animal.wolf.BabyWolfModel WolfRenderState
+wither minecraft:wither#main monster.wither.WitherBossModel WitherRenderState
+wither minecraft:wither#armor monster.wither.WitherBossModel WitherRenderState
+wither_skull minecraft:wither_skull#main object.skull.SkullModel net.minecraft.client.model.object.skull.SkullModelBase$State
+dragon minecraft:ender_dragon#main monster.dragon.EnderDragonModel EnderDragonRenderState
+guardian minecraft:guardian#main monster.guardian.GuardianModel GuardianRenderState
+guardian minecraft:elder_guardian#main monster.guardian.GuardianModel GuardianRenderState
+warden minecraft:warden#main monster.warden.WardenModel WardenRenderState
+warden minecraft:warden#tendrils monster.warden.WardenModel WardenRenderState
+warden minecraft:warden#heart monster.warden.WardenModel WardenRenderState
+warden minecraft:warden#bioluminescent monster.warden.WardenModel WardenRenderState
+warden minecraft:warden#pulsating_spots monster.warden.WardenModel WardenRenderState
+shulker minecraft:shulker#main monster.shulker.ShulkerModel ShulkerRenderState
+end_crystal minecraft:end_crystal#main object.crystal.EndCrystalModel EndCrystalRenderState
+shulker_bullet minecraft:shulker_bullet#main object.projectile.ShulkerBulletModel ShulkerBulletRenderState

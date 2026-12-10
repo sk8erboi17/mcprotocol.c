@@ -135,3 +135,19 @@ minecraft:enderman#main
 minecraft:slime#main
 minecraft:slime#outer
 minecraft:magma_cube#main
+# bosses, the End and the deep dark (the BOSSES batch)
+minecraft:wither#main
+minecraft:wither#armor
+minecraft:wither_skull#main
+minecraft:ender_dragon#main
+minecraft:guardian#main
+minecraft:elder_guardian#main
+minecraft:warden#main
+minecraft:warden#bioluminescent
+minecraft:warden#pulsating_spots
+minecraft:warden#tendrils
+minecraft:warden#heart
+minecraft:shulker#main
+minecraft:shulker_box#main
+minecraft:end_crystal#main
+minecraft:shulker_bullet#main

@@ -108,7 +108,9 @@ public final class EntityModelOracle {
         List<Field> all = new ArrayList<>();
         for (Class<?> k = c; k != null && k != Object.class; k = k.getSuperclass()) {
             for (Field fld : k.getDeclaredFields()) {
-                if (Modifier.isStatic(fld.getModifiers()) || Modifier.isFinal(fld.getModifiers())) continue;
+                if (Modifier.isStatic(fld.getModifiers())) continue;
+                if (Modifier.isFinal(fld.getModifiers()) && fld.getType() != float[].class && fld.getType() != net.minecraft.world.entity.AnimationState.class
+                    && fld.getType() != net.minecraft.world.entity.boss.enderdragon.DragonFlightHistory.class) continue;
                 fld.setAccessible(true);
                 all.add(fld);
             }
@@ -123,6 +125,13 @@ public final class EntityModelOracle {
             case "yRot": return (r.nextFloat() - 0.5F) * 120.0F;
             case "bodyRot": case "wornHeadAnimationPos": return Float.NaN;
             case "walkAnimationPos": return r.nextFloat() * 40.0F;
+            case "partialTicks": return r.nextFloat();
+            case "xHeadRots": return (r.nextFloat() - 0.5F) * 120.0F;
+            case "yHeadRots": return (r.nextFloat() - 0.5F) * 360.0F;
+            case "peekAmount": return r.nextFloat();
+            case "flapTime": return r.nextFloat() * 6.0F;
+            case "invulnerableTicks": return r.nextInt(3) == 0 ? 0.0F : r.nextFloat() * 220.0F;
+            case "yHeadRot": case "yBodyRot": return (r.nextFloat() - 0.5F) * 360.0F;
             case "walkAnimationSpeed": return r.nextFloat();
             case "ageInTicks": return r.nextFloat() * 400.0F;
             case "scale": case "ageScale": return 0.6F + r.nextFloat();
@@ -166,6 +175,31 @@ public final class EntityModelOracle {
                     int v = r.nextInt(4);
                     fld.setInt(state, v);
                     st.append(' ').append(fld.getName()).append('=').append(v);
+                } else if (t == double.class) {
+                    double v = fld.getName().equals("distanceToEgg") ? r.nextDouble() * 900.0 : Double.NaN;
+                    if (Double.isNaN(v)) continue;
+                    fld.setDouble(state, v);
+                    st.append(' ').append(fld.getName()).append('=').append(String.format("%016x", Double.doubleToRawLongBits(v)));
+                } else if (t == float[].class) {
+                    float[] arr = (float[])fld.get(state);
+                    for (int i = 0; i < arr.length; i++) {
+                        arr[i] = floatFor(fld.getName(), r);
+                        st.append(' ').append(fld.getName()).append('_').append(i).append('=').append(f(arr[i]));
+                    }
+                } else if (t == net.minecraft.world.entity.AnimationState.class) {
+                    /* a started animation: its start tick (-1 stays stopped); the C side starts the same keyframe clock */
+                    net.minecraft.world.entity.AnimationState as = (net.minecraft.world.entity.AnimationState)fld.get(state);
+                    int start = r.nextInt(3) == 0 && n > 0 ? r.nextInt(60) : -1;
+                    if (start >= 0) as.start(start);
+                    st.append(' ').append(fld.getName()).append('=').append(start);
+                } else if (t == net.minecraft.world.entity.boss.enderdragon.DragonFlightHistory.class) {
+                    net.minecraft.world.entity.boss.enderdragon.DragonFlightHistory h = (net.minecraft.world.entity.boss.enderdragon.DragonFlightHistory)fld.get(state);
+                    int total = 64 + r.nextInt(40);
+                    for (int i = 0; i < total; i++) h.record(64.0 + r.nextDouble() * 6.0 - i * 0.01, (r.nextFloat() - 0.5F) * 360.0F);
+                    for (int d = 0; d < 64; d++) {
+                        net.minecraft.world.entity.boss.enderdragon.DragonFlightHistory.Sample sm = h.get(d);
+                        st.append(" hist_").append(d).append('=').append(String.format("%016x", Double.doubleToRawLongBits(sm.y()))).append(',').append(f(sm.yRot()));
+                    }
                 }
             }
             model.setupAnim(state);
@@ -208,6 +242,12 @@ public final class EntityModelOracle {
             {"TamableAnimal", "DATA_FLAGS_ID"}, {"animal.wolf.Wolf", "DATA_VARIANT_ID"}, {"monster.Ghast", "DATA_IS_CHARGING"},
             {"monster.Phantom", "ID_SIZE"}, {"monster.cubemob.AbstractCubeMob", "ID_SIZE"}, {"monster.Enderman", "DATA_CREEPY"},
             {"animal.polarbear.PolarBear", "DATA_STANDING_ID"},
+            {"boss.wither.WitherBoss", "DATA_TARGET_A"}, {"boss.wither.WitherBoss", "DATA_TARGET_B"}, {"boss.wither.WitherBoss", "DATA_TARGET_C"},
+            {"boss.wither.WitherBoss", "DATA_ID_INV"}, {"monster.Guardian", "DATA_ID_MOVING"}, {"monster.Guardian", "DATA_ID_ATTACK_TARGET"},
+            {"monster.Shulker", "DATA_ATTACH_FACE_ID"}, {"monster.Shulker", "DATA_PEEK_ID"}, {"monster.Shulker", "DATA_COLOR_ID"},
+            {"boss.enderdragon.EnderDragon", "DATA_PHASE"}, {"monster.warden.Warden", "CLIENT_ANGER_LEVEL"},
+            {"boss.enderdragon.EndCrystal", "DATA_BEAM_TARGET"}, {"boss.enderdragon.EndCrystal", "DATA_SHOW_BOTTOM"},
+            {"projectile.hurtingprojectile.WitherSkull", "DATA_DANGEROUS"},
         };
         for (String[] m : list) meta(m[0], m[1]);
         for (net.minecraft.world.entity.npc.villager.VillagerProfession p : net.minecraft.core.registries.BuiltInRegistries.VILLAGER_PROFESSION) {
