@@ -127,6 +127,9 @@ mc_client_state_tick
 mc_client_state_title
 mc_client_swing_arm
 mc_client_traffic
+mc_client_transfer_clear
+mc_client_transfer_pending
+mc_client_transfer_target
 mc_client_use_item
 mc_client_wait
 mc_client_wait_closed
