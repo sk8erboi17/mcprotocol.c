@@ -3342,7 +3342,7 @@ enum {
     HA_STANDIN = 1 << 6,     /* block entity in vanilla: a stand-in cuboid here */
     HA_HIDDEN = 1 << 7,      /* vanilla draws nothing: air, barrier, light, ... */
     HA_FLUID = 1 << 8,       /* water or lava, or a waterlogged block */
-    HA_ANIMATED = 1 << 9,    /* uses an animated texture, the first frame is drawn */
+    HA_ANIMATED = 1 << 9,    /* uses an animated texture (the atlas holds the first frame, the client plays it) */
     HA_EMPTYMODEL = 1 << 10, /* its models are only a particle texture: vanilla draws nothing */
     HA_EMPTYMP = 1 << 11,    /* multipart blockstate where no part applies: vanilla draws nothing */
     HA_NOTINT = 1 << 12,     /* a tint index with no colour rule: a grey texture would show grey */
@@ -3594,7 +3594,7 @@ static int hm_audit_report(HMesher *m, const HAuditRow *rows, int n, FILE *out, 
     fprintf(out, "HIGH block audit: %d states, %d blocks\n", n, nb);
     fprintf(out, "  NO-MODEL %d, MISSING-TEXTURE %d, UNRESOLVED %d, NO-QUADS %d, BAD-PARENT %d\n",
         cls[0], cls[1], cls[2], cls[3], cls[4]);
-    fprintf(out, "  stand-in %d, nothing to draw on purpose %d, animated (first frame) %d, ok %d\n",
+    fprintf(out, "  stand-in %d, nothing to draw on purpose %d, animated %d, ok %d\n",
         cls[5], cls[6], cls[7], cls[8]);
     fprintf(out, "  states with a problem: %d\n\n", problems);
     fprintf(out, "%-5s %-34s %6s %9s  %s\n", "class", "block", "states", "quads", "flags / example");
@@ -3644,7 +3644,7 @@ static int hm_audit_report(HMesher *m, const HAuditRow *rows, int n, FILE *out, 
             }
         }
     }
-    fprintf(out, "\nanimated textures drawn as their first frame (cropped to the frame size):\n");
+    fprintf(out, "\nanimated textures (first frame in the atlas, cropped to the frame size):\n");
     for (i = 0; i < m->nsprites; i++) {
         if (m->sprites[i].animated) fprintf(out, "  %s (%dx%d)\n", m->sprites[i].name, m->sprites[i].w, m->sprites[i].h);
     }
