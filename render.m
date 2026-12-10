@@ -7558,6 +7558,34 @@ static void hc_draw_text(int x, int y, const HcText *t, int alpha, int shadow)
     }
 }
 
+/* Dev (--screen fonttest): lines of text in the styles of the font, for the screenshots: plain
+ * and shadowed, bitmap and unifont glyphs, bold, italic, underline, strikethrough, obfuscated, the
+ * missing glyph. Drawn after the menu, in GUI pixels. */
+static void hf_sample_draw(int gw, int gh)
+{
+    static const char *const plain[] = {
+        "Bitmap: Hello \xE1\xB4\x98\xCA\x9F\xE1\xB4\x80\xCA\x8F \xEA\x9C\xB1\xE1\xB4\x80\xE1\xB4\xA0\xE1\xB4\x80\xC9\xA2\xE1\xB4\x87\xE1\xB4\x8D\xE1\xB4\x84 \xEA\x9C\xB0\xE1\xB4\x80\xC9\xB4\xE1\xB4\x84\xCA\x8F"
+            " \xC3\x9C\xC3\xAF\xC3\xA9 \xE2\x98\x85 \xE2\x9C\x94 \xCE\xB1\xCE\xB2\xCE\xB3 \xD0\x96\xD0\xB6",
+        "Unifont: \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E \xED\x95\x9C\xEA\xB8\x80 \xE4\xB8\xAD\xE6\x96\x87 \xE0\xB8\x81\xE0\xB8\xB2 \xD8\xA7\xD9\x84\xD8\xB9 \xE0\xA4\x95\xE0\xA4\xBE \xF0\x9F\x98\x80 \xE2\x88\x91 \xE2\x96\x88 \xE2\x99\xA5",
+        "Missing glyph: \xF4\x8F\xBF\xBF done",
+    };
+    static const char *const styled[] = {
+        "\u00a7l\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E bold\u00a7r \u00a7o\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E italic\u00a7r \u00a7n\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E under\u00a7r \u00a7m\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E strike\u00a7r",
+        "\u00a7l\u00a7oBold italic \u00a7a\xE0\xB8\x81\xD8\xA7\xE0\xA4\x82\u00a7r \u00a7k\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E ab\u00a7r \u00a76gold \xE2\x98\x85\u00a7r \u00a7cred \xE6\x97\xA5\u00a7r",
+    };
+    int i, y = 6;
+    HcText t;
+
+    hud_fill(0.0f, 0.0f, (float)gw, (float)gh, 0xFF303030U);
+    for (i = 0; i < 3; i++, y += 11) hud_draw_text(6, y, plain[i], 0xFFFFFFFFU, 1);
+    for (i = 0; i < 2; i++, y += 11) hud_draw_text(6, y, plain[i], 0xFFFFFFFFU, 0);
+    for (i = 0; i < 2; i++, y += 11) {
+        hc_text_plain_set(&t, styled[i], hc_style_none());
+        hc_draw_text(6, y, &t, 255, 1);
+        hc_text_free(&t);
+    }
+}
+
 /* ---- ChatComponent: the log ---- */
 
 #define HC_CHAT_WIDTH 320       /* ChatComponent.getWidth(1.0) */
@@ -27706,6 +27734,7 @@ static char **g_argv;
     hud_batch = &hudMain;
     hm_draw(&hmUi, gw, gh, mouseX / (float)scale, mouseY / (float)scale,
         ((long)((now_seconds() - hcFocusTime) * 1000.0) / 300) % 2 == 0);
+    if (opt.screen_dev != NULL && strcmp(opt.screen_dev, "fonttest") == 0) hf_sample_draw(gw, gh);
     for (i = 0; i < (int)hudMain.n; i++) {
         hudMain.v[i].x *= (float)scale;
         hudMain.v[i].y *= (float)scale;
@@ -27747,7 +27776,7 @@ static char **g_argv;
 /* --screen NAME: opens a menu screen for the screenshots. */
 - (void)hmDevScreen:(const char *)name
 {
-    if (strcmp(name, "servers") == 0) return;
+    if (strcmp(name, "servers") == 0 || strcmp(name, "fonttest") == 0) return;
     if (strcmp(name, "direct") == 0) hm_direct_open(&hmUi);
     else if (strcmp(name, "add") == 0) hm_manage_open(&hmUi, -1);
     else if (strcmp(name, "edit") == 0 && hm_list_visible(&hmUi.servers) > 0) { hmUi.selected = 0; hm_manage_open(&hmUi, 0); }
