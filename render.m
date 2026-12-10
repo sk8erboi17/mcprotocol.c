@@ -14861,15 +14861,83 @@ static void em_layer_mats(const EmLayer *L, const EmPose *po, const EmMat *base,
     }
 }
 
-static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, const EmMat *base, const EmPaint *pt)
+/* a convex polygon of the entity texture whose uv leave the tile (the energy swirl scrolls past its edge, the beams repeat): cut at
+ * every whole uv unit and map each piece into the sprite rectangle (the atlas has no wrapping sampler) */
+static void em_emit_wrapped(HVertexBuf *buf, const double w[4][3], const float uvt[4][2], const EmPaint *pt, float r, float g, float b, int a)
+{
+    float umin = uvt[0][0], umax = uvt[0][0], vmin = uvt[0][1], vmax = uvt[0][1];
+    int cu, cv, k, n;
+
+    for (k = 1; k < 4; k++) {
+        if (uvt[k][0] < umin) umin = uvt[k][0];
+        if (uvt[k][0] > umax) umax = uvt[k][0];
+        if (uvt[k][1] < vmin) vmin = uvt[k][1];
+        if (uvt[k][1] > vmax) vmax = uvt[k][1];
+    }
+    for (cu = (int)floorf(umin); (float)cu < umax || cu == (int)floorf(umin); cu++) {
+        for (cv = (int)floorf(vmin); (float)cv < vmax || cv == (int)floorf(vmin); cv++) {
+            double pp[10][5], qq[10][5];
+            int np = 4, nq, edge;
+
+            for (k = 0; k < 4; k++) { pp[k][0] = w[k][0]; pp[k][1] = w[k][1]; pp[k][2] = w[k][2]; pp[k][3] = (double)uvt[k][0]; pp[k][4] = (double)uvt[k][1]; }
+            for (edge = 0; edge < 4; edge++) {
+                int comp = edge < 2 ? 3 : 4;
+                double lim = (double)(edge < 2 ? cu : cv) + ((edge & 1) ? 1.0 : 0.0);
+                int sgn = (edge & 1) ? -1 : 1;   /* keep value*sgn >= lim*sgn */
+
+                nq = 0;
+                for (k = 0; k < np; k++) {
+                    const double *c = pp[k], *d = pp[(k + 1) % np];
+                    double dc = (c[comp] - lim) * (double)sgn, dd = (d[comp] - lim) * (double)sgn;
+
+                    if (dc >= 0.0) { memcpy(qq[nq++], c, sizeof(qq[0])); }
+                    if ((dc >= 0.0) != (dd >= 0.0)) {
+                        double t = dc / (dc - dd);
+                        int j;
+
+                        for (j = 0; j < 5; j++) qq[nq][j] = c[j] + (d[j] - c[j]) * t;
+                        nq++;
+                    }
+                }
+                memcpy(pp, qq, sizeof(pp[0]) * (size_t)nq);
+                np = nq;
+                if (np < 3) break;
+            }
+            if (np < 3) continue;
+            n = np;
+            for (k = 1; k + 1 < n; k++) {
+                HVertex vt[4];
+                int idx[4] = {0, k, k + 1, k + 1}, j;
+
+                for (j = 0; j < 4; j++) {
+                    const double *c = pp[idx[j]];
+                    float u = pt->su0 + (float)(c[3] - (double)cu) * (pt->su1 - pt->su0);
+                    float v = pt->sv0 + (float)(c[4] - (double)cv) * (pt->sv1 - pt->sv0);
+
+                    hv_set(buf, &vt[j], c[0], c[1], c[2], u, v, r, g, b, a, (float)((pt->emissive ? 15 : pt->sky) * 17),
+                        (float)((pt->emissive ? 15 : pt->blk) * 17));
+                }
+                vbuf_push(buf, vt);
+            }
+        }
+    }
+}
+
+/* Model.renderToBuffer of one layer with the given pose, every cube of every part (a part the pose hides, and its children,
+ * are skipped). alpha 0..255; wrap: the uv are offset by (ou, ov) tiles and repeat. */
+static void em_emit_layer_ex(HVertexBuf *buf, const EmLayer *L, const EmPose *po, const EmMat *base, const EmPaint *pt, int alpha, int wrap,
+    float ou, float ov)
 {
     EmMat mats[EM_MAX_PARTS];
+    int skip[EM_MAX_PARTS];
     int i, c, k, q;
 
     em_layer_mats(L, po, base, mats);
     for (i = 0; i < L->nparts && i < EM_MAX_PARTS; i++) {
         const EmPart *part = em_part(L, i);
 
+        skip[i] = ((po->hidden >> i) & 1U) != 0U || (i > 0 && skip[part->parent - L->part0]);
+        if (skip[i]) continue;
         for (c = 0; c < part->ncubes; c++) {
             EmPoly polys[6];
             int np = em_cube_polys(L, &EM_CUBES[part->cube0 + c], polys);
@@ -14877,7 +14945,8 @@ static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, c
             for (q = 0; q < np; q++) {
                 const EmPoly *pl = &polys[q];
                 const double *m = mats[i].m;
-                double n[3], len, shade;
+                double n[3], len, shade, wv[4][3];
+                float uvt[4][2];
                 HVertex vt[4];
 
                 n[0] = m[0] * (double)pl->n[0] + m[1] * (double)pl->n[1] + m[2] * (double)pl->n[2];
@@ -14894,14 +14963,26 @@ static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, c
                     float u = pt->su0 + pl->v[k][3] * (pt->su1 - pt->su0);
                     float v = pt->sv0 + pl->v[k][4] * (pt->sv1 - pt->sv0);
 
+                    wv[k][0] = wx; wv[k][1] = wy; wv[k][2] = wz;
+                    uvt[k][0] = pl->v[k][3] + ou; uvt[k][1] = pl->v[k][4] + ov;
+                    if (wrap) continue;
                     hv_set(buf, &vt[k], wx, wy, wz, u, v, (float)(255.0 * shade) * pt->r, (float)(255.0 * shade) * pt->g,
-                        (float)(255.0 * shade) * pt->b, 255, (float)((pt->emissive ? 15 : pt->sky) * 17),
+                        (float)(255.0 * shade) * pt->b, alpha, (float)((pt->emissive ? 15 : pt->sky) * 17),
                         (float)((pt->emissive ? 15 : pt->blk) * 17));
+                }
+                if (wrap) {
+                    em_emit_wrapped(buf, wv, uvt, pt, (float)(255.0 * shade) * pt->r, (float)(255.0 * shade) * pt->g, (float)(255.0 * shade) * pt->b, alpha);
+                    continue;
                 }
                 vbuf_push(buf, vt);
             }
         }
     }
+}
+
+static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, const EmMat *base, const EmPaint *pt)
+{
+    em_emit_layer_ex(buf, L, po, base, pt, 255, 0, 0.0f, 0.0f);
 }
 
 /* ---- what to draw for an entity ---- */
@@ -14914,7 +14995,9 @@ enum {
     EMT_SQUID = 130, EMT_TADPOLE = 134, EMT_TROPICAL_FISH = 140, EMT_TURTLE = 141,
     EMT_IRON_GOLEM = 71, EMT_SNOW_GOLEM = 124, EMT_BLAZE = 14, EMT_GHAST = 58, EMT_ENDERMAN = 42, EMT_SILVERFISH = 117,
     EMT_ENDERMITE = 43, EMT_PHANTOM = 100, EMT_POLAR_BEAR = 105, EMT_HOGLIN = 65, EMT_ZOGLIN = 153, EMT_WITCH = 148,
-    EMT_WOLF = 152, EMT_SLIME = 120, EMT_MAGMA_CUBE = 81
+    EMT_WOLF = 152, EMT_SLIME = 120, EMT_MAGMA_CUBE = 81,
+    EMT_ELDER_GUARDIAN = 41, EMT_ENDER_DRAGON = 44, EMT_END_CRYSTAL = 46, EMT_GUARDIAN = 64, EMT_SHULKER = 115, EMT_WARDEN = 146,
+    EMT_WITHER = 149
 };
 
 /* SynchedEntityData indices (tools/entity_model_oracle checks them against the real accessors) */
@@ -14930,7 +15013,11 @@ enum {
     EMD_CRYSTAL_BEAM = 8, EMD_CRYSTAL_BOTTOM = 9, EMD_SKULL_DANGEROUS = 8, EMD_POSE = 6
 };
 
-enum { EMR_NONE, EMR_COD, EMR_SALMON, EMR_TROPICAL, EMR_PUFFER, EMR_SQUID, EMR_IRON_GOLEM, EMR_PHANTOM, EMR_SLIME };
+enum { EMR_NONE, EMR_COD, EMR_SALMON, EMR_TROPICAL, EMR_PUFFER, EMR_SQUID, EMR_IRON_GOLEM, EMR_PHANTOM, EMR_SLIME, EMR_WITHER, EMR_DRAGON,
+    EMR_CRYSTAL, EMR_SHULKER };
+/* how a pass is drawn: the model as is, the energy swirl (additive, scrolling uv), a translucent emissive layer with an alpha */
+enum { EMM_NORMAL, EMM_SWIRL, EMM_EMISSIVE_ALPHA };
+enum { EMA_ONE, EMA_PULSE1, EMA_PULSE2, EMA_TENDRIL, EMA_HEART };
 
 typedef struct {
     const char *layer;          /* tables key: "pig" for "pig#main", "sheep#wool" ... */
@@ -14939,10 +15026,11 @@ typedef struct {
     float tint[3];
     int emissive;
     const char *hide;           /* a part that is not drawn (the egg of a turtle) */
+    int mode, alphaKind;        /* EMM_*, EMA_* */
 } EmPass;
 
 typedef struct {
-    EmPass pass[4];
+    EmPass pass[6];
     int npass;
     float shadow;               /* EntityRenderer.shadowRadius */
     float flip;                 /* LivingEntityRenderer.getFlipDegrees */
@@ -14961,10 +15049,33 @@ typedef struct {
     char name[EM_REG_ENTRIES][28];
 } EmRegistry;
 
+/* what the boss families keep between client ticks (WitherBoss, Guardian, Shulker, EndCrystal, EnderDragon, Warden) */
+typedef struct {
+    int target[3], invul;                    /* WitherBoss DATA_TARGET_A..C, DATA_ID_INV */
+    float xHead[2], yHead[2];                /* WitherBoss.xRotHeads / yRotHeads */
+    int moving, attackTarget, attackTime;    /* Guardian DATA_ID_MOVING, DATA_ID_ATTACK_TARGET, clientSideAttackTime */
+    float tail, tailO, tailSpeed, spikes, spikesO;
+    uint32_t rng;
+    int face, color;                         /* Shulker DATA_ATTACH_FACE_ID, DATA_COLOR_ID */
+    float peek, peekO; int peekRaw;
+    int beamSet, beamPos[3], showBottom;     /* EndCrystal DATA_BEAM_TARGET, DATA_SHOW_BOTTOM */
+    int phase, histHead, deathTick;          /* EnderDragon DATA_PHASE, flight history head, dragonDeathTime */
+    double histY[64]; float histYRot[64];
+    float flapT, flapTO;
+    int pose, anger, kfOn[6], kfStart[6];    /* Warden pose, anger, the six AnimationStates */
+    int tendril, tendrilO, heart, heartO;
+    int tgtOk[3]; double tgtX[3], tgtY[3], tgtZ[3], tpH[3], tpY[3];   /* the alternative targets of a wither (position, eye y) and the guardian beam target (0) */
+    int nearOk; double nearPos[3]; int nearTime;      /* the end crystal nearest to a dragon */
+    int crystalTime;                                  /* EndCrystal.time */
+    int dyingTick;                                    /* EnderDragon.dragonDeathTime */
+    int started;
+} EmBoss;
+
 typedef struct {
     int used, init;
     int32_t id;
     int type;
+    EmBoss b;
     PmAnim a;
     int baby, alive;
     float health;
@@ -15049,6 +15160,7 @@ static void em_pass(EmDesc *d, const char *layer, const char *anim, const char *
     EmPass *p = &d->pass[d->npass++];
 
     p->hide = NULL;
+    p->mode = EMM_NORMAL; p->alphaKind = EMA_ONE;
     p->layer = layer; p->anim = anim;
     snprintf(p->tex, sizeof(p->tex), "%s", tex);
     p->tint[0] = r; p->tint[1] = g; p->tint[2] = b;
@@ -15313,6 +15425,60 @@ static int em_describe(const EmCtx *cx, const EmEnt *e, EmDesc *d)
         em_pass(d, "tadpole#main", "tadpole", "entity/tadpole/tadpole", 1, 1, 1, 0);
         d->shadow = 0.14f;
         return 1;
+    case EMT_WITHER: {
+        /* WitherBossRenderer.getTextureLocation: the invulnerable skin flickers for the last 80 ticks of the spawn */
+        int inv = e->b.invul;
+        const char *tx = inv > 0 && (inv > 80 || inv / 5 % 2 != 1) ? "entity/wither/wither_invulnerable" : "entity/wither/wither";
+
+        em_pass(d, "wither#main", "wither", tx, 1, 1, 1, 0);
+        d->pass[0].mode = EMM_NORMAL;
+        if (e->health <= 150.0f && e->health > 0.0f) {   /* WitherBoss.isPowered: half of the 300 health */
+            em_pass(d, "wither#armor", "wither", "entity/wither/wither_armor", 0.5f, 0.5f, 0.5f, 1);
+            d->pass[1].mode = EMM_SWIRL;
+        }
+        d->shadow = 1.0f; d->rot = EMR_WITHER; d->fullBlock = 1;
+        return 1;
+    }
+    case EMT_GUARDIAN: case EMT_ELDER_GUARDIAN:
+        em_pass(d, e->type == EMT_GUARDIAN ? "guardian#main" : "elder_guardian#main", "guardian",
+            e->type == EMT_GUARDIAN ? "entity/guardian/guardian" : "entity/guardian/guardian_elder", 1, 1, 1, 0);
+        d->shadow = e->type == EMT_GUARDIAN ? 0.5f : 1.2f;
+        if (e->type == EMT_ELDER_GUARDIAN) d->bodyScale = 2.35f;   /* EntityType.ELDER_GUARDIAN scale attribute */
+        return 1;
+    case EMT_SHULKER: {
+        static const char *const dye[16] = {"white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray",
+            "cyan", "purple", "blue", "brown", "green", "red", "black"};
+
+        if (e->b.color >= 0 && e->b.color < 16) snprintf(tex, sizeof(tex), "entity/shulker/shulker_%s", dye[e->b.color]);
+        else snprintf(tex, sizeof(tex), "entity/shulker/shulker");
+        em_pass(d, "shulker#main", "shulker", tex, 1, 1, 1, 0);
+        d->shadow = 0.0f; d->rot = EMR_SHULKER;
+        return 1;
+    }
+    case EMT_END_CRYSTAL:
+        em_pass(d, "end_crystal#main", "end_crystal", "entity/end_crystal/end_crystal", 1, 1, 1, 0);
+        d->shadow = 0.5f; d->rot = EMR_CRYSTAL; d->fullBlock = 1;
+        return 1;
+    case EMT_WARDEN:
+        em_pass(d, "warden#main", "warden", "entity/warden/warden", 1, 1, 1, 0);
+        em_pass(d, "warden#bioluminescent", "warden", "entity/warden/warden_bioluminescent_layer", 1, 1, 1, 1);
+        d->pass[1].mode = EMM_EMISSIVE_ALPHA; d->pass[1].alphaKind = EMA_ONE;
+        em_pass(d, "warden#pulsating_spots", "warden", "entity/warden/warden_pulsating_spots_1", 1, 1, 1, 1);
+        d->pass[2].mode = EMM_EMISSIVE_ALPHA; d->pass[2].alphaKind = EMA_PULSE1;
+        em_pass(d, "warden#pulsating_spots", "warden", "entity/warden/warden_pulsating_spots_2", 1, 1, 1, 1);
+        d->pass[3].mode = EMM_EMISSIVE_ALPHA; d->pass[3].alphaKind = EMA_PULSE2;
+        em_pass(d, "warden#tendrils", "warden", "entity/warden/warden", 1, 1, 1, 1);
+        d->pass[4].mode = EMM_EMISSIVE_ALPHA; d->pass[4].alphaKind = EMA_TENDRIL;
+        em_pass(d, "warden#heart", "warden", "entity/warden/warden_heart", 1, 1, 1, 1);
+        d->pass[5].mode = EMM_EMISSIVE_ALPHA; d->pass[5].alphaKind = EMA_HEART;
+        d->shadow = 0.9f;
+        return 1;
+    case EMT_ENDER_DRAGON:
+        em_pass(d, "ender_dragon#main", "dragon", "entity/enderdragon/dragon", 1, 1, 1, 0);
+        em_pass(d, "ender_dragon#main", "dragon", "entity/enderdragon/dragon_eyes", 1, 1, 1, 1);
+        d->pass[1].mode = EMM_EMISSIVE_ALPHA; d->pass[1].alphaKind = EMA_ONE;
+        d->shadow = 0.0f; d->rot = EMR_DRAGON; d->fullBlock = 0;
+        return 1;
     default:
         return 0;
     }
@@ -15329,6 +15495,8 @@ static int em_has_model(int type)
     case EMT_IRON_GOLEM: case EMT_SNOW_GOLEM: case EMT_BLAZE: case EMT_GHAST: case EMT_ENDERMAN: case EMT_SILVERFISH:
     case EMT_ENDERMITE: case EMT_PHANTOM: case EMT_POLAR_BEAR: case EMT_HOGLIN: case EMT_ZOGLIN: case EMT_WITCH: case EMT_WOLF:
     case EMT_SLIME: case EMT_MAGMA_CUBE:
+    case EMT_WITHER: case EMT_GUARDIAN: case EMT_ELDER_GUARDIAN: case EMT_SHULKER: case EMT_END_CRYSTAL: case EMT_WARDEN:
+    case EMT_ENDER_DRAGON:
         return 1;
     default:
         return 0;
@@ -15481,6 +15649,7 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
     switch (id) {
     case 1: {
         int32_t type = 0;
+        int k;
         EmEnt *slot;
 
         if (!pm_read_varint(&p, end, &eid) || (size_t)(end - p) < 16U) break;
@@ -15517,6 +15686,12 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
             slot->tentSpeed = 1.0f / (rnd + 1.0f) * 0.2f;   /* Squid's constructor: the client's own random */
         }
         slot->walkScale = 1.0f;
+        slot->b.color = 16;                       /* Shulker DATA_COLOR_ID default: no dye */
+        slot->b.showBottom = 1;                   /* EndCrystal DATA_SHOW_BOTTOM default true */
+        slot->b.peekRaw = 0;
+        slot->b.histHead = -1;
+        slot->b.crystalTime = (int)(((uint32_t)eid * 2654435761U) >> 7 & 0xFFFFU);   /* EndCrystal.time starts at a random int */
+        for (k = 0; k < 6; k++) slot->b.kfStart[k] = 0;
         break;
     }
     case 78: {
@@ -15554,6 +15729,12 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
             if (e != NULL && (e->type == EMT_IRON_GOLEM || e->type == EMT_HOGLIN || e->type == EMT_ZOGLIN) && payload[4] == 4U) e->attackTick = 10;
             if (e != NULL && e->type == EMT_IRON_GOLEM && payload[4] == 11U) e->offerFlower = 400;
             if (e != NULL && e->type == EMT_IRON_GOLEM && payload[4] == 34U) e->offerFlower = 0;
+            if (e != NULL && e->type == EMT_WARDEN) {
+                /* Warden.handleEntityEvent: 4 attack (stops the roar), 61 tendrils, 62 sonic boom */
+                if (payload[4] == 4U) { e->b.kfOn[4] = 0; e->b.kfOn[0] = 1; e->b.kfStart[0] = e->a.tickCount; }
+                else if (payload[4] == 61U) e->b.tendril = 10;
+                else if (payload[4] == 62U) { e->b.kfOn[1] = 1; e->b.kfStart[1] = e->a.tickCount; }
+            }
         }
         break;
     case 25:
@@ -15583,7 +15764,49 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
             int32_t num = 0;
 
             if (entry.index == EMD_MOB_FLAGS && v < vend) { e->mobFlags = v[0]; continue; }
+            if (entry.index == EMD_POSE && e->type == EMT_WARDEN && pm_read_varint(&v, vend, &num)) {
+                /* Warden.onSyncedDataUpdated: a pose starts its animation (ROARING 11, SNIFFING 12, EMERGING 13, DIGGING 14) */
+                static const int kfOfPose[4] = {4, 5, 3, 2};
+
+                e->b.pose = num;
+                if (num >= 11 && num <= 14) { e->b.kfOn[kfOfPose[num - 11]] = 1; e->b.kfStart[kfOfPose[num - 11]] = e->a.tickCount; }
+                continue;
+            }
             switch (e->type) {
+            case EMT_WITHER:
+                if (entry.index >= EMD_WITHER_TARGET_A && entry.index < EMD_WITHER_TARGET_A + 3 && pm_read_varint(&v, vend, &num)) e->b.target[entry.index - EMD_WITHER_TARGET_A] = num;
+                else if (entry.index == EMD_WITHER_INV && pm_read_varint(&v, vend, &num)) e->b.invul = num;
+                break;
+            case EMT_GUARDIAN: case EMT_ELDER_GUARDIAN:
+                if (entry.index == EMD_GUARDIAN_MOVING && v < vend) e->b.moving = v[0];
+                else if (entry.index == EMD_GUARDIAN_TARGET && pm_read_varint(&v, vend, &num)) { e->b.attackTarget = num; e->b.attackTime = 0; }
+                break;
+            case EMT_SHULKER:
+                if (entry.index == EMD_SHULKER_FACE && pm_read_varint(&v, vend, &num)) e->b.face = num;
+                else if (entry.index == EMD_SHULKER_PEEK && v < vend) e->b.peekRaw = v[0];
+                else if (entry.index == EMD_SHULKER_COLOR && v < vend) e->b.color = v[0];
+                break;
+            case EMT_ENDER_DRAGON:
+                if (entry.index == EMD_DRAGON_PHASE && pm_read_varint(&v, vend, &num)) e->b.phase = num;
+                break;
+            case EMT_WARDEN:
+                if (entry.index == EMD_WARDEN_ANGER && pm_read_varint(&v, vend, &num)) e->b.anger = num;
+                break;
+            case EMT_END_CRYSTAL:
+                if (entry.index == EMD_CRYSTAL_BEAM && v < vend) {
+                    e->b.beamSet = v[0] != 0;
+                    if (e->b.beamSet && vend - v >= 9) {
+                        uint64_t pk = 0;
+                        int q;
+
+                        for (q = 0; q < 8; q++) pk = (pk << 8) | v[1 + q];
+                        /* BlockPos.of(long): x 26 bits (signed) << 38, z 26 bits << 12, y 12 bits */
+                        e->b.beamPos[0] = (int)((int64_t)pk >> 38);
+                        e->b.beamPos[2] = (int)((int64_t)(pk << 26) >> 38);
+                        e->b.beamPos[1] = (int)((int64_t)(pk << 52) >> 52);
+                    }
+                } else if (entry.index == EMD_CRYSTAL_BOTTOM && v < vend) e->b.showBottom = v[0];
+                break;
             case EMT_SHEEP:
                 if (entry.index == EMD_SHEEP_WOOL && v < vend) e->wool = v[0];
                 break;
@@ -15685,6 +15908,114 @@ static void em_body_control(EmEnt *e)
     }
 }
 
+/* the camera, for the guardian's eye (the entity it looks at when it has no target) */
+static double em_cam[3];
+
+static float em_rotlerp(float a, float b, float max)
+{
+    float diff = pm_wrap_degrees(b - a);
+
+    if (diff > max) diff = max;
+    if (diff < -max) diff = -max;
+    return a + diff;
+}
+
+/* the per type client tick of the boss families: WitherBoss.aiStep (head turn), Guardian.aiStep (tail, spikes, attack time),
+ * Shulker.updatePeekAmount, EnderDragon.aiStep (flap, flight history), Warden.tick (tendrils, heart), EndCrystal.tick */
+static void em_boss_tick(EmEnt *e, const McEntityState *es)
+{
+    EmBoss *b = &e->b;
+    PmAnim *a = &e->a;
+    int i;
+
+    switch (e->type) {
+    case EMT_WITHER:
+        for (i = 0; i < 2; i++) {
+            if (b->tgtOk[i + 1]) {
+                float rot = (a->yBodyRot + 180.0f * (float)i) * (float)(3.14159265358979323846 / 180.0);
+                double hx = a->x + (double)pm_cos((double)rot) * 1.3, hy = a->y + 2.2, hz = a->z + (double)pm_sin((double)rot) * 1.3;
+                double xd = b->tgtX[i + 1] - hx, yd = b->tgtY[i + 1] - hy, zd = b->tgtZ[i + 1] - hz, sd = sqrt(xd * xd + zd * zd);
+                float yRotD = (float)(atan2(zd, xd) * 180.0 / 3.14159265358979323846) - 90.0f;
+                float xRotD = (float)(-(atan2(yd, sd) * 180.0 / 3.14159265358979323846));
+
+                b->xHead[i] = em_rotlerp(b->xHead[i], xRotD, 40.0f);
+                b->yHead[i] = em_rotlerp(b->yHead[i], yRotD, 10.0f);
+            } else {
+                b->yHead[i] = em_rotlerp(b->yHead[i], a->yBodyRot, 10.0f);
+            }
+        }
+        break;
+    case EMT_GUARDIAN: case EMT_ELDER_GUARDIAN:
+        b->tailO = b->tail;
+        if (!e->inWater) b->tailSpeed = 2.0f;
+        else if (b->moving) b->tailSpeed = b->tailSpeed < 0.5f ? 4.0f : b->tailSpeed + (0.5f - b->tailSpeed) * 0.1f;
+        else b->tailSpeed = b->tailSpeed + (0.125f - b->tailSpeed) * 0.2f;
+        b->tail += b->tailSpeed;
+        b->spikesO = b->spikes;
+        if (!e->inWater) {
+            b->rng = b->rng * 1664525U + 1013904223U + (uint32_t)e->id;
+            b->spikes = (float)(b->rng >> 8) / 16777216.0f;   /* random.nextFloat() */
+        } else if (b->moving) b->spikes = b->spikes + (0.0f - b->spikes) * 0.25f;
+        else b->spikes = b->spikes + (1.0f - b->spikes) * 0.06f;
+        if (b->attackTarget > 0 && b->attackTime < (e->type == EMT_ELDER_GUARDIAN ? 60 : 80)) b->attackTime++;
+        break;
+    case EMT_SHULKER: {
+        /* Shulker.updatePeekAmount */
+        float target = (float)b->peekRaw * 0.01f;
+
+        b->peekO = b->peek;
+        if (b->peek != target) {
+            if (b->peek > target) b->peek = pm_clamp(b->peek - 0.05f, target, 1.0f);
+            else b->peek = pm_clamp(b->peek + 0.05f, 0.0f, target);
+        }
+        break;
+    }
+    case EMT_END_CRYSTAL:
+        b->crystalTime++;
+        break;
+    case EMT_ENDER_DRAGON: {
+        /* EnderDragon.aiStep: the flap speed from the motion, the flight history (y and yRot) */
+        float hspeed = (float)sqrt(e->velX * e->velX + e->velZ * e->velZ), flapSpeed = 0.2f / (hspeed * 10.0f + 1.0f);
+        int sitting = b->phase >= 5 && b->phase <= 7;
+
+        b->flapTO = b->flapT;
+        flapSpeed *= (float)pow(2.0, e->velY);
+        if (e->alive) {
+            b->flapT += sitting ? 0.1f : flapSpeed;
+            b->dyingTick = 0;
+            {
+                float yr = pm_wrap_degrees(a->yRot);
+
+                if (b->histHead < 0) {
+                    for (i = 0; i < 64; i++) { b->histY[i] = a->y; b->histYRot[i] = yr; }
+                    b->histHead = 0;
+                } else {
+                    b->histHead = (b->histHead + 1) & 63;
+                    b->histY[b->histHead] = a->y; b->histYRot[b->histHead] = yr;
+                }
+            }
+        } else {
+            b->dyingTick++;   /* EnderDragon.tickDeath */
+        }
+        break;
+    }
+    case EMT_WARDEN:
+        /* Warden.tick (client): the heart beats every getHeartBeatDelay ticks, the tendril and heart animations count down */
+        {
+            float anger = (float)b->anger / 80.0f;   /* AngerLevel.ANGRY minimum anger */
+            int delay = 40 - (int)floorf(pm_clamp(anger, 0.0f, 1.0f) * 30.0f);
+
+            if (a->tickCount % delay == 0) b->heart = 10;
+            b->tendrilO = b->tendril; if (b->tendril > 0) b->tendril--;
+            b->heartO = b->heart; if (b->heart > 0) b->heart--;
+        }
+        break;
+    default:
+        break;
+    }
+    (void)es;
+}
+
 /* One tick of a tracked mob: the client LivingEntity.tick with the position and rotation MEDIUM interpolated. */
 static void em_tick_one(EmEnt *e, const McEntityState *es)
 {
@@ -15697,6 +16028,7 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
     e->baby = es->baby;
     e->health = es->health;
     e->alive = es->alive && es->health > 0.0f;
+    if (e->type == EMT_END_CRYSTAL) e->alive = 1;   /* not a living entity: no health, never dies on the client */
     e->walkScale = es->baby ? 3.0f : 1.0f;
     /* LivingEntity.baseTick: swingState.tick(), setOldPosAndRot, hurt time */
     a->swingOld = a->swingAnim;
@@ -15791,6 +16123,7 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
         e->flapping *= 0.9f;
         e->flap += e->flapping * 2.0f;
     }
+    em_boss_tick(e, es);
     if (e->attackTick > 0) e->attackTick--;
     if (e->offerFlower > 0) e->offerFlower--;
     if (e->type == EMT_POLAR_BEAR) {
@@ -15828,6 +16161,34 @@ static void em_tick(EmCtx *cx, const McWorld *world, EmFluidFn fluid, void *fctx
             e->lastStable = head;
         }
         e->eye = hud_entity_eye(&es);
+        if (e->type == EMT_WITHER || e->type == EMT_GUARDIAN || e->type == EMT_ELDER_GUARDIAN) {
+            /* the entities a wither aims its heads at / a guardian beams (the tracker has them when they are near) */
+            int n = e->type == EMT_WITHER ? 3 : 1, q;
+
+            for (q = 0; q < n; q++) {
+                int32_t tid = e->type == EMT_WITHER ? e->b.target[q] : e->b.attackTarget;
+                McEntityState ts;
+
+                e->b.tgtOk[q] = tid > 0 && mc_world_entity_state(world, tid, &ts);
+                if (e->b.tgtOk[q]) { e->b.tgtX[q] = ts.x; e->b.tgtY[q] = ts.y + hud_entity_eye(&ts); e->b.tgtZ[q] = ts.z; e->b.tpH[q] = (double)ts.height; e->b.tpY[q] = ts.y; }
+            }
+        }
+        if (e->type == EMT_ENDER_DRAGON) {
+            /* EnderDragon.checkCrystals: the nearest end crystal within 32 blocks */
+            double best = 1.0e300;
+            int q;
+
+            e->b.nearOk = 0;
+            for (q = 0; q < cx->n; q++) {
+                const EmEnt *c = &cx->ent[q];
+                double dx, dy, dz, dd;
+
+                if (!c->used || c->type != EMT_END_CRYSTAL || !c->a.init) continue;
+                dx = c->a.x - es.x; dy = c->a.y - es.y; dz = c->a.z - es.z; dd = dx * dx + dy * dy + dz * dz;
+                if (fabs(dx) > 32.0 || fabs(dz) > 32.0 || dd >= best) continue;
+                best = dd; e->b.nearOk = 1; e->b.nearPos[0] = c->a.x; e->b.nearPos[1] = c->a.y; e->b.nearPos[2] = c->a.z; e->b.nearTime = c->b.crystalTime;
+            }
+        }
         if (fluid != NULL) {
             int r = fluid(fctx, (int)floor((es.min_x + es.max_x) * 0.5), (int)floor((es.min_y + es.max_y) * 0.5), (int)floor((es.min_z + es.max_z) * 0.5));
 
@@ -15838,6 +16199,88 @@ static void em_tick(EmCtx *cx, const McWorld *world, EmFluidFn fluid, void *fctx
 }
 
 /* ---- one frame of one entity ---- */
+
+/* the render state fields of the boss families (WitherRenderState, GuardianRenderState, ShulkerRenderState, EndCrystalRenderState,
+ * EnderDragonRenderState, WardenRenderState) */
+static void em_boss_state(const EmEnt *e, float partial, EmState *s, float bodyRot)
+{
+    const EmBoss *b = &e->b;
+    const PmAnim *a = &e->a;
+    int i;
+
+    s->bodyRot = bodyRot;
+    switch (e->type) {
+    case EMT_WITHER:
+        s->invulnerableTicks = b->invul > 0 ? (float)b->invul - partial : 0.0f;
+        for (i = 0; i < 2; i++) { s->xHeadRots[i] = b->xHead[i]; s->yHeadRots[i] = b->yHead[i]; }
+        s->isPowered = e->health <= 150.0f;
+        break;
+    case EMT_GUARDIAN: case EMT_ELDER_GUARDIAN: {
+        /* GuardianRenderer.extractRenderState: the eye follows the target, else the camera */
+        double ex = pm_lerpd((double)partial, a->xo, a->x), ey = pm_lerpd((double)partial, a->yo, a->y) + e->eye, ez = pm_lerpd((double)partial, a->zo, a->z);
+        double lx, ly, lz, vx, vz, dx, dz, dl, dot, hr;
+        float yaw, pitch;
+
+        s->spikesAnimation = pm_lerp(partial, b->spikesO, b->spikes);
+        s->tailAnimation = pm_lerp(partial, b->tailO, b->tail);
+        if (b->attackTarget > 0 && b->tgtOk[0]) { lx = b->tgtX[0]; ly = b->tgtY[0]; lz = b->tgtZ[0]; }
+        else { lx = em_cam[0]; ly = em_cam[1]; lz = em_cam[2]; }
+        hr = (double)pm_lerp(partial, a->yHeadRotO, a->yHeadRot);
+        yaw = (float)(-hr * (3.14159265358979323846 / 180.0));
+        pitch = s->xRot * (float)(3.14159265358979323846 / 180.0);
+        vx = (double)(pm_sin((double)yaw) * pm_cos((double)pitch)); vz = (double)(pm_cos((double)yaw) * pm_cos((double)pitch));
+        /* GuardianModel.setupAnim: eye.y from the height difference, eye.x from the sideways dot product */
+        s->eyeLook = 1;
+        s->eyeY = ly - ey > 0.0 ? 0.0f : 1.0f;
+        dx = ex - lx; dz = ez - lz; dl = sqrt(dx * dx + dz * dz);
+        if (dl > 0.0) {
+            double nx = dx / dl, nz = dz / dl, rx, rz;
+
+            /* Vec3.yRot(PI/2) */
+            rx = nx * cos(3.14159265358979323846 / 2.0) + nz * sin(3.14159265358979323846 / 2.0);
+            rz = nz * cos(3.14159265358979323846 / 2.0) - nx * sin(3.14159265358979323846 / 2.0);
+            dot = vx * rx + vz * rz;
+        } else dot = 0.0;
+        s->eyeX = pm_sqrtf((float)fabs(dot)) * 2.0f * (float)(dot > 0.0 ? 1.0 : dot < 0.0 ? -1.0 : 0.0);
+        break;
+    }
+    case EMT_SHULKER:
+        s->peekAmount = pm_lerp(partial, b->peekO, b->peek);
+        s->yHeadRot = pm_rot_lerp(partial, a->yHeadRotO, a->yHeadRot);
+        s->yBodyRot = bodyRot;
+        break;
+    case EMT_END_CRYSTAL:
+        s->ageInTicks = (float)b->crystalTime + partial;
+        s->showsBottom = b->showBottom;
+        break;
+    case EMT_ENDER_DRAGON:
+        s->flapTime = pm_lerp(partial, b->flapTO, b->flapT);
+        s->deathTime = b->dyingTick > 0 ? (float)b->dyingTick + partial : 0.0f;
+        s->isLandingOrTakingOff = b->phase == 3 || b->phase == 4;
+        s->isSitting = b->phase >= 5 && b->phase <= 7;
+        /* the distance to the podium egg: the egg block is not known to the client, the podium column at the origin stands in for it */
+        {
+            double dx = a->x - 0.5, dy = a->y - 65.5, dz = a->z - 0.5;
+
+            s->distanceToEgg = dx * dx + dy * dy + dz * dz;
+        }
+        s->partialTicks = e->alive ? partial : 0.0f;
+        for (i = 0; i < 64; i++) {
+            int h = (b->histHead - i) & 63;
+
+            s->histY[i] = b->histHead < 0 ? a->y : b->histY[h];
+            s->histYRot[i] = b->histHead < 0 ? a->yRot : b->histYRot[h];
+        }
+        break;
+    case EMT_WARDEN:
+        s->tendrilAnimation = pm_lerp(partial, (float)b->tendrilO, (float)b->tendril) / 10.0f;
+        s->heartAnimation = pm_lerp(partial, (float)b->heartO, (float)b->heart) / 10.0f;
+        for (i = 0; i < 6; i++) { s->kfOn[i] = b->kfOn[i]; s->kfStart[i] = b->kfStart[i]; }
+        break;
+    default:
+        break;
+    }
+}
 
 /* LivingEntityRenderer.extractRenderState + the model specific fields */
 static void em_make_state(const EmEnt *e, float partial, EmState *s, float *bodyRot)
@@ -15882,6 +16325,7 @@ static void em_make_state(const EmEnt *e, float partial, EmState *s, float *body
     if ((e->tamFlags & 4) != 0) s->tailAngle = (0.55f - (40.0f - e->health) * 0.02f) * (float)3.14159265358979323846;   /* Wolf.getTailAngle */
     s->cubeSize = (float)(e->size > 0 ? e->size : 1);
     s->squish = pm_lerp(partial, e->squishO, e->squish);
+    em_boss_state(e, partial, s, *bodyRot);
     {
         PmState *h = &s->hm;
 
@@ -15923,6 +16367,28 @@ static void em_frame(EmMat *m, const EmDesc *d, const EmEnt *e, const EmState *s
 {
     em_ident(m);
     em_translate(m, pos[0], pos[1], pos[2]);
+    if (d->rot == EMR_CRYSTAL) {
+        /* EndCrystalRenderer.submit: the model is not flipped like a living one */
+        em_scale(m, 2.0, 2.0, 2.0);
+        em_translate(m, 0.0, -0.5, 0.0);
+        return;
+    }
+    if (d->rot == EMR_DRAGON) {
+        /* EnderDragonRenderer.submit: yaw of the 7th sample back, tilt from the climb between the 5th and the 10th */
+        double y5, y10, y7;
+        float yr7, ya, yb;
+
+        em_dragon_hist(s, 7, &y7, &yr7);
+        em_dragon_hist(s, 5, &y5, &ya);
+        em_dragon_hist(s, 10, &y10, &yb);
+        em_rot_y(m, (double)(-yr7));
+        em_rot_x(m, (double)((float)(y5 - y10) * 10.0f));
+        em_translate(m, 0.0, 0.0, 1.0);
+        em_scale(m, -1.0, -1.0, 1.0);
+        em_translate(m, 0.0, -1.501, 0.0);
+        (void)y7;
+        return;
+    }
     if (d->rot == EMR_PUFFER) em_translate(m, 0.0, (double)(pm_cos((double)(s->ageInTicks * 0.05f)) * 0.08f), 0.0);
     if (d->rot == EMR_SQUID) {
         /* SquidRenderer.setupRotations */
@@ -15932,7 +16398,22 @@ static void em_frame(EmMat *m, const EmDesc *d, const EmEnt *e, const EmState *s
         em_rot_y(m, (double)s->zBodyRot);
         em_translate(m, 0.0, e->baby ? -0.6 : -1.2, 0.0);
     } else {
-    em_rot_y(m, (double)(180.0f - bodyRot));
+    em_rot_y(m, (double)(180.0f - bodyRot - (d->rot == EMR_SHULKER ? 180.0f : 0.0f)));
+    if (d->rot == EMR_SHULKER) {
+        /* ShulkerRenderer.setupRotations: rotateAround the opposite of the attach face's rotation at (0, 0.5, 0) */
+        static const int opp[6] = {1, 0, 3, 2, 5, 4};
+
+        em_translate(m, 0.0, 0.5, 0.0);
+        switch (opp[e->b.face >= 0 && e->b.face < 6 ? e->b.face : 0]) {
+        case 0: em_rot_x(m, 180.0); break;
+        case 2: em_rot_x(m, 90.0); em_rot_z(m, 180.0); break;
+        case 3: em_rot_x(m, 90.0); break;
+        case 4: em_rot_x(m, 90.0); em_rot_z(m, 90.0); break;
+        case 5: em_rot_x(m, 90.0); em_rot_z(m, -90.0); break;
+        default: break;
+        }
+        em_translate(m, 0.0, -0.5, 0.0);
+    }
     if (!e->alive && e->a.deathTime > 0) {
         float fall = pm_sqrtf(((float)e->a.deathTime + partial - 1.0f) / 20.0f * 1.6f);
 
@@ -15975,6 +16456,13 @@ static void em_frame(EmMat *m, const EmDesc *d, const EmEnt *e, const EmState *s
         em_scale(m, (double)sc, (double)hs, (double)sc);
     }
     if (d->bodyScale != 1.0f) em_scale(m, (double)d->bodyScale, (double)d->bodyScale, (double)d->bodyScale);
+    if (d->rot == EMR_WITHER) {
+        /* WitherBossRenderer.scale: 2, shrinking while it charges */
+        float ws = 2.0f;
+
+        if (s->invulnerableTicks > 0.0f) ws -= s->invulnerableTicks / 220.0f * 0.5f;
+        em_scale(m, (double)ws, (double)ws, (double)ws);
+    }
     if (d->rot == EMR_PHANTOM) {
         /* PhantomRenderer.scale */
         float ps = 1.0f + 0.15f * (float)(e->size > 0 ? e->size : 0);
@@ -16217,6 +16705,9 @@ static const char *em_armor_prefix(int type, int baby)
     }
 }
 
+/* the buffers of the translucent and the additive layers of the frame (set by the render loop; NULL: those layers are not drawn) */
+static HVertexBuf *em_buf_trans, *em_buf_add;
+
 /* Draws one entity: every pass of its renderer (the body, then the layers), the animation of each model
  * ticked and posed for this frame. pos is the interpolated position, sky and blk the light there. */
 static void em_emit_entity(HVertexBuf *buf, HVertexBuf *itm, EmCtx *cx, EmSpriteCache *sc, HMesher *mesher, const EmEnt *e, float partial,
@@ -16254,6 +16745,26 @@ static void em_emit_entity(HVertexBuf *buf, HVertexBuf *itm, EmCtx *cx, EmSprite
         pt.r = ps->tint[0] * tr; pt.g = ps->tint[1] * tg; pt.b = ps->tint[2] * tb;
         pt.sky = sky; pt.blk = d.fullBlock ? 15 : blk;
         pt.emissive = ps->emissive;
+        if (ps->mode != EMM_NORMAL || (e->type == EMT_ENDER_DRAGON && st.deathTime > 0.0f && k == 0)) {
+            /* the translucent and additive layers go to their own buffers (drawn after the opaque ones) */
+            HVertexBuf *dst = ps->mode == EMM_SWIRL ? em_buf_add : em_buf_trans;
+            float alpha = 1.0f, t = st.ageInTicks;
+
+            if (dst == NULL) continue;
+            switch (ps->alphaKind) {
+            case EMA_PULSE1: alpha = pm_cos((double)(t * 0.045f)) * 0.25f; if (alpha < 0.0f) alpha = 0.0f; break;
+            case EMA_PULSE2: alpha = pm_cos((double)(t * 0.045f + 3.14159265f)) * 0.25f; if (alpha < 0.0f) alpha = 0.0f; break;
+            case EMA_TENDRIL: alpha = st.tendrilAnimation; break;
+            case EMA_HEART: alpha = st.heartAnimation; break;
+            default: break;
+            }
+            if (e->type == EMT_ENDER_DRAGON && st.deathTime > 0.0f && k == 0) alpha = 1.0f - st.deathTime / 200.0f;   /* approximates the dissolve */
+            if (alpha <= 0.0f) continue;
+            if (ps->emissive) { pt.r = ps->tint[0]; pt.g = ps->tint[1]; pt.b = ps->tint[2]; }
+            em_emit_layer_ex(dst, L, &po, &frame, &pt, (int)(alpha * 255.0f + 0.5f), ps->mode == EMM_SWIRL,
+                ps->mode == EMM_SWIRL ? fmodf(pm_cos((double)(t * 0.02f)) * 3.0f, 1.0f) : 0.0f, ps->mode == EMM_SWIRL ? fmodf(t * 0.01f, 1.0f) : 0.0f);
+            continue;
+        }
         em_emit_layer(buf, L, &po, &frame, &pt);
         if (fn == em_anim_humanoid && k == 0 && itm != NULL) {
             em_emit_hands(itm, mesher, L, &po, &frame, e, e->type == EMT_SKELETON || e->type == EMT_STRAY || e->type == EMT_BOGGED ||
@@ -17144,7 +17655,7 @@ static const char *assets_find(const char *arg)
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay;
-    id<MTLRenderPipelineState> psHud, psHudInvert, psCrumble;
+    id<MTLRenderPipelineState> psHud, psHudInvert, psCrumble, psAdd;
     id<MTLSamplerState> samplerUI;
     id<MTLBuffer> hudRing[FRAMES_IN_FLIGHT];
     HudBatch hudMain, hudCross;
@@ -17508,9 +18019,11 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                                           blend:2 vertexDesc:hd depth:YES];
         psCrumble = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_crumble" pass:-1
                                         blend:3 vertexDesc:vd depth:YES];
+        /* the energy swirl and the beams of the bosses: additive over the scene */
+        psAdd = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_main" pass:2 blend:4 vertexDesc:vd depth:YES];
     }
     if (psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
-            psOverlay == nil || psHud == nil || psHudInvert == nil || psCrumble == nil) {
+            psOverlay == nil || psHud == nil || psHudInvert == nil || psCrumble == nil || psAdd == nil) {
         return NO;
     }
     if (![self skSetup:lib]) return NO;
@@ -18792,7 +19305,7 @@ static int cmp_far_first(const void *a, const void *b)
     int draws = 0, i, entsDrawn = 0;
     HVertexBuf dyn;
     int camOrigin[3];
-    size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0,
+    size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0, transStart = 0, transQuads = 0, addStart = 0, addQuads = 0,
         shadowStart = 0, shadowQuads = 0;
     double playerPos[3];
     size_t playerStart = 0;
@@ -18897,7 +19410,7 @@ static int cmp_far_first(const void *a, const void *b)
         HVertex *store = (HVertex *)dynRing[slot].contents;
         size_t capVerts = DYN_BUFFER_SIZE / sizeof(HVertex);
         McWorld *world = mc_session_world(session);
-        HVertexBuf tmp, itm, shd;
+        HVertexBuf tmp, itm, shd, etr, eadd;
         McBlockTarget target;
         int itemsLocked = 0;
         McError err;
@@ -18906,6 +19419,10 @@ static int cmp_far_first(const void *a, const void *b)
         tmp.origin[0] = camOrigin[0]; tmp.origin[1] = camOrigin[1]; tmp.origin[2] = camOrigin[2];
         itm = tmp;
         shd = tmp;
+        etr = tmp;
+        eadd = tmp;
+        em_buf_trans = &etr; em_buf_add = &eadd;
+        em_cam[0] = ex; em_cam[1] = ey; em_cam[2] = ez;
         struct { const PjDesc *d; PjMeta meta; double pos[3]; float yRot, xRot, age; int sky, blk; } pjDraw[128];
         int npj = 0;
         /* the item models come from the mesher cache (atlas, lock): skipped for a frame when it is busy */
@@ -19186,6 +19703,23 @@ static int cmp_far_first(const void *a, const void *b)
                 itemQuads = q / 4U;
             }
             free(itm.v);
+            em_buf_trans = NULL; em_buf_add = NULL;
+            if (etr.count > 0U && tmp.count + etr.count + 4096U <= capVerts) {
+                size_t q;
+
+                transStart = tmp.count / 4U;
+                for (q = 0; q < etr.count; q += 4U) vbuf_push(&tmp, etr.v + q);
+                transQuads = etr.count / 4U;
+            }
+            free(etr.v);
+            if (eadd.count > 0U && tmp.count + eadd.count + 4096U <= capVerts) {
+                size_t q;
+
+                addStart = tmp.count / 4U;
+                for (q = 0; q < eadd.count; q += 4U) vbuf_push(&tmp, eadd.v + q);
+                addQuads = eadd.count / 4U;
+            }
+            free(eadd.v);
             if (shd.count > 0U && tmp.count + shd.count <= capVerts) {
                 size_t q;
 
@@ -19341,6 +19875,28 @@ static int cmp_far_first(const void *a, const void *b)
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:shadowQuads * 6U
             indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
         draws++;
+    }
+    if (transQuads > 0U || addQuads > 0U) {
+        /* the translucent and additive layers of the entities (the swirl of the wither, the glow layers of the warden, beams) */
+        float org[4];
+        int pass2;
+
+        org[0] = (float)((double)camOrigin[0] - ex);
+        org[1] = (float)((double)camOrigin[1] - ey);
+        org[2] = (float)((double)camOrigin[2] - ez);
+        org[3] = 0.0f;
+        [enc setDepthStencilState:dsNoWrite];
+        [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+        for (pass2 = 0; pass2 < 2; pass2++) {
+            size_t quads = pass2 == 0 ? transQuads : addQuads, start = pass2 == 0 ? transStart : addStart;
+
+            if (quads == 0U) continue;
+            [enc setRenderPipelineState:pass2 == 0 ? psTranslucent : psAdd];
+            [enc setVertexBuffer:dynRing[slot] offset:start * 4U * sizeof(HVertex) atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:quads * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+            draws++;
+        }
     }
     if (crumbleQuads > 0U) {
         float org[4];
