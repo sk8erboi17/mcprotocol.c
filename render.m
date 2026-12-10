@@ -3952,9 +3952,27 @@ static void hud_vert(float x, float y, float z, float u, float v, uint32_t argb)
 }
 
 /* Corners in the order of the shared quad index buffer: TL, BL, BR, TR. */
+static int hud_clip_on;                 /* scissor of the menu lists, in GUI pixels */
+static float hud_clip_r[4];
+
 static void hud_quad(float x0, float y0, float x1, float y1, float u0, float v0, float u1,
     float v1, uint32_t argb)
 {
+    if (hud_clip_on) {
+        float w = x1 - x0, h = y1 - y0, nx0 = x0, ny0 = y0, nx1 = x1, ny1 = y1;
+
+        if (nx0 < hud_clip_r[0]) nx0 = hud_clip_r[0];
+        if (ny0 < hud_clip_r[1]) ny0 = hud_clip_r[1];
+        if (nx1 > hud_clip_r[2]) nx1 = hud_clip_r[2];
+        if (ny1 > hud_clip_r[3]) ny1 = hud_clip_r[3];
+        if (nx0 >= nx1 || ny0 >= ny1 || w == 0.0f || h == 0.0f) return;
+        {
+            float ua = u0 + (u1 - u0) * (nx0 - x0) / w, ub = u0 + (u1 - u0) * (nx1 - x0) / w;
+            float va = v0 + (v1 - v0) * (ny0 - y0) / h, vb = v0 + (v1 - v0) * (ny1 - y0) / h;
+
+            u0 = ua; u1 = ub; v0 = va; v1 = vb; x0 = nx0; x1 = nx1; y0 = ny0; y1 = ny1;
+        }
+    }
     hud_vert(x0, y0, 0.0f, u0, v0, argb);
     hud_vert(x0, y1, 0.0f, u0, v1, argb);
     hud_vert(x1, y1, 0.0f, u1, v1, argb);
@@ -7272,6 +7290,2239 @@ static void hc_draw_all(const HcView *v, int gw, int gh)
 }
 
 /* ===== HUD CHAT END ===== */
+
+
+/* ===== MENUS BEGIN ===== */
+/* The screens of the client outside the game: JoinMultiplayerScreen with its ServerSelectionList,
+ * ManageServerScreen (add and edit), DirectJoinServerScreen, the delete ConfirmScreen, ConnectScreen
+ * and DisconnectedScreen, and the screens the pause menu opens (OptionsScreen and its sub screens,
+ * the link confirmation, Statistics, Advancements). Pure C like the chat region: the layouts, the
+ * hit tests, servers.dat, options.txt and the status response parser run in tests/high_menu_test.c
+ * without Metal. Everything is in GUI pixels and writes into the current hud_batch. */
+
+#define HM_MAX_SERVERS 128
+#define HM_PROTOCOL 777
+
+/* ---- text helpers ---- */
+
+/* hc_lang with a fallback; "%s" in the string takes a1 then a2 (Language.getOrDefault + String.format). */
+static const char *hm_fmt(const char *key, const char *fallback, const char *a1, const char *a2)
+{
+    static char buf[4][512];
+    static int cur;
+    const char *fmt = hc_label(key, fallback), *args[2];
+    char *out = buf[cur++ & 3];
+    size_t n = 0;
+    int k = 0;
+
+    args[0] = a1 != NULL ? a1 : "";
+    args[1] = a2 != NULL ? a2 : "";
+    while (*fmt != '\0' && n + 1 < 512U) {
+        if (fmt[0] == '%' && fmt[1] == 's' && k < 2) {
+            const char *a = args[k++];
+
+            while (*a != '\0' && n + 1 < 512U) out[n++] = *a++;
+            fmt += 2;
+        } else if (fmt[0] == '%' && fmt[1] == '%') {
+            out[n++] = '%';
+            fmt += 2;
+        } else {
+            out[n++] = *fmt++;
+        }
+    }
+    out[n] = '\0';
+    return out;
+}
+
+static void hm_text(int x, int y, const char *s, uint32_t rgb, int shadow)
+{
+    HcText t;
+    HcStyle st = hc_style_none();
+
+    st.color = rgb;
+    hc_text_plain_set(&t, s, st);
+    hc_draw_text(x, y, &t, 255, shadow);
+    hc_text_free(&t);
+}
+
+static int hm_text_w(const char *s)
+{
+    HcText t;
+    int w;
+
+    hc_text_plain_set(&t, s, hc_style_none());
+    w = hc_text_width(&t);
+    hc_text_free(&t);
+    return w;
+}
+
+/* GuiGraphics.centeredText */
+static void hm_text_c(int cx, int y, const char *s, uint32_t rgb)
+{
+    hm_text(cx - hm_text_w(s) / 2, y, s, rgb, 1);
+}
+
+/* ---- ServerAddress ---- */
+
+/* The port of "digits" (empty: none = -1); 0 when it is not a port (HostAndPort.fromString). */
+static int hm_port_text(const char *s, int *port)
+{
+    int v = 0;
+    size_t i, n = strlen(s);
+
+    *port = -1;
+    if (n == 0U) return 1;
+    if (n > 5U) return 0;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v > 65535) return 0;
+    *port = v;
+    return 1;
+}
+
+/* HostAndPort.fromString: "host", "host:port", "[v6]" and "[v6]:port"; an unbracketed text with
+ * more than one colon is a bare IPv6 host. 0 for text that is no host and port. */
+static int hm_host_and_port(const char *in, char *host, size_t hs, int *port)
+{
+    const char *first;
+    size_t n;
+
+    *port = -1;
+    host[0] = '\0';
+    if (in[0] == '[') {
+        const char *close = strchr(in, ']');
+
+        if (close == NULL) return 0;
+        n = (size_t)(close - in - 1);
+        if (n + 1U > hs) return 0;
+        memcpy(host, in + 1, n);
+        host[n] = '\0';
+        if (close[1] == ':') return hm_port_text(close + 2, port);
+        return close[1] == '\0';
+    }
+    first = strchr(in, ':');
+    if (first != NULL && strchr(first + 1, ':') == NULL) {
+        n = (size_t)(first - in);
+        if (n + 1U > hs) return 0;
+        memcpy(host, in, n);
+        host[n] = '\0';
+        return hm_port_text(first + 1, port);
+    }
+    n = strlen(in);
+    if (n + 1U > hs) return 0;
+    memcpy(host, in, n + 1U);
+    return 1;
+}
+
+/* ServerAddress.isValidAddress */
+static int hm_address_valid(const char *in)
+{
+    char host[256];
+    int port;
+
+    return hm_host_and_port(in, host, sizeof(host), &port) && host[0] != '\0';
+}
+
+/* ServerAddress.parseString: the default port 25565; text that does not parse is server.invalid. */
+static void hm_address_parse(const char *in, char *host, size_t hs, int *port)
+{
+    if (!hm_host_and_port(in, host, hs, port) || host[0] == '\0') {
+        snprintf(host, hs, "server.invalid");
+        *port = 25565;
+        return;
+    }
+    if (*port < 0) *port = 25565;
+}
+
+/* ---- base64 (ExtraCodecs.BASE64_STRING) ---- */
+
+static int hm_b64_val(int c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+/* Decodes base64 (padding and whitespace tolerated) into a malloc'd buffer; NULL when it is not. */
+static uint8_t *hm_b64_decode(const char *s, size_t n, size_t *out_len)
+{
+    uint8_t *out = malloc(n / 4U * 3U + 4U);
+    size_t i, o = 0;
+    unsigned acc = 0;
+    int bits = 0;
+
+    if (out == NULL) return NULL;
+    for (i = 0; i < n; i++) {
+        int v;
+
+        if (s[i] == '=' || s[i] == '\n' || s[i] == '\r' || s[i] == ' ') continue;
+        v = hm_b64_val((unsigned char)s[i]);
+        if (v < 0) { free(out); return NULL; }
+        acc = (acc << 6) | (unsigned)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[o++] = (uint8_t)((acc >> bits) & 0xFFU);
+        }
+    }
+    *out_len = o;
+    return out;
+}
+
+static char *hm_b64_encode(const uint8_t *d, size_t n)
+{
+    static const char tab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char *out = malloc((n + 2U) / 3U * 4U + 1U);
+    size_t i, o = 0;
+
+    if (out == NULL) return NULL;
+    for (i = 0; i < n; i += 3) {
+        unsigned v = (unsigned)d[i] << 16 | (i + 1 < n ? (unsigned)d[i + 1] << 8 : 0U) | (i + 2 < n ? (unsigned)d[i + 2] : 0U);
+
+        out[o++] = tab[(v >> 18) & 63U];
+        out[o++] = tab[(v >> 12) & 63U];
+        out[o++] = i + 1 < n ? tab[(v >> 6) & 63U] : '=';
+        out[o++] = i + 2 < n ? tab[v & 63U] : '=';
+    }
+    out[o] = '\0';
+    return out;
+}
+
+/* ---- the status response (ServerStatus) ---- */
+
+typedef struct {
+    HcText motd;                 /* the description, default colour gray */
+    char version[80];
+    int protocol, has_version;
+    int online, max, has_players;
+    char sample[1024];           /* the names of the player sample, one per line (the tooltip) */
+    char *favicon_b64;           /* the PNG as base64, NULL without a favicon */
+} HmStatus;
+
+static void hm_status_free(HmStatus *s)
+{
+    hc_text_free(&s->motd);
+    free(s->favicon_b64);
+    memset(s, 0, sizeof(*s));
+}
+
+/* A named colour or "#rrggbb"; HC_NOCOLOR when it is none. */
+static uint32_t hm_json_color(const char *name)
+{
+    int i;
+
+    if (name == NULL) return HC_NOCOLOR;
+    if (name[0] == '#' && strlen(name) == 7U) return (uint32_t)strtoul(name + 1, NULL, 16) & 0xFFFFFFU;
+    for (i = 0; i < 16; i++) if (strcmp(name, HC_COLOR_NAMES[i]) == 0) return HC_COLORS[i];
+    return HC_NOCOLOR;
+}
+
+/* ComponentSerialization from JSON: a string, an array (its elements one after the other), or an
+ * object with text / translate (with) / extra and the style fields. */
+static void hm_json_text(const HJson *j, HcText *t, HcStyle st, int depth)
+{
+    size_t i;
+    HcStyle own = hc_style_none();
+    const HJson *x;
+
+    if (j == NULL || depth > 16) return;
+    if (j->type == HJ_STR) { hc_add_literal(t, j->str, (int)strlen(j->str), st); return; }
+    if (j->type == HJ_NUM) {
+        char b[32];
+
+        snprintf(b, sizeof(b), "%g", j->num);
+        hc_add_literal(t, b, (int)strlen(b), st);
+        return;
+    }
+    if (j->type == HJ_ARR) {
+        for (i = 0; i < j->count; i++) hm_json_text(j->items[i], t, st, depth + 1);
+        return;
+    }
+    if (j->type != HJ_OBJ) return;
+    x = hjson_get(j, "color");
+    if (x != NULL && x->type == HJ_STR && hm_json_color(x->str) != HC_NOCOLOR) own.color = hm_json_color(x->str);
+#define HM_FLAG(KEY, BIT) do { x = hjson_get(j, KEY); \
+        if (x != NULL && x->type == HJ_BOOL) { own.set |= (BIT); if (x->num != 0.0) own.val |= (BIT); } } while (0)
+    HM_FLAG("bold", HC_BOLD); HM_FLAG("italic", HC_ITALIC); HM_FLAG("underlined", HC_UNDERLINE);
+    HM_FLAG("strikethrough", HC_STRIKE); HM_FLAG("obfuscated", HC_OBFUSCATED);
+#undef HM_FLAG
+    st = hc_style_merge(st, own);
+    x = hjson_get(j, "text");
+    if (x != NULL) hm_json_text(x, t, st, depth + 1);
+    x = hjson_get(j, "translate");
+    if (x != NULL && x->type == HJ_STR) {
+        const char *fmt = hc_lang(x->str);
+        const HJson *with = hjson_get(j, "with");
+        size_t k = 0;
+
+        if (fmt == NULL) fmt = x->str;
+        while (*fmt != '\0') {
+            if (fmt[0] == '%' && fmt[1] == 's') {
+                hm_json_text(hjson_at(with, k++), t, st, depth + 1);
+                fmt += 2;
+            } else {
+                const char *e = fmt;
+
+                while (*e != '\0' && !(e[0] == '%' && e[1] == 's')) e++;
+                hc_add_literal(t, fmt, (int)(e - fmt), st);
+                fmt = e;
+            }
+        }
+    }
+    x = hjson_get(j, "extra");
+    if (x != NULL && x->type == HJ_ARR) {
+        for (i = 0; i < x->count; i++) hm_json_text(x->items[i], t, st, depth + 1);
+    }
+}
+
+/* The Status Response JSON: description, version {name, protocol}, players {online, max, sample},
+ * favicon "data:image/png;base64,...". 0 when the text is no JSON object. */
+static int hm_status_parse(const char *json, size_t len, HmStatus *out)
+{
+    HJson *root = hjson_parse(json, len);
+    const HJson *v, *p, *f, *sample;
+    HcStyle base = hc_style_none();
+    size_t i, used = 0;
+
+    memset(out, 0, sizeof(*out));
+    if (root == NULL || root->type != HJ_OBJ) { hjson_free(root); return 0; }
+    base.color = 0x808080U;
+    hm_json_text(hjson_get(root, "description"), &out->motd, base, 0);
+    v = hjson_get(root, "version");
+    if (v != NULL && v->type == HJ_OBJ) {
+        snprintf(out->version, sizeof(out->version), "%s", hjson_str(hjson_get(v, "name"), ""));
+        out->protocol = (int)hjson_num(hjson_get(v, "protocol"), 0.0);
+        out->has_version = 1;
+    }
+    p = hjson_get(root, "players");
+    if (p != NULL && p->type == HJ_OBJ) {
+        out->online = (int)hjson_num(hjson_get(p, "online"), 0.0);
+        out->max = (int)hjson_num(hjson_get(p, "max"), 0.0);
+        out->has_players = 1;
+        sample = hjson_get(p, "sample");
+        for (i = 0; sample != NULL && i < sample->count && used + 40U < sizeof(out->sample); i++) {
+            const char *n = hjson_str(hjson_get(sample->items[i], "name"), "");
+            int w = snprintf(out->sample + used, sizeof(out->sample) - used, "%s%s", used > 0U ? "\n" : "", n);
+
+            if (w > 0) used += (size_t)w;
+        }
+        if (sample != NULL && (int)sample->count < out->online && used + 40U < sizeof(out->sample)) {
+            char b[16];
+
+            snprintf(b, sizeof(b), "%d", out->online - (int)sample->count);
+            snprintf(out->sample + used, sizeof(out->sample) - used, "%s%s", used > 0U ? "\n" : "",
+                hm_fmt("multiplayer.status.and_more", "... and %s more ...", b, NULL));
+        }
+    }
+    f = hjson_get(root, "favicon");
+    if (f != NULL && f->type == HJ_STR) {
+        const char *s = f->str, *comma = strstr(s, "base64,");
+
+        s = comma != NULL ? comma + 7 : s;
+        out->favicon_b64 = strdup(s);
+    }
+    hjson_free(root);
+    return 1;
+}
+
+/* ---- servers.dat ---- */
+
+enum { HM_STATE_INITIAL, HM_STATE_PINGING, HM_STATE_SUCCESSFUL, HM_STATE_INCOMPATIBLE, HM_STATE_UNREACHABLE };
+
+typedef struct {
+    char name[256], ip[256];
+    char *icon_b64;              /* "icon" of servers.dat as base64, NULL without one */
+    int hidden;                  /* a Direct Connection address kept out of the list */
+    int pack_status;             /* ServerPackStatus: 0 prompt, 1 enabled, 2 disabled (acceptTextures) */
+    int accepted_coc;            /* acceptedCodeOfConduct */
+    /* what the ping learned (not saved) */
+    int state, ping, protocol;
+    char version[80];
+    char fail_key[40];           /* the lang key of the failure text (red) when unreachable */
+    HcText motd;
+    int online, max, has_players;
+    char sample[1024];
+    uint8_t *icon_rgba;
+    int icon_w, icon_h;
+    char icon_name[48];
+    int icon_reg;
+} HmServer;
+
+typedef struct {
+    HmServer *s;
+    int n, cap;
+} HmServerList;
+
+static void hm_server_clear_status(HmServer *s)
+{
+    hc_text_free(&s->motd);
+    free(s->icon_rgba);
+    s->icon_rgba = NULL;
+    s->icon_reg = 0;
+    s->icon_name[0] = '\0';
+    s->state = HM_STATE_INITIAL;
+    s->ping = 0;
+    s->protocol = HM_PROTOCOL;
+    s->version[0] = '\0';
+    s->fail_key[0] = '\0';
+    s->online = s->max = s->has_players = 0;
+    s->sample[0] = '\0';
+}
+
+static void hm_server_free(HmServer *s)
+{
+    hm_server_clear_status(s);
+    free(s->icon_b64);
+    memset(s, 0, sizeof(*s));
+}
+
+static void hm_list_free(HmServerList *l)
+{
+    int i;
+
+    for (i = 0; i < l->n; i++) hm_server_free(&l->s[i]);
+    free(l->s);
+    memset(l, 0, sizeof(*l));
+}
+
+static HmServer *hm_list_add(HmServerList *l, const char *name, const char *ip)
+{
+    HmServer *s;
+
+    if (l->n == l->cap) {
+        int cap = l->cap > 0 ? l->cap * 2 : 8;
+        HmServer *g = realloc(l->s, (size_t)cap * sizeof(HmServer));
+
+        if (g == NULL) return NULL;
+        l->s = g;
+        l->cap = cap;
+    }
+    s = &l->s[l->n++];
+    memset(s, 0, sizeof(*s));
+    snprintf(s->name, sizeof(s->name), "%s", name);
+    snprintf(s->ip, sizeof(s->ip), "%s", ip);
+    s->protocol = HM_PROTOCOL;
+    return s;
+}
+
+static void hm_list_remove(HmServerList *l, int index)
+{
+    if (index < 0 || index >= l->n) return;
+    hm_server_free(&l->s[index]);
+    memmove(&l->s[index], &l->s[index + 1], (size_t)(l->n - index - 1) * sizeof(HmServer));
+    l->n--;
+}
+
+/* ServerList.swap: the two entries trade places. */
+static void hm_list_swap(HmServerList *l, int a, int b)
+{
+    HmServer t;
+
+    if (a < 0 || b < 0 || a >= l->n || b >= l->n || a == b) return;
+    t = l->s[a];
+    l->s[a] = l->s[b];
+    l->s[b] = t;
+}
+
+/* The index of the server with this address (ServerList.get(ip)); hidden ones count. */
+static int hm_list_find(const HmServerList *l, const char *ip)
+{
+    int i;
+
+    for (i = 0; i < l->n; i++) if (strcmp(l->s[i].ip, ip) == 0) return i;
+    return -1;
+}
+
+/* The index in the list of the k-th visible server (hidden ones, the addresses of Direct
+ * Connection, are kept in the same array and are not shown); -1 past the last. */
+static int hm_list_nth_visible(const HmServerList *l, int k)
+{
+    int i;
+
+    for (i = 0; i < l->n; i++) {
+        if (l->s[i].hidden) continue;
+        if (k-- == 0) return i;
+    }
+    return -1;
+}
+
+static int hm_list_visible(const HmServerList *l)
+{
+    int i, n = 0;
+
+    for (i = 0; i < l->n; i++) if (!l->s[i].hidden) n++;
+    return n;
+}
+
+/* ServerList.add(server, hidden): a hidden address goes first among the hidden ones, 16 at most
+ * (the oldest is dropped); the visible ones keep their order, so the array is kept as the visible
+ * servers followed by the hidden ones, as servers.dat is written. */
+static HmServer *hm_list_add_hidden(HmServerList *l, const char *name, const char *ip)
+{
+    HmServer *s = hm_list_add(l, name, ip);
+    int at = 0, i, hidden = 0;
+
+    if (s == NULL) return NULL;
+    s->hidden = 1;
+    for (i = 0; i < l->n - 1; i++) if (!l->s[i].hidden) at = i + 1;
+    if (at < l->n - 1) {
+        HmServer t = l->s[l->n - 1];
+
+        memmove(&l->s[at + 1], &l->s[at], (size_t)(l->n - 1 - at) * sizeof(HmServer));
+        l->s[at] = t;
+    }
+    for (i = 0; i < l->n; i++) hidden += l->s[i].hidden;
+    if (hidden > 16) hm_list_remove(l, l->n - 1);       /* the oldest hidden one is last */
+    return &l->s[at];
+}
+
+/* ServerList.add(server, false): after the visible servers, before the hidden ones. */
+static HmServer *hm_list_add_visible(HmServerList *l, const char *name, const char *ip)
+{
+    HmServer *s = hm_list_add(l, name, ip);
+    int i, at = 0;
+
+    if (s == NULL) return NULL;
+    for (i = 0; i < l->n - 1; i++) if (!l->s[i].hidden) at = i + 1;
+    if (at < l->n - 1) {
+        HmServer t = l->s[l->n - 1];
+
+        memmove(&l->s[at + 1], &l->s[at], (size_t)(l->n - 1 - at) * sizeof(HmServer));
+        l->s[at] = t;
+        s = &l->s[at];
+    }
+    return s;
+}
+
+/* The NBT of servers.dat (NbtIo.write: not compressed, a named root ""): "servers" is a list of
+ * compounds with name, ip, icon (base64), acceptTextures (a byte, only when not prompting),
+ * acceptedCodeOfConduct and hidden. */
+static void hm_nbt_u16(uint8_t **p, unsigned v)
+{
+    *(*p)++ = (uint8_t)(v >> 8);
+    *(*p)++ = (uint8_t)v;
+}
+
+static size_t hm_nbt_string_tag(uint8_t *out, const char *name, const char *val)
+{
+    uint8_t *p = out;
+    size_t nl = strlen(name), vl = strlen(val);
+
+    *p++ = 8;
+    hm_nbt_u16(&p, (unsigned)nl);
+    memcpy(p, name, nl); p += nl;
+    hm_nbt_u16(&p, (unsigned)vl);
+    memcpy(p, val, vl); p += vl;
+    return (size_t)(p - out);
+}
+
+static size_t hm_nbt_byte_tag(uint8_t *out, const char *name, int v)
+{
+    uint8_t *p = out;
+    size_t nl = strlen(name);
+
+    *p++ = 1;
+    hm_nbt_u16(&p, (unsigned)nl);
+    memcpy(p, name, nl); p += nl;
+    *p++ = (uint8_t)v;
+    return (size_t)(p - out);
+}
+
+static size_t hm_nbt_int_tag(uint8_t *out, const char *name, int v)
+{
+    uint8_t *p = out;
+    size_t nl = strlen(name);
+
+    *p++ = 3;
+    hm_nbt_u16(&p, (unsigned)nl);
+    memcpy(p, name, nl); p += nl;
+    *p++ = (uint8_t)((unsigned)v >> 24); *p++ = (uint8_t)((unsigned)v >> 16);
+    *p++ = (uint8_t)((unsigned)v >> 8); *p++ = (uint8_t)v;
+    return (size_t)(p - out);
+}
+
+/* The bytes of servers.dat; malloc'd, *len set. */
+static uint8_t *hm_servers_encode(const HmServerList *l, size_t *len)
+{
+    size_t cap = 64, i;
+    uint8_t *buf, *p;
+
+    for (i = 0; i < (size_t)l->n; i++) {
+        cap += 160U + strlen(l->s[i].name) + strlen(l->s[i].ip) + (l->s[i].icon_b64 != NULL ? strlen(l->s[i].icon_b64) : 0U);
+    }
+    buf = malloc(cap);
+    if (buf == NULL) return NULL;
+    p = buf;
+    *p++ = 10; hm_nbt_u16(&p, 0);                       /* the root compound, no name */
+    *p++ = 9; hm_nbt_u16(&p, 7); memcpy(p, "servers", 7); p += 7;
+    *p++ = 10;                                          /* a list of compounds */
+    *p++ = 0; *p++ = 0; *p++ = 0; *p++ = (uint8_t)l->n;
+    for (i = 0; i < (size_t)l->n; i++) {
+        const HmServer *s = &l->s[i];
+
+        p += hm_nbt_string_tag(p, "name", s->name);
+        p += hm_nbt_string_tag(p, "ip", s->ip);
+        if (s->icon_b64 != NULL) p += hm_nbt_string_tag(p, "icon", s->icon_b64);
+        if (s->pack_status != 0) p += hm_nbt_byte_tag(p, "acceptTextures", s->pack_status == 1);
+        if (s->accepted_coc != 0) p += hm_nbt_int_tag(p, "acceptedCodeOfConduct", s->accepted_coc);
+        p += hm_nbt_byte_tag(p, "hidden", s->hidden);
+        *p++ = 0;                                       /* end of the server compound */
+    }
+    *p++ = 0;                                           /* end of the root */
+    *len = (size_t)(p - buf);
+    return buf;
+}
+
+typedef struct { const uint8_t *p, *end; int bad; } HmNr;
+
+static unsigned hm_nr(HmNr *r, int n)
+{
+    unsigned v = 0;
+    int i;
+
+    if (r->end - r->p < n) { r->bad = 1; r->p = r->end; return 0; }
+    for (i = 0; i < n; i++) v = (v << 8) | r->p[i];
+    r->p += n;
+    return v;
+}
+
+static void hm_nr_skip(HmNr *r, size_t n)
+{
+    if ((size_t)(r->end - r->p) < n) { r->bad = 1; r->p = r->end; return; }
+    r->p += n;
+}
+
+/* the string of a TAG_String payload, malloc'd */
+static char *hm_nr_string(HmNr *r)
+{
+    unsigned n = hm_nr(r, 2);
+    char *s;
+
+    if (r->bad || (size_t)(r->end - r->p) < n) { r->bad = 1; return NULL; }
+    s = malloc((size_t)n + 1U);
+    if (s == NULL) { r->bad = 1; return NULL; }
+    memcpy(s, r->p, n);
+    s[n] = '\0';
+    r->p += n;
+    return s;
+}
+
+static void hm_nr_skip_payload(HmNr *r, int type, int depth)
+{
+    unsigned n, i;
+
+    if (depth > 64) { r->bad = 1; return; }
+    switch (type) {
+    case 1: hm_nr_skip(r, 1); break;
+    case 2: hm_nr_skip(r, 2); break;
+    case 3: case 5: hm_nr_skip(r, 4); break;
+    case 4: case 6: hm_nr_skip(r, 8); break;
+    case 7: n = hm_nr(r, 4); hm_nr_skip(r, n); break;
+    case 8: n = hm_nr(r, 2); hm_nr_skip(r, n); break;
+    case 9: {
+        int et = (int)hm_nr(r, 1);
+
+        n = hm_nr(r, 4);
+        for (i = 0; i < n && !r->bad; i++) hm_nr_skip_payload(r, et, depth + 1);
+        break;
+    }
+    case 10:
+        for (;;) {
+            int t = (int)hm_nr(r, 1);
+            unsigned nl;
+
+            if (r->bad || t == 0) break;
+            nl = hm_nr(r, 2);
+            hm_nr_skip(r, nl);
+            hm_nr_skip_payload(r, t, depth + 1);
+        }
+        break;
+    case 11: n = hm_nr(r, 4); hm_nr_skip(r, (size_t)n * 4U); break;
+    case 12: n = hm_nr(r, 4); hm_nr_skip(r, (size_t)n * 8U); break;
+    default: r->bad = 1; break;
+    }
+}
+
+/* Reads one server compound (the payload after its tag header) into s. */
+static void hm_nr_server(HmNr *r, HmServer *s)
+{
+    for (;;) {
+        int t = (int)hm_nr(r, 1);
+        char *key, *val;
+        unsigned nl;
+
+        if (r->bad || t == 0) return;
+        nl = hm_nr(r, 2);
+        if (r->bad || (size_t)(r->end - r->p) < nl) { r->bad = 1; return; }
+        key = malloc((size_t)nl + 1U);
+        if (key == NULL) { r->bad = 1; return; }
+        memcpy(key, r->p, nl); key[nl] = '\0'; r->p += nl;
+        if (t == 8) {
+            val = hm_nr_string(r);
+            if (val != NULL) {
+                if (strcmp(key, "name") == 0) snprintf(s->name, sizeof(s->name), "%s", val);
+                else if (strcmp(key, "ip") == 0) snprintf(s->ip, sizeof(s->ip), "%s", val);
+                else if (strcmp(key, "icon") == 0) { free(s->icon_b64); s->icon_b64 = val; val = NULL; }
+                free(val);
+            }
+        } else if (t == 1) {
+            int b = (int)hm_nr(r, 1);
+
+            if (strcmp(key, "hidden") == 0) s->hidden = b != 0;
+            else if (strcmp(key, "acceptTextures") == 0) s->pack_status = b != 0 ? 1 : 2;
+        } else if (t == 3 && strcmp(key, "acceptedCodeOfConduct") == 0) {
+            s->accepted_coc = (int)hm_nr(r, 4);
+        } else {
+            hm_nr_skip_payload(r, t, 0);
+        }
+        free(key);
+    }
+}
+
+/* ServerList.load from the bytes: replaces the list. 0 when the bytes are no servers.dat. */
+static int hm_servers_decode(HmServerList *l, const uint8_t *data, size_t len)
+{
+    HmNr r;
+
+    r.p = data; r.end = data + len; r.bad = 0;
+    hm_list_free(l);
+    if (hm_nr(&r, 1) != 10U) return 0;
+    hm_nr_skip(&r, hm_nr(&r, 2));
+    for (;;) {
+        int t = (int)hm_nr(&r, 1);
+        unsigned nl;
+        char key[16];
+
+        if (r.bad || t == 0) break;
+        nl = hm_nr(&r, 2);
+        if (r.bad || (size_t)(r.end - r.p) < nl) return 0;
+        snprintf(key, sizeof(key), "%.*s", nl < 15U ? (int)nl : 15, (const char *)r.p);
+        r.p += nl;
+        if (t == 9 && strcmp(key, "servers") == 0) {
+            int et = (int)hm_nr(&r, 1);
+            unsigned n = hm_nr(&r, 4), i;
+
+            for (i = 0; i < n && !r.bad; i++) {
+                if (et == 10) {
+                    HmServer *s = hm_list_add(l, "", "");
+
+                    if (s == NULL) return 0;
+                    hm_nr_server(&r, s);
+                } else {
+                    hm_nr_skip_payload(&r, et, 0);
+                }
+            }
+        } else {
+            hm_nr_skip_payload(&r, t, 0);
+        }
+    }
+    return !r.bad;
+}
+
+/* Writes servers.dat to path through a temporary file; the old one stays as servers.dat_old
+ * (Util.safeReplaceFile). 0 on success. */
+static int hm_servers_save(const HmServerList *l, const char *path)
+{
+    size_t len = 0;
+    uint8_t *buf = hm_servers_encode(l, &len);
+    char tmp[1100], old[1100];
+    FILE *f;
+    int ok;
+
+    if (buf == NULL) return -1;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    snprintf(old, sizeof(old), "%s_old", path);
+    f = fopen(tmp, "wb");
+    if (f == NULL) { free(buf); return -1; }
+    ok = fwrite(buf, 1, len, f) == len;
+    ok = fclose(f) == 0 && ok;
+    free(buf);
+    if (!ok) { remove(tmp); return -1; }
+    (void)rename(path, old);
+    return rename(tmp, path) == 0 ? 0 : -1;
+}
+
+static int hm_servers_load(HmServerList *l, const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    uint8_t *buf;
+    long n;
+    size_t got;
+    int r;
+
+    hm_list_free(l);
+    if (f == NULL) return 0;
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > 64L * 1024L * 1024L) { fclose(f); return 0; }
+    buf = malloc((size_t)n);
+    if (buf == NULL) { fclose(f); return 0; }
+    got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    r = got == (size_t)n && hm_servers_decode(l, buf, got);
+    free(buf);
+    return r;
+}
+
+/* The ping answer of a server (ServerStatusPinger.handleStatusResponse and the pong): state,
+ * latency, MOTD, version, players and the favicon (a PNG up to 1024 x 1024, ServerData.validateIcon).
+ * The MOTD text moves from st to the server. */
+static void hm_server_apply_status(HmServer *s, HmStatus *st, int latency_ms)
+{
+    HImage img;
+    size_t n = 0;
+    uint8_t *png;
+
+    hc_text_free(&s->motd);
+    s->motd = st->motd;
+    memset(&st->motd, 0, sizeof(st->motd));
+    s->protocol = st->has_version ? st->protocol : 0;
+    snprintf(s->version, sizeof(s->version), "%s", st->has_version ? st->version : hm_fmt("multiplayer.status.old", "Old", NULL, NULL));
+    s->online = st->online; s->max = st->max; s->has_players = st->has_players;
+    snprintf(s->sample, sizeof(s->sample), "%s", st->sample);
+    s->ping = latency_ms;
+    s->state = s->protocol == HM_PROTOCOL ? HM_STATE_SUCCESSFUL : HM_STATE_INCOMPATIBLE;
+    if (st->favicon_b64 != NULL) {
+        png = hm_b64_decode(st->favicon_b64, strlen(st->favicon_b64), &n);
+        memset(&img, 0, sizeof(img));
+        if (png != NULL && hpng_decode(png, n, &img) == 0 && img.width <= 1024 && img.height <= 1024) {
+            free(s->icon_rgba);
+            s->icon_rgba = img.rgba;
+            s->icon_w = img.width; s->icon_h = img.height;
+            s->icon_reg = 0;
+            if (s->icon_b64 == NULL || strcmp(s->icon_b64, st->favicon_b64) != 0) {
+                free(s->icon_b64);
+                s->icon_b64 = strdup(st->favicon_b64);
+            }
+        } else {
+            himage_free(&img);
+        }
+        free(png);
+    }
+}
+
+/* ---- the pinger (ServerStatusPinger): one thread per server, results taken on the main thread ---- */
+
+typedef struct {
+    int gen, index;              /* the list generation and the server it was for */
+    int ok;                      /* the status was read */
+    char fail_key[40];
+    HmStatus st;
+    int latency;
+} HmPingResult;
+
+static pthread_mutex_t hm_ping_lock = PTHREAD_MUTEX_INITIALIZER;
+static HmPingResult *hm_ping_done[256];
+static int hm_ping_ndone;
+static int hm_ping_timeout_ms = 5000;
+
+typedef struct {
+    int gen, index;
+    char ip[256];
+} HmPingJob;
+
+static void *hm_ping_thread(void *arg)
+{
+    HmPingJob *job = arg;
+    HmPingResult *r = calloc(1, sizeof(*r));
+    char host[256], err[256], *json;
+    int port;
+    McStatus ms;
+    const size_t cap = 256U * 1024U;
+
+    if (r == NULL) { free(job); return NULL; }
+    r->gen = job->gen;
+    r->index = job->index;
+    hm_address_parse(job->ip, host, sizeof(host), &port);
+    json = malloc(cap);
+    memset(&ms, 0, sizeof(ms));
+    err[0] = '\0';
+    if (json != NULL && mc_status_ping(HM_PROTOCOL, host, (uint16_t)port, (unsigned)hm_ping_timeout_ms, json, cap, &ms,
+            err, sizeof(err)) == 0 && hm_status_parse(json, strlen(json), &r->st)) {
+        r->ok = 1;
+        r->latency = (int)ms.latency_ms;
+    } else {
+        snprintf(r->fail_key, sizeof(r->fail_key), "multiplayer.status.cannot_connect");
+    }
+    free(json);
+    pthread_mutex_lock(&hm_ping_lock);
+    if (hm_ping_ndone < 256) hm_ping_done[hm_ping_ndone++] = r;
+    else { hm_status_free(&r->st); free(r); }
+    pthread_mutex_unlock(&hm_ping_lock);
+    free(job);
+    return NULL;
+}
+
+/* A server in the INITIAL state is pinged (ServerSelectionList entries start the ping when first drawn). */
+static void hm_ping_start(HmServerList *l, int index, int gen)
+{
+    HmServer *s = &l->s[index];
+    HmPingJob *job;
+    pthread_t th;
+
+    if (s->state != HM_STATE_INITIAL) return;
+    job = calloc(1, sizeof(*job));
+    if (job == NULL) return;
+    job->gen = gen;
+    job->index = index;
+    snprintf(job->ip, sizeof(job->ip), "%s", s->ip);
+    hm_server_clear_status(s);
+    s->state = HM_STATE_PINGING;
+    hc_text_plain_set(&s->motd, hm_fmt("multiplayer.status.pinging", "Pinging...", NULL, NULL), hc_style_none());
+    if (pthread_create(&th, NULL, hm_ping_thread, job) != 0) { free(job); s->state = HM_STATE_UNREACHABLE; return; }
+    pthread_detach(th);
+}
+
+/* Applies the finished pings of this generation (the main thread). Returns how many carried a new
+ * favicon, so that the caller saves servers.dat. */
+static int hm_ping_poll(HmServerList *l, int gen)
+{
+    int i, icons = 0;
+
+    pthread_mutex_lock(&hm_ping_lock);
+    for (i = 0; i < hm_ping_ndone; i++) {
+        HmPingResult *r = hm_ping_done[i];
+
+        if (r->gen == gen && r->index >= 0 && r->index < l->n && l->s[r->index].state == HM_STATE_PINGING) {
+            HmServer *s = &l->s[r->index];
+
+            if (r->ok) {
+                char *before = s->icon_b64 != NULL ? strdup(s->icon_b64) : NULL;
+
+                hm_server_apply_status(s, &r->st, r->latency);
+                if (s->icon_b64 != NULL && (before == NULL || strcmp(before, s->icon_b64) != 0)) icons++;
+                free(before);
+            } else {
+                HcStyle st = hc_style_none();
+
+                st.color = 0xFF0000U;
+                hc_text_free(&s->motd);
+                hc_text_plain_set(&s->motd, hm_fmt(r->fail_key, "Can't connect to server", NULL, NULL), st);
+                snprintf(s->fail_key, sizeof(s->fail_key), "%s", r->fail_key);
+                s->state = HM_STATE_UNREACHABLE;
+            }
+        }
+        hm_status_free(&r->st);
+        free(r);
+    }
+    hm_ping_ndone = 0;
+    pthread_mutex_unlock(&hm_ping_lock);
+    return icons;
+}
+
+/* ---- the screens ---- */
+
+enum { HM_SC_NONE, HM_SC_SERVERS, HM_SC_DIRECT, HM_SC_MANAGE, HM_SC_DELETE, HM_SC_CONNECT, HM_SC_DISCONNECTED,
+    HM_SC_OPTIONS, HM_SC_OPTLIST, HM_SC_CONTROLS, HM_SC_KEYS, HM_SC_LINK, HM_SC_STATS, HM_SC_ADV, HM_SC_WORLD };
+
+enum { HM_W_BUTTON, HM_W_SLIDER, HM_W_EDIT };
+
+typedef struct {
+    int id, kind, x, y, w, h, active;
+    char label[160];
+    float value;                 /* slider 0..1 */
+} HmW;
+
+#define HM_MAX_W 96
+
+/* the ids of the fixed buttons */
+enum { HM_ID_NONE, HM_ID_JOIN, HM_ID_DIRECT, HM_ID_ADD, HM_ID_EDIT, HM_ID_DELETE, HM_ID_REFRESH, HM_ID_BACK,
+    HM_ID_DONE, HM_ID_CANCEL, HM_ID_SELECT, HM_ID_YES, HM_ID_NO, HM_ID_PACKS, HM_ID_TOMENU, HM_ID_LINK_OPEN,
+    HM_ID_LINK_COPY, HM_ID_FOV, HM_ID_RESET, HM_ID_TAB0 = 40, HM_ID_SUB = 100, HM_ID_OPT = 1000 };
+
+enum { HM_ACT_NONE, HM_ACT_JOIN, HM_ACT_CLOSE, HM_ACT_QUIT, HM_ACT_URL, HM_ACT_CANCEL_CONNECT, HM_ACT_OPTIONS_CHANGED,
+    HM_ACT_SAVE_SERVERS, HM_ACT_BACK_TO_SERVERS, HM_ACT_REQUEST_STATS };
+
+typedef struct {
+    int kind;
+    char s[512];                 /* the address to join, the URL */
+    int pack_status;
+} HmAction;
+
+typedef struct {
+    int stack[8], n;             /* the screens, the top one is shown */
+    int in_world;                /* opened over a game: closing the last one gives the pause menu back */
+    HmServerList servers;
+    char dat_path[600];
+    int selected;                /* a visible server, -1 none */
+    double scroll;
+    int gen;                     /* the generation of the pings (Refresh starts a new one) */
+    HcEdit edit[2];
+    int focus;                   /* the edit box with the focus */
+    int editing;                 /* MANAGE: the list index being edited, -1 adding */
+    char draft_name[256], draft_ip[256];
+    int draft_pack;
+    char status[160];            /* ConnectScreen: the status line */
+    char dc_title[160];
+    HcText dc_reason;
+    char link_url[512];
+    int page;                    /* the option list shown */
+    double opt_scroll;
+    int drag_slider;             /* the widget id of the slider being dragged, 0 none */
+    int drag_scroll;
+    double click_ms; int click_row;   /* the last click on a server row, for the double click */
+    double ms;                   /* the clock of the animations, in milliseconds */
+    int stats_tab, adv_tab;
+    double stats_scroll, adv_scroll;
+} HmUi;
+
+static int hm_top(const HmUi *u) { return u->n > 0 ? u->stack[u->n - 1] : HM_SC_NONE; }
+
+static void hm_ui_init(HmUi *u, const char *dat_path)
+{
+    memset(u, 0, sizeof(*u));
+    snprintf(u->dat_path, sizeof(u->dat_path), "%s", dat_path != NULL ? dat_path : "servers.dat");
+    u->selected = -1;
+    u->editing = -1;
+    hm_servers_load(&u->servers, u->dat_path);
+}
+
+static void hm_ui_free(HmUi *u)
+{
+    hm_list_free(&u->servers);
+    hc_text_free(&u->dc_reason);
+}
+
+/* A new screen is shown over the one before (Minecraft.setScreen with the parent kept by the screen). */
+static void hm_push(HmUi *u, int screen)
+{
+    if (u->n < 8) u->stack[u->n++] = screen;
+}
+
+/* Screen.onClose: back to the screen before; 1 when there is none left. */
+static int hm_pop(HmUi *u)
+{
+    if (u->n > 1) { u->n--; return 0; }
+    u->n = 0;
+    return 1;
+}
+
+static void hm_edit_limit(HcEdit *e, int maxchars)
+{
+    while (hc_u8_count(e->v, 0, e->len) > maxchars) {
+        int p = hc_u8_prev(e->v, e->len);
+
+        e->len = p;
+        e->v[p] = '\0';
+    }
+    if (e->cur > e->len) e->cur = e->len;
+    if (e->hi > e->len) e->hi = e->len;
+}
+
+/* Starts the pings of every visible server that has none and applies the ones that finished. */
+static int hm_ui_pings(HmUi *u)
+{
+    int i, icons;
+
+    for (i = 0; i < u->servers.n; i++) if (!u->servers.s[i].hidden) hm_ping_start(&u->servers, i, u->gen);
+    icons = hm_ping_poll(&u->servers, u->gen);
+    if (icons > 0) hm_servers_save(&u->servers, u->dat_path);
+    return icons;
+}
+
+/* JoinMultiplayerScreen.init / refreshServerList: a fresh list from the file, the pings again. */
+static void hm_servers_open(HmUi *u)
+{
+    hm_servers_load(&u->servers, u->dat_path);
+    u->gen++;
+    u->selected = -1;
+    u->scroll = 0.0;
+}
+
+/* ---- geometry (JoinMultiplayerScreen: HeaderAndFooterLayout(33, 60), a list of 36 px rows 305 wide) ---- */
+
+typedef struct { int y, h, row_left, row_w, content_h, max_scroll; } HmListGeom;
+
+static void hm_servers_geom(const HmUi *u, int gw, int gh, HmListGeom *g)
+{
+    g->y = 33;
+    g->h = gh - 33 - 60;
+    g->row_w = 305;
+    g->row_left = gw / 2 - g->row_w / 2;
+    g->content_h = (hm_list_visible(&u->servers) + 1) * 36 + 4;      /* the LAN header is a row too */
+    g->max_scroll = g->content_h - g->h > 0 ? g->content_h - g->h : 0;
+}
+
+/* The top of row i (0 is the first server). */
+static int hm_row_y(const HmUi *u, const HmListGeom *g, int i)
+{
+    return g->y + 2 - (int)u->scroll + i * 36;
+}
+
+/* The row under the point, or -1; -2 for the LAN header row. */
+static int hm_servers_row_at(const HmUi *u, int gw, int gh, float mx, float my)
+{
+    HmListGeom g;
+    int i, n = hm_list_visible(&u->servers);
+
+    hm_servers_geom(u, gw, gh, &g);
+    if (mx < (float)g.row_left || mx >= (float)(g.row_left + g.row_w) || my < (float)g.y || my >= (float)(g.y + g.h)) return -1;
+    for (i = 0; i <= n; i++) {
+        int y = hm_row_y(u, &g, i);
+
+        if (my >= (float)y && my < (float)(y + 36)) return i == n ? -2 : i;
+    }
+    return -1;
+}
+
+static void hm_w_add(HmW *w, int *n, int id, int kind, int x, int y, int ww, int h, const char *label, int active)
+{
+    HmW *p;
+
+    if (*n >= HM_MAX_W) return;
+    p = &w[(*n)++];
+    memset(p, 0, sizeof(*p));
+    p->id = id; p->kind = kind; p->x = x; p->y = y; p->w = ww; p->h = h; p->active = active;
+    snprintf(p->label, sizeof(p->label), "%s", label != NULL ? label : "");
+}
+
+static const char *hm_gui_done(void) { return hc_label("gui.done", "Done"); }
+static const char *hm_gui_cancel(void) { return hc_label("gui.cancel", "Cancel"); }
+static const char *hm_gui_back(void) { return hc_label("gui.back", "Back"); }
+
+static const char *hm_pack_name(int status)
+{
+    return status == 1 ? hc_label("addServer.resourcePack.enabled", "Enabled") :
+        status == 2 ? hc_label("addServer.resourcePack.disabled", "Disabled") :
+        hc_label("addServer.resourcePack.prompt", "Prompt");
+}
+
+/* The wrapped lines of a plain message, at most maxw wide (MultiLineTextWidget). */
+static void hm_wrap_plain(const char *s, int maxw, HcLines *out)
+{
+    HcText t;
+
+    hc_text_plain_set(&t, s, hc_style_none());
+    hc_wrap(&t, maxw, 0, out);
+    hc_text_free(&t);
+}
+
+/* The widgets of a screen; returns how many. The option screens add theirs in hm_layout_options. */
+static int hm_layout_options(const HmUi *u, int gw, int gh, HmW *w);
+
+static int hm_layout(const HmUi *u, int gw, int gh, HmW *w)
+{
+    int n = 0, cx = gw / 2;
+    int vis = hm_list_visible(&u->servers);
+    int sel = u->selected >= 0 && u->selected < vis;
+
+    switch (hm_top(u)) {
+    case HM_SC_SERVERS: {
+        int fy = gh - 60 + (60 - 44) / 2, x0 = cx - 154;
+
+        hm_w_add(w, &n, HM_ID_JOIN, HM_W_BUTTON, x0, fy, 100, 20, hc_label("selectServer.select", "Join Server"), sel);
+        hm_w_add(w, &n, HM_ID_DIRECT, HM_W_BUTTON, x0 + 104, fy, 100, 20, hc_label("selectServer.direct", "Direct Connection"), 1);
+        hm_w_add(w, &n, HM_ID_ADD, HM_W_BUTTON, x0 + 208, fy, 100, 20, hc_label("selectServer.add", "Add Server"), 1);
+        hm_w_add(w, &n, HM_ID_EDIT, HM_W_BUTTON, x0, fy + 24, 74, 20, hc_label("selectServer.edit", "Edit"), sel);
+        hm_w_add(w, &n, HM_ID_DELETE, HM_W_BUTTON, x0 + 78, fy + 24, 74, 20, hc_label("selectServer.delete", "Delete"), sel);
+        hm_w_add(w, &n, HM_ID_REFRESH, HM_W_BUTTON, x0 + 156, fy + 24, 74, 20, hc_label("selectServer.refresh", "Refresh"), 1);
+        hm_w_add(w, &n, HM_ID_BACK, HM_W_BUTTON, x0 + 234, fy + 24, 74, 20, hm_gui_back(), 1);
+        break;
+    }
+    case HM_SC_DIRECT:
+        hm_w_add(w, &n, 1, HM_W_EDIT, cx - 100, 116, 200, 20, "", 1);
+        hm_w_add(w, &n, HM_ID_SELECT, HM_W_BUTTON, cx - 100, gh / 4 + 96 + 12, 200, 20, hc_label("selectServer.select", "Join Server"),
+            hm_address_valid(u->edit[0].v));
+        hm_w_add(w, &n, HM_ID_CANCEL, HM_W_BUTTON, cx - 100, gh / 4 + 120 + 12, 200, 20, hm_gui_cancel(), 1);
+        break;
+    case HM_SC_MANAGE: {
+        char lab[160];
+
+        hm_w_add(w, &n, 1, HM_W_EDIT, cx - 100, 66, 200, 20, "", 1);
+        hm_w_add(w, &n, 2, HM_W_EDIT, cx - 100, 106, 200, 20, "", 1);
+        snprintf(lab, sizeof(lab), "%s: %s", hc_label("manageServer.resourcePack", "Server Resource Packs"), hm_pack_name(u->draft_pack));
+        hm_w_add(w, &n, HM_ID_PACKS, HM_W_BUTTON, cx - 100, gh / 4 + 72, 200, 20, lab, 1);
+        hm_w_add(w, &n, HM_ID_DONE, HM_W_BUTTON, cx - 100, gh / 4 + 96 + 18, 200, 20, hm_gui_done(), hm_address_valid(u->edit[1].v));
+        hm_w_add(w, &n, HM_ID_CANCEL, HM_W_BUTTON, cx - 100, gh / 4 + 120 + 18, 200, 20, hm_gui_cancel(), 1);
+        break;
+    }
+    case HM_SC_DELETE: {
+        /* ConfirmScreen: title, message and two 150 px buttons 4 apart, 16 px under the text, all centred */
+        HcLines lines;
+        int total, y0, bx = cx - 77;
+
+        hm_wrap_plain(hm_fmt("selectServer.deleteWarning", "'%s' will be lost forever! (A long time!)",
+            sel ? u->servers.s[hm_list_nth_visible(&u->servers, u->selected)].name : "", NULL), gw - 50, &lines);
+        total = 9 + 8 + lines.n * 9 + 8 + 16 + 20;
+        y0 = (gh - total) / 2;
+        hm_w_add(w, &n, HM_ID_YES, HM_W_BUTTON, bx, y0 + 9 + 8 + lines.n * 9 + 8 + 16, 150, 20, hc_label("selectServer.deleteButton", "Delete"), 1);
+        hm_w_add(w, &n, HM_ID_NO, HM_W_BUTTON, bx + 154, y0 + 9 + 8 + lines.n * 9 + 8 + 16, 150, 20, hm_gui_cancel(), 1);
+        w[n - 2].x = cx - 152;
+        w[n - 1].x = cx + 2;
+        hc_lines_free(&lines);
+        break;
+    }
+    case HM_SC_CONNECT:
+        hm_w_add(w, &n, HM_ID_CANCEL, HM_W_BUTTON, cx - 100, gh / 4 + 120 + 12, 200, 20, hm_gui_cancel(), 1);
+        break;
+    case HM_SC_DISCONNECTED: {
+        HcLines lines;
+        int total, y0;
+
+        hm_wrap_plain(u->dc_reason.s != NULL ? u->dc_reason.s : "", gw - 50, &lines);
+        total = 29 + (lines.n * 9 + 20) + 24;
+        y0 = (gh - total) / 2;
+        hm_w_add(w, &n, HM_ID_TOMENU, HM_W_BUTTON, cx - 100, y0 + 29 + lines.n * 9 + 20 + 2, 200, 20,
+            hc_label("gui.toMenu", "Back to Server List"), 1);
+        hc_lines_free(&lines);
+        break;
+    }
+    default:
+        return hm_layout_options(u, gw, gh, w);
+    }
+    return n;
+}
+
+static int hm_widget_at(const HmW *w, int n, float mx, float my)
+{
+    int i;
+
+    for (i = n - 1; i >= 0; i--) {
+        if (mx >= (float)w[i].x && my >= (float)w[i].y && mx < (float)(w[i].x + w[i].w) && my < (float)(w[i].y + w[i].h)) return i;
+    }
+    return -1;
+}
+
+/* ---- drawing ---- */
+
+/* The part of a tiled 32 px texture (the 16 px image stretched 2x): x, y, w, h of the screen with the
+ * texture origin at (u, v) as GuiGraphics.blit(tex, x, y, u, v, w, h, 32, 32) maps it. */
+static void hm_tile(const char *name, float x, float y, float w, float h, float u, float v)
+{
+    float ty, tx, ph = fmodf(u, 32.0f), pv = fmodf(v, 32.0f);
+
+    if (ph < 0.0f) ph += 32.0f;
+    if (pv < 0.0f) pv += 32.0f;
+    for (ty = y - pv; ty < y + h; ty += 32.0f) {
+        for (tx = x - ph; tx < x + w; tx += 32.0f) {
+            float x0 = tx < x ? x : tx, y0 = ty < y ? y : ty;
+            float x1 = tx + 32.0f > x + w ? x + w : tx + 32.0f, y1 = ty + 32.0f > y + h ? y + h : ty + 32.0f;
+
+            hud_blit_sub(name, x0, y0, x1 - x0, y1 - y0, (x0 - tx) / 2.0f, (y0 - ty) / 2.0f, (x1 - x0) / 2.0f, (y1 - y0) / 2.0f,
+                0xFFFFFFFFU);
+        }
+    }
+}
+
+/* Screen.extractMenuBackground over the whole screen (the panorama and the blur under it are drawn by the renderer). */
+static void hm_background(int gw, int gh, int in_world)
+{
+    hm_tile(in_world ? "gui/inworld_menu_background" : "gui/menu_background", 0.0f, 0.0f, (float)gw, (float)gh, 0.0f, 0.0f);
+}
+
+/* AbstractSelectionList.extractListBackground and the two separators. */
+static void hm_list_frame(int gw, int y, int h, int scroll, int in_world)
+{
+    hm_tile(in_world ? "gui/inworld_menu_list_background" : "gui/menu_list_background", 0.0f, (float)y, (float)gw, (float)h,
+        (float)gw, (float)(y + h + scroll));
+}
+
+static void hm_list_separators(int gw, int y, int h, int in_world)
+{
+    int x;
+    const char *hs = in_world ? "gui/inworld_header_separator" : "gui/header_separator";
+    const char *fs = in_world ? "gui/inworld_footer_separator" : "gui/footer_separator";
+
+    for (x = 0; x < gw; x += 32) {
+        float w = x + 32 > gw ? (float)(gw - x) : 32.0f;
+
+        hud_blit_sub(hs, (float)x, (float)(y - 2), w, 2.0f, 0.0f, 0.0f, w, 2.0f, 0xFFFFFFFFU);
+        hud_blit_sub(fs, (float)x, (float)(y + h), w, 2.0f, 0.0f, 0.0f, w, 2.0f, 0xFFFFFFFFU);
+    }
+}
+
+/* AbstractScrollArea.extractScrollbar: the track and the scroller (6 wide). */
+static void hm_scrollbar(int x, int y, int h, int content_h, int scroll, int max_scroll)
+{
+    int sh, sy;
+
+    if (max_scroll <= 0) return;
+    sh = h * h / content_h;
+    if (sh < 32) sh = 32;
+    if (sh > h - 8) sh = h - 8;
+    sy = scroll * (h - sh) / max_scroll + y;
+    if (sy < y) sy = y;
+    hc_nine("gui/sprites/widget/scroller_background", 6, 32, 1, (float)x, (float)y, 6.0f, (float)h);
+    hc_nine("gui/sprites/widget/scroller", 6, 32, 1, (float)x, (float)sy, 6.0f, (float)sh);
+}
+
+static void hm_clip_rect(float x0, float y0, float x1, float y1);
+static void hm_clip_off(void);
+
+static void hm_draw_button(const HmW *w, int hover)
+{
+    HcButton b;
+
+    memset(&b, 0, sizeof(b));
+    b.x = w->x; b.y = w->y; b.w = w->w; b.h = w->h; b.label = w->label; b.active = w->active;
+    hc_button_draw(&b, hover && w->active);
+}
+
+/* AbstractSliderButton: the track (slider, lighter under the cursor), the 8 px handle at
+ * value * (width - 8) and the centred label. */
+static void hm_draw_slider(const HmW *w, int hover)
+{
+    HcText t;
+    HcStyle ls = hc_style_none();
+    int hx = w->x + (int)(w->value * (float)(w->w - 8));
+
+    hc_nine(hover ? "gui/sprites/widget/slider_highlighted" : "gui/sprites/widget/slider", 200, 20, 1, (float)w->x, (float)w->y,
+        (float)w->w, (float)w->h);
+    hc_nine(hover ? "gui/sprites/widget/slider_handle_highlighted" : "gui/sprites/widget/slider_handle", 8, 20, 2, (float)hx,
+        (float)w->y, 8.0f, (float)w->h);
+    if (!w->active) ls.color = 0xA0A0A0U;
+    hc_text_plain_set(&t, w->label, ls);
+    hc_draw_text(w->x + (w->w - hc_text_width(&t)) / 2, w->y + (w->h - 8) / 2, &t, 255, 1);
+    hc_text_free(&t);
+}
+
+/* EditBox: the field sprite (the bright one with the focus), the text, the hint when empty. */
+static void hm_draw_edit(const HmW *w, const HcEdit *e, int focused, const char *hint, int blink)
+{
+    hc_nine(focused ? "gui/sprites/widget/text_field_highlighted" : "gui/sprites/widget/text_field", 200, 20, 1, (float)w->x,
+        (float)w->y, (float)w->w, (float)w->h);
+    if (e->len == 0 && !focused && hint != NULL) {
+        hm_text(w->x + 4, w->y + (w->h - 8) / 2, hint, 0x808080U, 1);
+    } else {
+        hc_edit_draw(e, w->x + 4, w->y + (w->h - 8) / 2, w->w - 8, focused && blink);
+    }
+}
+
+/* the favicon (or unknown_server) of a server: a 32 px square */
+static void hm_server_icon(HmServer *s, int index, int x, int y)
+{
+    const char *name = "misc/unknown_server";
+    float iw = 64.0f, ih = 64.0f;
+
+    if (s->icon_rgba != NULL && hud_mesher != NULL) {
+        if (!s->icon_reg) {
+            static unsigned serial;
+
+            snprintf(s->icon_name, sizeof(s->icon_name), "server_icons/%u_%d", ++serial, index);
+            s->icon_reg = sprite_add(hud_mesher, s->icon_name, s->icon_rgba, s->icon_w, s->icon_h) != NULL;
+        }
+        if (s->icon_reg) { name = s->icon_name; iw = (float)s->icon_w; ih = (float)s->icon_h; }
+    }
+    hud_blit_sub(name, (float)x, (float)y, 32.0f, 32.0f, 0.0f, 0.0f, iw, ih, 0xFFFFFFFFU);
+}
+
+/* ServerSelectionList.OnlineServerEntry.extractContent */
+static void hm_draw_server_row(HmUi *u, HmServer *s, int index, int x, int y, int w, int hovered, float mx, float my, int nvis)
+{
+    int cx = x + 2, cy = y + 2, cw = w - 4, i, status_x = cx + cw - 10 - 5;
+    const char *icon;
+    char buf[64], b2[16];
+    HcLines lines;
+    int sw;
+    HcText st;
+    int idx;
+
+    hm_text(cx + 32 + 3, cy + 1, s->name, 0xFFFFFFU, 1);
+    hc_wrap(&s->motd, cw - 32 - 2, 0, &lines);
+    for (i = 0; i < lines.n && i < 2; i++) hc_draw_text(cx + 32 + 3, cy + 12 + 9 * i, &lines.line[i], 255, 1);
+    hc_lines_free(&lines);
+    hm_server_icon(s, index, cx, cy);
+    switch (s->state) {
+    case HM_STATE_PINGING: {
+        int k = (int)((long)(u->ms / 100.0) + index * 2) & 7;
+
+        if (k > 4) k = 8 - k;
+        snprintf(buf, sizeof(buf), "gui/sprites/server_list/pinging_%d", k + 1);
+        icon = buf;
+        break;
+    }
+    case HM_STATE_INCOMPATIBLE: icon = "gui/sprites/server_list/incompatible"; break;
+    case HM_STATE_UNREACHABLE: icon = "gui/sprites/server_list/unreachable"; break;
+    case HM_STATE_SUCCESSFUL:
+        idx = s->ping < 150 ? 5 : s->ping < 300 ? 4 : s->ping < 600 ? 3 : s->ping < 1000 ? 2 : 1;
+        snprintf(buf, sizeof(buf), "gui/sprites/server_list/ping_%d", idx);
+        icon = buf;
+        break;
+    default: icon = "gui/sprites/server_list/ping_1"; break;
+    }
+    hud_blit_sub(icon, (float)status_x, (float)cy, 10.0f, 8.0f, 0.0f, 0.0f, 10.0f, 8.0f, 0xFFFFFFFFU);
+    /* the status text: the player count (gray numbers, dark gray slash), or the version in red */
+    memset(&st, 0, sizeof(st));
+    if (s->state == HM_STATE_INCOMPATIBLE) {
+        hc_add_literal(&st, s->version, (int)strlen(s->version), (HcStyle){0xFF5555U, 0, 0});
+    } else if (s->state == HM_STATE_SUCCESSFUL || s->state == HM_STATE_INCOMPATIBLE) {
+        snprintf(b2, sizeof(b2), "%d", s->online);
+        hc_text_put(&st, b2, (int)strlen(b2), 0xAAAAAAU, 0U);
+        hc_text_put(&st, "/", 1, 0x555555U, 0U);
+        snprintf(b2, sizeof(b2), "%d", s->max);
+        hc_text_put(&st, b2, (int)strlen(b2), 0xAAAAAAU, 0U);
+    }
+    if (s->state == HM_STATE_SUCCESSFUL && !s->has_players) {
+        hc_text_free(&st);
+        hc_text_plain_set(&st, hc_label("multiplayer.status.unknown", "???"), (HcStyle){0x555555U, 0, 0});
+    }
+    if (st.len > 0) {
+        sw = hc_text_width(&st);
+        hc_draw_text(status_x - sw - 5, cy + 1, &st, 255, 1);
+    }
+    hc_text_free(&st);
+    if (hovered) {
+        int rx = (int)mx - cx, ry = (int)my - cy;
+
+        hud_fill((float)cx, (float)cy, (float)(cx + 32), (float)(cy + 32), 0xA0909090U);
+        hud_sprite_at(rx >= 16 && rx < 32 && ry >= 0 && ry < 32 ? "gui/sprites/server_list/join_highlighted" : "gui/sprites/server_list/join",
+            (float)cx, (float)cy);
+        if (index > 0) {
+            hud_sprite_at(rx >= 0 && rx < 16 && ry >= 0 && ry < 16 ? "gui/sprites/server_list/move_up_highlighted" :
+                "gui/sprites/server_list/move_up", (float)cx, (float)cy);
+        }
+        if (index < nvis - 1) {
+            hud_sprite_at(rx >= 0 && rx < 16 && ry >= 16 && ry < 32 ? "gui/sprites/server_list/move_down_highlighted" :
+                "gui/sprites/server_list/move_down", (float)cx, (float)cy);
+        }
+    }
+}
+
+/* JoinMultiplayerScreen with the ServerSelectionList. */
+static void hm_draw_servers(HmUi *u, int gw, int gh, float mx, float my)
+{
+    HmListGeom g;
+    int i, nvis = hm_list_visible(&u->servers), hover = hm_servers_row_at(u, gw, gh, mx, my);
+
+    hm_servers_geom(u, gw, gh, &g);
+    hm_text_c(gw / 2, 12, hc_label("multiplayer.title", "Play Multiplayer"), 0xFFFFFFU);
+    hm_list_frame(gw, g.y, g.h, (int)u->scroll, u->in_world);
+    hm_clip_rect(0.0f, (float)g.y, (float)gw, (float)(g.y + g.h));
+    for (i = 0; i < nvis; i++) {
+        int y = hm_row_y(u, &g, i), si = hm_list_nth_visible(&u->servers, i);
+
+        if (y + 36 < g.y || y > g.y + g.h) continue;
+        if (i == u->selected) {
+            hud_fill((float)g.row_left, (float)y, (float)(g.row_left + g.row_w), (float)(y + 36), 0xFFFFFFFFU);
+            hud_fill((float)(g.row_left + 1), (float)(y + 1), (float)(g.row_left + g.row_w - 1), (float)(y + 35), 0xFF000000U);
+        }
+        hm_draw_server_row(u, &u->servers.s[si], i, g.row_left, y, g.row_w, hover == i, mx, my, nvis);
+    }
+    {
+        /* the LAN header row: the scanning line with the loading dots (LoadingDotsText) */
+        int y = hm_row_y(u, &g, nvis);
+        const char *lab = hc_label("lanServer.scanning", "Scanning for games on your local network");
+        static const char *dots[4] = {"O o o", "o O o", "o o O", "o O o"};
+        int w1 = hm_text_w(lab), cxm = g.row_left + 2 + (g.row_w - 4) / 2;
+
+        hm_text(cxm - w1 / 2, y + 2 + 6, lab, 0xFFFFFFU, 1);
+        hm_text_c(cxm, y + 2 + 6 + 9, dots[((long)(u->ms / 300.0)) & 3], 0xAAAAAAU);
+    }
+    hm_clip_off();
+    hm_list_separators(gw, g.y, g.h, u->in_world);
+    hm_scrollbar(g.row_left + g.row_w + 6 + 2, g.y, g.h, g.content_h, (int)u->scroll, g.max_scroll);
+}
+
+/* the stack of lines of the pause screens' sub menus' text, title at the top */
+static void hm_draw_title(int gw, const char *title, int y)
+{
+    hm_text_c(gw / 2, y, title, 0xFFFFFFU);
+}
+
+static void hm_draw_screens_basic(HmUi *u, const HmW *w, int nw, int gw, int gh, float mx, float my, int blink)
+{
+    int top = hm_top(u), cx = gw / 2, i, hover = hm_widget_at(w, nw, mx, my);
+
+    switch (top) {
+    case HM_SC_DIRECT:
+        hm_draw_title(gw, hc_label("selectServer.direct", "Direct Connection"), 20);
+        hm_text(cx - 100 + 1, 100, hc_label("manageServer.enterIp", "Server Address"), 0xA0A0A0U, 1);
+        break;
+    case HM_SC_MANAGE:
+        hm_draw_title(gw, u->editing >= 0 ? hc_label("manageServer.edit.title", "Edit Server Info") :
+            hc_label("manageServer.add.title", "Add Server"), 17);
+        hm_text(cx - 100 + 1, 53, hc_label("manageServer.enterName", "Server Name"), 0xA0A0A0U, 1);
+        hm_text(cx - 100 + 1, 94, hc_label("manageServer.enterIp", "Server Address"), 0xA0A0A0U, 1);
+        break;
+    case HM_SC_DELETE: {
+        HcLines lines;
+        int total, y0;
+
+        hm_wrap_plain(hm_fmt("selectServer.deleteWarning", "'%s' will be lost forever! (A long time!)",
+            u->selected >= 0 ? u->servers.s[hm_list_nth_visible(&u->servers, u->selected)].name : "", NULL), gw - 50, &lines);
+        total = 9 + 8 + lines.n * 9 + 8 + 16 + 20;
+        y0 = (gh - total) / 2;
+        hm_text_c(cx, y0, hc_label("selectServer.deleteQuestion", "Are you sure you want to remove this server?"), 0xFFFFFFU);
+        for (i = 0; i < lines.n; i++) {
+            hc_draw_text(cx - hc_text_width(&lines.line[i]) / 2, y0 + 9 + 8 + i * 9, &lines.line[i], 255, 1);
+        }
+        hc_lines_free(&lines);
+        break;
+    }
+    case HM_SC_CONNECT:
+        hm_text_c(cx, gh / 2 - 50, u->status, 0xFFFFFFU);
+        break;
+    case HM_SC_DISCONNECTED: {
+        HcLines lines;
+        int total, y0;
+
+        hm_wrap_plain(u->dc_reason.s != NULL ? u->dc_reason.s : "", gw - 50, &lines);
+        total = 29 + (lines.n * 9 + 20) + 24;
+        y0 = (gh - total) / 2;
+        hm_text_c(cx, y0 + 10, u->dc_title, 0xFFFFFFU);
+        for (i = 0; i < lines.n; i++) {
+            hc_draw_text(cx - hc_text_width(&lines.line[i]) / 2, y0 + 29 + 10 + i * 9, &lines.line[i], 255, 1);
+        }
+        hc_lines_free(&lines);
+        break;
+    }
+    default: break;
+    }
+    for (i = 0; i < nw; i++) {
+        if (w[i].kind == HM_W_BUTTON) hm_draw_button(&w[i], hover == i);
+        else if (w[i].kind == HM_W_SLIDER) hm_draw_slider(&w[i], hover == i || u->drag_slider == w[i].id);
+        else if (w[i].kind == HM_W_EDIT) {
+            int ei = w[i].id - 1;
+
+            hm_draw_edit(&w[i], &u->edit[ei], u->focus == ei, top == HM_SC_MANAGE && ei == 0 ?
+                hc_label("selectServer.defaultName", "Minecraft Server") : NULL, blink);
+        }
+    }
+}
+
+/* ---- options.txt (Options): the settings of the screens, kept as in the game's options file ---- */
+
+enum { HO_BOOL, HO_INT, HO_PCT, HO_DBL, HO_ENUM };
+enum { HF_GENERIC, HF_PCT, HF_PCT_OFF, HF_CHUNKS, HF_BLOCKS, HF_FOV, HF_FPS, HF_GAMMA, HF_GUISCALE, HF_MULT, HF_SENS,
+    HF_INT_OFF, HF_BIOME, HF_CHAT_DELAY, HF_FADE, HF_PX_W, HF_PX_H, HF_CHAT_SCALE, HF_ANISO, HF_CHATOP, HF_HOLD };
+
+typedef struct {
+    const char *key;             /* the key in options.txt */
+    const char *lang;            /* the caption */
+    int kind, fmt;
+    double min, max, def, step;
+    const char *ids;             /* HO_ENUM: the saved text of each value, '|' separated */
+    const char *vlang;           /* HO_ENUM: the lang key of each value */
+    int quoted;                  /* HO_ENUM saved as a JSON string */
+    double v;
+} HmOpt;
+
+#define HO_B(K, L, D) {K, L, HO_BOOL, HF_GENERIC, 0, 1, D, 1, NULL, NULL, 0, D}
+#define HO_I(K, L, F, MN, MX, D) {K, L, HO_INT, F, MN, MX, D, 1, NULL, NULL, 0, D}
+#define HO_P(K, L, F, D) {K, L, HO_PCT, F, 0, 1, D, 0, NULL, NULL, 0, D}
+#define HO_D(K, L, F, MN, MX, D, S) {K, L, HO_DBL, F, MN, MX, D, S, NULL, NULL, 0, D}
+#define HO_E(K, L, IDS, VL, D, Q) {K, L, HO_ENUM, HF_GENERIC, 0, 0, D, 1, IDS, VL, Q, D}
+
+static HmOpt hm_opts[] = {
+    HO_I("fov", "options.fov", HF_FOV, 30, 110, 70),
+    HO_I("renderDistance", "options.renderDistance", HF_CHUNKS, 2, 32, 12),
+    HO_I("simulationDistance", "options.simulationDistance", HF_CHUNKS, 5, 32, 12),
+    HO_P("mouseSensitivity", "options.sensitivity", HF_SENS, 0.5),
+    HO_I("guiScale", "options.guiScale", HF_GUISCALE, 0, 8, 0),
+    HO_I("maxFps", "options.framerateLimit", HF_FPS, 10, 260, 120),
+    HO_B("enableVsync", "options.vsync", 1),
+    HO_E("inactivityFpsLimit", "options.inactivityFpsLimit", "minimized|afk", "options.inactivityFpsLimit.minimized|options.inactivityFpsLimit.afk", 1, 1),
+    HO_B("fullscreen", "options.fullscreen", 0),
+    HO_B("exclusiveFullscreen", "options.exclusiveFullscreen", 0),
+    HO_P("gamma", "options.gamma", HF_GAMMA, 0.5),
+    HO_B("macFullscreenMenuVisibility", "options.macFullscreenMenuVisibility", 0),
+    HO_E("graphicsPreset", "options.graphics.preset", "fast|fancy|fabulous|custom", "options.graphics.fast|options.graphics.fancy|options.graphics.fabulous|options.graphics.custom", 1, 1),
+    HO_I("biomeBlendRadius", "options.biomeBlendRadius", HF_BIOME, 0, 7, 2),
+    HO_E("prioritizeChunkUpdates", "options.prioritizeChunkUpdates", "0|1|2", "options.prioritizeChunkUpdates.none|options.prioritizeChunkUpdates.byPlayer|options.prioritizeChunkUpdates.nearby", 0, 0),
+    HO_B("ao", "options.ao", 1),
+    HO_E("renderClouds", "options.renderClouds", "off|fast|fancy", "options.off|options.clouds.fast|options.clouds.fancy", 2, 1),
+    HO_E("particles", "options.particles", "0|1|2", "options.particles.all|options.particles.decreased|options.particles.minimal", 0, 0),
+    HO_I("mipmapLevels", "options.mipmapLevels", HF_INT_OFF, 0, 4, 4),
+    HO_B("entityShadows", "options.entityShadows", 1),
+    HO_D("entityDistanceScaling", "options.entityDistanceScaling", HF_PCT, 0.5, 5.0, 1.0, 0.25),
+    HO_I("menuBackgroundBlurriness", "options.accessibility.menu_background_blurriness", HF_INT_OFF, 0, 10, 5),
+    HO_I("cloudRange", "options.renderCloudsDistance", HF_CHUNKS, 2, 128, 128),
+    HO_B("cutoutLeaves", "options.cutoutLeaves", 1),
+    HO_B("improvedTransparency", "options.improvedTransparency", 0),
+    HO_E("textureFiltering", "options.textureFiltering", "0|1|2", "options.textureFiltering.none|options.textureFiltering.rgss|options.textureFiltering.anisotropic", 0, 0),
+    HO_I("maxAnisotropyBit", "options.maxAnisotropy", HF_ANISO, 1, 3, 1),
+    HO_I("weatherRadius", "options.weatherRadius", HF_BLOCKS, 3, 10, 10),
+    HO_B("showAutosaveIndicator", "options.autosaveIndicator", 1),
+    HO_B("vignette", "options.vignette", 1),
+    HO_E("attackIndicator", "options.attackIndicator", "0|1|2", "options.off|options.attack.crosshair|options.attack.hotbar", 1, 0),
+    HO_D("chunkSectionFadeInTime", "options.chunkFade", HF_FADE, 0.0, 2.0, 0.75, 0.05),
+    /* sounds */
+    HO_P("soundCategory_master", "soundCategory.master", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_music", "soundCategory.music", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_record", "soundCategory.record", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_weather", "soundCategory.weather", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_block", "soundCategory.block", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_hostile", "soundCategory.hostile", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_neutral", "soundCategory.neutral", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_player", "soundCategory.player", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_ambient", "soundCategory.ambient", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_voice", "soundCategory.voice", HF_PCT_OFF, 1.0),
+    HO_P("soundCategory_ui", "soundCategory.ui", HF_PCT_OFF, 1.0),
+    HO_E("soundDevice", "options.audioDevice", "|", "options.audioDevice.default|options.audioDevice.default", 0, 1),
+    HO_B("showSubtitles", "options.showSubtitles", 0),
+    HO_B("directionalAudio", "options.directionalAudio", 0),
+    HO_E("musicFrequency", "options.music_frequency", "default|frequent|constant", "options.music_frequency.default|options.music_frequency.frequent|options.music_frequency.constant", 0, 1),
+    HO_E("musicToast", "options.musicToast", "never|pause_menu|pause_menu_and_toast", "options.musicToast.never|options.musicToast.pauseMenu|options.musicToast.pauseMenuAndToast", 2, 1),
+    /* chat */
+    HO_E("chatVisibility", "options.chat.visibility", "0|1|2", "options.chat.visibility.full|options.chat.visibility.system|options.chat.visibility.hidden", 0, 0),
+    HO_B("chatColors", "options.chat.color", 1),
+    HO_B("chatLinks", "options.chat.links", 1),
+    HO_B("chatLinksPrompt", "options.chat.links.prompt", 1),
+    HO_P("chatOpacity", "options.chat.opacity", HF_CHATOP, 1.0),
+    HO_P("textBackgroundOpacity", "options.accessibility.text_background_opacity", HF_PCT, 0.5),
+    HO_P("chatScale", "options.chat.scale", HF_CHAT_SCALE, 1.0),
+    HO_P("chatLineSpacing", "options.chat.line_spacing", HF_PCT, 0.0),
+    HO_D("chatDelay", "options.chat.delay", HF_CHAT_DELAY, 0.0, 6.0, 0.0, 0.1),
+    HO_P("chatWidth", "options.chat.width", HF_PX_W, 1.0),
+    HO_P("chatHeightFocused", "options.chat.height.focused", HF_PX_H, 1.0),
+    HO_P("chatHeightUnfocused", "options.chat.height.unfocused", HF_PX_H, 0.4375),
+    HO_E("narrator", "options.narrator", "0|1|2|3", "options.narrator.off|options.narrator.all|options.narrator.chat|options.narrator.system", 0, 0),
+    HO_B("autoSuggestions", "options.autoSuggestCommands", 1),
+    HO_B("hideMatchedNames", "options.hideMatchedNames", 1),
+    HO_B("reducedDebugInfo", "options.reducedDebugInfo", 0),
+    HO_B("onlyShowSecureChat", "options.onlyShowSecureChat", 0),
+    HO_B("saveChatDrafts", "options.chat.drafts", 0),
+    /* accessibility */
+    HO_B("highContrast", "options.accessibility.high_contrast", 0),
+    HO_B("backgroundForChatOnly", "options.accessibility.text_background", 1),
+    HO_D("notificationDisplayTime", "options.notifications.display_time", HF_MULT, 0.5, 10.0, 1.0, 0.1),
+    HO_B("bobView", "options.viewBobbing", 1),
+    HO_P("screenEffectScale", "options.screenEffectScale", HF_PCT_OFF, 1.0),
+    HO_P("fovEffectScale", "options.fovEffectScale", HF_PCT_OFF, 1.0),
+    HO_P("darknessEffectScale", "options.darknessEffectScale", HF_PCT_OFF, 1.0),
+    HO_P("damageTiltStrength", "options.damageTiltStrength", HF_PCT_OFF, 1.0),
+    HO_P("glintSpeed", "options.glintSpeed", HF_PCT_OFF, 0.5),
+    HO_P("glintStrength", "options.glintStrength", HF_PCT_OFF, 0.75),
+    HO_B("hideLightningFlashes", "options.hideLightningFlashes", 0),
+    HO_B("darkMojangStudiosBackground", "options.darkMojangStudiosBackgroundColor", 0),
+    HO_P("panoramaScrollSpeed", "options.accessibility.panorama_speed", HF_PCT, 1.0),
+    HO_B("hideSplashTexts", "options.hideSplashTexts", 0),
+    HO_B("narratorHotkey", "options.accessibility.narrator_hotkey", 1),
+    HO_B("rotateWithMinecart", "options.rotateWithMinecart", 0),
+    HO_B("highContrastBlockOutline", "options.accessibility.high_contrast_block_outline", 0),
+    /* skin customisation */
+    HO_B("modelPart_cape", "options.modelPart.cape", 1),
+    HO_B("modelPart_jacket", "options.modelPart.jacket", 1),
+    HO_B("modelPart_left_sleeve", "options.modelPart.left_sleeve", 1),
+    HO_B("modelPart_right_sleeve", "options.modelPart.right_sleeve", 1),
+    HO_B("modelPart_left_pants_leg", "options.modelPart.left_pants_leg", 1),
+    HO_B("modelPart_right_pants_leg", "options.modelPart.right_pants_leg", 1),
+    HO_B("modelPart_hat", "options.modelPart.hat", 1),
+    HO_E("mainHand", "options.mainHand", "left|right", "options.mainHand.left|options.mainHand.right", 1, 1),
+    /* mouse and controls */
+    HO_D("mouseWheelSensitivity", "options.mouseWheelSensitivity", HF_MULT, 0.01, 10.0, 1.0, 0.01),
+    HO_B("discrete_mouse_scroll", "options.discrete_mouse_scroll", 0),
+    HO_B("invertXMouse", "options.invertMouseX", 0),
+    HO_B("invertYMouse", "options.invertMouseY", 0),
+    HO_B("allowCursorChanges", "options.allowCursorChanges", 1),
+    HO_E("toggleCrouch", "key.sneak", "false|true", "options.key.hold|options.key.toggle", 0, 0),
+    HO_E("toggleSprint", "key.sprint", "false|true", "options.key.hold|options.key.toggle", 0, 0),
+    HO_E("toggleAttack", "key.attack", "false|true", "options.key.hold|options.key.toggle", 0, 0),
+    HO_E("toggleUse", "key.use", "false|true", "options.key.hold|options.key.toggle", 0, 0),
+    HO_B("autoJump", "options.autoJump", 0),
+    HO_I("sprintWindow", "options.sprintWindow", HF_GENERIC, 0, 10, 7),
+    HO_B("quitShortcuts", "options.quitShortcuts", 1),
+    HO_B("ctrlClickEmulatesRightClick", "options.ctrlClickEmulatesRightClick", 0),
+    HO_B("operatorItemsTab", "options.operatorItemsTab", 0),
+};
+#define HM_NOPTS ((int)(sizeof(hm_opts) / sizeof(hm_opts[0])))
+
+static char hm_last_server[256];     /* lastServer: the address of the last Direct Connection */
+
+static HmOpt *hm_opt_find(const char *key)
+{
+    int i;
+
+    for (i = 0; i < HM_NOPTS; i++) if (strcmp(hm_opts[i].key, key) == 0) return &hm_opts[i];
+    return NULL;
+}
+
+static double hm_opt(const char *key)
+{
+    const HmOpt *o = hm_opt_find(key);
+
+    return o != NULL ? o->v : 0.0;
+}
+
+static int hm_enum_count(const HmOpt *o)
+{
+    int n = 1;
+    const char *p;
+
+    for (p = o->ids; *p != '\0'; p++) if (*p == '|') n++;
+    return n;
+}
+
+/* The k-th '|' separated piece of list, copied into out. */
+static void hm_piece(const char *list, int k, char *out, size_t size)
+{
+    const char *p = list, *e;
+
+    while (k-- > 0) { p = strchr(p, '|'); if (p == NULL) { out[0] = '\0'; return; } p++; }
+    e = strchr(p, '|');
+    snprintf(out, size, "%.*s", e != NULL ? (int)(e - p) : (int)strlen(p), p);
+}
+
+static void hm_opts_defaults(void)
+{
+    int i;
+
+    for (i = 0; i < HM_NOPTS; i++) hm_opts[i].v = hm_opts[i].def;
+    hm_last_server[0] = '\0';
+}
+
+/* Options.load: "key:value" lines; a value that does not parse is left at its default (the game
+ * logs and keeps going), JSON strings may be quoted, a boolean is true or false. */
+static void hm_opts_parse(const char *text)
+{
+    const char *p = text;
+
+    while (*p != '\0') {
+        const char *e = strchr(p, '\n'), *colon;
+        char line[600], key[128], val[400];
+        size_t n = e != NULL ? (size_t)(e - p) : strlen(p);
+        HmOpt *o;
+
+        if (n >= sizeof(line)) n = sizeof(line) - 1U;
+        memcpy(line, p, n);
+        line[n] = '\0';
+        if (n > 0U && line[n - 1U] == '\r') line[n - 1U] = '\0';
+        p = e != NULL ? e + 1 : p + strlen(p);
+        colon = strchr(line, ':');
+        if (colon == NULL) continue;
+        snprintf(key, sizeof(key), "%.*s", (int)(colon - line), line);
+        snprintf(val, sizeof(val), "%s", colon + 1);
+        if (strcmp(key, "lastServer") == 0) { snprintf(hm_last_server, sizeof(hm_last_server), "%s", val); continue; }
+        o = hm_opt_find(key);
+        if (o == NULL) continue;
+        if (val[0] == '"') {
+            size_t l = strlen(val);
+
+            if (l >= 2U && val[l - 1U] == '"') { val[l - 1U] = '\0'; memmove(val, val + 1, l - 1U); }
+        }
+        if (o->kind == HO_BOOL) {
+            if (strcmp(val, "true") == 0) o->v = 1;
+            else if (strcmp(val, "false") == 0) o->v = 0;
+        } else if (o->kind == HO_ENUM) {
+            int k, nv = hm_enum_count(o);
+
+            for (k = 0; k < nv; k++) {
+                char id[64];
+
+                hm_piece(o->ids, k, id, sizeof(id));
+                if (strcmp(id, val) == 0) { o->v = k; break; }
+            }
+            if (k == nv && strcmp(val, "true") == 0) o->v = 2;      /* the old boolean clouds: fancy */
+        } else {
+            char *end;
+            double d = strtod(val, &end);
+
+            if (end != val && *end == '\0') {
+                if (d < o->min) d = o->min;
+                if (d > o->max) d = o->max;
+                o->v = d;
+            }
+        }
+    }
+}
+
+/* Java's Double.toString for the values the options hold: at least one decimal, no exponent. */
+static void hm_double_text(double d, char *out, size_t size)
+{
+    snprintf(out, size, "%.6f", d);
+    {
+        char *dot = strchr(out, '.'), *end = out + strlen(out) - 1;
+
+        if (dot != NULL) {
+            while (end > dot + 1 && *end == '0') *end-- = '\0';
+        }
+    }
+}
+
+/* The text of options.txt. */
+static size_t hm_opts_text(char *out, size_t size)
+{
+    size_t n = 0;
+    int i;
+
+    for (i = 0; i < HM_NOPTS && n + 200U < size; i++) {
+        const HmOpt *o = &hm_opts[i];
+        char val[64], id[64];
+
+        if (o->kind == HO_BOOL) snprintf(val, sizeof(val), "%s", o->v != 0.0 ? "true" : "false");
+        else if (o->kind == HO_INT) snprintf(val, sizeof(val), "%d", (int)o->v);
+        else if (o->kind == HO_ENUM) {
+            hm_piece(o->ids, (int)o->v, id, sizeof(id));
+            snprintf(val, sizeof(val), o->quoted ? "\"%s\"" : "%s", id);
+        } else hm_double_text(o->v, val, sizeof(val));
+        n += (size_t)snprintf(out + n, size - n, "%s:%s\n", o->key, val);
+    }
+    if (hm_last_server[0] != '\0') n += (size_t)snprintf(out + n, size - n, "lastServer:%s\n", hm_last_server);
+    return n;
+}
+
+static int hm_opts_load(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    char *buf;
+    long n;
+
+    hm_opts_defaults();
+    if (f == NULL) return 0;
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0 || n > 1024L * 1024L) { fclose(f); return 0; }
+    buf = malloc((size_t)n + 1U);
+    if (buf == NULL) { fclose(f); return 0; }
+    n = (long)fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    buf[n] = '\0';
+    hm_opts_parse(buf);
+    free(buf);
+    return 1;
+}
+
+static int hm_opts_save(const char *path)
+{
+    char *buf = malloc(64U * 1024U);
+    size_t n;
+    FILE *f;
+    char tmp[1100];
+    int ok;
+
+    if (buf == NULL) return -1;
+    n = hm_opts_text(buf, 64U * 1024U);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(tmp, "wb");
+    if (f == NULL) { free(buf); return -1; }
+    ok = fwrite(buf, 1, n, f) == n;
+    ok = fclose(f) == 0 && ok;
+    free(buf);
+    if (!ok) { remove(tmp); return -1; }
+    return rename(tmp, path) == 0 ? 0 : -1;
+}
+
+/* The text of a button of an option: the caption and the value as the OptionInstance shows them
+ * ("Name: value"). */
+static void hm_opt_label(const HmOpt *o, char *out, size_t size)
+{
+    const char *cap = hc_label(o->lang, o->lang);
+    char val[96], k[64];
+    int iv = (int)(o->v + (o->v < 0 ? -0.5 : 0.5));
+    double v = o->v;
+
+    switch (o->kind == HO_ENUM ? -1 : o->kind == HO_BOOL ? -2 : o->fmt) {
+    case -1: {
+        char vl[96];
+
+        hm_piece(o->vlang, (int)o->v, vl, sizeof(vl));
+        snprintf(val, sizeof(val), "%s", hc_label(vl, vl));
+        break;
+    }
+    case -2: snprintf(val, sizeof(val), "%s", hc_label(v != 0.0 ? "options.on" : "options.off", v != 0.0 ? "ON" : "OFF")); break;
+    case HF_PCT: snprintf(out, size, "%s", hm_fmt("options.percent_value", "%s: %s%%", cap, (snprintf(k, sizeof(k), "%d", (int)(v * 100.0 + 0.5)), k))); return;
+    case HF_CHATOP: snprintf(out, size, "%s", hm_fmt("options.percent_value", "%s: %s%%", cap, (snprintf(k, sizeof(k), "%d", (int)((v * 0.9 + 0.1) * 100.0 + 0.5)), k))); return;
+    case HF_PCT_OFF:
+        if (v <= 0.0) { snprintf(out, size, "%s", hm_fmt("options.off.composed", "%s: OFF", cap, NULL)); return; }
+        snprintf(out, size, "%s", hm_fmt("options.percent_value", "%s: %s%%", cap, (snprintf(k, sizeof(k), "%d", (int)(v * 100.0 + 0.5)), k)));
+        return;
+    case HF_CHAT_SCALE:
+        if (v <= 0.0) { snprintf(out, size, "%s", hm_fmt("options.off.composed", "%s: OFF", cap, NULL)); return; }
+        snprintf(out, size, "%s", hm_fmt("options.percent_value", "%s: %s%%", cap, (snprintf(k, sizeof(k), "%d", (int)(v * 100.0 + 0.5)), k)));
+        return;
+    case HF_CHUNKS: snprintf(k, sizeof(k), "%d", iv); snprintf(val, sizeof(val), "%s", hm_fmt("options.chunks", "%s Chunks", k, NULL)); break;
+    case HF_BLOCKS: snprintf(k, sizeof(k), "%d", iv); snprintf(val, sizeof(val), "%s", hm_fmt("options.blocks", "%s Blocks", k, NULL)); break;
+    case HF_FOV:
+        if (iv == 70) snprintf(val, sizeof(val), "%s", hc_label("options.fov.min", "Normal"));
+        else if (iv == 110) snprintf(val, sizeof(val), "%s", hc_label("options.fov.max", "Quake Pro"));
+        else snprintf(val, sizeof(val), "%d", iv);
+        break;
+    case HF_FPS:
+        if (iv >= 260) snprintf(val, sizeof(val), "%s", hc_label("options.framerateLimit.max", "Unlimited"));
+        else { snprintf(k, sizeof(k), "%d", iv); snprintf(val, sizeof(val), "%s", hm_fmt("options.framerate", "%s fps", k, NULL)); }
+        break;
+    case HF_GAMMA: {
+        int p = (int)(v * 100.0 + 0.5);
+
+        if (p == 0) snprintf(val, sizeof(val), "%s", hc_label("options.gamma.min", "Moody"));
+        else if (p == 50) snprintf(val, sizeof(val), "%s", hc_label("options.gamma.default", "Default"));
+        else if (p == 100) snprintf(val, sizeof(val), "%s", hc_label("options.gamma.max", "Bright"));
+        else snprintf(val, sizeof(val), "+%d%%", p);
+        break;
+    }
+    case HF_GUISCALE:
+        if (iv == 0) snprintf(val, sizeof(val), "%s", hc_label("options.guiScale.auto", "Auto"));
+        else snprintf(val, sizeof(val), "%d", iv);
+        break;
+    case HF_MULT: snprintf(k, sizeof(k), "%.1f", v); snprintf(val, sizeof(val), "%s", hm_fmt("options.multiplier", "%sx", k, NULL)); break;
+    case HF_SENS:
+        if (v <= 0.0) snprintf(val, sizeof(val), "%s", hc_label("options.sensitivity.min", "*yawn*"));
+        else if (v >= 1.0) snprintf(val, sizeof(val), "%s", hc_label("options.sensitivity.max", "HYPERSPEED!!!"));
+        else snprintf(val, sizeof(val), "%d%%", (int)(v * 200.0 + 0.5));
+        break;
+    case HF_INT_OFF:
+        if (iv == 0) snprintf(val, sizeof(val), "%s", hc_label("options.off", "OFF"));
+        else snprintf(val, sizeof(val), "%d", iv);
+        break;
+    case HF_BIOME: {
+        char kk[64];
+
+        snprintf(kk, sizeof(kk), "options.biomeBlendRadius.%d", iv * 2 + 1);
+        snprintf(out, size, "%s", hm_fmt("options.generic_value", "%s: %s", cap, hc_label(kk, kk)));
+        return;
+    }
+    case HF_CHAT_DELAY:
+        if (v <= 0.0) { snprintf(out, size, "%s", hc_label("options.chat.delay_none", "Chat Delay: None")); return; }
+        snprintf(k, sizeof(k), "%.1f", v);
+        snprintf(out, size, "%s", hm_fmt("options.chat.delay", "Chat Delay: %s second(s)", k, NULL));
+        return;
+    case HF_FADE:
+        if (v <= 0.0) { snprintf(out, size, "%s", hc_label("options.chunkFade.none", "Chunk Fade: None")); return; }
+        snprintf(k, sizeof(k), "%.2f", v);
+        snprintf(out, size, "%s", hm_fmt("options.chunkFade.seconds", "Chunk Fade: %s second(s)", k, NULL));
+        return;
+    case HF_PX_W:
+    case HF_PX_H: {
+        int px = o->fmt == HF_PX_W ? (int)(v * 280.0 + 40.0) : (int)(v * 160.0 + 20.0);
+
+        snprintf(k, sizeof(k), "%d", px);
+        snprintf(out, size, "%s", hm_fmt("options.pixel_value", "%s: %spx", cap, k));
+        return;
+    }
+    case HF_ANISO: snprintf(val, sizeof(val), "%dx", 1 << iv); break;
+    default: snprintf(val, sizeof(val), "%d", iv); break;
+    }
+    snprintf(out, size, "%s", hm_fmt("options.generic_value", "%s: %s", cap, val));
+}
+
+static float hm_opt_slider_value(const HmOpt *o)
+{
+    double t = o->max > o->min ? (o->v - o->min) / (o->max - o->min) : 0.0;
+
+    return (float)(t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t);
+}
+
+/* A slider moved to t (0..1): the value snaps to the step of an integer or stepped option. */
+static void hm_opt_set_slider(HmOpt *o, double t)
+{
+    double v;
+
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    v = o->min + t * (o->max - o->min);
+    if (o->kind == HO_INT) v = floor(v + 0.5);
+    else if (o->step > 0.0 && o->kind == HO_DBL) v = o->min + floor((v - o->min) / o->step + 0.5) * o->step;
+    if (v < o->min) v = o->min;
+    if (v > o->max) v = o->max;
+    o->v = v;
+}
+
+static int hm_opt_is_slider(const HmOpt *o)
+{
+    return o->kind == HO_INT || o->kind == HO_PCT || o->kind == HO_DBL;
+}
+
+/* ---- the option pages ---- */
+
+enum { HP_VIDEO, HP_SOUND, HP_CHAT, HP_ACCESS, HP_SKIN, HP_MOUSE, HP_CONTROLS, HP_COUNT };
+
+/* "H:key" a header, "B:key" a full width option, "@name" a plain button, else an option key; options pair up two per row. */
+static const char *const hm_page_video[] = {
+    "H:options.video.display.header", "maxFps", "enableVsync", "inactivityFpsLimit", "guiScale", "fullscreen", "exclusiveFullscreen", "gamma",
+    "macFullscreenMenuVisibility", "H:options.video.quality.header", "B:graphicsPreset",
+    "biomeBlendRadius", "renderDistance", "prioritizeChunkUpdates", "simulationDistance", "ao", "renderClouds", "particles", "mipmapLevels",
+    "entityShadows", "entityDistanceScaling", "menuBackgroundBlurriness", "cloudRange", "cutoutLeaves", "improvedTransparency",
+    "textureFiltering", "maxAnisotropyBit", "weatherRadius", "H:options.video.preferences.header", "showAutosaveIndicator", "vignette",
+    "attackIndicator", "chunkSectionFadeInTime", NULL
+};
+static const char *const hm_page_sound[] = {
+    "B:soundCategory_master", "soundCategory_music", "soundCategory_record", "soundCategory_weather", "soundCategory_block",
+    "soundCategory_hostile", "soundCategory_neutral", "soundCategory_player", "soundCategory_ambient", "soundCategory_voice",
+    "soundCategory_ui", "B:soundDevice", "showSubtitles", "directionalAudio", "musicFrequency", "musicToast", NULL
+};
+static const char *const hm_page_chat[] = {
+    "chatVisibility", "chatColors", "chatLinks", "chatLinksPrompt", "chatOpacity", "textBackgroundOpacity", "chatScale", "chatLineSpacing",
+    "chatDelay", "chatWidth", "chatHeightFocused", "chatHeightUnfocused", "narrator", "autoSuggestions", "hideMatchedNames",
+    "reducedDebugInfo", "onlyShowSecureChat", "saveChatDrafts", NULL
+};
+static const char *const hm_page_access[] = {
+    "narrator", "@controls", "showSubtitles", "highContrast", "menuBackgroundBlurriness", "textBackgroundOpacity", "backgroundForChatOnly",
+    "chatOpacity", "chatLineSpacing", "chatDelay", "notificationDisplayTime", "bobView", "screenEffectScale", "fovEffectScale",
+    "darknessEffectScale", "damageTiltStrength", "glintSpeed", "glintStrength", "hideLightningFlashes", "darkMojangStudiosBackground",
+    "panoramaScrollSpeed", "hideSplashTexts", "narratorHotkey", "rotateWithMinecart", "highContrastBlockOutline", NULL
+};
+static const char *const hm_page_skin[] = {
+    "modelPart_cape", "modelPart_jacket", "modelPart_left_sleeve", "modelPart_right_sleeve", "modelPart_left_pants_leg",
+    "modelPart_right_pants_leg", "modelPart_hat", "mainHand", NULL
+};
+static const char *const hm_page_mouse[] = {
+    "mouseSensitivity", "mouseWheelSensitivity", "discrete_mouse_scroll", "invertXMouse", "invertYMouse", "allowCursorChanges", NULL
+};
+static const char *const hm_page_controls[] = {
+    "@mouse", "@keys", "toggleCrouch", "toggleSprint", "toggleAttack", "toggleUse", "autoJump", "sprintWindow", "quitShortcuts",
+    "ctrlClickEmulatesRightClick", "operatorItemsTab", NULL
+};
+
+static const char *const *hm_page_items(int page)
+{
+    switch (page) {
+    case HP_VIDEO: return hm_page_video;
+    case HP_SOUND: return hm_page_sound;
+    case HP_CHAT: return hm_page_chat;
+    case HP_ACCESS: return hm_page_access;
+    case HP_SKIN: return hm_page_skin;
+    case HP_MOUSE: return hm_page_mouse;
+    default: return hm_page_controls;
+    }
+}
+
+static const char *hm_page_title(int page)
+{
+    switch (page) {
+    case HP_VIDEO: return hc_label("options.videoTitle", "Video Settings");
+    case HP_SOUND: return hc_label("options.sounds.title", "Music & Sound Options");
+    case HP_CHAT: return hc_label("options.chat.title", "Chat Settings");
+    case HP_ACCESS: return hc_label("options.accessibility.title", "Accessibility Settings");
+    case HP_SKIN: return hc_label("options.skinCustomisation.title", "Skin Customization");
+    case HP_MOUSE: return hc_label("options.mouse_settings.title", "Mouse Settings");
+    default: return hc_label("controls.title", "Controls");
+    }
+}
+
+/* One row of an OptionsList: 25 px, a header 18 more than its padding. */
+typedef struct {
+    int kind;                    /* 0 header, 1 one or two widgets */
+    int y, h;                    /* from the top of the list content */
+    const char *text;            /* header text */
+    const char *a, *b;           /* the items: an option key, "@name", NULL */
+    int big;
+    int padding;
+} HmRow;
+
+#define HM_MAX_ROWS 40
+
+static int hm_page_rows(int page, HmRow *rows)
+{
+    const char *const *it = hm_page_items(page);
+    int n = 0, y = 0, pending = -1, i;
+
+    for (i = 0; it[i] != NULL; i++) {
+        const char *s = it[i];
+
+        if (s[0] == 'H' && s[1] == ':') {
+            int pad = n == 0 ? 0 : 18;
+
+            memset(&rows[n], 0, sizeof(rows[n]));
+            rows[n].kind = 0; rows[n].text = s + 2; rows[n].padding = pad; rows[n].y = y; rows[n].h = pad + 18;
+            y += rows[n].h; n++; pending = -1;
+        } else if (s[0] == 'B' && s[1] == ':') {
+            memset(&rows[n], 0, sizeof(rows[n]));
+            rows[n].kind = 1; rows[n].a = s + 2; rows[n].big = 1; rows[n].y = y; rows[n].h = 25;
+            y += 25; n++; pending = -1;
+        } else if (pending >= 0) {
+            rows[pending].b = s;
+            pending = -1;
+        } else {
+            memset(&rows[n], 0, sizeof(rows[n]));
+            rows[n].kind = 1; rows[n].a = s; rows[n].y = y; rows[n].h = 25;
+            pending = n; y += 25; n++;
+        }
+        if (n >= HM_MAX_ROWS) break;
+    }
+    return n;
+}
+
+typedef struct { int y, h, content_h, max_scroll; } HmOptGeom;
+
+static void hm_optlist_geom(const HmUi *u, int gh, HmOptGeom *g)
+{
+    HmRow rows[HM_MAX_ROWS];
+    int n = hm_page_rows(u->page, rows), total = 0;
+
+    if (n > 0) total = rows[n - 1].y + rows[n - 1].h;
+    g->y = 33;
+    g->h = gh - 66;
+    g->content_h = total + 4;
+    g->max_scroll = g->content_h - g->h > 0 ? g->content_h - g->h : 0;
+}
+
+/* Ids of the widgets of the option pages: HM_ID_OPT + the index in hm_opts, the "@" buttons below. */
+enum { HM_ID_MOUSE = HM_ID_SUB, HM_ID_KEYS, HM_ID_A11Y_LINK, HM_ID_SKIN, HM_ID_SOUNDS, HM_ID_VIDEO, HM_ID_CONTROLS, HM_ID_LANGUAGE,
+    HM_ID_CHAT, HM_ID_PACKS_BTN, HM_ID_ACCESS, HM_ID_TELEMETRY, HM_ID_CREDITS, HM_ID_ONLINE, HM_ID_ADV, HM_ID_STATS, HM_ID_BUG,
+    HM_ID_FEEDBACK, HM_ID_FRIENDS, HM_ID_REPORT, HM_ID_LINKS_SERVER };
+
+static int hm_opt_index(const HmOpt *o) { return (int)(o - hm_opts); }
+
+static int hm_optlist_widgets(const HmUi *u, int gw, int gh, HmW *w, int n)
+{
+    HmRow rows[HM_MAX_ROWS];
+    int nr = hm_page_rows(u->page, rows), i, k;
+    HmOptGeom g;
+
+    hm_optlist_geom(u, gh, &g);
+    for (i = 0; i < nr; i++) {
+        int y = g.y + 2 - (int)u->opt_scroll + rows[i].y + 2;
+
+        if (rows[i].kind == 0) continue;
+        for (k = 0; k < 2; k++) {
+            const char *s = k == 0 ? rows[i].a : rows[i].b;
+            int x = gw / 2 - 155 + k * 160, ww = rows[i].big ? 310 : 150;
+            char lab[160];
+            HmOpt *o;
+
+            if (s == NULL) continue;
+            if (s[0] == '@') {
+                int id = strcmp(s, "@mouse") == 0 ? HM_ID_MOUSE : strcmp(s, "@keys") == 0 ? HM_ID_KEYS : HM_ID_CONTROLS;
+
+                hm_w_add(w, &n, id, HM_W_BUTTON, x, y, ww, 20, id == HM_ID_MOUSE ? hc_label("options.mouse_settings", "Mouse Settings...") :
+                    id == HM_ID_KEYS ? hc_label("controls.keybinds", "Key Binds...") : hc_label("options.controls", "Controls..."), 1);
+                continue;
+            }
+            o = hm_opt_find(s);
+            if (o == NULL) continue;
+            hm_opt_label(o, lab, sizeof(lab));
+            hm_w_add(w, &n, HM_ID_OPT + hm_opt_index(o), hm_opt_is_slider(o) ? HM_W_SLIDER : HM_W_BUTTON, x, y, ww, 20, lab,
+                !(o->kind == HO_ENUM && strcmp(o->key, "soundDevice") == 0));
+            if (hm_opt_is_slider(o)) w[n - 1].value = hm_opt_slider_value(o);
+        }
+    }
+    return n;
+}
+
+/* The OptionsScreen of the pause menu: FOV and Online in the header (61), a grid of 150 px buttons 2 wide, Done. */
+static int hm_layout_options(const HmUi *u, int gw, int gh, HmW *w)
+{
+    int n = 0, cx = gw / 2, i;
+    char lab[160];
+
+    switch (hm_top(u)) {
+    case HM_SC_OPTIONS: {
+        static const struct { int id; const char *key, *fb; int active; } b[10] = {
+            {HM_ID_SKIN, "options.skinCustomisation", "Skin Customization...", 1}, {HM_ID_SOUNDS, "options.sounds", "Music & Sounds...", 1},
+            {HM_ID_VIDEO, "options.video", "Video Settings...", 1}, {HM_ID_CONTROLS, "options.controls", "Controls...", 1},
+            {HM_ID_LANGUAGE, "options.language", "Language...", 0}, {HM_ID_CHAT, "options.chat", "Chat Settings...", 1},
+            {HM_ID_PACKS_BTN, "options.resourcepack", "Resource Packs...", 0}, {HM_ID_ACCESS, "options.accessibility", "Accessibility Settings...", 1},
+            {HM_ID_TELEMETRY, "options.telemetry", "Telemetry Data...", 0}, {HM_ID_CREDITS, "options.credits_and_attribution", "Credits & Attribution...", 0}
+        };
+        int gy = gh - 33 - 120 < 61 + 30 ? gh - 33 - 120 : 61 + 30;
+
+        hm_opt_label(hm_opt_find("fov"), lab, sizeof(lab));
+        hm_w_add(w, &n, HM_ID_OPT + hm_opt_index(hm_opt_find("fov")), HM_W_SLIDER, cx - 154, 29, 150, 20, lab, 1);
+        w[n - 1].value = hm_opt_slider_value(hm_opt_find("fov"));
+        hm_w_add(w, &n, HM_ID_ONLINE, HM_W_BUTTON, cx + 4, 29, 150, 20, hc_label("options.online", "Online..."), 0);
+        for (i = 0; i < 10; i++) {
+            hm_w_add(w, &n, b[i].id, HM_W_BUTTON, cx - 158 + 4 + (i % 2) * 158, gy + (i / 2) * 24, 150, 20, hc_label(b[i].key, b[i].fb), b[i].active);
+        }
+        hm_w_add(w, &n, HM_ID_DONE, HM_W_BUTTON, cx - 100, gh - 33 + 6, 200, 20, hm_gui_done(), 1);
+        break;
+    }
+    case HM_SC_OPTLIST: {
+        HmOptGeom g;
+
+        hm_optlist_geom(u, gh, &g);
+        n = hm_optlist_widgets(u, gw, gh, w, n);
+        if (u->page == HP_ACCESS) {
+            hm_w_add(w, &n, HM_ID_A11Y_LINK, HM_W_BUTTON, cx - 154, gh - 33 + 6, 150, 20, hc_label("options.accessibility.link", "Accessibility Guide"), 1);
+            hm_w_add(w, &n, HM_ID_DONE, HM_W_BUTTON, cx + 4, gh - 33 + 6, 150, 20, hm_gui_done(), 1);
+        } else {
+            hm_w_add(w, &n, HM_ID_DONE, HM_W_BUTTON, cx - 100, gh - 33 + 6, 200, 20, hm_gui_done(), 1);
+        }
+        break;
+    }
+    case HM_SC_LINK:
+        /* ConfirmLinkScreen: Yes (Open), Copy and No, in three columns of 100 */
+        hm_w_add(w, &n, HM_ID_LINK_OPEN, HM_W_BUTTON, cx - 50 - 100 - 2, gh / 6 + 96, 100, 20, hc_label("chat.link.open", "Open in Browser"), 1);
+        hm_w_add(w, &n, HM_ID_LINK_COPY, HM_W_BUTTON, cx - 50, gh / 6 + 96, 100, 20, hc_label("chat.copy", "Copy to Clipboard"), 1);
+        hm_w_add(w, &n, HM_ID_NO, HM_W_BUTTON, cx - 50 + 100 + 2, gh / 6 + 96, 100, 20, hc_label("gui.cancel", "Cancel"), 1);
+        break;
+    case HM_SC_KEYS:
+        hm_w_add(w, &n, HM_ID_DONE, HM_W_BUTTON, cx - 100, gh - 33 + 6, 200, 20, hm_gui_done(), 1);
+        break;
+    default: break;
+    }
+    return n;
+}
+
+static void hm_clip_rect(float x0, float y0, float x1, float y1)
+{
+    hud_clip_on = 1;
+    hud_clip_r[0] = x0; hud_clip_r[1] = y0; hud_clip_r[2] = x1; hud_clip_r[3] = y1;
+}
+
+static void hm_clip_off(void) { hud_clip_on = 0; }
+
+/* ---- the option lists, keys screen ---- */
+
+static void hm_draw_optlist(HmUi *u, const HmW *w, int nw, int gw, int gh, float mx, float my)
+{
+    HmRow rows[HM_MAX_ROWS];
+    int nr = hm_page_rows(u->page, rows), i, hover = hm_widget_at(w, nw, mx, my);
+    HmOptGeom g;
+
+    hm_optlist_geom(u, gh, &g);
+    hm_draw_title(gw, hm_page_title(u->page), 15);
+    hm_list_frame(gw, g.y, g.h, (int)u->opt_scroll, u->in_world);
+    hm_clip_rect(0.0f, (float)g.y, (float)gw, (float)(g.y + g.h));
+    for (i = 0; i < nr; i++) {
+        if (rows[i].kind == 0) {
+            int y = g.y + 2 - (int)u->opt_scroll + rows[i].y + rows[i].padding;
+
+            hm_text_c(gw / 2, y + 5, hc_label(rows[i].text, rows[i].text), 0xFFFFFFU);
+        }
+    }
+    for (i = 0; i < nw; i++) {
+        if (w[i].id == HM_ID_DONE || w[i].id == HM_ID_A11Y_LINK) continue;
+        if (w[i].kind == HM_W_BUTTON) hm_draw_button(&w[i], hover == i);
+        else if (w[i].kind == HM_W_SLIDER) hm_draw_slider(&w[i], hover == i || u->drag_slider == w[i].id);
+    }
+    hm_clip_off();
+    hm_list_separators(gw, g.y, g.h, u->in_world);
+    hm_scrollbar(gw / 2 + 155 + 6 + 2, g.y, g.h, g.content_h, (int)u->opt_scroll, g.max_scroll);
+    for (i = 0; i < nw; i++) {
+        if (w[i].id == HM_ID_DONE || w[i].id == HM_ID_A11Y_LINK) hm_draw_button(&w[i], hover == i);
+    }
+}
+
+/* the whole menu, drawn over the background: the screen at the top of the stack */
+static void hm_draw(HmUi *u, int gw, int gh, float mx, float my, int blink)
+{
+    HmW w[HM_MAX_W];
+    int nw = hm_layout(u, gw, gh, w), top = hm_top(u);
+
+    if (top == HM_SC_NONE) return;
+    hm_background(gw, gh, u->in_world);
+    if (top == HM_SC_SERVERS) {
+        hm_draw_servers(u, gw, gh, mx, my);
+        {
+            int i, hover = hm_widget_at(w, nw, mx, my);
+
+            for (i = 0; i < nw; i++) hm_draw_button(&w[i], hover == i);
+        }
+    } else if (top == HM_SC_OPTLIST) {
+        hm_draw_optlist(u, w, nw, gw, gh, mx, my);
+    } else if (top == HM_SC_OPTIONS) {
+        int i, hover = hm_widget_at(w, nw, mx, my);
+
+        hm_draw_title(gw, hc_label("options.title", "Options"), 15);
+        for (i = 0; i < nw; i++) {
+            if (w[i].kind == HM_W_SLIDER) hm_draw_slider(&w[i], hover == i || u->drag_slider == w[i].id);
+            else hm_draw_button(&w[i], hover == i);
+        }
+    } else if (top == HM_SC_KEYS) {
+        int i, hover = hm_widget_at(w, nw, mx, my);
+
+        hm_draw_title(gw, hc_label("controls.keybinds.title", "Key Binds"), 16);
+        hm_text_c(gw / 2, gh / 2 - 4, "(view only)", 0xAAAAAAU);
+        for (i = 0; i < nw; i++) hm_draw_button(&w[i], hover == i);
+    } else if (top == HM_SC_LINK) {
+        int i, hover = hm_widget_at(w, nw, mx, my);
+
+        hm_draw_title(gw, hc_label("chat.link.confirmTrusted", "Do you want to open this link or copy it to your clipboard?"), 70);
+        hm_text_c(gw / 2, 90, u->link_url, 0x5555FFU);
+        for (i = 0; i < nw; i++) hm_draw_button(&w[i], hover == i);
+    } else {
+        hm_draw_screens_basic(u, w, nw, gw, gh, mx, my, blink);
+    }
+}
+
+/* ===== MENUS END ===== */
 
 /* ---- the frame: hotbar, status bars, container screens ---- */
 

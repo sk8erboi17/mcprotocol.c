@@ -569,6 +569,10 @@ tests/high_hud_test: tests/high_hud_test.c render.m api.h build/api_high.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
 		tests/high_hud_test.c build/api_high.o -lz -lm -o $@
 
+tests/high_menu_test: tests/high_menu_test.c render.m api.h build/api_high.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
+		tests/high_menu_test.c build/api_high.o -lz -lm -o $@
+
 tests/high_chat_test: tests/high_chat_test.c render.m api.h build/api_high.o tests/fixtures/chat/chat.txt
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
 		tests/high_chat_test.c build/api_high.o -lz -lm -o $@
@@ -611,12 +615,13 @@ tests/high_weather_test: tests/high_weather_test.c render.m api.h build/api_high
 		tests/high_weather_test.c build/api_high.o -lz -lm -o $@
 
 
-test-high: tests/high_feedback_test tests/high_weather_test tests/high_particle_test tests/high_mesh_test tests/high_text_test tests/high_hud_test tests/high_chat_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_sky_test tests/high_anim_test
+test-high: tests/high_feedback_test tests/high_weather_test tests/high_particle_test tests/high_mesh_test tests/high_text_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_sky_test tests/high_anim_test
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP test-high (macOS only)"; exit 0; fi
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_mesh_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_text_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_hud_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_chat_test
+	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_menu_test
 	./tests/high_model_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_item_test
 	./tests/high_entity_test
@@ -630,7 +635,7 @@ test-high: tests/high_feedback_test tests/high_weather_test tests/high_particle_
 	./tests/high_particle_test
 
 clean:
-	rm -f build/high build/api_high.o tests/high_mesh_test tests/high_hud_test tests/high_chat_test tests/high_text_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_sky_test tests/high_anim_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
+	rm -f build/high build/api_high.o tests/high_mesh_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_text_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_sky_test tests/high_anim_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/item_component_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \
