@@ -4024,11 +4024,15 @@ static void hud_sprite_at(const char *name, float x, float y)
 
 /* ---- GUI scale and layout (Gui.java, Window.calculateScale) ---- */
 
+static int hud_gui_scale_opt;           /* the GUI Scale option, 0 is Auto */
+
 static int hud_gui_scale(int w, int h)
 {
     int sx = w / 320, sy = h / 240, s = sx < sy ? sx : sy;
 
-    return s < 1 ? 1 : s;
+    if (s < 1) s = 1;
+    if (hud_gui_scale_opt > 0 && hud_gui_scale_opt < s) s = hud_gui_scale_opt;      /* Window.calculateScale */
+    return s;
 }
 
 static int hud_gui_dim(int pixels, int scale)
@@ -6395,6 +6399,7 @@ static void hc_glyph(int g, float x, float y, uint32_t argb, int italic)
     u1 = s->u0 + ((float)((g & 15) * 8) + gw) / w * du;
     v0 = s->v0 + (float)((g >> 4) * 8) / h * dv;
     v1 = s->v0 + (float)((g >> 4) * 8 + 8) / h * dv;
+    if (hud_clip_on) { hud_quad(x, y, x + gw, y + 8.0f, u0, v0, u1, v1, argb); return; }    /* inside a scissored list */
     hud_vert(x + st, y, 0.0f, u0, v0, argb);
     hud_vert(x + sb, y + 8.0f, 0.0f, u0, v1, argb);
     hud_vert(x + gw + sb, y + 8.0f, 0.0f, u1, v1, argb);
@@ -6997,11 +7002,11 @@ static int hc_pause_layout(int gw, int gh, HcButton b[HC_PAUSE_BUTTONS])
     HC_BTN(HC_BTN_BACK, x0 + 4, y0 + 50, 204, hc_label("menu.returnToGame", "Back to Game"), NULL, 1);
     HC_BTN(HC_BTN_ADV, x0 + 4, y0 + 74, 98, hc_label("gui.advancements", "Advancements"), NULL, 0);
     HC_BTN(HC_BTN_STATS, x0 + 110, y0 + 74, 98, hc_label("gui.stats", "Statistics"), NULL, 0);
-    HC_BTN(HC_BTN_BUG, x0 + 60, y0 + 98, 20, NULL, "gui/sprites/pause_menu/bug", 0);
-    HC_BTN(HC_BTN_FEEDBACK, x0 + 84, y0 + 98, 20, NULL, "gui/sprites/pause_menu/social_interactions", 0);
+    HC_BTN(HC_BTN_BUG, x0 + 60, y0 + 98, 20, NULL, "gui/sprites/pause_menu/bug", 1);
+    HC_BTN(HC_BTN_FEEDBACK, x0 + 84, y0 + 98, 20, NULL, "gui/sprites/pause_menu/social_interactions", 1);
     HC_BTN(HC_BTN_FRIENDS, x0 + 108, y0 + 98, 20, NULL, "gui/sprites/friends/friends", 0);
     HC_BTN(HC_BTN_REPORT, x0 + 132, y0 + 98, 20, NULL, "gui/sprites/pause_menu/player_reporting", 0);
-    HC_BTN(HC_BTN_OPTIONS, x0 + 4, y0 + 122, 98, hc_label("menu.options", "Options..."), NULL, 0);
+    HC_BTN(HC_BTN_OPTIONS, x0 + 4, y0 + 122, 98, hc_label("menu.options", "Options..."), NULL, 1);
     HC_BTN(HC_BTN_WORLD, x0 + 110, y0 + 122, 98, hc_label("options.worldOptions.button", "World Options..."), NULL, 0);
     HC_BTN(HC_BTN_DISCONNECT, x0 + 4, y0 + 146, 204, hc_label("menu.disconnect", "Disconnect"), NULL, 1);
 #undef HC_BTN
@@ -7275,6 +7280,8 @@ typedef struct {
     float mx, my;                /* the cursor in GUI pixels */
 } HcView;
 
+static int hm_overlay_draw(int gw, int gh, float mx, float my, int blink);    /* the menus region */
+
 /* Draws the chat log (or the chat screen), the action bar, the player list and the pause menu in
  * the order of the vanilla layers. */
 static void hc_draw_all(const HcView *v, int gw, int gh)
@@ -7286,7 +7293,7 @@ static void hc_draw_all(const HcView *v, int gw, int gh)
     }
     if (v->overlay != NULL) hc_overlay_draw(v->overlay, v->overlay_left, gw, gh);
     if (v->tab != NULL && v->screen == HC_SCREEN_NONE) hc_tab_draw(v->tab, v->tab_header, v->tab_footer, gw);
-    if (v->screen == HC_SCREEN_PAUSE) hc_pause_draw(gw, gh, v->mx, v->my);
+    if (v->screen == HC_SCREEN_PAUSE && !hm_overlay_draw(gw, gh, v->mx, v->my, v->blink)) hc_pause_draw(gw, gh, v->mx, v->my);
 }
 
 /* ===== HUD CHAT END ===== */
@@ -8510,9 +8517,97 @@ static void hm_tile(const char *name, float x, float y, float w, float h, float 
     }
 }
 
+
+/* The panorama behind the menus (Panorama/CubeMap): the six faces ray cast once into a small image
+ * (85 degree field, 25 degrees down as the title screen looks) that the GUI scales up, which is the blur;
+ * the real client rotates and blurs it on the GPU, here it is still. */
+static int hm_pano_state;            /* 0 not tried, 1 built, -1 unavailable */
+
+static void hm_pano_face_sample(const HImage *f, float u, float v, float *rgb)
+{
+    float x = u * (float)f->width - 0.5f, y = v * (float)f->height - 0.5f;
+    int x0 = (int)floorf(x), y0 = (int)floorf(y), k, c;
+    float fx = x - (float)x0, fy = y - (float)y0;
+
+    for (c = 0; c < 3; c++) rgb[c] = 0.0f;
+    for (k = 0; k < 4; k++) {
+        int xi = x0 + (k & 1), yi = y0 + (k >> 1);
+        float wgt = ((k & 1) ? fx : 1.0f - fx) * ((k >> 1) ? fy : 1.0f - fy);
+        const uint8_t *px;
+
+        if (xi < 0) xi = 0;
+        if (yi < 0) yi = 0;
+        if (xi >= f->width) xi = f->width - 1;
+        if (yi >= f->height) yi = f->height - 1;
+        px = f->rgba + ((size_t)yi * (size_t)f->width + (size_t)xi) * 4U;
+        for (c = 0; c < 3; c++) rgb[c] += wgt * (float)px[c];
+    }
+}
+
+static const char *hm_panorama(HMesher *m)
+{
+    enum { PW = 256, PH = 144 };
+    HImage face[6];
+    int i, ok = 1, x, y;
+    uint8_t *out;
+    const float fov = 85.0f * 3.14159265f / 180.0f, pitch = 25.0f * 3.14159265f / 180.0f;
+    float th = tanf(fov / 2.0f), cp = cosf(pitch), sp = sinf(pitch);
+
+    if (hm_pano_state > 0) return "hm_panorama";
+    if (hm_pano_state < 0 || m == NULL) return NULL;
+    memset(face, 0, sizeof(face));
+    for (i = 0; i < 6 && ok; i++) {
+        char rel[96];
+        size_t n = 0;
+        uint8_t *data;
+
+        snprintf(rel, sizeof(rel), "textures/gui/title/background/panorama_%d.png", i);
+        data = read_asset(m, rel, &n);
+        if (data == NULL || hpng_decode(data, n, &face[i]) != 0) ok = 0;
+        free(data);
+    }
+    out = ok ? malloc((size_t)PW * PH * 4U) : NULL;
+    if (out == NULL) ok = 0;
+    for (y = 0; y < PH && ok; y++) {
+        for (x = 0; x < PW; x++) {
+            float dx = ((float)x + 0.5f) / (float)PW * 2.0f - 1.0f, dy = 1.0f - ((float)y + 0.5f) / (float)PH * 2.0f;
+            float rx = dx * th * ((float)PW / (float)PH), ry = dy * th, rz = 1.0f;
+            float vx = rx, vy = ry * cp - rz * sp, vz = ry * sp + rz * cp, ax = fabsf(vx), ay = fabsf(vy), az = fabsf(vz);
+            float u, v, rgb[3];
+            int fi;
+
+            if (az >= ax && az >= ay) { fi = vz > 0 ? 0 : 2; u = (vz > 0 ? vx : -vx) / az; v = -vy / az; }
+            else if (ax >= ay) { fi = vx > 0 ? 3 : 1; u = (vx > 0 ? vz : -vz) / ax; v = -vy / ax; }
+            else { fi = vy > 0 ? 4 : 5; u = vx / ay; v = (vy > 0 ? vz : -vz) / ay; }
+            hm_pano_face_sample(&face[fi], (u + 1.0f) * 0.5f, (v + 1.0f) * 0.5f, rgb);
+            out[((size_t)y * PW + (size_t)x) * 4U + 0U] = (uint8_t)rgb[0];
+            out[((size_t)y * PW + (size_t)x) * 4U + 1U] = (uint8_t)rgb[1];
+            out[((size_t)y * PW + (size_t)x) * 4U + 2U] = (uint8_t)rgb[2];
+            out[((size_t)y * PW + (size_t)x) * 4U + 3U] = 255U;
+        }
+    }
+    if (ok) ok = sprite_add(m, "hm_panorama", out, PW, PH) != NULL;
+    free(out);
+    for (i = 0; i < 6; i++) free(face[i].rgba);
+    hm_pano_state = ok ? 1 : -1;
+    return ok ? "hm_panorama" : NULL;
+}
+
 /* Screen.extractMenuBackground over the whole screen (the panorama and the blur under it are drawn by the renderer). */
 static void hm_background(int gw, int gh, int in_world)
 {
+    if (!in_world) {
+        const char *pano = hm_panorama(hud_mesher);
+
+        if (pano != NULL) {
+            /* the 16:9 image covers the screen, cropped at the sides or at the top and bottom */
+            float aspect = (float)gw / (float)gh, sw = 256.0f, sh = 144.0f, sx = 0.0f, sy = 0.0f;
+
+            if (aspect > 16.0f / 9.0f) { sh = 256.0f / aspect; sy = (144.0f - sh) / 2.0f; }
+            else { sw = 144.0f * aspect; sx = (256.0f - sw) / 2.0f; }
+            hud_blit_sub(pano, 0.0f, 0.0f, (float)gw, (float)gh, sx, sy, sw, sh, 0xFFFFFFFFU);
+        }
+    }
     hm_tile(in_world ? "gui/inworld_menu_background" : "gui/menu_background", 0.0f, 0.0f, (float)gw, (float)gh, 0.0f, 0.0f);
 }
 
@@ -8691,7 +8786,6 @@ static void hm_draw_servers(HmUi *u, int gw, int gh, float mx, float my)
     int i, nvis = hm_list_visible(&u->servers), hover = hm_servers_row_at(u, gw, gh, mx, my);
 
     hm_servers_geom(u, gw, gh, &g);
-    hm_text_c(gw / 2, 12, hc_label("multiplayer.title", "Play Multiplayer"), 0xFFFFFFU);
     hm_list_frame(gw, g.y, g.h, (int)u->scroll, u->in_world);
     hm_clip_rect(0.0f, (float)g.y, (float)gw, (float)(g.y + g.h));
     for (i = 0; i < nvis; i++) {
@@ -8717,6 +8811,7 @@ static void hm_draw_servers(HmUi *u, int gw, int gh, float mx, float my)
     hm_clip_off();
     hm_list_separators(gw, g.y, g.h, u->in_world);
     hm_scrollbar(g.row_left + g.row_w + 6 + 2, g.y, g.h, g.content_h, (int)u->scroll, g.max_scroll);
+    hm_text_c(gw / 2, 12, hc_label("multiplayer.title", "Play Multiplayer"), 0xFFFFFFU);
 }
 
 /* the stack of lines of the pause screens' sub menus' text, title at the top */
@@ -9457,7 +9552,6 @@ static void hm_draw_optlist(HmUi *u, const HmW *w, int nw, int gw, int gh, float
     HmOptGeom g;
 
     hm_optlist_geom(u, gh, &g);
-    hm_draw_title(gw, hm_page_title(u->page), 15);
     hm_list_frame(gw, g.y, g.h, (int)u->opt_scroll, u->in_world);
     hm_clip_rect(0.0f, (float)g.y, (float)gw, (float)(g.y + g.h));
     for (i = 0; i < nr; i++) {
@@ -9475,6 +9569,7 @@ static void hm_draw_optlist(HmUi *u, const HmW *w, int nw, int gw, int gh, float
     hm_clip_off();
     hm_list_separators(gw, g.y, g.h, u->in_world);
     hm_scrollbar(gw / 2 + 155 + 6 + 2, g.y, g.h, g.content_h, (int)u->opt_scroll, g.max_scroll);
+    hm_draw_title(gw, hm_page_title(u->page), 15);
     for (i = 0; i < nw; i++) {
         if (w[i].id == HM_ID_DONE || w[i].id == HM_ID_A11Y_LINK) hm_draw_button(&w[i], hover == i);
     }
@@ -9520,6 +9615,377 @@ static void hm_draw(HmUi *u, int gw, int gh, float mx, float my, int blink)
     } else {
         hm_draw_screens_basic(u, w, nw, gw, gh, mx, my, blink);
     }
+}
+
+
+/* ---- input: clicks, keys, wheel and the actions the screens ask of the engine ---- */
+
+static void hm_act(HmAction *a, int kind) { memset(a, 0, sizeof(*a)); a->kind = kind; }
+
+static void hm_edit_key(HcEdit *e, int key, int shift, int word)
+{
+    switch (key) {
+    case HC_K_LEFT: hc_edit_cursor(e, word ? hc_word_pos(e->v, e->len, -1, e->cur) : hc_u8_prev(e->v, e->cur), shift); break;
+    case HC_K_RIGHT: hc_edit_cursor(e, word ? hc_word_pos(e->v, e->len, 1, e->cur) : hc_u8_next(e->v, e->len, e->cur), shift); break;
+    case HC_K_HOME: hc_edit_cursor(e, 0, shift); break;
+    case HC_K_END: hc_edit_cursor(e, e->len, shift); break;
+    case HC_K_BACKSPACE: hc_edit_delete(e, -1, word); break;
+    case HC_K_DELETE: hc_edit_delete(e, 1, word); break;
+    case HC_K_SELECT_ALL: e->hi = 0; e->cur = e->len; break;
+    default: break;
+    }
+}
+
+static void hm_manage_open(HmUi *u, int editing)
+{
+    HmServer *s = editing >= 0 ? &u->servers.s[editing] : NULL;
+
+    u->editing = editing;
+    snprintf(u->draft_name, sizeof(u->draft_name), "%s", s != NULL ? s->name : hc_label("selectServer.defaultName", "Minecraft Server"));
+    snprintf(u->draft_ip, sizeof(u->draft_ip), "%s", s != NULL ? s->ip : "");
+    u->draft_pack = s != NULL ? s->pack_status : 0;
+    memset(&u->edit[0], 0, sizeof(u->edit[0]));
+    memset(&u->edit[1], 0, sizeof(u->edit[1]));
+    hc_edit_set(&u->edit[0], u->draft_name);
+    hc_edit_set(&u->edit[1], u->draft_ip);
+    u->focus = 1;
+    hm_push(u, HM_SC_MANAGE);
+}
+
+static void hm_direct_open(HmUi *u)
+{
+    memset(&u->edit[0], 0, sizeof(u->edit[0]));
+    hc_edit_set(&u->edit[0], hm_last_server);
+    u->focus = 0;
+    hm_push(u, HM_SC_DIRECT);
+}
+
+static void hm_join_selected(HmUi *u, HmAction *act)
+{
+    int vis = hm_list_visible(&u->servers);
+
+    if (u->selected < 0 || u->selected >= vis) return;
+    hm_act(act, HM_ACT_JOIN);
+    snprintf(act->s, sizeof(act->s), "%s", u->servers.s[hm_list_nth_visible(&u->servers, u->selected)].ip);
+    act->pack_status = u->servers.s[hm_list_nth_visible(&u->servers, u->selected)].pack_status;
+}
+
+/* Screen.onClose of every screen: the screen below, or the engine's decision when there is none. */
+static void hm_close_top(HmUi *u, HmAction *act)
+{
+    switch (hm_top(u)) {
+    case HM_SC_SERVERS:
+        break;                     /* the title screen of the game: Esc does nothing here, Back quits */
+    case HM_SC_DISCONNECTED:
+        hm_act(act, HM_ACT_BACK_TO_SERVERS);
+        break;
+    case HM_SC_CONNECT:
+        hm_act(act, HM_ACT_CANCEL_CONNECT);
+        break;
+    case HM_SC_OPTLIST: case HM_SC_OPTIONS: case HM_SC_KEYS: case HM_SC_CONTROLS:
+        hm_act(act, HM_ACT_OPTIONS_CHANGED);
+        if (hm_pop(u)) { HmAction c; hm_act(&c, HM_ACT_CLOSE); *act = c; }
+        break;
+    default:
+        if (hm_pop(u)) hm_act(act, HM_ACT_CLOSE);
+        break;
+    }
+}
+
+static void hm_open_page(HmUi *u, int page)
+{
+    u->page = page;
+    u->opt_scroll = 0.0;
+    hm_push(u, HM_SC_OPTLIST);
+}
+
+static void hm_open_link(HmUi *u, const char *url)
+{
+    snprintf(u->link_url, sizeof(u->link_url), "%s", url);
+    hm_push(u, HM_SC_LINK);
+}
+
+/* A button was pressed. */
+static void hm_activate(HmUi *u, int id, HmAction *act)
+{
+    int vis = hm_list_visible(&u->servers);
+    int sel = u->selected >= 0 && u->selected < vis ? hm_list_nth_visible(&u->servers, u->selected) : -1;
+
+    if (id >= HM_ID_OPT && id < HM_ID_OPT + HM_NOPTS) {
+        HmOpt *o = &hm_opts[id - HM_ID_OPT];
+
+        if (o->kind == HO_BOOL) o->v = o->v != 0.0 ? 0.0 : 1.0;
+        else if (o->kind == HO_ENUM) o->v = (double)(((int)o->v + 1) % hm_enum_count(o));
+        hm_act(act, HM_ACT_OPTIONS_CHANGED);
+        return;
+    }
+    switch (id) {
+    case HM_ID_JOIN: hm_join_selected(u, act); break;
+    case HM_ID_DIRECT: hm_direct_open(u); break;
+    case HM_ID_ADD: hm_manage_open(u, -1); break;
+    case HM_ID_EDIT: if (sel >= 0) hm_manage_open(u, sel); break;
+    case HM_ID_DELETE: if (sel >= 0) hm_push(u, HM_SC_DELETE); break;
+    case HM_ID_REFRESH: hm_servers_open(u); break;
+    case HM_ID_BACK: hm_act(act, HM_ACT_QUIT); break;
+    case HM_ID_PACKS: u->draft_pack = (u->draft_pack + 1) % 3; break;
+    case HM_ID_SELECT:
+        if (hm_address_valid(u->edit[0].v)) {
+            snprintf(hm_last_server, sizeof(hm_last_server), "%s", u->edit[0].v);
+            hm_act(act, HM_ACT_JOIN);
+            snprintf(act->s, sizeof(act->s), "%s", u->edit[0].v);
+            act->pack_status = 0;
+        }
+        break;
+    case HM_ID_DONE:
+        if (hm_top(u) == HM_SC_MANAGE) {
+            if (!hm_address_valid(u->edit[1].v)) break;
+            if (u->editing >= 0) {
+                HmServer *s = &u->servers.s[u->editing];
+                int changed = strcmp(s->ip, u->edit[1].v) != 0;
+
+                snprintf(s->name, sizeof(s->name), "%s", u->edit[0].v);
+                snprintf(s->ip, sizeof(s->ip), "%s", u->edit[1].v);
+                s->pack_status = u->draft_pack;
+                if (changed) { hm_server_clear_status(s); s->state = HM_STATE_INITIAL; }
+            } else {
+                hm_list_add_visible(&u->servers, u->edit[0].v, u->edit[1].v);
+            }
+            if (u->editing < 0) u->servers.s[u->servers.n - 1].pack_status = u->draft_pack;
+            hm_servers_save(&u->servers, u->dat_path);
+            hm_pop(u);
+            u->gen++;                /* the list is rebuilt: pings start again */
+            {
+                int i;
+
+                for (i = 0; i < u->servers.n; i++) if (!u->servers.s[i].hidden && u->servers.s[i].state == HM_STATE_PINGING) u->servers.s[i].state = HM_STATE_INITIAL;
+            }
+        } else {
+            hm_close_top(u, act);
+        }
+        break;
+    case HM_ID_CANCEL: hm_close_top(u, act); break;
+    case HM_ID_YES:
+        if (hm_top(u) == HM_SC_DELETE && sel >= 0) {
+            hm_list_remove(&u->servers, sel);
+            hm_servers_save(&u->servers, u->dat_path);
+            u->selected = -1;
+            hm_pop(u);
+        }
+        break;
+    case HM_ID_NO:
+        if (hm_top(u) == HM_SC_LINK) hm_pop(u);
+        else hm_close_top(u, act);
+        break;
+    case HM_ID_LINK_OPEN:
+        hm_act(act, HM_ACT_URL);
+        snprintf(act->s, sizeof(act->s), "%s", u->link_url);
+        hm_pop(u);
+        break;
+    case HM_ID_LINK_COPY:
+        hm_act(act, HM_ACT_URL);
+        act->pack_status = 1;                  /* copy instead of open */
+        snprintf(act->s, sizeof(act->s), "%s", u->link_url);
+        hm_pop(u);
+        break;
+    case HM_ID_TOMENU: hm_act(act, HM_ACT_BACK_TO_SERVERS); break;
+    case HM_ID_MOUSE: u->page = HP_MOUSE; u->opt_scroll = 0.0; hm_push(u, HM_SC_OPTLIST); break;
+    case HM_ID_KEYS: hm_push(u, HM_SC_KEYS); break;
+    case HM_ID_SKIN: hm_open_page(u, HP_SKIN); break;
+    case HM_ID_SOUNDS: hm_open_page(u, HP_SOUND); break;
+    case HM_ID_VIDEO: hm_open_page(u, HP_VIDEO); break;
+    case HM_ID_CONTROLS: hm_open_page(u, HP_CONTROLS); break;
+    case HM_ID_CHAT: hm_open_page(u, HP_CHAT); break;
+    case HM_ID_ACCESS: hm_open_page(u, HP_ACCESS); break;
+    case HM_ID_A11Y_LINK: hm_open_link(u, "https://aka.ms/MinecraftJavaAccessibility"); break;
+    default: break;
+    }
+}
+
+/* A slider at x with width w follows the cursor (AbstractSliderButton.setValueFromMouse). */
+static void hm_slider_follow(HmUi *u, const HmW *w, int nw, float mx)
+{
+    int i;
+
+    for (i = 0; i < nw; i++) {
+        if (w[i].id != u->drag_slider) continue;
+        hm_opt_set_slider(&hm_opts[w[i].id - HM_ID_OPT], (double)(mx - (float)(w[i].x + 4)) / (double)(w[i].w - 8));
+    }
+}
+
+static void hm_mouse_down(HmUi *u, int gw, int gh, float mx, float my, double ms, HmAction *act)
+{
+    HmW w[HM_MAX_W];
+    int nw = hm_layout(u, gw, gh, w), hit = hm_widget_at(w, nw, mx, my), top = hm_top(u);
+
+    hm_act(act, HM_ACT_NONE);
+    if (top == HM_SC_OPTLIST && hit >= 0 && w[hit].id != HM_ID_DONE && w[hit].id != HM_ID_A11Y_LINK && (my < 33.0f || my >= (float)(gh - 33))) hit = -1;
+    if (hit >= 0 && w[hit].active) {
+        if (w[hit].kind == HM_W_SLIDER) {
+            u->drag_slider = w[hit].id;
+            hm_slider_follow(u, w, nw, mx);
+            hm_act(act, HM_ACT_OPTIONS_CHANGED);
+        } else if (w[hit].kind == HM_W_EDIT) {
+            u->focus = w[hit].id - 1;
+        } else {
+            hm_activate(u, w[hit].id, act);
+        }
+        return;
+    }
+    if (hit >= 0) return;
+    if (top == HM_SC_SERVERS) {
+        HmListGeom g;
+        int row = hm_servers_row_at(u, gw, gh, mx, my);
+
+        hm_servers_geom(u, gw, gh, &g);
+        if (mx >= (float)(g.row_left + g.row_w + 8) && mx < (float)(g.row_left + g.row_w + 14) && g.max_scroll > 0) {
+            u->drag_scroll = 1;
+            return;
+        }
+        if (row >= 0) {
+            int rx = (int)mx - (g.row_left + 2), ry = (int)my - (hm_row_y(u, &g, row) + 2), nvis = hm_list_visible(&u->servers);
+
+            u->selected = row;
+            if (rx >= 0 && rx < 32) {
+                if (rx < 16 && ry < 16 && row > 0) {
+                    hm_list_swap(&u->servers, hm_list_nth_visible(&u->servers, row), hm_list_nth_visible(&u->servers, row - 1));
+                    u->selected = row - 1;
+                    hm_servers_save(&u->servers, u->dat_path);
+                    return;
+                }
+                if (rx < 16 && ry >= 16 && row < nvis - 1) {
+                    hm_list_swap(&u->servers, hm_list_nth_visible(&u->servers, row), hm_list_nth_visible(&u->servers, row + 1));
+                    u->selected = row + 1;
+                    hm_servers_save(&u->servers, u->dat_path);
+                    return;
+                }
+                if (rx >= 16) { hm_join_selected(u, act); return; }
+            }
+            if (ms - u->click_ms < 250.0 && u->click_row == row) hm_join_selected(u, act);
+            u->click_ms = ms;
+            u->click_row = row;
+        }
+    } else if (top == HM_SC_OPTLIST) {
+        HmOptGeom g;
+
+        hm_optlist_geom(u, gh, &g);
+        if (g.max_scroll > 0 && mx >= (float)(gw / 2 + 155 + 8) && mx < (float)(gw / 2 + 155 + 14)) u->drag_scroll = 1;
+    }
+}
+
+static void hm_mouse_up(HmUi *u, HmAction *act)
+{
+    hm_act(act, HM_ACT_NONE);
+    if (u->drag_slider != 0) hm_act(act, HM_ACT_OPTIONS_CHANGED);
+    u->drag_slider = 0;
+    u->drag_scroll = 0;
+}
+
+static void hm_scroll_clamp(double *s, int max)
+{
+    if (*s < 0.0) *s = 0.0;
+    if (*s > (double)max) *s = (double)max;
+}
+
+static void hm_mouse_drag(HmUi *u, int gw, int gh, float mx, float my)
+{
+    (void)mx;
+    if (u->drag_slider != 0) {
+        HmW w[HM_MAX_W];
+        int nw = hm_layout(u, gw, gh, w);
+
+        hm_slider_follow(u, w, nw, mx);
+    } else if (u->drag_scroll) {
+        if (hm_top(u) == HM_SC_SERVERS) {
+            HmListGeom g;
+
+            hm_servers_geom(u, gw, gh, &g);
+            if (g.max_scroll > 0) u->scroll = (double)(my - (float)g.y) / (double)g.h * (double)g.content_h - (double)g.h / 2.0;
+            hm_scroll_clamp(&u->scroll, g.max_scroll);
+        } else if (hm_top(u) == HM_SC_OPTLIST) {
+            HmOptGeom g;
+
+            hm_optlist_geom(u, gh, &g);
+            if (g.max_scroll > 0) u->opt_scroll = (double)(my - (float)g.y) / (double)g.h * (double)g.content_h - (double)g.h / 2.0;
+            hm_scroll_clamp(&u->opt_scroll, g.max_scroll);
+        }
+    }
+}
+
+/* AbstractScrollArea.mouseScrolled: 9 px a notch scaled by the setting (scrollbarScrollAmount). */
+static void hm_scroll(HmUi *u, int gw, int gh, float dy)
+{
+    (void)gw;
+    if (hm_top(u) == HM_SC_SERVERS) {
+        HmListGeom g;
+
+        hm_servers_geom(u, gw, gh, &g);
+        u->scroll -= (double)dy * 18.0;
+        hm_scroll_clamp(&u->scroll, g.max_scroll);
+    } else if (hm_top(u) == HM_SC_OPTLIST) {
+        HmOptGeom g;
+
+        hm_optlist_geom(u, gh, &g);
+        u->opt_scroll -= (double)dy * 18.0;
+        hm_scroll_clamp(&u->opt_scroll, g.max_scroll);
+    }
+}
+
+static void hm_key(HmUi *u, int key, int shift, int word, int gw, int gh, HmAction *act)
+{
+    int top = hm_top(u), vis = hm_list_visible(&u->servers);
+
+    hm_act(act, HM_ACT_NONE);
+    if (key == HC_K_ESC) { hm_close_top(u, act); return; }
+    if (top == HM_SC_SERVERS) {
+        HmListGeom g;
+
+        hm_servers_geom(u, gw, gh, &g);
+        if (key == HC_K_DOWN && vis > 0) u->selected = u->selected < 0 ? 0 : (u->selected + 1 < vis ? u->selected + 1 : u->selected);
+        else if (key == HC_K_UP && vis > 0) u->selected = u->selected < 0 ? vis - 1 : (u->selected > 0 ? u->selected - 1 : 0);
+        else if (key == HC_K_ENTER) hm_join_selected(u, act);
+        if ((key == HC_K_DOWN || key == HC_K_UP) && u->selected >= 0) {
+            int y = u->selected * 36;
+
+            if ((double)y < u->scroll) u->scroll = (double)y;
+            if ((double)(y + 36 + 4) > u->scroll + (double)g.h) u->scroll = (double)(y + 40 - g.h);
+            hm_scroll_clamp(&u->scroll, g.max_scroll);
+        }
+        return;
+    }
+    if (top == HM_SC_DIRECT || top == HM_SC_MANAGE) {
+        if (key == HC_K_ENTER) { hm_activate(u, top == HM_SC_DIRECT ? HM_ID_SELECT : HM_ID_DONE, act); return; }
+        hm_edit_key(&u->edit[u->focus], key, shift, word);
+        return;
+    }
+}
+
+/* F5 in the server list is refresh; Tab moves between the two boxes of the manage screen. */
+static void hm_key_special(HmUi *u, int tab, int refresh)
+{
+    if (tab && hm_top(u) == HM_SC_MANAGE) u->focus = 1 - u->focus;
+    if (refresh && hm_top(u) == HM_SC_SERVERS) hm_servers_open(u);
+}
+
+static void hm_text_in(HmUi *u, const char *s)
+{
+    int top = hm_top(u);
+
+    if (top != HM_SC_DIRECT && top != HM_SC_MANAGE) return;
+    hc_edit_insert(&u->edit[u->focus], s);
+    hm_edit_limit(&u->edit[u->focus], 128);          /* the box limit of both screens */
+}
+
+
+/* The menus opened from the pause menu (Options and its pages, the link confirmation) are drawn by the
+ * HUD over the game; the engine points hm_overlay at its HmUi while one is open. */
+static HmUi *hm_overlay;
+
+static int hm_overlay_draw(int gw, int gh, float mx, float my, int blink)
+{
+    if (hm_overlay == NULL || hm_overlay->n == 0) return 0;
+    hm_overlay->in_world = 1;
+    hm_draw(hm_overlay, gw, gh, mx, my, blink);
+    return 1;
 }
 
 /* ===== MENUS END ===== */
@@ -24855,6 +25321,8 @@ typedef struct {
     const char *skin;    /* --skin NAME[:slim]: the arm skin (default steve) */
     int left_handed;     /* --left-handed: the main arm is the left one */
     const char *use_pose; /* --use eat|drink|bow|block|brush|trident|crossbow: pin the use animation (with --tick) */
+    const char *autoscript;   /* dev: --auto "T:cmd;T:cmd" (seconds since start): pause, disconnect, join ADDR, quit */
+    const char *screen_dev;   /* dev: --screen servers|direct|add|delete|connecting|disconnected|options|video|pause-options: a menu screen */
     const char *fake_menu; /* dev: --fake-menu chest|furnace|crafting|dispenser|hopper: injects an open_screen */
     const char *open_screen; /* dev: --open chat|pause|tab: starts with that screen (tab: Tab held) */
     const char *chat_text;   /* dev: --chat-text TEXT: the text typed in the chat input of --open chat */
@@ -25299,6 +25767,13 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     McSession *session;
     int joined, gotPosition, disconnected;
     char disconnectReason[256];
+    char connectError[300];
+    int disconnectKick;          /* the server sent a disconnect packet (DisconnectedScreen) */
+    HmUi hmUi;
+    double autoStart;
+    int autoDone[8];
+    int hmMode, hmSessionEnded, hmConnecting, hmConnectFrames, hmFovFromCli;
+    char hmDat[600], hmOpts[600];
     McPlayerState prevState, curState;
     int deadTicks;           /* ticks spent with health <= 0 (respawn is requested after 30) */
     float lastHealth;        /* from the set_health packet */
@@ -25417,6 +25892,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
 - (void)renderToPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
              drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb;
 - (int)runScreenshot;
+- (void)uploadAtlas:(id<MTLCommandBuffer>)cb;
 - (int)runAudit;
 - (BOOL)skSetup:(id<MTLLibrary>)lib;
 - (void)skTick;
@@ -25428,6 +25904,468 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
 - (void)wxDraw:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp ex:(double)ex ey:(double)ey ez:(double)ez slot:(NSUInteger)slot;
 - (void)skLightRgb:(int)sky block:(int)blk out:(float *)rgb;
 @end
+
+@interface HighEngine (Menus)
+- (void)hmSetup;
+- (void)hmApplyOptions;
+- (BOOL)hmCapturing;
+- (void)hmShow:(int)screen;
+- (void)hmDisconnect;
+- (void)hmPauseButton:(int)id;
+- (void)hmDisconnectedScreen:(const char *)titleKey fallback:(const char *)fb reason:(const char *)reason;
+- (void)hmMouse:(NSEvent *)e kind:(int)kind;
+- (void)hmScroll:(float)dy;
+- (void)hmKey:(NSEvent *)e;
+- (void)hmConnectNow;
+- (void)hmDevScreen:(const char *)name;
+- (void)hmAuto;
+- (int)hmShotWithPass:(MTLRenderPassDescriptor *)pass color:(id<MTLTexture>)color width:(NSUInteger)w height:(NSUInteger)h;
+- (id<MTLCommandBuffer>)hmFrameWithPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
+    drawable:(id<MTLDrawable>)drawable;
+@end
+
+
+/* ===== MENUS ENGINE BEGIN: the menu mode (no session), the server list flow and the pause menu links ===== */
+
+static int g_argc;
+static char **g_argv;
+
+@implementation HighEngine (Menus)
+
+- (void)hmSetup
+{
+    hud_mesher = mesher;
+    snprintf(hmDat, sizeof(hmDat), "servers.dat");
+    snprintf(hmOpts, sizeof(hmOpts), "options.txt");
+    hm_ui_init(&hmUi, hmDat);
+    (void)hm_opts_load(hmOpts);
+    hm_overlay = &hmUi;
+    [self hmApplyOptions];
+}
+
+/* The options the renderer reads: the FOV, the GUI Scale. */
+- (void)hmApplyOptions
+{
+    hud_gui_scale_opt = (int)hm_opt("guiScale");
+    if (!hmFovFromCli) opt.fov = (float)hm_opt("fov");
+}
+
+- (BOOL)hmCapturing
+{
+    return hmMode || (hcScreen == HC_SCREEN_PAUSE && hmUi.n > 0);
+}
+
+- (int)hmScale
+{
+    return hudRes.scale > 0 ? hudRes.scale : hud_gui_scale((int)view.drawableSize.width, (int)view.drawableSize.height);
+}
+
+- (void)hmShow:(int)screen
+{
+    hmUi.n = 0;
+    hmUi.in_world = 0;
+    hm_push(&hmUi, screen);
+    if (screen == HM_SC_SERVERS) hm_servers_open(&hmUi);
+    hmMode = 1;
+}
+
+- (void)hmSaveOptions
+{
+    (void)hm_opts_save(hmOpts);
+    [self hmApplyOptions];
+}
+
+/* The session is over: the worker queue drains and the session goes; the mesher stays for the menus. */
+- (void)hmTeardownSession
+{
+    [self releaseMouse];
+    if (workQueue != nil) dispatch_sync(workQueue, ^{});
+    if (session != NULL) {
+        mc_session_set_callbacks(session, NULL, NULL);
+        mc_session_destroy(session);
+        session = NULL;
+    }
+    hcScreen = HC_SCREEN_NONE;
+    hmUi.n = 0;
+    disconnected = 0;
+    hmSessionEnded = 1;
+}
+
+/* A server joined from the list: the first connection of the process is made in place; after a session the
+ * per-connection state of the engine (sections, entities, subsystems) is rebuilt by starting the program
+ * again with the new address (same pid). */
+- (void)hmJoin:(const char *)address
+{
+    char host[256];
+    int port, i, n = 0;
+    char **av;
+    int replaced = 0;
+    char spec[300];
+
+    hm_address_parse(address, host, sizeof(host), &port);
+    if (!hmSessionEnded) {
+        free((void *)opt.host);
+        opt.host = strdup(host);
+        opt.port = port;
+        hmUi.n = 0;
+        hm_push(&hmUi, HM_SC_CONNECT);
+        snprintf(hmUi.status, sizeof(hmUi.status), "%s", hc_label("connect.connecting", "Connecting to the server..."));
+        hmConnectFrames = 0;
+        hmConnecting = 1;
+        return;
+    }
+    snprintf(spec, sizeof(spec), "%s:%d", host, port);
+    av = calloc((size_t)g_argc + 8U, sizeof(char *));
+    if (av == NULL) return;
+    for (i = 0; i < g_argc; i++) {
+        if (strcmp(g_argv[i], "--screen") == 0 || strcmp(g_argv[i], "--open") == 0 || strcmp(g_argv[i], "--auto") == 0) { i++; continue; }
+        if (strcmp(g_argv[i], "--connect") == 0 && i + 1 < g_argc) {
+            av[n++] = g_argv[i];
+            av[n++] = spec;
+            i++;
+            replaced = 1;
+            continue;
+        }
+        av[n++] = g_argv[i];
+    }
+    if (!replaced) { av[n++] = "--connect"; av[n++] = spec; }
+    av[n] = NULL;
+    [self hmSaveOptions];
+    if (getenv("HM_AUTO_NEXT") != NULL) { av[n++] = "--auto"; av[n++] = getenv("HM_AUTO_NEXT"); av[n] = NULL; }
+    fprintf(stderr, "render: restarting for %s\n", spec);
+    execvp(g_argv[0], av);
+    fprintf(stderr, "render: cannot restart for the new connection: %s\n", strerror(errno));
+    free(av);
+}
+
+- (void)hmOpenURL:(const char *)url copy:(BOOL)copy
+{
+    NSString *s = [NSString stringWithUTF8String:url];
+
+    if (copy) {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+
+        [pb clearContents];
+        [pb setString:s forType:NSPasteboardTypeString];
+    } else {
+        NSURL *u = [NSURL URLWithString:s];
+
+        if (u != nil) [[NSWorkspace sharedWorkspace] openURL:u];
+    }
+}
+
+- (void)hmApply:(HmAction *)a
+{
+    switch (a->kind) {
+    case HM_ACT_JOIN: [self hmJoin:a->s]; break;
+    case HM_ACT_QUIT: [NSApp terminate:nil]; break;
+    case HM_ACT_URL: [self hmOpenURL:a->s copy:a->pack_status == 1]; break;
+    case HM_ACT_OPTIONS_CHANGED: [self hmSaveOptions]; break;
+    case HM_ACT_CLOSE:
+        [self hmSaveOptions];
+        if (!hmMode) hmUi.n = 0;
+        break;
+    case HM_ACT_BACK_TO_SERVERS: [self hmShow:HM_SC_SERVERS]; break;
+    case HM_ACT_CANCEL_CONNECT: [self hmShow:HM_SC_SERVERS]; hmConnecting = 0; break;
+    default: break;
+    }
+}
+
+/* The pause menu buttons that open something. */
+- (void)hmPauseButton:(int)id
+{
+    hmUi.in_world = 1;
+    hmUi.n = 0;
+    if (id == HC_BTN_OPTIONS) hm_push(&hmUi, HM_SC_OPTIONS);
+    else if (id == HC_BTN_BUG) hm_open_link(&hmUi, "https://aka.ms/snapshotbugs?ref=game");
+    else if (id == HC_BTN_FEEDBACK) hm_open_link(&hmUi, "https://aka.ms/javafeedback?ref=game");
+}
+
+/* PauseScreen's Disconnect: the game is left and the server list shown. */
+- (void)hmDisconnect
+{
+    [self hmTeardownSession];
+    [self hmShow:HM_SC_SERVERS];
+}
+
+/* The session ended by itself (kick, lost connection): DisconnectedScreen. */
+- (void)hmDisconnectedScreen:(const char *)titleKey fallback:(const char *)fb reason:(const char *)reason
+{
+    HcStyle st = hc_style_none();
+
+    [self hmTeardownSession];
+    [self hmShow:HM_SC_DISCONNECTED];
+    snprintf(hmUi.dc_title, sizeof(hmUi.dc_title), "%s", hc_label(titleKey, fb));
+    hc_text_free(&hmUi.dc_reason);
+    hc_text_plain_set(&hmUi.dc_reason, reason, st);
+}
+
+- (void)hmMouse:(NSEvent *)e kind:(int)kind
+{
+    int scale = [self hmScale], gw, gh;
+    HmAction a;
+    float mx, my;
+
+    if (scale <= 0) return;
+    gw = hud_gui_dim((int)view.drawableSize.width, scale);
+    gh = hud_gui_dim((int)view.drawableSize.height, scale);
+    mx = mouseX / (float)scale;
+    my = mouseY / (float)scale;
+    hm_act(&a, HM_ACT_NONE);
+    (void)e;
+    if (kind == 0) hm_mouse_down(&hmUi, gw, gh, mx, my, now_seconds() * 1000.0, &a);
+    else if (kind == 1) hm_mouse_up(&hmUi, &a);
+    else hm_mouse_drag(&hmUi, gw, gh, mx, my);
+    [self hmApply:&a];
+}
+
+- (void)hmScroll:(float)dy
+{
+    int scale = [self hmScale];
+
+    if (scale <= 0) return;
+    hm_scroll(&hmUi, hud_gui_dim((int)view.drawableSize.width, scale), hud_gui_dim((int)view.drawableSize.height, scale), dy);
+}
+
+- (void)hmKey:(NSEvent *)e
+{
+    NSEventModifierFlags m = e.modifierFlags;
+    BOOL cmd = (m & NSEventModifierFlagCommand) != 0, shift = (m & NSEventModifierFlagShift) != 0;
+    BOOL word = (m & (NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagCommand)) != 0;
+    int key = HC_K_NONE, scale = [self hmScale];
+    NSString *chars;
+    HmAction a;
+
+    if (scale <= 0) return;
+    hm_act(&a, HM_ACT_NONE);
+    switch (e.keyCode) {
+    case 123: key = HC_K_LEFT; break;
+    case 124: key = HC_K_RIGHT; break;
+    case 125: key = HC_K_DOWN; break;
+    case 126: key = HC_K_UP; break;
+    case 115: key = HC_K_HOME; break;
+    case 119: key = HC_K_END; break;
+    case 51: key = HC_K_BACKSPACE; break;
+    case 117: key = HC_K_DELETE; break;
+    case 36: case 76: key = HC_K_ENTER; break;
+    case 53: key = HC_K_ESC; break;
+    default: break;
+    }
+    if (e.keyCode == 48 && !e.isARepeat) { hm_key_special(&hmUi, 1, 0); return; }
+    if (e.keyCode == 96 && !e.isARepeat) { hm_key_special(&hmUi, 0, 1); return; }
+    chars = e.charactersIgnoringModifiers.lowercaseString;
+    if (key == HC_K_NONE && cmd && chars.length == 1) {
+        unichar c = [chars characterAtIndex:0];
+
+        if (c == 'a') key = HC_K_SELECT_ALL;
+        else if (c == 'v') {
+            NSString *s = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+
+            if (s != nil) hm_text_in(&hmUi, s.UTF8String);
+            return;
+        }
+    }
+    if (key != HC_K_NONE) {
+        if (key == HC_K_ESC && e.isARepeat) return;
+        hm_key(&hmUi, key, shift, word, hud_gui_dim((int)view.drawableSize.width, scale),
+            hud_gui_dim((int)view.drawableSize.height, scale), &a);
+        [self hmApply:&a];
+        return;
+    }
+    if (cmd || (m & NSEventModifierFlagControl) != 0) return;
+    chars = e.characters;
+    if (chars.length > 0) {
+        unichar c0 = [chars characterAtIndex:0];
+
+        if (c0 >= 0xF700 && c0 <= 0xF8FF) return;
+        hm_text_in(&hmUi, chars.UTF8String);
+    }
+}
+
+/* One frame of the menu mode: the background, the screen, the HUD pass. No session is touched. */
+- (id<MTLCommandBuffer>)hmFrameWithPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
+    drawable:(id<MTLDrawable>)drawable
+{
+    id<MTLCommandBuffer> cb;
+    int scale = hud_gui_scale((int)w, (int)h), gw = hud_gui_dim((int)w, scale), gh = hud_gui_dim((int)h, scale), i;
+    id<MTLRenderCommandEncoder> enc;
+    size_t nm;
+    dispatch_semaphore_t sem;
+
+    dispatch_semaphore_wait(inflightSemaphore, DISPATCH_TIME_FOREVER);
+    frameSlot = (frameSlot + 1) % FRAMES_IN_FLIGHT;
+    hmUi.ms = now_seconds() * 1000.0;
+    hud_mesher = mesher;
+    if (hmConnecting && ++hmConnectFrames == 3) [self hmConnectNow];
+    if (hm_top(&hmUi) == HM_SC_SERVERS) (void)hm_ui_pings(&hmUi);
+    pthread_mutex_lock(&mesher->lock);
+    hudMain.n = 0;
+    hudCross.n = 0;
+    hud_batch = &hudMain;
+    hm_draw(&hmUi, gw, gh, mouseX / (float)scale, mouseY / (float)scale,
+        ((long)((now_seconds() - hcFocusTime) * 1000.0) / 300) % 2 == 0);
+    for (i = 0; i < (int)hudMain.n; i++) {
+        hudMain.v[i].x *= (float)scale;
+        hudMain.v[i].y *= (float)scale;
+    }
+    hudRes.scale = scale; hudRes.gw = gw; hudRes.gh = gh;
+    pthread_mutex_unlock(&mesher->lock);
+    cb = [queue commandBuffer];
+    [self uploadAtlas:cb];
+    enc = [cb renderCommandEncoderWithDescriptor:pass];
+    nm = hudMain.n;
+    {
+        float m2d[16] = {2.0f / (float)w, 0, 0, 0, 0, -2.0f / (float)h, 0, 0, 0, 0, 0, 0, -1.0f, 1.0f, 0.5f, 1.0f};
+        const size_t halfv = (HUD_BUFFER_SIZE * 2U / 3U) / sizeof(HudVert);
+
+        if (nm > halfv) nm = halfv & ~(size_t)3U;
+        if (nm > 0U) memcpy(hudRing[frameSlot].contents, hudMain.v, nm * sizeof(HudVert));
+        [enc setDepthStencilState:dsNone];
+        [enc setFragmentTexture:atlasTexture atIndex:0];
+        [enc setFragmentSamplerState:samplerUI atIndex:0];
+        [enc setVertexBytes:m2d length:sizeof(m2d) atIndex:1];
+        if (nm > 0U) {
+            [enc setRenderPipelineState:psHud];
+            [enc setVertexBuffer:hudRing[frameSlot] offset:0 atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(nm / 4U) * 6U
+                indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+        }
+    }
+    [enc endEncoding];
+    if (drawable != nil) [cb presentDrawable:drawable];
+    sem = inflightSemaphore;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        dispatch_semaphore_signal(sem);
+    }];
+    return cb;
+}
+
+/* --screen NAME: opens a menu screen for the screenshots. */
+- (void)hmDevScreen:(const char *)name
+{
+    if (strcmp(name, "servers") == 0) return;
+    if (strcmp(name, "direct") == 0) hm_direct_open(&hmUi);
+    else if (strcmp(name, "add") == 0) hm_manage_open(&hmUi, -1);
+    else if (strcmp(name, "edit") == 0 && hm_list_visible(&hmUi.servers) > 0) { hmUi.selected = 0; hm_manage_open(&hmUi, 0); }
+    else if (strcmp(name, "delete") == 0 && hm_list_visible(&hmUi.servers) > 0) { hmUi.selected = 0; hm_push(&hmUi, HM_SC_DELETE); }
+    else if (strcmp(name, "connecting") == 0) {
+        hmUi.n = 0;
+        hm_push(&hmUi, HM_SC_CONNECT);
+        snprintf(hmUi.status, sizeof(hmUi.status), "%s", hc_label("connect.connecting", "Connecting to the server..."));
+    } else if (strcmp(name, "disconnected") == 0) {
+        hmUi.n = 0;
+        hm_push(&hmUi, HM_SC_DISCONNECTED);
+        snprintf(hmUi.dc_title, sizeof(hmUi.dc_title), "%s", hc_label("disconnect.lost", "Connection Lost"));
+        hc_text_plain_set(&hmUi.dc_reason, hc_label("disconnect.timeout", "Timed out"), hc_style_none());
+    } else if (strcmp(name, "link") == 0) hm_open_link(&hmUi, "https://aka.ms/javafeedback?ref=game");
+    else if (strcmp(name, "keys") == 0) { hmUi.n = 0; hm_push(&hmUi, HM_SC_OPTIONS); hm_push(&hmUi, HM_SC_KEYS); }
+    else {
+        static const char *const pages[HP_COUNT] = {"video", "sound", "chat", "access", "skin", "mouse", "controls"};
+        int i;
+
+        hmUi.n = 0;
+        hm_push(&hmUi, HM_SC_OPTIONS);
+        for (i = 0; i < HP_COUNT; i++) if (strcmp(name, pages[i]) == 0) hm_open_page(&hmUi, i);
+    }
+}
+
+/* --auto: timed commands for testing the flows without a mouse. */
+- (void)hmAuto
+{
+    const char *p = opt.autoscript;
+    int k = 0;
+
+    if (p == NULL) return;
+    if (autoStart == 0.0) autoStart = now_seconds();
+    while (*p != '\0' && k < 8) {
+        char *end;
+        double t = strtod(p, &end);
+        const char *cmd, *semi;
+        char buf[200];
+
+        if (end == p || *end != ':') break;
+        cmd = end + 1;
+        semi = strchr(cmd, ';');
+        snprintf(buf, sizeof(buf), "%.*s", semi != NULL ? (int)(semi - cmd) : (int)strlen(cmd), cmd);
+        if (!autoDone[k] && now_seconds() - autoStart >= t) {
+            autoDone[k] = 1;
+            fprintf(stderr, "auto: %s\n", buf);
+            if (strcmp(buf, "pause") == 0) hcScreen = HC_SCREEN_PAUSE;
+            else if (strcmp(buf, "disconnect") == 0) { if (session != NULL) [self hmDisconnect]; }
+            else if (strncmp(buf, "join ", 5) == 0) [self hmJoin:buf + 5];
+            else if (strcmp(buf, "quit") == 0) { [self shutdown]; exit(0); }
+            else if (strncmp(buf, "key ", 4) == 0) {
+                /* a pause button by id name */
+                if (strcmp(buf + 4, "options") == 0) [self hmPauseButton:HC_BTN_OPTIONS];
+            }
+        }
+        k++;
+        if (semi == NULL) break;
+        p = semi + 1;
+    }
+}
+
+/* --screen X --screenshot OUT.png: the menu screen rendered offscreen (the pings of the list get --wait seconds). */
+- (int)hmShotWithPass:(MTLRenderPassDescriptor *)pass color:(id<MTLTexture>)color width:(NSUInteger)w height:(NSUInteger)h
+{
+    double end = now_seconds() + (double)opt.wait;
+    int k = 0;
+    uint8_t *pixels;
+    size_t i;
+    int rc;
+
+    if (opt.has_mouse) { mouseX = opt.mouse_x; mouseY = opt.mouse_y; }
+    for (;;) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [self hmFrameWithPass:pass width:w height:h drawable:nil];
+
+            [cb commit];
+            [cb waitUntilCompleted];
+            usleep(20000);
+        }
+        if (++k >= opt.frames + 3 && now_seconds() >= end) break;
+    }
+    pixels = malloc(w * h * 4U);
+    if (pixels == NULL) return 1;
+    [color getBytes:pixels bytesPerRow:w * 4U fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    for (i = 0; i < w * h; i++) {
+        uint8_t t = pixels[i * 4U];
+
+        pixels[i * 4U] = pixels[i * 4U + 2U];
+        pixels[i * 4U + 2U] = t;
+        pixels[i * 4U + 3U] = 255;
+    }
+    rc = hpng_write(opt.screenshot, pixels, (int)w, (int)h);
+    free(pixels);
+    if (rc != 0) { fprintf(stderr, "render: cannot write %s\n", opt.screenshot); return 1; }
+    fprintf(stderr, "screenshot: %s (%lux%lu, menu)\n", opt.screenshot, (unsigned long)w, (unsigned long)h);
+    return 0;
+}
+
+/* ConnectScreen: the connection is made after the screen has been drawn. */
+- (void)hmConnectNow
+{
+    hmConnecting = 0;
+    hmSessionEnded = 0;
+    if (![self connectToServer]) {
+        char reason[300];
+
+        snprintf(reason, sizeof(reason), "%s", connectError[0] != '\0' ? connectError : "Connection refused");
+        if (session != NULL) { mc_session_destroy(session); session = NULL; }
+        hmSessionEnded = 0;
+        [self hmDisconnectedScreen:"connect.failed" fallback:"Failed to connect to the server" reason:reason];
+        return;
+    }
+    hmUi.n = 0;
+    hmMode = 0;
+    window.title = [NSString stringWithFormat:@"mcprotocol.c HIGH - %s:%d", opt.host, opt.port];
+    hcFocusTime = now_seconds();
+}
+
+@end
+
+/* ===== MENUS ENGINE END ===== */
 
 static void engine_on_packet(void *userdata, McState state, int32_t id,
     const unsigned char *payload, size_t size);
@@ -25746,6 +26684,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             sizeof(error)) != 0) {
         fprintf(stderr, "render: cannot connect to %s:%d as %s: %s\n", opt.host, opt.port,
             opt.name, error);
+        snprintf(connectError, sizeof(connectError), "%s", error);
         return NO;
     }
     memset(&info, 0, sizeof(info));
@@ -25895,10 +26834,19 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         if (!r.bad) { memcpy(&h, &bits, sizeof(h)); lastHealth = h; }
         break;
     }
-    case PKT_DISCONNECT:
+    case PKT_DISCONNECT: {
+        HcText why;
+
         disconnected = 1;
+        disconnectKick = 1;
         snprintf(disconnectReason, sizeof(disconnectReason), "the server closed the connection");
+        hud_mesher = mesher;
+        if (hc_component_decode(payload, size, &why, NULL)) {      /* ClientboundDisconnectPacket.reason */
+            if (why.s != NULL) snprintf(disconnectReason, sizeof(disconnectReason), "%s", why.s);
+            hc_text_free(&why);
+        }
         break;
+    }
     case PKT_LEVEL_CHUNK: {
         int32_t cx = pr_int(&r), cz = pr_int(&r);
         int dx, dz;
@@ -28533,6 +29481,7 @@ static int item_id_by_name(const char *name)
     NSString *chars;
 
     if (hcScreen == HC_SCREEN_PAUSE) {
+        if (hmUi.n > 0) { [self hmKey:e]; return; }
         if (e.keyCode == 53 && !e.isARepeat) [self hcClose];
         return;
     }
@@ -28701,9 +29650,12 @@ static int item_id_by_name(const char *name)
         if (b[i].id != hit || !b[i].active) continue;
         if (hit == HC_BTN_BACK) [self hcClose];
         else if (hit == HC_BTN_DISCONNECT) {
-            disconnected = 1;
-            snprintf(disconnectReason, sizeof(disconnectReason), "disconnected from the pause menu");
-        }
+            if (window != nil) [self hmDisconnect];
+            else {
+                disconnected = 1;
+                snprintf(disconnectReason, sizeof(disconnectReason), "disconnected from the pause menu");
+            }
+        } else [self hmPauseButton:hit];
     }
 }
 
@@ -28767,6 +29719,7 @@ static int item_id_by_name(const char *name)
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
     int steps, cur;
 
+    if ([self hmCapturing]) { [self hmScroll:dy]; return; }
     if (hcScreen == HC_SCREEN_CHAT) { [self hcScroll:dy]; return; }
     if (inv == NULL || guiOpen || hcScreen != HC_SCREEN_NONE) return;
     scrollAcc += dy;
@@ -29095,6 +30048,7 @@ static int item_id_by_name(const char *name)
     pass.depthAttachment.loadAction = MTLLoadActionClear;
     pass.depthAttachment.clearDepth = 0.0;
     pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    if (hmMode) return [self hmShotWithPass:pass color:color width:w height:h];
     double measureStart = 0.0;
     BOOL measuring = NO;
     id<MTLCommandBuffer> lastCb = nil;
@@ -29321,6 +30275,15 @@ static int item_id_by_name(const char *name)
         id<MTLCommandBuffer> cb;
 
         if (pass == nil || drawable == nil) return;
+        [self hmAuto];
+        if (hmMode) {
+            cb = [self hmFrameWithPass:pass width:(NSUInteger)v.drawableSize.width
+                height:(NSUInteger)v.drawableSize.height drawable:drawable];
+            if (shotPending > 1) shotPending--;
+            else if (shotPending == 1) [self shotGrab:cb drawable:drawable];
+            [cb commit];
+            return;
+        }
         cb = [self frameWithPass:pass width:(NSUInteger)v.drawableSize.width
             height:(NSUInteger)v.drawableSize.height drawable:drawable];
         if (shotPending > 1) shotPending--;
@@ -29328,8 +30291,18 @@ static int item_id_by_name(const char *name)
         [cb commit];
         if (disconnected) {
             fprintf(stderr, "render: %s\n", disconnectReason);
-            [self shutdown];
-            [NSApp terminate:nil];
+            if (window != nil) {
+                /* the DisconnectedScreen, with its Back to Server List button */
+                char why[256];
+
+                snprintf(why, sizeof(why), "%s", disconnectReason);
+                if (!disconnectKick && strncmp(why, "connection lost: ", 17) == 0) memmove(why, why + 17, strlen(why) - 16);
+                [self hmDisconnectedScreen:"disconnect.lost" fallback:"Connection Lost" reason:why];
+                disconnectKick = 0;
+            } else {
+                [self shutdown];
+                [NSApp terminate:nil];
+            }
         }
     }
 }
@@ -29396,6 +30369,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         if (!e.isARepeat) [en shotRequest];
         return;
     }
+    if (en->hmMode) { [en hmKey:e]; return; }
     if (en->hcScreen != HC_SCREEN_NONE) { [en hcKey:e]; return; }
     if (en->guiOpen) { [en guiKey:e]; return; }
     if (e.keyCode == 53) {                                /* Esc: the pause menu */
@@ -29459,8 +30433,14 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
     [self track:e];
     if (!en->captured) return;
-    en->yaw += (float)e.deltaX * 0.15f;
-    en->pitch += (float)e.deltaY * 0.15f;
+    {
+        /* MouseHandler.turnPlayer: (sensitivity * 0.6 + 0.2)^3 * 8 times 0.15 degrees a pixel (0.15 at 50%) */
+        double sv = hm_opt("mouseSensitivity") * 0.6 + 0.2, k = sv * sv * sv * 8.0 * 0.15;
+        float fx = hm_opt("invertXMouse") != 0.0 ? -1.0f : 1.0f, fy = hm_opt("invertYMouse") != 0.0 ? -1.0f : 1.0f;
+
+        en->yaw += (float)e.deltaX * (float)k * fx;
+        en->pitch += (float)e.deltaY * (float)k * fy;
+    }
     if (en->pitch > 90.0f) en->pitch = 90.0f;
     if (en->pitch < -90.0f) en->pitch = -90.0f;
     if (en->yaw > 360.0f) en->yaw -= 360.0f;
@@ -29468,7 +30448,12 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 }
 
 - (void)mouseMoved:(NSEvent *)e { [self look:e]; }
-- (void)mouseDragged:(NSEvent *)e { [self look:e]; if (self.engine->guiOpen) [self.engine guiDrag]; }
+- (void)mouseDragged:(NSEvent *)e
+{
+    [self look:e];
+    if ([self.engine hmCapturing]) { [self.engine hmMouse:e kind:2]; return; }
+    if (self.engine->guiOpen) [self.engine guiDrag];
+}
 - (void)rightMouseDragged:(NSEvent *)e { [self look:e]; if (self.engine->guiOpen) [self.engine guiDrag]; }
 
 - (void)mouseDown:(NSEvent *)e
@@ -29476,6 +30461,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     HighEngine *en = self.engine;
 
     [self track:e];
+    if ([en hmCapturing]) { [en hmMouse:e kind:0]; return; }
     if (en->hcScreen == HC_SCREEN_PAUSE) { [en hcClick]; return; }
     if (en->hcScreen == HC_SCREEN_CHAT) { [en hcChatClick]; return; }
     if (en->hcScreen != HC_SCREEN_NONE) return;
@@ -29488,6 +30474,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 {
     self.engine->mouseLeft = NO;
     [self track:e];
+    if ([self.engine hmCapturing]) { [self.engine hmMouse:e kind:1]; return; }
     if (self.engine->guiOpen) [self.engine guiRelease:0 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0];
 }
 - (void)rightMouseDown:(NSEvent *)e
@@ -29588,6 +30575,8 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--use") == 0 && more) opt.use_pose = argv[++i];
         else if (strcmp(a, "--fake-menu") == 0 && more) opt.fake_menu = argv[++i];
         else if (strcmp(a, "--open") == 0 && more) opt.open_screen = argv[++i];
+        else if (strcmp(a, "--screen") == 0 && more) opt.screen_dev = argv[++i];
+        else if (strcmp(a, "--auto") == 0 && more) opt.autoscript = argv[++i];
         else if (strcmp(a, "--chat-enter") == 0) opt.chat_enter = 1;
         else if (strcmp(a, "--chat-text") == 0 && more) opt.chat_text = argv[++i];
         else if (strcmp(a, "--send") == 0 && more && opt.nsend < 8) opt.send[opt.nsend++] = argv[++i];
@@ -29608,7 +30597,13 @@ int main(int argc, char **argv)
         }
         else { usage(argv[0]); return 2; }
     }
-    if (opt.host == NULL || opt.host[0] == '\0' || opt.port <= 0 || opt.port > 65535) {
+    g_argc = argc;
+    g_argv = argv;
+    if (opt.host == NULL && (opt.audit != NULL || (opt.screenshot != NULL && opt.screen_dev == NULL))) {
+        usage(argv[0]);
+        return 2;
+    }
+    if (opt.host != NULL && (opt.host[0] == '\0' || opt.port <= 0 || opt.port > 65535)) {
         usage(argv[0]);
         return 2;
     }
@@ -29619,7 +30614,23 @@ int main(int argc, char **argv)
 
     @autoreleasepool {
         engine = [[HighEngine alloc] initWithOptions:opt];
-        if (![engine setup] || ![engine connectToServer]) {
+        if (![engine setup]) {
+            [engine shutdown];
+            return 1;
+        }
+        engine->hmFovFromCli = opt.fov > 0.0f;
+        [engine hmSetup];
+        if (opt.screen_dev != NULL) {
+            [engine hmShow:HM_SC_SERVERS];
+            [engine hmDevScreen:opt.screen_dev];
+        } else if (opt.host == NULL) {
+            [engine hmShow:HM_SC_SERVERS];
+        } else if (opt.screenshot == NULL && opt.audit == NULL && opt.record == NULL) {
+            /* ConnectScreen first, the connection is made once it has been drawn */
+            [engine hmShow:HM_SC_CONNECT];
+            snprintf(engine->hmUi.status, sizeof(engine->hmUi.status), "%s", hc_label("connect.connecting", "Connecting to the server..."));
+            engine->hmConnecting = 1;
+        } else if (![engine connectToServer]) {
             [engine shutdown];
             return 1;
         }
