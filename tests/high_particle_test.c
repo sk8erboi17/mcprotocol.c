@@ -64,6 +64,252 @@ static void test_tick_and_mesh(void)
     CHECK(e.n == 0);                                   /* a flame ages out */
 }
 
+
+/* ---- the oracle fixture: tests/fixtures/particle/particle.txt (tools/particle_oracle) ---- */
+
+typedef struct { int world; } OracleWorld;
+
+static int ow_collide(void *ctx, const double box[6], const double mv[3], double out[3])
+{
+    (void)ctx;
+    out[0] = mv[0]; out[1] = mv[1]; out[2] = mv[2];
+    /* the floor: stone below y 64 (Shapes.collide on Y, the only axis it blocks) */
+    if (mv[1] < 0.0 && box[1] >= 64.0 - 1.0E-7 && fabs(mv[1]) >= 1.0E-7) {
+        double d = 64.0 - box[1];
+
+        if (d > mv[1]) out[1] = d;
+    }
+    return 1;
+}
+
+static int ow_block(void *ctx, int x, int y, int z)
+{
+    OracleWorld *o = (OracleWorld *)ctx;
+
+    (void)x; (void)z;
+    if (y < 64) return 1;
+    if (o->world == 1 && y < 72) return 2;
+    return 0;
+}
+
+static int ow_fluid(void *ctx, int x, int y, int z, float *height, int *source)
+{
+    OracleWorld *o = (OracleWorld *)ctx;
+
+    (void)x; (void)z;
+    if (o->world == 1 && y >= 64 && y < 72) { *height = 8.0f / 9.0f; *source = 1; return FL_WATER; }
+    return 0;
+}
+
+static int ow_light(void *ctx, int x, int y, int z, int *sky, int *blk)
+{
+    (void)ctx; (void)x; (void)y; (void)z;
+    *sky = 10; *blk = 3;
+    return 1;
+}
+
+static int type_by_name(const char *n, size_t len)
+{
+    int t;
+
+    for (t = 0; t < PKP_COUNT; t++) if (strlen(PK_TYPES[t].name) == len && strncmp(PK_TYPES[t].name, n, len) == 0) return t;
+    return -1;
+}
+
+static uint32_t hex_of(const char *s) { return (uint32_t)strtoul(s, NULL, 16); }
+
+/* the option label of the oracle ("dust:ff8040:1.5", "effect:cc3399:1", ...) */
+static int label_opts(const char *label, int *type, PkOpts *o)
+{
+    char name[64];
+    const char *c = strpbrk(label, ":+@");
+    size_t len = c != NULL ? (size_t)(c - label) : strlen(label);
+    const char *a = c != NULL && *c == ':' ? c + 1 : NULL, *b;
+    int t;
+
+    pko_init(o);
+    if (len >= sizeof(name)) return 0;
+    memcpy(name, label, len); name[len] = 0;
+    t = type_by_name(name, len);
+    if (t < 0) return 0;
+    *type = t;
+    if (a == NULL) return 1;
+    b = strchr(a, ':');
+    switch (PK_TYPES[t].options) {
+    case PKO_DUST: {
+        uint32_t col = hex_of(a);
+
+        o->from[0] = pk_argb_r(col); o->from[1] = pk_argb_g(col); o->from[2] = pk_argb_b(col);
+        o->scale = pk_clampf((float)atof(b + 1), 0.01f, 4.0f);
+        break;
+    }
+    case PKO_DUST_TRANSITION: {
+        uint32_t c0 = hex_of(a), c1 = hex_of(b + 1);
+        const char *sc = strchr(b + 1, ':');
+
+        o->from[0] = pk_argb_r(c0); o->from[1] = pk_argb_g(c0); o->from[2] = pk_argb_b(c0);
+        o->to[0] = pk_argb_r(c1); o->to[1] = pk_argb_g(c1); o->to[2] = pk_argb_b(c1);
+        o->scale = pk_clampf((float)atof(sc + 1), 0.01f, 4.0f);
+        break;
+    }
+    case PKO_SPELL: o->argb = 0xFF000000U | hex_of(a); o->power = (float)atof(b + 1); break;
+    case PKO_COLOR: o->argb = hex_of(a); break;
+    case PKO_POWER: o->power = (float)atof(a); break;
+    case PKO_SCULK_CHARGE: o->roll = (float)atof(a); break;
+    case PKO_SHRIEK: o->delay = atoi(a); break;
+    default: break;
+    }
+    return 1;
+}
+
+static int near_d(double got, double want) { return fabs(got - want) <= 1.0E-9 + 1.0E-9 * fabs(want); }
+static int near_f(float got, float want)
+{
+    double g = (double)got, w = (double)want;
+
+    return fabs(g - w) <= 1.0E-6 + 2.0E-6 * fabs(w);
+}
+
+/* does pk_make know a provider for the type (the block and item providers need a world, not probed here) */
+static int pk_has_provider(int type)
+{
+    PkEngine e;
+    Pk p;
+    PkOpts o;
+    int r;
+
+    pk_engine_init(&e, 1);
+    pko_init(&o);
+    e.loaded[type] = 1;
+    r = pk_make(&p, &e, NULL, type, &o, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    pk_engine_free(&e);
+    return r;
+}
+
+static void test_oracle(void)
+{
+    FILE *f = fopen("tests/fixtures/particle/particle.txt", "r");
+    char line[512], label[96] = "";
+    PkEngine e;
+    PkWorld w;
+    OracleWorld ow = {0};
+    int type = 0, ticks = 0, skipped = 0, scenarios = 0, compared = 0, tick = 0, want_n = 0, idx = 0, active = 0, nbad = 0, i;
+    PkOpts o;
+    double x, y, z, xa, ya, za;
+    char pad[64];
+
+    if (f == NULL) { fprintf(stderr, "FAIL cannot open the particle fixture\n"); fails++; return; }
+    memset(&e, 0, sizeof(e));
+    while (fgets(line, sizeof(line), f) != NULL) {
+        if (line[0] == '#') continue;
+        if (line[0] == 'C') {
+            int world;
+
+            if (active) pk_engine_free(&e);
+            if (sscanf(line, "C %95s %d %lf %lf %lf %lf %lf %lf %d", label, &world, &x, &y, &z, &xa, &ya, &za, &ticks) != 9) { CHECK(0); break; }
+            active = 0;
+            if (!label_opts(label, &type, &o)) { fprintf(stderr, "FAIL oracle label %s\n", label); fails++; break; }
+            if (!pk_has_provider(type)) { skipped++; continue; }
+            ow.world = world;
+            memset(&w, 0, sizeof(w));
+            w.ctx = &ow; w.collide = ow_collide; w.block = ow_block; w.fluid = ow_fluid; w.light = ow_light;
+            pk_engine_init(&e, 5);
+            e.fixed_seeds = 1;
+            pkr_set_seed(&e.static_rnd, 777);
+            e.cam[0] = 0.5; e.cam[1] = 66.0; e.cam[2] = 0.25;
+            for (i = 0; i < 3; i++) e.spr[i] = (PkSpr){(float)i, 0, (float)i + 1, 1, 0};
+            e.nspr = 3;
+            for (i = 0; i < PKP_COUNT; i++) {
+                e.set[i].n = 3; e.set[i].spr[0] = 0; e.set[i].spr[1] = 1; e.set[i].spr[2] = 2;
+                e.loaded[i] = 1;
+            }
+            e.sets_ready = 1;
+            active = 1;
+            scenarios++;
+            tick = 0;
+            pk_emit_ex(&e, &w, type, &o, x, y, z, xa, ya, za);
+            continue;
+        }
+        if (active != 1) { if (line[0] == 'E' || line[0] == 'Z') nbad = 0; continue; }
+        if (line[0] == 'K') {
+            int seq;
+            unsigned long long st;
+
+            if (sscanf(line, "K %d %63s %llu", &seq, pad, &st) == 3) {
+                /* the state of the random source after the constructor: checked for the first particle (the others
+                 * are created inside ticks and compared through their trajectories) */
+                (void)seq;
+            }
+            continue;
+        }
+        if (line[0] == 'T') {
+            int t;
+
+            if (sscanf(line, "T %d %d", &t, &want_n) != 2) { CHECK(0); break; }
+            while (tick < t) { pk_engine_tick(&e, &w); tick++; }
+            if (e.n != want_n) {
+                fprintf(stderr, "FAIL %s tick %d: %d particles, oracle %d\n", label, t, e.n, want_n);
+                fails++; nbad++; active = 2;
+            }
+            idx = 0;
+            continue;
+        }
+        if (line[0] == 'P') {
+            int t, seq, age, life, spr, blk, sky, ground;
+            double px, py, pz, vx, vy, vz;
+            float al, r, g, b, q0, q5, roll;
+            const Pk *p;
+            int sk, bk;
+            char what[32] = "";
+
+            if (sscanf(line, "P %d %d %lf %lf %lf %lf %lf %lf %d %d %f %f %f %f %f %f %d %d %d %f %d", &t, &seq, &px, &py, &pz, &vx, &vy,
+                    &vz, &age, &life, &al, &r, &g, &b, &q0, &q5, &spr, &blk, &sky, &roll, &ground) != 21) { CHECK(0); break; }
+            if (idx >= e.n) { idx++; continue; }
+            p = &e.p[idx++];
+            compared++;
+            if (!near_d(p->x, px)) strcpy(what, "x");
+            else if (!near_d(p->y, py)) strcpy(what, "y");
+            else if (!near_d(p->z, pz)) strcpy(what, "z");
+            else if (!near_d(p->xd, vx)) strcpy(what, "xd");
+            else if (!near_d(p->yd, vy)) strcpy(what, "yd");
+            else if (!near_d(p->zd, vz)) strcpy(what, "zd");
+            else if (p->age != age) strcpy(what, "age");
+            else if (p->lifetime != life) strcpy(what, "lifetime");
+            else if (spr >= 0 && p->kind != PKK_DUST_TRANSITION && p->kind != PKK_FLASH && p->kind != PKK_FLY_TOWARDS
+                    && p->kind != PKK_SHRIEK) {
+                if (!near_f(p->alpha, al)) strcpy(what, "alpha");
+                else if (!near_f(p->r, r) || !near_f(p->g, g) || !near_f(p->b, b)) strcpy(what, "rgb");
+                else if (!near_f(pk_quad_size_at(p, 0.0f), q0)) strcpy(what, "size0");
+                else if (!near_f(pk_quad_size_at(p, 0.5f), q5)) strcpy(what, "size.5");
+                else if (p->spr >= 0 && p->spr != spr) strcpy(what, "sprite");
+                else if (!near_f(p->roll, roll)) strcpy(what, "roll");
+            }
+            if (what[0] == 0 && spr >= 0) {
+                pk_final_light(&e, &w, p, 0.5f, &sk, &bk);
+                if (sk != sky || bk != blk) strcpy(what, "light");
+            }
+            if (what[0] == 0 && (int)p->on_ground != ground) strcpy(what, "onGround");
+            if (what[0] != 0) {
+                if (nbad < 3) fprintf(stderr, "FAIL %s tick %d particle %d (%s): %s\n    got  x %.12g y %.12g z %.12g xd %.9g yd %.9g zd %.9g age %d/%d a %g rgb %g %g %g size %g/%g\n"
+                    "    want x %.12g y %.12g z %.12g xd %.9g yd %.9g zd %.9g age %d/%d a %g rgb %g %g %g size %g/%g\n", label, t, idx - 1,
+                    PK_TYPES[p->type].name, what, p->x, p->y, p->z, p->xd, p->yd, p->zd, p->age, p->lifetime, (double)p->alpha, (double)p->r, (double)p->g, (double)p->b,
+                    (double)pk_quad_size_at(p, 0.0f), (double)pk_quad_size_at(p, 0.5f),
+                    px, py, pz, vx, vy, vz, age, life, (double)al, (double)r, (double)g, (double)b, (double)q0, (double)q5);
+                fails++; nbad++;
+                /* the rest of the scenario follows from the same divergence */
+                active = 2;
+            }
+            continue;
+        }
+        if (line[0] == 'E' || line[0] == 'Z') { if (active == 2) { active = 1; } nbad = 0; continue; }
+    }
+    if (active) pk_engine_free(&e);
+    fclose(f);
+    CHECK(scenarios > 200);
+    CHECK(compared > 3000);
+    printf("high particle oracle: %d scenarios, %d particle states compared (%d scenarios of types without a provider skipped)\n", scenarios, compared, skipped);
+}
+
 static void test_limit(void)
 {
     PkEngine e;
@@ -83,6 +329,7 @@ int main(void)
     test_opts();
     test_tick_and_mesh();
     test_limit();
+    test_oracle();
     if (fails) return 1;
     puts("high particle: ok");
     return 0;

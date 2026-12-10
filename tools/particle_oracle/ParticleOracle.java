@@ -4,6 +4,7 @@ import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassTransform;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
+import java.lang.classfile.CodeTransform;
 import java.lang.classfile.Opcode;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
@@ -65,22 +66,31 @@ public class ParticleOracle {
     static long seedCtr;
     static int water;                                    // the world of the scenario: 0 floor only, 1 water above the floor
 
+    public static RandomSource staticRandom() { return RandomSource.create(777L); }
     public static RandomSource nextRandom() { return RandomSource.create(4001L + 7919L * seedCtr++); }
 
     static class L extends ClassLoader {
         L(final ClassLoader parent) { super("oracle", parent); }
 
-        static byte[] patch(final byte[] in) {
-            ClassFile cf = ClassFile.of();
-            return cf.transformClass(cf.parse(in), ClassTransform.transformingMethodBodies((CodeBuilder b, CodeElement e) -> {
+        static CodeTransform replaceCreate(final String method) {
+            return (CodeBuilder b, CodeElement e) -> {
                 if (e instanceof InvokeInstruction i && i.opcode() == Opcode.INVOKESTATIC
                     && i.owner().asInternalName().equals("net/minecraft/util/RandomSource") && i.name().equalsString("create")
                     && i.typeSymbol().parameterCount() == 0) {
-                    b.invokestatic(ClassDesc.of("ParticleOracle"), "nextRandom", MethodTypeDesc.of(ClassDesc.of("net.minecraft.util.RandomSource")));
+                    b.invokestatic(ClassDesc.of("ParticleOracle"), method, MethodTypeDesc.of(ClassDesc.of("net.minecraft.util.RandomSource")));
                 } else {
                     b.with(e);
                 }
-            }));
+            };
+        }
+
+        /* the static initializers (SpellParticle.RANDOM) get one fixed seed, every other call the next creation seed */
+        static byte[] patch(final byte[] in) {
+            ClassFile cf = ClassFile.of();
+            byte[] once = cf.transformClass(cf.parse(in),
+                ClassTransform.transformingMethodBodies(mm -> mm.methodName().equalsString("<clinit>"), replaceCreate("staticRandom")));
+            return cf.transformClass(cf.parse(once),
+                ClassTransform.transformingMethodBodies(mm -> !mm.methodName().equalsString("<clinit>"), replaceCreate("nextRandom")));
         }
 
         @Override protected Class<?> loadClass(final String n, final boolean resolve) throws ClassNotFoundException {
@@ -330,6 +340,11 @@ public class ParticleOracle {
         parts.clear(); pending.clear(); all.clear();
         water = world;
         seedCtr = 0;
+        for (Class<?> c : new Class<?>[] {SpellParticle.class}) {                  // the static RandomSource of SpellParticle
+            Field rf = c.getDeclaredField("RANDOM");
+            rf.setAccessible(true);
+            ((AtomicLong) field(rf.get(null), "seed")).set((777L ^ 0x5DEECE66DL) & ((1L << 48) - 1L));
+        }
         engRnd = RandomSource.create(5L);
         setField(lvl, net.minecraft.world.level.Level.class, "random", RandomSource.create(22L));
         out.println("C " + label + " " + world + " " + d(x) + " " + d(y) + " " + d(z) + " " + d(xa) + " " + d(ya) + " " + d(za) + " " + ticks);
@@ -367,6 +382,13 @@ public class ParticleOracle {
         mi.setAccessible(true);
         mi.set(null, U.allocateInstance(net.minecraft.client.Minecraft.class));
         registerAll();
+        // the water tag the bubble classes test (tags are bound by the data pack in the game, not by the bootstrap)
+        for (net.minecraft.world.level.material.Fluid fl : new net.minecraft.world.level.material.Fluid[] {
+            net.minecraft.world.level.material.Fluids.WATER, net.minecraft.world.level.material.Fluids.FLOWING_WATER}) {
+            Method bt = net.minecraft.core.Holder.Reference.class.getDeclaredMethod("bindTags", java.util.Collection.class);
+            bt.setAccessible(true);
+            bt.invoke(fl.builtInRegistryHolder(), java.util.List.of(net.minecraft.tags.FluidTags.WATER));
+        }
         out = new PrintStream(args[0], "UTF-8");
         out.println("# tools/particle_oracle: one particle of each class ticked by the real 26.3 classes over a flat world (stone below y 64)");
         out.println("# C label world x y z xa ya za ticks | K seq type randomState | T tick count | P tick seq x y z xd yd zd age lifetime alpha r g b quad0 quad.5 sprite blk sky roll onGround");

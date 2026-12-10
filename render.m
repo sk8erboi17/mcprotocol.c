@@ -18630,6 +18630,7 @@ static size_t wx_emit_tris(const WxVert *v, int nverts, const uint8_t *lightByte
 /* ===== WEATHER END ===== */
 
 /* ===== PARTICLES BEGIN ===== */
+#pragma STDC FP_CONTRACT OFF      /* the particle arithmetic is float/double step by step as the JVM does it (the oracle compares it) */
 /* The client particle system of 26.3: ParticleEngine (one group of single quad particles, 16384 at most),
  * Particle / SingleQuadParticle (tick, collision, billboard quad, light), the particle classes of
  * net.minecraft.client.particle, the options of the level_particles packet, and the drivers that spawn
@@ -19041,7 +19042,7 @@ typedef struct PkWorld {
     int (*collide)(void *ctx, const double box[6], const double mv[3], double out[3]);
     /* the block state id at a position: 0 air, -1 not loaded */
     int (*block)(void *ctx, int x, int y, int z);
-    /* the fluid of a block position: 0 none, 1 water, 2 lava; *height = FluidState.getHeight; *source = is a source */
+    /* the fluid of a block position: 0 none, 1 water, 2 lava; *height = FluidState.getOwnHeight; *source = is a source */
     int (*fluid)(void *ctx, int x, int y, int z, float *height, int *source);
     int (*light)(void *ctx, int x, int y, int z, int *sky, int *blk);
     int (*block_info)(void *ctx, int state, PkBlockInfo *out);
@@ -19133,6 +19134,8 @@ typedef struct PkEngine {
     PkRand rnd;                 /* ParticleEngine.random: sprite choice of the providers, the reservoir */
     PkRand level_rnd;           /* ClientLevel.random */
     uint64_t seed_ctr;          /* seeds of the particles' own generators */
+    int fixed_seeds;            /* tests: the seed of the k-th particle is 4001 + 7919 k (tools/particle_oracle) */
+    uint32_t fixed_n;
     PkSpr spr[PK_MAX_SPRITES];
     int nspr;
     PkSet set[PKP_COUNT];
@@ -19143,6 +19146,7 @@ typedef struct PkEngine {
     struct { double x, y, z; float radius; int blocks; int particle, nparts; struct { int type; float scaling, speed, weight; int state; } parts[4]; } explosions[8];
     int nexplosions;
     PkEmitterTrack track[32];
+    PkRand static_rnd;          /* SpellParticle.RANDOM (a static RandomSource) */
     PkRand arnd;                /* the animateTick random (RandomSource.createThreadLocalInstance) */
     uint8_t loaded[PKP_COUNT];  /* the sprite set of the type was requested from PkWorld.load_set */
     uint8_t *anim;              /* the animateTick class of each block state, PKA_UNKNOWN when not resolved yet */
@@ -19234,7 +19238,8 @@ static uint64_t pk_splitmix(uint64_t *s)
 static void pk_particle(Pk *p, PkEngine *e, double x, double y, double z)
 {
     memset(p, 0, sizeof(*p));
-    pkr_set_seed(&p->rnd, (int64_t)pk_splitmix(&e->seed_ctr));
+    if (e->fixed_seeds) pkr_set_seed(&p->rnd, 4001 + 7919 * (int64_t)e->fixed_n++);
+    else pkr_set_seed(&p->rnd, (int64_t)pk_splitmix(&e->seed_ctr));
     p->has_physics = 1;
     p->bb_w = 0.6f;
     p->bb_h = 1.8f;
@@ -19264,7 +19269,7 @@ static void pk_particle_v(Pk *p, PkEngine *e, double x, double y, double z, doub
     speed = (double)((pkr_next_float(r) + pkr_next_float(r) + 1.0f) * 0.15f);
     dd = sqrt(p->xd * p->xd + p->yd * p->yd + p->zd * p->zd);
     p->xd = p->xd / dd * speed * (double)0.4f;
-    p->yd = p->yd / dd * speed * (double)0.4f + 0.1;
+    p->yd = p->yd / dd * speed * (double)0.4f + (double)0.1f;
     p->zd = p->zd / dd * speed * (double)0.4f;
 }
 
@@ -19524,7 +19529,6 @@ static void pk_leaves(Pk *p, PkEngine *e, int type, double x, double y, double z
     p->kind = PKK_LEAVES;
     p->set = type;
     r = &p->rnd;
-    p->f0 = (float)(pkr_next_bool(r) ? -30.0 : 30.0) * 0.017453292519943295f;       /* rotSpeed (toRadians: (float)) */
     p->f0 = (float)((pkr_next_bool(r) ? -30.0 : 30.0) * 0.017453292519943295);
     p->f1 = (float)((pkr_next_bool(r) ? -5.0 : 5.0) * 0.017453292519943295);       /* spinAcceleration */
     p->f2 = side;                                                                  /* windBig */
@@ -19671,7 +19675,7 @@ static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts 
     case PKP_EXPLOSION: case PKP_SONIC_BOOM: case PKP_SWEEP_ATTACK: {
         float col;
 
-        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, pk_set_first(e, type));
         p->set = type;
         p->light_mode = PKLM_FULL;
         if (type == PKP_SWEEP_ATTACK) {
@@ -19774,7 +19778,7 @@ static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts 
     }
     case PKP_EFFECT: case PKP_INSTANT_EFFECT: case PKP_ENTITY_EFFECT: case PKP_INFESTED: case PKP_WITCH:
     case PKP_RAID_OMEN: case PKP_TRIAL_OMEN: {
-        double sxa = 0.5 - pkr_next_double(rnd), sza = 0.5 - pkr_next_double(rnd);
+        double sxa = 0.5 - pkr_next_double(&e->static_rnd), sza = 0.5 - pkr_next_double(&e->static_rnd);
 
         spr = pk_set_first(e, type);
         pk_quad_v(p, e, x, y, z, sxa, ya, sza, spr);
@@ -20098,7 +20102,7 @@ static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts 
         }
         break;
     case PKP_FISHING:
-        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, pk_set_first(e, type));
         p->kind = PKK_WAKE; p->set = type;
         p->xd *= (double)0.3f;
         p->yd = (double)(pkr_next_float(&p->rnd) * 0.2f + 0.1f);
@@ -20123,9 +20127,8 @@ static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts 
         break;
     case PKP_RAIN: case PKP_SPLASH:
         spr = pk_set_pick(e, type, rnd);
-        pk_quad(p, e, x, y, z, spr);
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, spr);
         p->kind = PKK_WATER_DROP; p->set = type;
-        p->xd = 0.0; p->yd = 0.0; p->zd = 0.0;
         p->xd *= (double)0.3f;
         p->yd = (double)(pkr_next_float(&p->rnd) * 0.2f + 0.1f);
         p->zd *= (double)0.3f;
@@ -20141,7 +20144,7 @@ static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts 
         float col;
         int baseLife;
 
-        pk_quad(p, e, x, y, z, pk_set_first(e, type));
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, pk_set_first(e, type));
         p->kind = PKK_CLOUD; p->set = type;
         p->friction = 0.96f;
         p->xd *= (double)0.1f; p->yd *= (double)0.1f; p->zd *= (double)0.1f;
@@ -20257,12 +20260,12 @@ static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts 
         p->r = pk_argb_r(o->argb); p->g = pk_argb_g(o->argb); p->b = pk_argb_b(o->argb);
         break;
     case PKP_FIREFLY:
-        spr = pk_set_pick(e, type, rnd);
         {
             double fxa = 0.5 - pkr_next_double(rnd);
             double fya = pkr_next_bool(rnd) ? ya : -ya;
             double fza = 0.5 - pkr_next_double(rnd);
 
+            spr = pk_set_pick(e, type, rnd);       /* the sprite is the last argument of the constructor call */
             pk_quad_v(p, e, x, y, z, fxa, fya, fza, spr);
         }
         p->kind = PKK_FIREFLY; p->set = type;
@@ -20323,7 +20326,6 @@ static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts 
     }
     p->type = (int16_t)type;
     if (p->kind == PKK_NONE) return 0;
-    pk_set_bb(p);
     return 1;
 }
 
@@ -20420,7 +20422,8 @@ static void pk_tick_more(PkEngine *e, const PkWorld *w, Pk *p)
 
             pk_emit_simple(e, w, PKP_EXPLOSION, xx, yy, zz, (double)((float)p->age / (float)p->lifetime), 0.0, 0.0);
         }
-        if (p->age++ == p->lifetime) p->removed = 1;
+        p->age++;
+        if (p->age == p->lifetime) p->removed = 1;
         break;
     }
     case PKK_EMITTER_GUST: {            /* GustSeedParticle.tick */
@@ -20459,6 +20462,13 @@ static int pk_fluid_at(const PkWorld *w, double x, double y, double z, float *he
 
     if (w == NULL || w->fluid == NULL) return 0;
     f = w->fluid(w->ctx, (int)floor(x), (int)floor(y), (int)floor(z), &h, &s);
+    if (f != 0 && height != NULL) {
+        float ha = 0.0f;
+        int sa = 0;
+
+        /* FlowingFluid.getHeight: 1 when the same fluid is above (the callback gives the own height) */
+        if (w->fluid(w->ctx, (int)floor(x), (int)floor(y) + 1, (int)floor(z), &ha, &sa) == f) h = 1.0f;
+    }
     if (height != NULL) *height = h;
     if (source != NULL) *source = s;
     return f;
@@ -20844,6 +20854,7 @@ static void pk_engine_init(PkEngine *e, uint64_t seed)
     memset(e, 0, sizeof(*e));
     pkr_set_seed(&e->rnd, (int64_t)seed);
     pkr_set_seed(&e->level_rnd, (int64_t)seed + 17);
+    pkr_set_seed(&e->static_rnd, (int64_t)(seed * 0x9E3779B97F4A7C15ULL) ^ 0x5851F42D4C957F2DLL);
     e->seed_ctr = seed * 0x9E3779B97F4A7C15ULL + 1ULL;
 }
 
@@ -21014,8 +21025,7 @@ static void pk_final_light(const PkEngine *e, const PkWorld *w, const Pk *p, flo
         float t = pk_clampf(((float)p->age + a) / (float)p->lifetime, 0.0f, 1.0f), f;
 
         f = t >= 1.0f - 0.1f ? (1.0f - t) / 0.1f : (t <= 0.3f ? t / 0.3f : 1.0f);
-        s = b = (int)(255.0f * f);
-        if (s > 240) { s = 240; b = 240; }
+        s = 0; b = (int)(255.0f * f);           /* FireflyParticle.getLightCoords: the raw value is the block part (smooth 0..255) */
         break;
     }
     default: break;
@@ -22068,6 +22078,7 @@ static void pk_animate_tick(PkEngine *e, const PkWorld *w, int xt, int yt, int z
     }
 }
 
+#pragma STDC FP_CONTRACT ON
 /* ===== PARTICLES END ===== */
 
 /* END PURE C */
@@ -22938,8 +22949,8 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
             hv[k].x = (int16_t)lrint(wx * 512.0); hv[k].y = (int16_t)lrint(wy * 512.0); hv[k].z = (int16_t)lrint(wz * 512.0);
             hv[k].u = (uint16_t)lrintf(pk_clampf(v->u, 0.0f, 1.0f) * 65535.0f);
             hv[k].v = (uint16_t)lrintf(pk_clampf(v->v, 0.0f, 1.0f) * 65535.0f);
-            hv[k].sky = (uint8_t)((int)v->sky * 255 / 240);
-            hv[k].blk = (uint8_t)((int)v->blk * 255 / 240);
+            hv[k].sky = (uint8_t)((int)v->sky * 255 / 240 > 255 ? 255 : (int)v->sky * 255 / 240);
+            hv[k].blk = (uint8_t)((int)v->blk * 255 / 240 > 255 ? 255 : (int)v->blk * 255 / 240);
             hv[k].r = v->r; hv[k].g = v->g; hv[k].b = v->b; hv[k].a = v->a;
         }
         if (bad) continue;
