@@ -360,6 +360,28 @@ public final class RemoteOracle {
         this.emitEntity(falling);
         this.run(falling, 40);
         this.end();
+        // a falling block pushed sideways against a pillar: the collision with its side, then its top
+        this.begin("falling_block_pillar");
+        this.floor();
+        this.fill(2, 64, -1, 3, 65, 1, Blocks.STONE.defaultBlockState());
+        Entity falling2 = this.type("falling_block").create(this.level, EntitySpawnReason.LOAD);
+        falling2.setId(ENTITY_ID);
+        falling2.setPos(0.5, 68.0, 0.5);
+        falling2.setDeltaMovement(0.25, 0.0, 0.05);
+        this.emitEntity(falling2);
+        this.run(falling2, 40);
+        this.end();
+        // a falling block into water: the fluid pushes and the block keeps its air drag
+        this.begin("falling_block_water");
+        this.fill(-12, 58, -12, 12, 58, 12, Blocks.STONE.defaultBlockState());
+        this.fill(-12, 59, -12, 12, 63, 12, Blocks.WATER.defaultBlockState());
+        Entity falling3 = this.type("falling_block").create(this.level, EntitySpawnReason.LOAD);
+        falling3.setId(ENTITY_ID);
+        falling3.setPos(0.5, 66.0, 0.5);
+        falling3.setDeltaMovement(0.05, 0.0, 0.1);
+        this.emitEntity(falling3);
+        this.run(falling3, 40);
+        this.end();
     }
 
     private void run(final Path output) throws Exception {
