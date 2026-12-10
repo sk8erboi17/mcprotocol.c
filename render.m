@@ -27121,6 +27121,7 @@ static int32_t pr_int(PReader *r)
 #define PKT_PLAYER_POSITION 73
 #define PKT_SET_HEALTH 106
 #define PKT_TAKE_ITEM_ENTITY 127
+#define PKT_TRANSFER 132         /* protocol 777 play, clientbound */
 #define PKT_REMOVE_ENTITIES 78
 #define PKT_SET_ENTITY_DATA 101
 #define ENTITY_TYPE_ITEM 72
@@ -27643,6 +27644,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
 
     McSession *session;
     int joined, gotPosition, disconnected;
+    int transferring;            /* a transfer packet arrived: MEDIUM reconnects with intention 3 */
     char disconnectReason[256];
     char connectError[300];
     int disconnectKick;          /* the server sent a disconnect packet (DisconnectedScreen) */
@@ -27869,6 +27871,7 @@ static char **g_argv;
     hcScreen = HC_SCREEN_NONE;
     hmUi.n = 0;
     disconnected = 0;
+    transferring = 0;
     hmSessionEnded = 1;
 }
 
@@ -28712,8 +28715,21 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     [self pkPacket:id payload:payload size:size];
     switch (id) {
     case PKT_LOGIN: {
+        /* a login (the first one, or the one after an automatic transfer:
+         * MEDIUM reconnected with intention 3 and the new ClientLevel is
+         * being built) resets the per-connection state */
         joined = 1; lastHealth = 20.0f; deadTicks = 0; pickupCount = 0;
+        transferring = 0;
         localEntityId = pr_int(&r);
+        break;
+    }
+    case PKT_TRANSFER: {
+        /* ClientPacketListener.handleTransfer: LOW stored the target and
+         * disconnected; mc_session_poll reconnects to it automatically
+         * (same client, cookie jar intact) and the new server's login
+         * packet resets the world above. */
+        transferring = 1;
+        fprintf(stderr, "render: transfer packet; reconnecting automatically\n");
         break;
     }
     case PKT_TAKE_ITEM_ENTITY: {
@@ -29721,7 +29737,13 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
     while (polls++ < 2000 && (r = mc_session_poll(session, 0, error, sizeof(error))) == 1) {}
     if (r < 0 && !disconnected) {
         disconnected = 1;
-        snprintf(disconnectReason, sizeof(disconnectReason), "connection lost: %s", error);
+        /* a failed automatic transfer ends like any other disconnect: the
+         * vanilla client shows the error screen, it does not retry */
+        if (transferring) {
+            snprintf(disconnectReason, sizeof(disconnectReason), "transfer failed: %s", error);
+        } else {
+            snprintf(disconnectReason, sizeof(disconnectReason), "connection lost: %s", error);
+        }
     }
     while (accumulator >= 0.05 && !disconnected) {
         [self runTicks];

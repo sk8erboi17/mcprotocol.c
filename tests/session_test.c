@@ -14,8 +14,9 @@
 /* Session-management test (CoralMC-style lobby): the library client must
  * survive the packets a proxy sends between servers without an application:
  * ping, store_cookie/cookie_request, the PLAY -> CONFIGURATION -> PLAY swap
- * (start_configuration) and the transfer packet, then reconnect with the
- * TRANSFER handshake intention and an intact cookie jar.
+ * (start_configuration, known packs echo, registry data) and the transfer
+ * packet, then reconnect with the TRANSFER handshake intention and an intact
+ * cookie jar.
  *
  * The parent runs a real McClient over a real TCP connection; the forked
  * children are mock servers built on mc_server_accept, exactly as in
@@ -30,6 +31,19 @@ static const McUuid PROFILE_ID = {{
 static const unsigned char KEEP_ALIVE[] = {
     0x00U, 0x00U, 0x00U, 0x00U, 0x80U, 0x03U, 0x5aU, 0x8cU,
 };
+
+/* The known-pack list the swap sends: varint 1 + ("minecraft",
+ * "oracle_pack", "1.0.0"). On 776+ the client echoes it back verbatim. */
+static const unsigned char KNOWN_PACK_LIST[] = {
+    0x01U,
+    0x09U, 0x6dU, 0x65U, 0x63U, 0x72U, 0x61U, 0x66U, 0x74U,
+    0x0bU, 0x6fU, 0x72U, 0x61U, 0x63U, 0x6cU, 0x65U, 0x5fU,
+    0x70U, 0x61U, 0x63U, 0x6bU,
+    0x05U, 0x31U, 0x2eU, 0x30U, 0x2eU, 0x30U,
+};
+
+/* NbtIo.writeAnyTag of an empty CompoundTag: type 10 + TAG_End. */
+static const unsigned char EMPTY_COMPOUND[] = {0x0aU, 0x00U};
 
 static int poll_until(McClient *peer, const bool *complete, char *error,
     size_t error_size)
@@ -90,6 +104,7 @@ typedef struct SessionOneObservation {
     bool cfg_keepalive;
     bool cfg_pong;
     bool cfg_cookie;
+    bool cfg_known_packs;
 } SessionOneObservation;
 
 static void observe_session_one(void *userdata, McState state,
@@ -148,6 +163,13 @@ static void observe_session_one(void *userdata, McState state,
             observation->valid = payload_size == sizeof(KEEP_ALIVE)
                 && memcmp(payload, KEEP_ALIVE, sizeof(KEEP_ALIVE)) == 0;
             observation->cfg_keepalive = observation->valid;
+        } else if (strcmp(name, "select_known_packs") == 0) {
+            /* 776+ full selection: the client echoes the server list
+             * verbatim (ClientConfigurationPacketListenerImpl). */
+            observation->valid = payload_size == sizeof(KNOWN_PACK_LIST)
+                && memcmp(payload, KNOWN_PACK_LIST,
+                    sizeof(KNOWN_PACK_LIST)) == 0;
+            observation->cfg_known_packs = observation->valid;
         } else if (strcmp(name, "pong") == 0) {
             McReader reader;
             int32_t nonce = -1;
@@ -306,6 +328,40 @@ static int run_session_one(McServer *server, uint16_t transfer_port)
         return EXIT_FAILURE;
     }
 
+    /* ClientboundSelectKnownPacks: the concrete list, echoed back verbatim
+     * on 776+ (handle_reconfiguration -> known_packs_respond). */
+    mc_packet_init(&packet, storage, sizeof(storage));
+    if (!mc_packet_bytes(&packet, KNOWN_PACK_LIST, sizeof(KNOWN_PACK_LIST))
+        || mc_client_send_named(peer, "select_known_packs", packet.data,
+            packet.length, error, sizeof(error)) != 0
+        || poll_until(peer, &observation.cfg_known_packs, error,
+            sizeof(error)) != 0) {
+        fprintf(stderr, "session one known packs failed: %s\n", error);
+        mc_client_destroy(peer);
+        return EXIT_FAILURE;
+    }
+
+    /* ClientboundRegistryDataPacket: two entries, one without contents and
+     * one with an empty compound. The client validates the body and stays
+     * silent (RegistryDataCollector); a rejection would close the
+     * connection, so the poll below must not fail. */
+    mc_packet_init(&packet, storage, sizeof(storage));
+    if (!mc_packet_string(&packet, "minecraft:oracle_registry")
+        || !mc_packet_varint(&packet, 2)
+        || !mc_packet_string(&packet, "minecraft:entry_a")
+        || !mc_packet_u8(&packet, 0U)
+        || !mc_packet_string(&packet, "minecraft:entry_b")
+        || !mc_packet_u8(&packet, 1U)
+        || !mc_packet_bytes(&packet, EMPTY_COMPOUND,
+            sizeof(EMPTY_COMPOUND))
+        || mc_client_send_named(peer, "registry_data", packet.data,
+            packet.length, error, sizeof(error)) != 0
+        || mc_client_poll(peer, 100U, error, sizeof(error)) < 0) {
+        fprintf(stderr, "session one registry data failed: %s\n", error);
+        mc_client_destroy(peer);
+        return EXIT_FAILURE;
+    }
+
     mc_packet_init(&packet, storage, sizeof(storage));
     if (!mc_packet_i32(&packet, 7)
         || mc_client_send_named(peer, "ping", packet.data, packet.length,
@@ -359,6 +415,7 @@ static int run_session_one(McServer *server, uint16_t transfer_port)
         && observation.custom_query_answered
         && observation.play_pong && observation.play_cookie
         && observation.play_ack && observation.cfg_keepalive
+        && observation.cfg_known_packs
         && observation.cfg_pong && observation.cfg_cookie
         && observation.cfg_settings && observation.cfg_finish_count >= 2U;
     mc_client_destroy(peer);
@@ -575,6 +632,7 @@ int main(void)
     assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
 
     puts("PASS session management: login cookies, custom query, ping, "
-         "cookie jar, configuration swap, transfer and reconnect");
+         "cookie jar, configuration swap with known packs and registry "
+         "data, transfer and reconnect");
     return EXIT_SUCCESS;
 }

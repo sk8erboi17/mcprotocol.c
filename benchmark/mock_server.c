@@ -167,18 +167,13 @@ static int expect_handshake(int socket_fd)
     uint16_t port = (uint16_t)((uint16_t)frame[offset] << 8U)
         | (uint16_t)frame[offset + 1U];
     offset += 2U;
-    int32_t next_state = -1;
-    if (port == 0U
-        || decode_varint(frame, frame_size, &offset, &next_state) != 0
-        || next_state != 2) return -1;
-    /* The handshake carries an optional trailing intention varint
-     * (ClientIntention); the library client always sends it. */
-    if (offset < frame_size) {
-        int32_t intention = -1;
-        if (decode_varint(frame, frame_size, &offset, &intention) != 0
-            || intention < 0) return -1;
-    }
-    return offset == frame_size ? 0 : -1;
+    /* Un singolo VarInt `intention` (ClientIntentionPacket vanilla): il
+     * benchmark si connette in LOGIN (2); nessun byte residuo e' ammesso. */
+    int32_t intention = -1;
+    return port != 0U
+            && decode_varint(frame, frame_size, &offset, &intention) == 0
+            && intention == 2 && offset == frame_size
+        ? 0 : -1;
 }
 
 static int expect_login_start(int socket_fd)

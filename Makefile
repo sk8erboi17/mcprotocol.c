@@ -58,7 +58,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 .PHONY: all clean high-fonts shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
-	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-session \
+	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-session test-session-transfer test-session-wire session-oracle-check \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics live-equip render-compare \
 	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check remote-oracle-check live-entity live-remote live-place place-oracle-check live-state state-oracle-check \
@@ -137,7 +137,7 @@ generate-check:
 		printf '%s\n' "minecraft-data unavailable: embedded-region integrity checked; full regeneration skipped"; \
 	fi
 
-test: test-unit test-codec test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-session test-stream test-generated test-schema test-medium test-medium-traces test-medium-fp-contract test-medium-inventory test-medium-inventory-traces
+test: test-unit test-codec test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-session test-session-transfer test-session-wire test-stream test-generated test-schema test-medium test-medium-traces test-medium-fp-contract test-medium-inventory test-medium-inventory-traces
 
 test-unit: tests/api_test
 	./tests/api_test
@@ -180,6 +180,12 @@ test-connect-profile: tests/connect_profile_test
 
 test-session: tests/session_test
 	./tests/session_test
+
+test-session-transfer: tests/session_transfer_test
+	./tests/session_transfer_test
+
+test-session-wire: tests/session_wire_test
+	./tests/session_wire_test
 
 test-stream: tests/stream_test
 	./tests/stream_test
@@ -435,6 +441,12 @@ live-state: build/state_live
 state-oracle-check:
 	sh tools/state_oracle/run.sh --check
 
+# Regenerates the session-management wire fixture (handshake, cookies, custom
+# query, transfer, known packs, registry data) from Mojang's 26.3 codecs and
+# compares it with the committed file the session wire test reads.
+session-oracle-check:
+	sh tools/session_oracle/run.sh --check
+
 test-amalgamation:
 	CC="$(CC)" $(PYTHON) tests/amalgamation_test.py
 
@@ -520,6 +532,14 @@ tests/connect_profile_test: tests/connect_profile_test.c api.c api.h
 tests/session_test: tests/session_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/session_test.c api.c -lz -o $@
+
+tests/session_transfer_test: tests/session_transfer_test.c api.c api.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+		-I. tests/session_transfer_test.c -lz -o $@
+
+tests/session_wire_test: tests/session_wire_test.c api.c api.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+		-I. tests/session_wire_test.c -lz -o $@
 
 $(MEDIUM_LINKED_BINARIES) $(MEDIUM_INVENTORY_TRACE_BINARIES): \
 		tests/%: tests/%.c api.c api.h
@@ -660,6 +680,7 @@ clean:
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/item_component_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test tests/session_test \
+		tests/session_transfer_test tests/session_wire_test \
 		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
 		tests/medium_fp_contract_test tests/medium_fp_contract_fast_test \
 		$(MEDIUM_INVENTORY_TEST_BINARIES) $(MEDIUM_INVENTORY_TRACE_BINARIES)

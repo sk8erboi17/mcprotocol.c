@@ -2380,6 +2380,7 @@ typedef struct {
     int32_t cfg_cookie_response, cfg_store_cookie;
     int32_t cfg_finish_clientbound, cfg_finish_serverbound;
     int32_t cfg_known_packs_clientbound, cfg_known_packs_serverbound;
+    int32_t cfg_registry_data;
     int32_t cfg_keep_alive, cfg_keep_alive_response;
     int32_t login_cookie_request, login_cookie_response;
     int32_t login_plugin_request, login_plugin_response;
@@ -30944,19 +30945,21 @@ int mc_server_accept(McServer *server, unsigned int timeout_ms,
     McReader reader;
     int32_t packet_id = -1;
     int32_t protocol = -1;
-    int32_t next_state = -1;
-    int32_t intention = 2;
+    int32_t intention = -1;
     McBytes host;
     uint16_t requested_port = 0U;
     mc_reader_init(&reader, frame, (size_t)frame_size);
+    /* ClientIntentionPacket (vanilla): packet id 0, protocol VarInt, host,
+     * porta, e un singolo VarInt `intention` (1 STATUS, 2 LOGIN, 3 TRANSFER).
+     * `next_state` non e' un campo sul wire: e' un stato interno del client,
+     * derivato qui come fa il server vanilla (3 procede come LOGIN). */
     if (!mc_reader_varint(&reader, &packet_id) || packet_id != 0
         || !mc_reader_varint(&reader, &protocol)
         || !mc_reader_string(&reader, &host)
         || host.size == 0U || host.size >= MC_HANDSHAKE_HOST_SIZE
         || !mc_reader_u16(&reader, &requested_port)
-        || !mc_reader_varint(&reader, &next_state)
-        || (next_state != 1 && next_state != 2)
-        || (mc_reader_varint(&reader, &intention) && intention < 0)
+        || !mc_reader_varint(&reader, &intention)
+        || (intention != 1 && intention != 2 && intention != 3)
         || mc_reader_remaining(&reader) != 0U) {
         set_error(error, error_size, "Handshake Minecraft non valido");
         (void)close(socket_fd);
@@ -30983,7 +30986,7 @@ int mc_server_accept(McServer *server, unsigned int timeout_ms,
     handshake->host[host.size] = '\0';
     handshake->host_size = host.size;
     handshake->port = requested_port;
-    handshake->next_state = next_state == 1
+    handshake->next_state = intention == 1
         ? MC_STATE_STATUS : MC_STATE_LOGIN;
     handshake->intention = intention;
     change_state(client, handshake->next_state);
@@ -31943,17 +31946,13 @@ int mc_client_open(McClient *client, const char *host, uint16_t port,
     mc_packet_varint(&handshake, client->profile->protocol);
     mc_packet_string(&handshake, host);
     mc_packet_u16(&handshake, effective_port);
-    /* Handshake next state (1 STATUS, 2 LOGIN) followed by the intention
-     * (ClientIntention: 1 STATUS, 2 LOGIN, 3 TRANSFER) on the protocols that
-     * carry it (1.20.2+, where the transfer packets were added); older
-     * handshakes end at the next state. The TRANSFER intent is consumed by
-     * the connection that follows a transfer packet; the cookie jar stays in
-     * the McClient. */
-    mc_packet_varint(&handshake, next_state == MC_STATE_STATUS ? 1 : 2);
-    if (client->profile->protocol >= 764) {
-        mc_packet_varint(&handshake, next_state == MC_STATE_STATUS ? 1
-            : (client->transfer_intent ? 3 : 2));
-    }
+    /* ClientIntentionPacket (vanilla): un singolo VarInt `intention`
+     * (1 STATUS, 2 LOGIN, 3 TRANSFER). Il next_state non viaggia sul wire e'
+     * uno stato interno del client; l'intent TRANSFER viene consumato dalla
+     * connessione che segue un pacchetto transfer, e il jar dei cookie
+     * resta nell'McClient. */
+    mc_packet_varint(&handshake, next_state == MC_STATE_STATUS ? 1
+        : (client->transfer_intent ? 3 : 2));
     client->transfer_intent = false;
     if (send_builder(client, 0x00, &handshake, error, error_size) != 0) {
         goto fail;
@@ -32049,27 +32048,26 @@ static int client_connect_profile(McClient *client, const char *host,
         }
         if (client->common.login_plugin_request >= 0
             && packet_id == client->common.login_plugin_request) {
-            /* 26.3 renamed the login plugin message to ClientboundCustomQuery
-             * (VarInt transaction id, Identifier, discarded payload) and the
-             * client answers every unknown query with a null payload
-             * (ClientHandshakePacketListenerImpl.handleCustomQuery). Older
-             * releases get the plain empty answer. */
+            /* Il Login Plugin Message (dal 1.13) e la sua Customer Query
+             * (rinominata nelle versioni recenti, 26.3 ClientboundCustomQuery)
+             * portano su ogni protocollo lo stesso formato: VarInt transaction
+             * id, Identifier channel e payload residuo. La risposta
+             * (ServerboundCustomQueryAnswerPacket in 26.3, Login Plugin
+             * Response prima) e' VarInt transaction id + payload opzionale:
+             * il client vanilla risponde a ogni query sconosciuta con un
+             * payload null (bool false). */
             unsigned char plugin_storage[8];
             McPacket plugin_response;
             int32_t transaction_id = -1;
-            if (client->profile->protocol >= 777) {
-                if (!mc_reader_varint(&body, &transaction_id)
-                    || transaction_id < 0) {
-                    free(frame.data);
-                    set_error(error, error_size, "Custom Query non valido");
-                    goto fail;
-                }
+            if (!mc_reader_varint(&body, &transaction_id)
+                || transaction_id < 0) {
+                free(frame.data);
+                set_error(error, error_size, "Login Plugin Request non valido");
+                goto fail;
             }
             mc_packet_init(&plugin_response, plugin_storage,
                 sizeof(plugin_storage));
-            if (transaction_id >= 0) {
-                mc_packet_varint(&plugin_response, transaction_id);
-            }
+            mc_packet_varint(&plugin_response, transaction_id);
             mc_packet_u8(&plugin_response, 0U);
             if (send_builder(client, client->common.login_plugin_response,
                     &plugin_response, error, error_size) != 0) goto fail;
@@ -32348,6 +32346,12 @@ static void mc_common_resolve(McClient *client)
         MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "finish_configuration");
     client->common.cfg_finish_serverbound = mc_packet_id(protocol,
         MC_STATE_CONFIGURATION, MC_PACKET_SERVERBOUND, "finish_configuration");
+    client->common.cfg_known_packs_clientbound = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "select_known_packs");
+    client->common.cfg_known_packs_serverbound = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_SERVERBOUND, "select_known_packs");
+    client->common.cfg_registry_data = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "registry_data");
     client->common.login_cookie_request = mc_packet_id(protocol,
         MC_STATE_LOGIN, MC_PACKET_CLIENTBOUND, "cookie_request");
     client->common.login_cookie_response = mc_packet_id(protocol,
@@ -32448,10 +32452,13 @@ static int cookie_respond(McClient *client, McCursor *body, int32_t response_id,
     mc_packet_init(&response, storage, capacity);
     mc_packet_varint(&response, (int32_t)key.size);
     mc_packet_bytes(&response, key.data, key.size);
-    if (found != NULL && found->size > 0U) {
+    /* writeNullable(payload, PAYLOAD_STREAM_CODEC): la chiave assente e' un
+     * booleano false; una chiave presente, anche con payload vuoto, e' un
+     * booleano true seguito dal byteArray (VarInt length + byte). */
+    if (found != NULL) {
         mc_packet_u8(&response, 1U);
         mc_packet_varint(&response, (int32_t)found->size);
-        mc_packet_bytes(&response, found->data, found->size);
+        if (found->size != 0U) mc_packet_bytes(&response, found->data, found->size);
     } else {
         mc_packet_u8(&response, 0U);
     }
@@ -32571,6 +32578,72 @@ static int handle_start_configuration(McClient *client,
     return 0;
 }
 
+/* ClientboundRegistryDataPacket: Identifier registry + lista di voci
+ * (Identifier + opzionale NBT). ClientConfigurationPacketListenerImpl
+ * le accumula senza rispondere (RegistryDataCollector): qui il corpo viene
+ * validato e scartato, cosi' un contenuto malformato chiude la connessione
+ * invece di corrompere la riscrittura. */
+static int registry_data_accept(McClient *client, McCursor *body,
+    char *error, size_t error_size)
+{
+    McBytes registry;
+    int32_t count = -1;
+
+    (void)client;
+    if (!mc_reader_string(body, &registry)
+        || !mc_reader_varint(body, &count) || count < 0) {
+        set_error(error, error_size, "Registry Data non valido");
+        return -1;
+    }
+    for (int32_t index = 0; index < count; ++index) {
+        McBytes entry_id;
+        bool present = false;
+        if (!mc_reader_string(body, &entry_id)
+            || !mc_reader_bool(body, &present)
+            /* NbtIo.writeAnyTag: type + payload, senza nome radice. */
+            || (present && !mc_reader_nbt(body, false, NULL))) {
+            set_error(error, error_size, "Registry Data non valido");
+            return -1;
+        }
+    }
+    if (mc_reader_remaining(body) != 0U) {
+        set_error(error, error_size, "Registry Data non valido");
+        return -1;
+    }
+    return 0;
+}
+
+/* ClientConfigurationPacketListenerImpl.handleSelectKnownPacks: il client
+ * risponde con ServerboundSelectKnownPacks. Su 776+ la serverinvia la lista
+ * concreta dei pacchetti noti e il client la ri-echeggia (selezione piena:
+ * il server omettera' i contenuti gia' noti); le release precedenti
+ * accettano una selezione vuota, come nello scambio iniziale blocking. */
+static int known_packs_respond(McClient *client, McCursor body,
+    char *error, size_t error_size)
+{
+    const int32_t response_id = client->common.cfg_known_packs_serverbound;
+    const size_t capacity = (body.size - body.offset) + 16U;
+    unsigned char *storage = malloc(capacity);
+    McPacket selection;
+    int result;
+
+    if (response_id < 0 || storage == NULL) {
+        free(storage);
+        set_error(error, error_size, "Select Known Packs non supportato");
+        return -1;
+    }
+    mc_packet_init(&selection, storage, capacity);
+    if (client->profile->protocol >= 776) {
+        mc_packet_bytes(&selection, body.data + body.offset,
+            body.size - body.offset);
+    } else {
+        mc_packet_varint(&selection, 0);
+    }
+    result = send_builder(client, response_id, &selection, error, error_size);
+    free(storage);
+    return result;
+}
+
 /* The automatic replies of the CONFIGURATION phase reached from PLAY: the
  * same set as the initial blocking exchange plus the finish that closes the
  * swap and returns the connection to PLAY. */
@@ -32590,6 +32663,14 @@ static int handle_reconfiguration(McClient *client, int32_t packet_id,
         int handled = session_auto(client, MC_STATE_CONFIGURATION, packet_id,
             body, error, error_size);
         if (handled != 0) return handled == 2 ? 0 : (handled < 0 ? -1 : 0);
+    }
+    if (ids->cfg_known_packs_clientbound >= 0
+        && packet_id == ids->cfg_known_packs_clientbound) {
+        return known_packs_respond(client, body, error, error_size);
+    }
+    if (ids->cfg_registry_data >= 0
+        && packet_id == ids->cfg_registry_data) {
+        return registry_data_accept(client, &body, error, error_size);
     }
     if (ids->cfg_finish_clientbound >= 0
         && packet_id == ids->cfg_finish_clientbound) {
@@ -63068,6 +63149,11 @@ struct McSession {
     Mc777SessionDimension dimensions[MC777_SESSION_MAX_DIMENSIONS];
     size_t dimension_count;
     char dimension_key[MC777_SESSION_NAME_SIZE]; /* current ClientLevel dimension */
+    /* the connection parameters of mc_session_connect: an automatic transfer
+     * reconnects with the same username (ClientPacketListener.handleTransfer
+     * keeps the client, the cookie jar and the identity) */
+    char connect_host[MC_HANDSHAKE_HOST_SIZE];
+    char connect_username[17];       /* valid_username: 16 characters + NUL */
     bool spawned;                    /* a login created the player */
     bool failed;
     char failure[MC777_SESSION_FAILURE_SIZE];
@@ -63464,6 +63550,17 @@ static int mc777_session_connect(McSession *session, const char *host,
     uint16_t port, const char *username, char *error, size_t error_size)
 {
     session->failed = false;
+    /* remembered for an automatic transfer (mc777_session_transfer) */
+    session->connect_host[0] = '\0';
+    session->connect_username[0] = '\0';
+    if (host != NULL) {
+        (void)snprintf(session->connect_host, sizeof(session->connect_host),
+            "%s", host);
+    }
+    if (username != NULL) {
+        (void)snprintf(session->connect_username,
+            sizeof(session->connect_username), "%s", username);
+    }
     if (mc_client_connect(session->client, host, port, username, error,
             error_size) != 0) {
         return -1;
@@ -63471,13 +63568,58 @@ static int mc777_session_connect(McSession *session, const char *host,
     return mc777_session_report(session, error, error_size);
 }
 
+/* ClientPacketListener.handleTransfer, automatic part: LOW stored the target
+ * and disconnected (the server closes the connection right after the packet);
+ * the session reconnects to the target on the same client, so the handshake
+ * carries intention 3 (mc_client_open consumes transfer_intent) and the cookie
+ * jar survives. The new server's login packet rebuilds the ClientLevel
+ * (mc777_session_level_hook on login) and recreates the player once
+ * session->spawned is cleared. Returns 1 when a transfer was handled, 0 when
+ * none is pending, -1 on error. */
+static int mc777_session_transfer(McSession *session, char *error,
+    size_t error_size)
+{
+    McClient *client = session->client;
+    char host[MC_HANDSHAKE_HOST_SIZE];
+    uint16_t port = 0U;
+
+    if (!mc_client_transfer_pending(client)) return 0;
+    if (mc_client_transfer_target(client, host, sizeof(host), &port) != 0) {
+        set_error(error, error_size, "%s",
+            "MEDIUM could not read the transfer target");
+        return -1;
+    }
+    if (session->connect_username[0] == '\0') {
+        set_error(error, error_size, "%s",
+            "MEDIUM session has no username for the transfer");
+        return -1;
+    }
+    /* MultiPlayerGameMode.createPlayer runs again on the new login. */
+    session->spawned = false;
+    const int connected = mc_client_connect(client, host, port,
+        session->connect_username, error, error_size);
+    /* one attempt, as the vanilla client: a failed transfer ends in the
+     * disconnect screen, it is not retried on every poll */
+    mc_client_transfer_clear(client);
+    if (connected != 0) return -1;
+    return 1;
+}
+
 /* mc_client_poll, feeding PLAY packets to the world and player */
 static int mc777_session_poll(McSession *session, uint32_t timeout_ms,
     char *error, size_t error_size)
 {
     session->failed = false;
-    const int result = mc_client_poll(session->client, (unsigned int)timeout_ms,
+    int result = mc_client_poll(session->client, (unsigned int)timeout_ms,
         error, error_size);
+    if (mc_client_transfer_pending(session->client)) {
+        /* the transfer packet made LOW return 0 after disconnecting, or the
+         * next poll found the closed socket (-1): reconnect first */
+        const int transferred = mc777_session_transfer(session, error,
+            error_size);
+        if (transferred < 0) return -1;
+        result = 0;
+    }
     if (result < 0) return -1;
     if (mc777_session_report(session, error, error_size) != 0) return -1;
     /* anything a handler queued after the player was recreated (respawn) */
