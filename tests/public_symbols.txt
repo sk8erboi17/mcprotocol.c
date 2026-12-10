@@ -370,6 +370,7 @@ mc_world_entity_count
 mc_world_entity_state
 mc_world_light
 mc_world_light_update
+mc_world_motion_blocking_height
 mc_world_set_block
 mc_world_set_border
 mc_world_set_prediction_sequence
