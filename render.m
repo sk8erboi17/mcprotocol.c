@@ -12804,6 +12804,9 @@ static int cmp_far_first(const void *a, const void *b)
                 entTrack[i].cur[0] = es.x; entTrack[i].cur[1] = es.y; entTrack[i].cur[2] = es.z;
                 entTrack[i].tick = ticks;
             }
+            if (es.predicted) {   /* the client ticks this entity: Entity.xo/yo/zo is the position before the last tick */
+                entTrack[i].prev[0] = es.xo; entTrack[i].prev[1] = es.yo; entTrack[i].prev[2] = es.zo;
+            }
             for (k = 0; k < 3; k++) {
                 d[k] = entTrack[i].prev[k] + (entTrack[i].cur[k] - entTrack[i].prev[k]) * partial -
                     entTrack[i].cur[k];
