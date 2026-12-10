@@ -1023,9 +1023,9 @@ typedef struct {
 } MTex;
 
 /* display transforms of an item model (the "display" object) */
-enum { HD_GUI, HD_GROUND, HD_FIXED, HD_FP_RIGHT, HD_FP_LEFT, HD_COUNT };
+enum { HD_GUI, HD_GROUND, HD_FIXED, HD_FP_RIGHT, HD_FP_LEFT, HD_TP_RIGHT, HD_TP_LEFT, HD_COUNT };
 static const char *const HD_NAME[HD_COUNT] = {
-    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand"
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand"
 };
 
 typedef struct {
@@ -3935,7 +3935,7 @@ typedef struct {
     int np;
 } HItemMesh;
 
-enum { HC_GUI = 0, HC_GROUND, HC_FIXED, HC_FP_RIGHT, HC_FP_LEFT, HC_COUNT };
+enum { HC_GUI = 0, HC_GROUND, HC_FIXED, HC_FP_RIGHT, HC_FP_LEFT, HC_TP_RIGHT, HC_TP_LEFT, HC_COUNT };
 
 typedef struct {
     Model *model[HUD_MAX_PARTS];
@@ -4009,7 +4009,7 @@ static int hud_when_has(const HJson *when, const char *want)
 }
 
 static const char *const HC_NAME[HC_COUNT] = {
-    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand"
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand"
 };
 
 /* Evaluates one node of an items/NAME.json model tree for the default stack:
@@ -6825,6 +6825,9 @@ static void hc_draw_all(const HcView *v, int gw, int gh)
 
 /* ---- the frame: hotbar, status bars, container screens ---- */
 
+/* InventoryScreen.extractEntityInInventoryFollowsMouse: draws the player into the HUD batch (GUI pixels) */
+typedef void (*HudPreviewFn)(void *ctx, int x0, int y0, int x1, int y1, float size, float offsetY, float mouseX, float mouseY);
+
 typedef struct {
     int w, h;                /* framebuffer pixels */
     float mx, my;            /* cursor in framebuffer pixels, top-left origin */
@@ -6842,6 +6845,8 @@ typedef struct {
     float attack_scale;      /* Player.getAttackStrengthScale(0) */
     int attack_full;         /* the full indicator: a living target in reach and the charge complete */
     const HcView *chat;      /* chat log, action bar, player list, chat and pause screens */
+    HudPreviewFn preview;    /* the player of the inventory screen, NULL when not drawn */
+    void *preview_ctx;
 } HudFrame;
 
 typedef struct {
@@ -7051,6 +7056,9 @@ static void hud_draw_container(const HudFrame *f, HudResult *r, McInventory *inv
             hud_blit_sub("gui/sprites/container/furnace/burn_progress", (float)(l->left + 79),
                 (float)(l->top + 34), (float)w, 16.0f, 0, 0, (float)w, 16.0f, 0xFFFFFFFFU);
         }
+    }
+    if (l->armor_icons && f->preview != NULL) {   /* InventoryScreen.extractBackground: box 26,8 to 75,78, size 30 */
+        f->preview(f->preview_ctx, l->left + 26, l->top + 8, l->left + 75, l->top + 78, 30.0f, 0.0625f, gx, gy);
     }
     r->hover_slot = hud_screen_hit(l, gx, gy);
     if (r->hover_slot < 0) r->hover_slot = -1;
@@ -7679,7 +7687,7 @@ typedef struct {
     int swingType;             /* SwingAnimationType: 0 none, 1 whack, 2 stab */
     float ageScale;
     /* mobs (ENTITY MODELS region): keep the pose the caller loaded; 1 zombie arms, 2 aggressive skeleton arms */
-    int keepPose, mobArms, aggressive, isBabyMob, hasMainItem;
+    int keepPose, mobArms, aggressive, isBabyMob, hasMainItem, holdingBow;
 } PmState;
 
 static void pm_pose_reset(PmPose *po)
@@ -7963,7 +7971,7 @@ static void pm_setup_anim(const PmState *st, PmPose *po)
         larm->rx = larm->rx + -1.0f * (pm_sin((double)(st->ageInTicks * 0.067f)) * 0.05f);
     }
     if (swimAmount > 0.0f) pm_swim_animation(st, po, pos, swimAmount);
-    if (st->mobArms == 2) pm_skeleton_arms(st, po);
+    if (st->mobArms == 2 && !st->holdingBow) pm_skeleton_arms(st, po);   /* SkeletonModel.setupAnim: isAggressive && !isHoldingBow */
 }
 
 /* ---- cuboid geometry (ModelPart.Cube / Polygon, CubeListBuilder.addBox) ---- */
@@ -8384,6 +8392,7 @@ typedef struct {
     int parts;               /* PlayerModelPart mask (index 16) */
     int32_t vehicle;
     int32_t item[2];         /* main hand, off hand item ids (0 empty) */
+    int32_t equip[8];        /* McEquipmentSlot item ids (the hands are item[]) */
     int hasSprite;
     float su0, sv0, su1, sv1;
     int swingSeen;
@@ -8652,7 +8661,7 @@ static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, si
 /* One game tick (20 Hz): feed every tracked player's animation from the entity state and the
  * local one from the physics state. */
 static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPlayer *lp,
-    const McPlayerState *cur, int havePosition, const char *localName, int32_t localMain)
+    const McPlayerState *cur, int havePosition, const char *localName, const int32_t localEquip[8])
 {
     int i;
 
@@ -8681,6 +8690,8 @@ static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPla
         t.passenger = e->vehicle >= 0;
         t.fallFlying = (e->flags & 0x80) != 0;
         e->pose = es.pose;
+        memcpy(e->equip, es.equipment_item, sizeof(e->equip));
+        e->item[0] = es.equipment_item[0]; e->item[1] = es.equipment_item[1];
         pm_anim_tick(&e->a, &t);
     }
     if (pm->hasLocal && havePosition) {
@@ -8699,7 +8710,8 @@ static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPla
             e->lastPose = c.pose;
         }
         pm_ensure_skin(mesher, e);
-        e->item[0] = localMain;
+        memcpy(e->equip, localEquip, sizeof(e->equip));
+        e->item[0] = localEquip[0]; e->item[1] = localEquip[1];
         if (swings != e->swingSeen) {
             e->swingSeen = swings;
             pm_anim_swing(&e->a, 0, 1, 6);     /* SwingAnimation.DEFAULT: whack, 6 ticks */
@@ -8790,8 +8802,12 @@ static void pm_frame_point(const PmFrame *f, const float p[3], double out[3], in
     else { out[0] = f->pos[0] + x; out[1] = f->pos[1] + y; out[2] = f->pos[2] + z; }
 }
 
+static int pm_flat;        /* the inventory preview lights the model itself: the shade functions return 1 */
+static int pm_lock_held;   /* the caller already holds the mesher lock (the HUD build) */
+
 static float pm_normal_shade(const double n[3])
 {
+    if (pm_flat) return 1.0f;
     double ax = fabs(n[0]), ay = fabs(n[1]), az = fabs(n[2]);
 
     if (ay >= ax && ay >= az) return n[1] > 0.0 ? 1.0f : 0.5f;
@@ -8837,10 +8853,62 @@ static void pm_emit_model(HVertexBuf *buf, const PmCube cubes[PM_NCUBES], const 
     }
 }
 
+static const HItemMesh *em_item_mesh(HMesher *mesher, int item, int ctx);
+static void em_emit_player_armor(HVertexBuf *buf, HMesher *mesher, const PmEnt *e, const PmPose *pose, const PmFrame *fr, int sky, int blk);
+
+/* PlayerItemInHandLayer / ItemInHandLayer.submitArmWithItem for a player: the item of one arm (the arm pivot of a
+ * slim model moves half a unit, PlayerModel.translateToHand), THIRD_PERSON display transform, lit by the face normal */
+static void pm_emit_held(HVertexBuf *itm, const HItemMesh *mesh, const PmPart *arm, const PmFrame *fr, int left, int slim,
+    int sky, int blk)
+{
+    int pi, qi, k, c;
+    float pivot[3];
+
+    pivot[0] = (arm->x + (slim ? (left ? -0.5f : 0.5f) : 0.0f)) / 16.0f; pivot[1] = arm->y / 16.0f; pivot[2] = arm->z / 16.0f;
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        HDisp d = part->disp[left && part->disp[HD_TP_LEFT].present ? HD_TP_LEFT : HD_TP_RIGHT];
+
+        if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }
+        for (qi = 0; qi < part->nq; qi++) {
+            const Quad *q = &part->q[qi];
+            double w[4][3], e1[3], e2[3], n[3], len;
+            float shade;
+            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            HVertex vt[4];
+
+            for (k = 0; k < 4; k++) {
+                float v[3], t;
+
+                hud_display_point(&d, q->p[k], v);
+                v[0] += (left ? -1.0f : 1.0f) / 16.0f; v[1] += 2.0f / 16.0f; v[2] += -10.0f / 16.0f;
+                v[0] = -v[0]; v[2] = -v[2];            /* rotY(180) */
+                t = v[1]; v[1] = v[2]; v[2] = -t;      /* rotX(-90) */
+                pm_part_xform(arm, v, v);
+                for (c = 0; c < 3; c++) v[c] += pivot[c];
+                pm_frame_point(fr, v, w[k], 0);
+            }
+            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (len < 1e-12) continue;
+            for (c = 0; c < 3; c++) n[c] /= len;
+            shade = pm_normal_shade(n);
+            for (k = 0; k < 4; k++) {
+                hv_set(itm, &vt[k], w[k][0], w[k][1], w[k][2], q->uv[k][0], q->uv[k][1], (float)((tint >> 16) & 255U) * shade,
+                    (float)((tint >> 8) & 255U) * shade, (float)(tint & 255U) * shade, 255, (float)(sky * 17), (float)(blk * 17));
+            }
+            vbuf_push(itm, vt);
+        }
+    }
+}
+
 /* One player for this frame. live yaw/pitch (degrees) replace the ticked head rotation of the local
  * player so that the mouse turns the head without waiting for the next tick. */
-static void pm_emit_player(HVertexBuf *buf, PmCtx *pm, PmEnt *e, float partial, const double pos[3],
-    int isLocal, float liveYaw, float livePitch, int inWater, int sky, int blk)
+static void pm_emit_player(HVertexBuf *buf, HVertexBuf *itm, HMesher *mesher, PmCtx *pm, PmEnt *e, float partial, const double pos[3],
+    int isLocal, float liveYaw, float livePitch, int inWater, int sky, int blk, const float *ov)
 {
     PmRender r;
     PmPose pose;
@@ -8862,6 +8930,7 @@ static void pm_emit_player(HVertexBuf *buf, PmCtx *pm, PmEnt *e, float partial, 
         r.st.xRot = livePitch;
         r.st.yRot = pm_wrap_degrees(liveYaw - body);
     }
+    if (ov != NULL) { r.bodyRot = ov[0]; r.st.yRot = ov[1]; r.st.xRot = ov[2]; }   /* bodyRot, yRot, xRot of the inventory preview */
     if (e->pose == MC_POSE_SLEEPING) return;
     pm_setup_anim(&r.st, &pose);
     memset(&fr, 0, sizeof(fr));
@@ -8884,6 +8953,148 @@ static void pm_emit_player(HVertexBuf *buf, PmCtx *pm, PmEnt *e, float partial, 
     }
     cubes = pm->cubes[pm_skin_slim(e->skin) ? 1 : 0];
     pm_emit_model(buf, cubes, &pose, &fr, e, isLocal && pm->perspective == 0, sky, blk);
+    if (!(isLocal && pm->perspective == 0)) em_emit_player_armor(buf, mesher, e, &pose, &fr, sky, blk);
+    if (itm != NULL && !(isLocal && pm->perspective == 0)) {
+        int arm;
+
+        for (arm = 0; arm < 2; arm++) {   /* HumanoidArm.RIGHT, LEFT */
+            int item = e->item[arm == e->mainArm ? 0 : 1];
+            const HItemMesh *mesh = item > 0 ? em_item_mesh(mesher, item, arm == 0 ? HC_TP_RIGHT : HC_TP_LEFT) : NULL;
+
+            if (mesh != NULL) pm_emit_held(itm, mesh, &pose.p[arm == 0 ? PM_RARM : PM_LARM], &fr, arm == 1, pm_skin_slim(e->skin), sky, blk);
+        }
+    }
+}
+
+/* ---- the player of the inventory screen ---- */
+
+typedef struct { PmCtx *pm; HMesher *mesher; } PmPreview;
+
+typedef struct { float x, y, u, v; } PvVert;
+
+/* Sutherland-Hodgman against one side of the box: keeps x >= lim (axis 0, ge) or x <= lim, the same for y */
+static int pv_clip(const PvVert *in, int n, PvVert *out, int axis, float lim, int ge)
+{
+    int i, m = 0;
+
+    for (i = 0; i < n; i++) {
+        const PvVert *a = &in[i], *b = &in[(i + 1) % n];
+        float va = axis == 0 ? a->x : a->y, vb = axis == 0 ? b->x : b->y;
+        int ina = ge ? va >= lim : va <= lim, inb = ge ? vb >= lim : vb <= lim;
+
+        if (ina && m < 12) out[m++] = *a;
+        if (ina != inb && m < 12) {
+            float t = (lim - va) / (vb - va);
+
+            out[m].x = a->x + t * (b->x - a->x); out[m].y = a->y + t * (b->y - a->y);
+            out[m].u = a->u + t * (b->u - a->u); out[m].v = a->v + t * (b->v - a->v);
+            m++;
+        }
+    }
+    return m;
+}
+
+typedef struct { float z; PvVert p[4]; uint32_t argb; } PvQuad;
+
+static int pv_cmp(const void *a, const void *b)
+{
+    float za = ((const PvQuad *)a)->z, zb = ((const PvQuad *)b)->z;
+
+    return za < zb ? 1 : za > zb ? -1 : 0;   /* far first */
+}
+
+/* InventoryScreen.extractEntityInInventoryFollowsMouse + GuiEntityRenderer: the player model (body, armour, held items)
+ * under translate(0, height / 2 + offsetY) * Rz(180) * Rx(yAngle * 20), orthographic at `size` pixels per block, lit by the
+ * ENTITY_IN_UI lights, clipped to the box (the scissor). The polygons are projected on the CPU and painted far to near. */
+static void pm_preview(void *vctx, int x0, int y0, int x1, int y1, float size, float offsetY, float mouseX, float mouseY)
+{
+    static const float L0[3] = {0.2f, -1.0f, 1.0f}, L1[3] = {-0.2f, -1.0f, 0.0f};
+    PmPreview *pc = (PmPreview *)vctx;
+    PmEnt *e = &pc->pm->local;
+    HVertexBuf bufs[2];
+    PvQuad *quads = NULL;
+    size_t nq = 0, cap = 0, b, i;
+    const double pos0[3] = {0.0, 0.0, 0.0};
+    float cx = (float)(x0 + x1) * 0.5f, cy = (float)(y0 + y1) * 0.5f;
+    float xAngle = atanf((cx - mouseX) / 40.0f), yAngle = atanf((cy - mouseY) / 40.0f);
+    float ov[3], ca, sa, boxH;
+    float n0 = sqrtf(0.2f * 0.2f + 1.0f + 1.0f), n1 = sqrtf(0.2f * 0.2f + 1.0f);
+
+    if (!pc->pm->hasLocal || !e->hasSprite || !e->a.init) return;
+    ov[0] = 180.0f + xAngle * 20.0f; ov[1] = xAngle * 20.0f;
+    ov[2] = e->pose == MC_POSE_FALL_FLYING ? 0.0f : -yAngle * 20.0f;
+    memset(bufs, 0, sizeof(bufs));
+    pm_flat = 1; pm_lock_held = 1;
+    pm_emit_player(&bufs[0], &bufs[1], pc->mesher, pc->pm, e, 1.0f, pos0, 0, 0.0f, 0.0f, 0, 15, 0, ov);
+    pm_flat = 0; pm_lock_held = 0;
+    ca = cosf(yAngle * 20.0f * (float)(3.14159265358979323846 / 180.0)); sa = sinf(yAngle * 20.0f * (float)(3.14159265358979323846 / 180.0));
+    boxH = e->pose == MC_POSE_CROUCHING ? 1.5f : 1.8f;
+    for (b = 0; b < 2; b++) {
+        for (i = 0; i + 4 <= bufs[b].count; i += 4) {
+            const HVertex *v = &bufs[b].v[i];
+            float P[4][3], e1[3], e2[3], nrm[3], len, nl[3], d0, d1, shade, zc = 0.0f;
+            PvQuad *q;
+            int k;
+
+            if (nq == cap) {
+                size_t nc = cap == 0 ? 512 : cap * 2;
+                PvQuad *g = realloc(quads, nc * sizeof(*g));
+
+                if (g == NULL) break;
+                quads = g; cap = nc;
+            }
+            for (k = 0; k < 4; k++) {
+                float x = (float)v[k].x / 512.0f, y = (float)v[k].y / 512.0f, z = (float)v[k].z / 512.0f, yy;
+
+                yy = y * ca - z * sa; z = y * sa + z * ca; y = yy;   /* Rx(yAngle * 20) */
+                x = -x; y = -y;                                       /* Rz(180) */
+                y += boxH * 0.5f + offsetY;
+                P[k][0] = x; P[k][1] = y; P[k][2] = z;
+                zc += z;
+            }
+            for (k = 0; k < 3; k++) { e1[k] = P[1][k] - P[0][k]; e2[k] = P[2][k] - P[1][k]; }
+            nrm[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            nrm[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            nrm[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrtf(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+            if (len < 1e-9f) continue;
+            if (nrm[2] > 0.0f) for (k = 0; k < 3; k++) nrm[k] = -nrm[k];   /* toward the viewer (at -z) */
+            nl[0] = nrm[0] / len; nl[1] = nrm[1] / len; nl[2] = -nrm[2] / len;   /* the light space has +z toward the viewer */
+            d0 = (L0[0] * nl[0] + L0[1] * nl[1] + L0[2] * nl[2]) / n0;
+            d1 = (L1[0] * nl[0] + L1[1] * nl[1] + L1[2] * nl[2]) / n1;
+            shade = (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f);
+            shade = shade * 0.6f + 0.4f;
+            if (shade > 1.0f) shade = 1.0f;
+            q = &quads[nq++];
+            q->z = zc * 0.25f;
+            for (k = 0; k < 4; k++) {
+                q->p[k].x = cx + size * P[k][0]; q->p[k].y = cy + size * P[k][1];
+                q->p[k].u = (float)v[k].u / 65535.0f; q->p[k].v = (float)v[k].v / 65535.0f;
+            }
+            q->argb = ((uint32_t)v[0].a << 24) | ((uint32_t)((float)v[0].r * shade + 0.5f) << 16) |
+                ((uint32_t)((float)v[0].g * shade + 0.5f) << 8) | (uint32_t)((float)v[0].b * shade + 0.5f);
+        }
+    }
+    qsort(quads, nq, sizeof(*quads), pv_cmp);
+    for (i = 0; i < nq; i++) {
+        PvVert a[12], c[12];
+        int n = 4, k;
+
+        memcpy(a, quads[i].p, sizeof(quads[i].p));
+        n = pv_clip(a, n, c, 0, (float)x0, 1);
+        if (n > 0) n = pv_clip(c, n, a, 0, (float)x1, 0);
+        if (n > 0) n = pv_clip(a, n, c, 1, (float)y0, 1);
+        if (n > 0) n = pv_clip(c, n, a, 1, (float)y1, 0);
+        for (k = 1; k + 1 < n; k++) {
+            hud_vert(a[0].x, a[0].y, 0.0f, a[0].u, a[0].v, quads[i].argb);
+            hud_vert(a[k].x, a[k].y, 0.0f, a[k].u, a[k].v, quads[i].argb);
+            hud_vert(a[k + 1].x, a[k + 1].y, 0.0f, a[k + 1].u, a[k + 1].v, quads[i].argb);
+            hud_vert(a[k + 1].x, a[k + 1].y, 0.0f, a[k + 1].u, a[k + 1].v, quads[i].argb);
+        }
+    }
+    free(quads);
+    hm_buf_free(&bufs[0]);
+    hm_buf_free(&bufs[1]);
 }
 
 /* ===== PLAYER MODEL END ===== */
@@ -9955,7 +10166,7 @@ typedef struct {
 } EmLayer;
 
 /* EM_GENERATED_BEGIN */
-/* 44 layers, 368 parts, 362 cubes: generated by tools/entity_model_gen.py */
+/* 135 layers, 1207 parts, 819 cubes: generated by tools/entity_model_gen.py */
 static const EmCube EM_CUBES[] = {
     {28.0f, 8.0f, -5.0f, -10.0f, -7.0f, 10.0f, 16.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
     {0.0f, 0.0f, -4.0f, -4.0f, -8.0f, 8.0f, 8.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
@@ -10319,6 +10530,463 @@ static const EmCube EM_CUBES[] = {
     {24.0f, 0.0f, -1.0f, -1.0f, -6.0f, 2.0f, 4.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
     {0.0f, 22.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
     {0.0f, 22.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, 0.0f, -2.5f, -2.5f, 0.0f, 5.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -12.0f, -2.0f, 0.0f, 16.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 0.8f, 63},
+    {0.0f, 0.0f, -12.0f, -2.0f, 0.0f, 16.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 0.8f, 63},
+    {0.0f, 6.0f, -0.5f, 2.0f, -0.5f, 1.0f, 25.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {4.0f, 0.0f, -1.5f, 0.0f, -0.5f, 3.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {4.0f, 3.0f, -2.5f, -3.0f, -0.5f, 1.0f, 4.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -0.5f, -4.0f, -0.5f, 1.0f, 4.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {4.0f, 3.0f, 1.5f, -3.0f, -0.5f, 1.0f, 4.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {15.0f, 20.0f, -4.0f, -1.0f, -4.0f, 8.0f, 2.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 9.0f, -3.0f, -2.0f, -3.0f, 6.0f, 4.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -2.0f, -2.0f, -2.0f, 4.0f, 4.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, -2.0f, 0.0f, 2.0f, 4.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {11.0f, 0.0f, -1.0f, -2.0f, -3.0f, 2.0f, 4.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 4.0f, 0.0f, 0.0f, -1.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, -2.0f, -1.0f, 2.0f, 3.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 1.0f, -2.0f, 0.0f, -1.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 3.0f, 0.0f, -2.0f, 0.0f, 0.0f, 4.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, -6.0f, 0.0f, -1.0f, -1.0f, 0.0f, 1.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 13.0f, -1.5f, -2.5f, 0.0f, 3.0f, 5.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 10.0f, 0.0f, -2.5f, 0.0f, 0.0f, 5.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.5f, -2.5f, 0.0f, 3.0f, 5.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 0.0f, -1.0f, -2.0f, -3.0f, 2.0f, 4.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {-4.0f, 0.0f, -2.0f, 0.0f, 0.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 13.0f, -1.5f, -2.5f, 0.0f, 3.0f, 5.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 10.0f, 0.0f, -2.5f, 0.0f, 0.0f, 5.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.5f, -2.5f, 0.0f, 3.0f, 5.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 0.0f, -1.0f, -2.0f, -3.0f, 2.0f, 4.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {-4.0f, 0.0f, -2.0f, 0.0f, 0.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 13.0f, -1.5f, -2.5f, 0.0f, 3.0f, 5.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 10.0f, 0.0f, -2.5f, 0.0f, 0.0f, 5.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.5f, -2.5f, 0.0f, 3.0f, 5.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 0.0f, -1.0f, -2.0f, -3.0f, 2.0f, 4.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {-4.0f, 0.0f, -2.0f, 0.0f, 0.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {15.0f, 20.0f, -4.0f, 0.0f, 0.0f, 8.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {15.0f, 20.0f, -4.0f, 0.0f, 0.0f, 8.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {15.0f, 20.0f, -4.0f, 0.0f, 0.0f, 8.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {9.0f, 17.0f, 0.0f, -8.0f, 0.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 3.0f, 0.0f, 0.0f, -1.0f, 2.0f, 1.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 17.0f, 0.0f, -8.0f, 0.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {9.0f, 17.0f, -1.0f, -8.0f, 0.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 0.0f, -2.0f, 0.0f, -1.0f, 2.0f, 1.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {5.0f, 17.0f, -1.0f, -8.0f, 0.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {23.0f, 18.0f, -4.0f, -1.0f, 0.0f, 8.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {15.0f, 17.0f, -4.0f, -1.0f, 0.0f, 8.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {14.0f, 16.0f, -4.0f, -1.0f, 0.0f, 8.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {12.0f, 22.0f, -2.5f, -5.0f, -2.5f, 5.0f, 5.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {18.0f, 20.0f, 0.0f, 0.0f, 0.0f, 5.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {17.0f, 19.0f, -2.5f, 0.0f, 0.0f, 5.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 17.0f, 0.0f, -5.0f, 0.0f, 1.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 3.0f, 0.0f, 0.0f, 0.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 17.0f, 0.0f, -5.0f, 0.0f, 1.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {9.0f, 17.0f, -1.0f, -5.0f, 0.0f, 1.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 0.0f, -2.0f, 0.0f, 0.0f, 2.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {5.0f, 17.0f, -1.0f, -5.0f, 0.0f, 1.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {11.0f, 17.0f, -2.5f, -1.0f, 0.0f, 5.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {19.0f, 17.0f, -2.5f, -1.0f, 0.0f, 5.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {-3.0f, 0.0f, -1.5f, 0.0f, 0.0f, 3.0f, 0.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 27.0f, -1.5f, -2.0f, -1.5f, 3.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {28.0f, 6.0f, 0.5f, 0.0f, -1.5f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {25.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 6.0f, -1.5f, 0.0f, -1.5f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {25.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, -1.5f, -3.0f, 2.0f, 3.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 12.0f, 0.0f, -1.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 16.0f, -2.0f, -1.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, -6.0f, 0.0f, -1.5f, 0.0f, 0.0f, 3.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {10.0f, -5.0f, 0.0f, -3.0f, 0.0f, 0.0f, 3.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, -1.5f, -3.0f, 2.0f, 3.0f, 6.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 12.0f, 0.0f, -1.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 16.0f, -2.0f, -1.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {22.0f, -6.0f, 0.0f, -1.5f, 0.0f, 0.0f, 3.0f, 6.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {10.0f, -5.0f, 0.0f, -3.0f, 0.0f, 0.0f, 3.0f, 6.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 20.0f, -1.0f, -3.0f, -3.0f, 2.0f, 6.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 21.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 12.0f, 0.0f, 0.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 16.0f, -2.0f, 0.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {21.0f, 16.0f, 0.0f, -3.0f, 0.0f, 0.0f, 6.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 11.0f, 0.0f, -4.0f, 0.0f, 0.0f, 4.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 20.0f, -1.0f, -3.0f, -3.0f, 2.0f, 6.0f, 6.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 21.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4.0f, 6.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 12.0f, 0.0f, 0.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 16.0f, -2.0f, 0.0f, 0.0f, 2.0f, 2.0f, 0.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {21.0f, 16.0f, 0.0f, -3.0f, 0.0f, 0.0f, 6.0f, 5.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 11.0f, 0.0f, -4.0f, 0.0f, 0.0f, 4.0f, 6.0f, 0.008f, 0.008f, 0.008f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -6.0f, -8.0f, -6.0f, 12.0f, 16.0f, 12.0f, 0.02f, 0.02f, 0.02f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -5.0f, -4.0f, 8.0f, 10.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -6.0f, -8.0f, -6.0f, 12.0f, 16.0f, 12.0f, 0.02f, 0.02f, 0.02f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 18.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -5.0f, -4.0f, 8.0f, 10.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -1.0f, -0.5f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 0.0f, -4.0f, -7.0f, 0.0f, 8.0f, 7.0f, 13.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {51.0f, 0.0f, -0.5f, 0.0f, 8.0f, 1.0f, 4.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -3.0f, -3.0f, 8.0f, 7.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 13.0f, -1.0f, 2.0f, -7.0f, 2.0f, 2.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 20.0f, -0.5f, -4.0f, 0.0f, 1.0f, 4.0f, 7.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {48.0f, 20.0f, -0.5f, -4.0f, 0.0f, 1.0f, 4.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 19.0f, -2.0f, -2.5f, 0.0f, 4.0f, 5.0f, 11.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {19.0f, 20.0f, -5.0f, -0.5f, 0.0f, 10.0f, 1.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 0.0f, -3.0f, -2.5f, -4.0f, 6.0f, 5.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {42.0f, 0.0f, -0.5f, -1.0f, 1.0f, 1.0f, 3.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -3.0f, -3.5f, -4.0f, 6.0f, 5.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 9.0f, -1.0f, -1.0f, -2.0f, 2.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {34.0f, 18.0f, -0.5f, -1.5f, -0.5f, 1.0f, 3.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {48.0f, 18.0f, -0.5f, -1.5f, -0.5f, 1.0f, 3.0f, 6.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 13.0f, -2.0f, -1.5f, 0.0f, 4.0f, 3.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 13.0f, -4.0f, -0.5f, -1.0f, 8.0f, 1.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {7.0f, 37.0f, -9.5f, 3.0f, -10.0f, 19.0f, 20.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {31.0f, 1.0f, -5.5f, 3.0f, -13.0f, 11.0f, 18.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {70.0f, 33.0f, -4.5f, 3.0f, -14.0f, 9.0f, 18.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {3.0f, 0.0f, -3.0f, -1.0f, -3.0f, 6.0f, 5.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {27.0f, 24.0f, 0.0f, 0.0f, -2.0f, 13.0f, 1.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 12.0f, -2.0f, 0.0f, 0.0f, 4.0f, 1.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {27.0f, 30.0f, -13.0f, 0.0f, -2.0f, 13.0f, 1.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 23.0f, -2.0f, 0.0f, 0.0f, 4.0f, 1.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -2.0f, -1.0f, -2.0f, 4.0f, 2.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 6.0f, -1.5f, -2.0f, -3.0f, 3.0f, 3.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {8.0f, 7.0f, 0.0f, 0.0f, -0.5f, 2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {-1.0f, 1.0f, 0.0f, 0.0f, -0.5f, 2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {8.0f, 6.0f, -2.0f, 0.0f, -0.5f, 2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {-1.0f, 0.0f, -2.0f, 0.0f, -0.5f, 2.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 11.0f, -4.0f, -2.0f, -9.0f, 8.0f, 4.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 17.0f, 0.0f, -3.0f, -8.0f, 0.0f, 5.0f, 9.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 1.0f, -4.0f, -3.0f, -5.0f, 8.0f, 5.0f, 5.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 40.0f, -3.0f, -5.0f, 0.0f, 3.0f, 7.0f, 0.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {11.0f, 40.0f, 0.0f, -5.0f, 0.0f, 3.0f, 7.0f, 0.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {3.0f, 37.0f, -4.0f, -3.0f, 0.0f, 8.0f, 3.0f, 0.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 13.0f, -1.0f, 0.0f, 0.0f, 3.0f, 5.0f, 0.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 13.0f, -1.0f, 0.0f, 0.0f, 3.0f, 5.0f, 0.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 13.0f, -2.0f, 0.0f, 0.0f, 3.0f, 5.0f, 0.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 13.0f, -2.0f, 0.0f, 0.0f, 3.0f, 5.0f, 0.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {2.0f, 19.0f, 0.0f, -3.0f, 0.0f, 0.0f, 5.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -2.0f, -0.75f, -2.75f, 4.0f, 2.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 12.0f, 0.0f, -1.75f, -2.75f, 0.0f, 3.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 8.0f, -3.0f, -2.0f, -4.0f, 6.0f, 3.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 8.0f, 0.0f, -3.5f, 0.0f, 3.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 3.0f, -3.0f, -3.5f, 0.0f, 3.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 0.0f, -3.0f, -3.0f, 0.0f, 6.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 13.0f, 0.0f, 0.0f, -0.5f, 3.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 14.0f, 0.0f, 0.0f, -0.5f, 3.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 16.0f, -3.0f, 0.0f, -0.5f, 3.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 14.0f, 0.0f, 0.0f, -0.5f, 3.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {10.0f, 9.0f, 0.0f, -1.5f, -1.0f, 0.0f, 3.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.5f, -1.0f, 0.0f, 3.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 2.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.5f, -7.0f, -4.5f, 9.0f, 8.0f, 8.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 17.0f, -3.0f, -3.0f, -1.5f, 6.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {30.0f, 17.0f, -1.0f, 0.0f, -1.53f, 2.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {30.0f, 25.0f, -1.0f, 0.0f, -1.53f, 2.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {18.0f, 24.0f, -2.0f, -0.2f, -2.0f, 3.0f, 4.0f, 3.0f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {18.0f, 17.0f, -1.0f, -0.2f, -2.0f, 3.0f, 4.0f, 3.0f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 36.0f, -3.0f, -1.2f, -1.49f, 5.9f, 2.0f, 2.9f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 25.0f, -2.0f, 2.9f, -2.0f, 3.0f, 1.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 29.0f, -1.0f, 2.9f, -2.0f, 3.0f, 1.0f, 3.0f, -0.1f, 0.5f, 0.3f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.5f, -7.0f, -4.5f, 9.0f, 8.0f, 8.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 17.0f, -3.0f, -3.0f, -1.5f, 6.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {30.0f, 17.0f, -1.0f, 0.0f, -1.53f, 2.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {30.0f, 25.0f, -1.0f, 0.0f, -1.53f, 2.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {18.0f, 24.0f, -2.0f, -0.2f, -2.0f, 3.0f, 4.0f, 3.0f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {18.0f, 17.0f, -1.0f, -0.2f, -2.0f, 3.0f, 4.0f, 3.0f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 36.0f, -3.0f, -1.2f, -1.49f, 5.9f, 2.0f, 2.9f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 25.0f, -2.0f, 2.9f, -2.0f, 3.0f, 1.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 29.0f, -1.0f, 2.9f, -2.0f, 3.0f, 1.0f, 3.0f, -0.1f, 0.5f, 0.3f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.5f, -7.0f, -4.5f, 9.0f, 8.0f, 8.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 17.0f, -3.0f, -3.0f, -1.5f, 6.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {30.0f, 17.0f, -1.0f, 0.0f, -1.53f, 2.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {30.0f, 25.0f, -1.0f, 0.0f, -1.53f, 2.0f, 5.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {18.0f, 24.0f, -2.0f, -0.2f, -2.0f, 3.0f, 4.0f, 3.0f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {18.0f, 17.0f, -1.0f, -0.2f, -2.0f, 3.0f, 4.0f, 3.0f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 36.0f, -3.0f, -1.2f, -1.49f, 5.9f, 2.0f, 2.9f, -0.2f, 0.20000002f, 0.20000002f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 25.0f, -2.0f, 2.9f, -2.0f, 3.0f, 1.0f, 3.0f, -0.1f, 0.5f, 0.3f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 29.0f, -1.0f, 2.9f, -2.0f, 3.0f, 1.0f, 3.0f, -0.1f, 0.5f, 0.3f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 1.5f, 1.5f, 1.5f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -1.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 16.0f, -3.0f, -2.0f, -2.0f, 4.0f, 12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.4f, 0.4f, 0.4f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.9f, 0.9f, 0.9f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 40.0f, -9.0f, -2.0f, -6.0f, 18.0f, 12.0f, 11.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 70.0f, -4.5f, 10.0f, -3.0f, 9.0f, 5.0f, 6.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -12.0f, -5.5f, 8.0f, 10.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 0.0f, -1.0f, -5.0f, -7.5f, 2.0f, 4.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {60.0f, 58.0f, 9.0f, -2.5f, -3.0f, 4.0f, 30.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {60.0f, 0.0f, -3.5f, -3.0f, -3.0f, 6.0f, 16.0f, 5.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {60.0f, 21.0f, -13.0f, -2.5f, -3.0f, 4.0f, 30.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {37.0f, 0.0f, -3.5f, -3.0f, -3.0f, 6.0f, 16.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, -0.5f, -0.5f, -0.5f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -1.0f, 0.0f, -1.0f, 12.0f, 2.0f, 2.0f, -0.5f, -0.5f, -0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 36.0f, -6.0f, -12.0f, -6.0f, 12.0f, 12.0f, 12.0f, -0.5f, -0.5f, -0.5f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -1.0f, 0.0f, -1.0f, 12.0f, 2.0f, 2.0f, -0.5f, -0.5f, -0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -5.0f, -10.0f, -5.0f, 10.0f, 10.0f, 10.0f, -0.5f, -0.5f, -0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -4.0f, -4.0f, 8.0f, 8.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, 0.0f, 0.0f, 0.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -8.0f, -8.0f, -8.0f, 16.0f, 16.0f, 16.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 13.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 9.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 11.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 11.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 10.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 12.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 9.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 12.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 0.0f, -5.0f, 0.0f, -1.5f, 10.0f, 8.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 11.0f, -3.0f, 0.0f, -1.5f, 6.0f, 4.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 18.0f, -3.0f, 0.0f, -1.5f, 6.0f, 5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.5f, 0.0f, -1.0f, 3.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 4.0f, -2.0f, 0.0f, -1.0f, 4.0f, 3.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 9.0f, -3.0f, 0.0f, -1.5f, 6.0f, 4.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -1.5f, 0.0f, -1.5f, 3.0f, 3.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 22.0f, -1.0f, 0.0f, -1.5f, 2.0f, 2.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {11.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 1.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {13.0f, 4.0f, -0.5f, 0.0f, -1.0f, 1.0f, 1.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -2.0f, 0.0f, -1.0f, 4.0f, 3.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 5.0f, -3.0f, 0.0f, -2.5f, 6.0f, 4.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 14.0f, -1.5f, 0.0f, -0.5f, 3.0f, 3.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -0.5f, 0.0f, -0.5f, 1.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 8.0f, -3.0f, -2.0f, -8.0f, 5.0f, 3.0f, 9.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -2.0f, -5.0f, 7.0f, 3.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {23.0f, 12.0f, 0.0f, 0.0f, 0.0f, 6.0f, 2.0f, 9.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 24.0f, 0.0f, 0.0f, 0.0f, 13.0f, 1.0f, 9.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {23.0f, 12.0f, -6.0f, 0.0f, 0.0f, 6.0f, 2.0f, 9.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {16.0f, 24.0f, -13.0f, 0.0f, 0.0f, 13.0f, 1.0f, 9.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {3.0f, 20.0f, -2.0f, 0.0f, 0.0f, 3.0f, 2.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {4.0f, 29.0f, -1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 19.0f, -5.0f, -13.0f, -7.0f, 14.0f, 14.0f, 11.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {39.0f, 0.0f, -4.0f, -25.0f, -7.0f, 12.0f, 12.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -3.5f, -3.0f, -3.0f, 7.0f, 7.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 44.0f, -2.5f, 1.0f, -6.0f, 5.0f, 3.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {26.0f, 0.0f, -4.5f, -4.0f, -1.0f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {26.0f, 0.0f, 2.5f, -4.0f, -1.0f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {50.0f, 40.0f, -2.0f, 0.0f, -2.0f, 4.0f, 10.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {50.0f, 22.0f, -2.0f, 0.0f, -2.0f, 4.0f, 10.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {50.0f, 40.0f, -2.0f, 0.0f, -2.0f, 4.0f, 10.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {50.0f, 22.0f, -2.0f, 0.0f, -2.0f, 4.0f, 10.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 9.0f, -4.0f, -3.5f, -6.0f, 8.0f, 7.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -3.0f, -2.625f, -4.25f, 6.0f, 5.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 3.0f, -2.0f, 0.375f, -6.25f, 4.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 0.0f, -4.0f, -3.625f, -2.75f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {26.0f, 0.0f, 2.0f, -3.625f, -2.75f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {12.0f, 28.0f, -1.5f, -0.5f, -1.5f, 3.0f, 3.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {12.0f, 34.0f, -1.5f, -0.5f, -1.5f, 3.0f, 3.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 28.0f, -1.5f, -0.5f, -1.5f, 3.0f, 3.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 34.0f, -1.5f, -0.5f, -1.5f, 3.0f, 3.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 1.0f, -8.0f, -7.0f, -13.0f, 16.0f, 14.0f, 26.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {90.0f, 33.0f, 0.0f, 0.0f, -9.0f, 0.0f, 10.0f, 19.0f, 0.001f, 0.001f, 0.001f, 0, 1.0f, 1.0f, 63},
+    {61.0f, 1.0f, -7.0f, -3.0f, -19.0f, 14.0f, 6.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 6.0f, 0.0f, -1.0f, -2.0f, 6.0f, 1.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 13.0f, -1.0f, -11.0f, -1.0f, 2.0f, 11.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {1.0f, 1.0f, -6.0f, -1.0f, -2.0f, 6.0f, 1.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {10.0f, 13.0f, -1.0f, -11.0f, -1.0f, 2.0f, 11.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {41.0f, 42.0f, -3.0f, 0.0f, -3.0f, 6.0f, 14.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 45.0f, -2.5f, 0.0f, -2.5f, 5.0f, 11.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {66.0f, 42.0f, -3.0f, 0.0f, -3.0f, 6.0f, 14.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {21.0f, 45.0f, -2.5f, 0.0f, -2.5f, 5.0f, 11.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -4.0f, -14.0f, -7.0f, 8.0f, 8.0f, 14.0f, 0.02f, 0.02f, 0.02f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 39.0f, 0.0f, -18.0f, -8.0f, 0.0f, 6.0f, 11.0f, 0.02f, 0.02f, 0.02f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -5.0f, -2.2605f, -10.547f, 10.0f, 4.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {44.0f, 29.0f, -7.0f, -4.0981f, -8.4879f, 2.0f, 5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {52.0f, 29.0f, 5.0f, -4.0981f, -8.4879f, 2.0f, 5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -0.9f, -0.5f, -2.0f, 6.0f, 1.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {32.0f, 5.0f, -5.1f, -0.5f, -2.0f, 6.0f, 1.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {12.0f, 38.0f, -1.5f, 0.0f, -1.5f, 3.0f, 6.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {12.0f, 47.0f, -1.5f, 0.0f, -1.5f, 3.0f, 6.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 38.0f, -1.5f, 0.0f, -1.5f, 3.0f, 6.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 47.0f, -1.5f, 0.0f, -1.5f, 3.0f, 6.0f, 3.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {44.0f, 22.0f, -8.0f, -2.0f, -2.0f, 4.0f, 8.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {44.0f, 22.0f, 4.0f, -2.0f, -2.0f, 4.0f, 8.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {40.0f, 38.0f, -4.0f, 2.0f, -2.0f, 8.0f, 4.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 20.0f, -4.0f, 0.0f, -3.0f, 8.0f, 12.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 38.0f, -4.0f, 0.0f, -3.0f, 8.0f, 20.0f, 6.0f, 0.5f, 0.5f, 0.5f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -10.0f, -4.0f, 8.0f, 10.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 64.0f, 0.0f, 0.0f, 0.0f, 10.0f, 2.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 76.0f, 0.0f, 0.0f, 0.0f, 7.0f, 4.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 87.0f, 0.0f, 0.0f, 0.0f, 4.0f, 4.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 95.0f, 0.0f, 0.0f, 0.0f, 1.0f, 2.0f, 1.0f, 0.25f, 0.25f, 0.25f, 0, 1.0f, 1.0f, 63},
+    {30.0f, 47.0f, -8.0f, -8.0f, -6.0f, 16.0f, 16.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 0.0f, -1.0f, -1.0f, -6.0f, 2.0f, 4.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, 0.0f, 3.0f, -6.75f, 1.0f, 1.0f, 1.0f, -0.25f, -0.25f, -0.25f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 22.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 22.0f, -2.0f, 0.0f, -2.0f, 4.0f, 12.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {18.0f, 14.0f, -3.0f, -2.0f, -3.0f, 6.0f, 9.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -2.0f, -3.0f, -2.0f, 6.0f, 6.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 14.0f, -2.0f, -5.0f, 0.0f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {16.0f, 14.0f, 2.0f, -5.0f, 0.0f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 10.0f, -0.5f, -0.001f, -5.0f, 3.0f, 3.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, 0.0f, 0.0f, -1.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, 0.0f, 0.0f, -1.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, 0.0f, 0.0f, -1.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, 0.0f, 0.0f, -1.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {9.0f, 18.0f, 0.0f, 0.0f, -1.0f, 2.0f, 8.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {21.0f, 0.0f, -3.0f, -3.0f, -3.0f, 8.0f, 6.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -3.0f, -2.0f, -4.0f, 6.0f, 4.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 12.0f, -2.99f, -3.25f, -3.0f, 6.0f, 5.0f, 5.0f, 0.025f, 0.025f, 0.025f, 0, 1.0f, 1.0f, 63},
+    {17.0f, 12.0f, -1.5f, -0.24f, -5.0f, 3.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 5.0f, -1.0f, -1.0f, -0.5f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 5.0f, -1.0f, -1.0f, -0.5f, 2.0f, 2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {20.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 3.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {8.0f, 22.0f, -1.0f, 0.0f, -1.0f, 2.0f, 3.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 3.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 22.0f, -1.0f, 0.0f, -1.0f, 2.0f, 3.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {22.0f, 16.0f, -1.0f, -5.7f, -1.0f, 2.0f, 6.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 16.0f, -4.0f, 0.0f, -2.0f, 8.0f, 12.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -4.0f, -8.0f, -4.0f, 8.0f, 8.0f, 8.0f, -0.5f, -0.5f, -0.5f, 0, 1.0f, 1.0f, 63},
+    {56.0f, 0.0f, -1.0f, -2.0f, -1.0f, 2.0f, 30.0f, 2.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {56.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 30.0f, 2.0f, 0.0f, 0.0f, 0.0f, 1, 1.0f, 1.0f, 63},
+    {56.0f, 0.0f, -1.0f, -2.0f, -1.0f, 2.0f, 30.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {56.0f, 0.0f, -1.0f, 0.0f, -1.0f, 2.0f, 30.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 16.0f, -3.0f, 17.0f, -3.0f, 6.0f, 6.0f, 6.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 4.0f, 1.25f, 18.0f, -3.5f, 2.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 8.0f, 0.0f, 21.0f, -3.5f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -3.25f, 18.0f, -3.5f, 2.0f, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, 16.0f, -4.0f, 8.0f, 8.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 0.0f, -4.0f, 16.0f, -4.0f, 8.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 9.0f, -4.0f, 17.0f, -4.0f, 8.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 18.0f, -4.0f, 18.0f, -4.0f, 8.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {0.0f, 27.0f, -4.0f, 19.0f, -4.0f, 8.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 0.0f, -4.0f, 20.0f, -4.0f, 8.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 9.0f, -4.0f, 21.0f, -4.0f, 8.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 18.0f, -4.0f, 22.0f, -4.0f, 8.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {32.0f, 27.0f, -4.0f, 23.0f, -4.0f, 8.0f, 1.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
+    {24.0f, 40.0f, -2.0f, 18.0f, -2.0f, 4.0f, 4.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f, 1.0f, 63},
 };
 static const EmPart EM_PARTS[] = {
     {"root", -1, 0, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
@@ -10689,6 +11357,845 @@ static const EmPart EM_PARTS[] = {
     {"nose", 362, 359, 1, {0.0f, -2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
     {"left_leg", 358, 360, 1, {2.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
     {"right_leg", 358, 361, 1, {-2.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 362, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9f, 0.9f, 0.9f}},
+    {"back", 368, 362, 1, {-11.0f, 0.0f, 0.0f, 0.7853982f, 0.0f, 0.0f, 0.8f, 0.8f, 0.8f}},
+    {"cross_1", 368, 363, 1, {0.0f, 0.0f, 0.0f, 0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cross_2", 368, 364, 1, {0.0f, 0.0f, 0.0f, 2.3561945f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 365, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"pole", 372, 365, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"base", 373, 366, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_spike", 373, 367, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"middle_spike", 373, 368, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_spike", 373, 369, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 370, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"bone", 378, 370, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"wind", 379, 370, 2, {0.0f, 0.0f, 0.0f, 0.0f, -0.7854f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"wind_charge", 379, 372, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 373, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 382, 373, 1, {0.0f, 22.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 382, 374, 1, {0.0f, 22.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 382, 375, 1, {1.0f, 23.0f, 0.0f, 0.0f, 0.0f, 0.7853982f, 1.0f, 1.0f, 1.0f}},
+    {"nose", 382, 376, 1, {0.0f, 22.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 382, 377, 1, {-1.0f, 23.0f, 0.0f, 0.0f, 0.0f, -0.7853982f, 1.0f, 1.0f, 1.0f}},
+    {"tail_fin", 382, 378, 1, {0.0f, 22.0f, 7.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_fin", 382, 379, 1, {0.0f, 20.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 380, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body_back", 390, 380, 1, {0.0f, 20.0f, 0.8000002f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"back_fin", 391, 381, 1, {0.0f, 0.0f, 8.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_back_fin", 391, 382, 1, {0.0f, -4.5f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body_front", 390, 383, 1, {0.0f, 20.0f, -7.2f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_front_fin", 394, 384, 1, {0.0f, -4.5f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 390, 385, 1, {0.0f, 20.0f, -7.2f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 390, 386, 1, {1.5f, 21.5f, -7.2f, 0.0f, 0.0f, 0.7853982f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 390, 387, 1, {-1.5f, 21.5f, -7.2f, 0.0f, 0.0f, -0.7853982f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 388, 0, {0.0f, 12.008f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f, 0.5f}},
+    {"body_back", 399, 388, 1, {0.0f, 20.0f, 0.8000002f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"back_fin", 400, 389, 1, {0.0f, 0.0f, 8.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_back_fin", 400, 390, 1, {0.0f, -4.5f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body_front", 399, 391, 1, {0.0f, 20.0f, -7.2f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_front_fin", 403, 392, 1, {0.0f, -4.5f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 399, 393, 1, {0.0f, 20.0f, -7.2f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 399, 394, 1, {1.5f, 21.5f, -7.2f, 0.0f, 0.0f, 0.7853982f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 399, 395, 1, {-1.5f, 21.5f, -7.2f, 0.0f, 0.0f, -0.7853982f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 396, 0, {0.0f, -12.008f, 0.0f, 0.0f, 0.0f, 0.0f, 1.5f, 1.5f, 1.5f}},
+    {"body_back", 408, 396, 1, {0.0f, 20.0f, 0.8000002f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"back_fin", 409, 397, 1, {0.0f, 0.0f, 8.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_back_fin", 409, 398, 1, {0.0f, -4.5f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body_front", 408, 399, 1, {0.0f, 20.0f, -7.2f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_front_fin", 412, 400, 1, {0.0f, -4.5f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 408, 401, 1, {0.0f, 20.0f, -7.2f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 408, 402, 1, {1.5f, 21.5f, -7.2f, 0.0f, 0.0f, 0.7853982f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 408, 403, 1, {-1.5f, 21.5f, -7.2f, 0.0f, 0.0f, -0.7853982f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 404, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 417, 404, 1, {0.0f, 22.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"bottom_back_fin", 417, 405, 1, {0.0f, 22.0f, 4.0f, 0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"bottom_front_fin", 417, 406, 1, {0.0f, 22.0f, -4.0f, -0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"bottom_middle_fin", 417, 407, 1, {0.0f, 22.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_back_fin", 417, 408, 1, {4.0f, 22.0f, 4.0f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_blue_fin", 417, 409, 1, {4.0f, 15.0f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_fin", 417, 410, 1, {4.0f, 22.0f, -4.0f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_back_fin", 417, 411, 1, {-4.0f, 22.0f, 4.0f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_blue_fin", 417, 412, 1, {-4.0f, 15.0f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_fin", 417, 413, 1, {-4.0f, 22.0f, -4.0f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_back_fin", 417, 414, 1, {0.0f, 14.0f, 4.0f, -0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_front_fin", 417, 415, 1, {0.0f, 14.0f, -4.0f, 0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_middle_fin", 417, 416, 1, {0.0f, 14.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 417, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 431, 417, 1, {0.0f, 22.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"bottom_back_fin", 431, 418, 1, {-2.5f, 22.0f, 2.5f, 0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"bottom_front_fin", 431, 419, 1, {0.0f, 22.0f, -2.5f, -0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_back_fin", 431, 420, 1, {2.5f, 22.0f, 2.5f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_blue_fin", 431, 421, 1, {2.5f, 18.0f, -1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_fin", 431, 422, 1, {2.5f, 22.0f, -2.5f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_back_fin", 431, 423, 1, {-2.5f, 22.0f, 2.5f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_blue_fin", 431, 424, 1, {-2.5f, 18.0f, -1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_fin", 431, 425, 1, {-2.5f, 22.0f, -2.5f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_back_fin", 431, 426, 1, {0.0f, 17.0f, 2.5f, -0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_front_fin", 431, 427, 1, {0.0f, 17.0f, -2.5f, 0.7853982f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 428, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"back_fin", 443, 428, 1, {0.0f, 22.0f, 1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 443, 429, 1, {0.0f, 23.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_eye", 443, 430, 1, {0.0f, 20.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 443, 431, 1, {1.5f, 22.0f, -1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_eye", 443, 432, 1, {0.0f, 20.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 443, 433, 1, {-1.5f, 22.0f, -1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 434, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 450, 434, 1, {0.0f, 22.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 450, 435, 1, {1.0f, 22.5f, 0.0f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 450, 436, 1, {-1.0f, 22.5f, 0.0f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 450, 437, 1, {0.0f, 22.0f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_fin", 450, 438, 1, {0.0f, 20.5f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 439, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 456, 439, 1, {0.0f, 22.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 456, 440, 1, {1.0f, 22.5f, 0.0f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 456, 441, 1, {-1.0f, 22.5f, 0.0f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 456, 442, 1, {0.0f, 22.0f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_fin", 456, 443, 1, {0.0f, 20.5f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 444, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 462, 444, 1, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"bottom_fin", 462, 445, 1, {0.0f, 22.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 462, 446, 1, {1.0f, 20.0f, 0.0f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 462, 447, 1, {-1.0f, 20.0f, 0.0f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 462, 448, 1, {0.0f, 19.0f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_fin", 462, 449, 1, {0.0f, 16.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 450, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 469, 450, 1, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"bottom_fin", 469, 451, 1, {0.0f, 22.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 469, 452, 1, {1.0f, 20.0f, 0.0f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 469, 453, 1, {-1.0f, 20.0f, 0.0f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 469, 454, 1, {0.0f, 19.0f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_fin", 469, 455, 1, {0.0f, 16.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 456, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 476, 456, 1, {0.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle0", 476, 457, 1, {5.0f, 15.0f, 0.0f, 0.0f, 1.5707964f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle1", 476, 458, 1, {3.535534f, 15.0f, 3.535534f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle2", 476, 459, 1, {3.061617e-16f, 15.0f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle3", 476, 460, 1, {-3.535534f, 15.0f, 3.535534f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle4", 476, 461, 1, {-5.0f, 15.0f, 6.123234e-16f, 0.0f, -1.5707964f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle5", 476, 462, 1, {-3.535534f, 15.0f, -3.535534f, 0.0f, -2.3561945f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle6", 476, 463, 1, {-9.18485e-16f, 15.0f, -5.0f, 0.0f, -3.1415927f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle7", 476, 464, 1, {3.535534f, 15.0f, -3.535534f, 0.0f, -3.9269907f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 465, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 486, 465, 1, {0.0f, 13.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle0", 486, 466, 1, {3.0f, 18.5f, 0.0f, 0.0f, 1.5707964f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle1", 486, 467, 1, {2.1213202f, 18.5f, 2.1213202f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle2", 486, 468, 1, {1.8369703e-16f, 18.5f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle3", 486, 469, 1, {-2.1213202f, 18.5f, 2.1213202f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle4", 486, 470, 1, {-3.0f, 18.5f, 3.6739406e-16f, 0.0f, -1.5707964f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle5", 486, 471, 1, {-2.1213202f, 18.5f, -2.1213202f, 0.0f, -2.3561945f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle6", 486, 472, 1, {-5.5109107e-16f, 18.5f, -3.0f, 0.0f, -3.1415927f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle7", 486, 473, 1, {2.1213202f, 18.5f, -2.1213202f, 0.0f, -3.9269907f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 474, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 496, 474, 1, {0.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle0", 496, 475, 1, {5.0f, 15.0f, 0.0f, 0.0f, 1.5707964f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle1", 496, 476, 1, {3.535534f, 15.0f, 3.535534f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle2", 496, 477, 1, {3.061617e-16f, 15.0f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle3", 496, 478, 1, {-3.535534f, 15.0f, 3.535534f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle4", 496, 479, 1, {-5.0f, 15.0f, 6.123234e-16f, 0.0f, -1.5707964f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle5", 496, 480, 1, {-3.535534f, 15.0f, -3.535534f, 0.0f, -2.3561945f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle6", 496, 481, 1, {-9.18485e-16f, 15.0f, -5.0f, 0.0f, -3.1415927f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle7", 496, 482, 1, {3.535534f, 15.0f, -3.535534f, 0.0f, -3.9269907f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 483, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 506, 483, 1, {0.0f, 13.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle0", 506, 484, 1, {3.0f, 18.5f, 0.0f, 0.0f, 1.5707964f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle1", 506, 485, 1, {2.1213202f, 18.5f, 2.1213202f, 0.0f, 0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle2", 506, 486, 1, {1.8369703e-16f, 18.5f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle3", 506, 487, 1, {-2.1213202f, 18.5f, 2.1213202f, 0.0f, -0.7853982f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle4", 506, 488, 1, {-3.0f, 18.5f, 3.6739406e-16f, 0.0f, -1.5707964f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle5", 506, 489, 1, {-2.1213202f, 18.5f, -2.1213202f, 0.0f, -2.3561945f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle6", 506, 490, 1, {-5.5109107e-16f, 18.5f, -3.0f, 0.0f, -3.1415927f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle7", 506, 491, 1, {2.1213202f, 18.5f, -2.1213202f, 0.0f, -3.9269907f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 492, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 516, 492, 1, {0.0f, 22.0f, -5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"back_fin", 517, 493, 1, {0.0f, 0.0f, 0.0f, 1.0471976f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 517, 494, 1, {0.0f, -4.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"nose", 519, 495, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 517, 496, 1, {2.0f, -2.0f, 4.0f, 1.0471976f, 0.0f, 2.0943952f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 517, 497, 1, {-2.0f, -2.0f, 4.0f, 1.0471976f, 0.0f, -2.0943952f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 517, 498, 1, {0.0f, -2.5f, 11.0f, -0.10471976f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail_fin", 523, 499, 1, {0.0f, 0.0f, 9.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 500, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 525, 500, 1, {0.0f, 21.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"back_fin", 526, 501, 1, {0.0f, -1.0f, -2.7f, 0.8727f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 526, 502, 1, {0.0f, 1.0f, -4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"nose", 528, 503, 1, {0.0f, 0.5f, -4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_fin", 526, 504, 1, {1.8f, 0.85f, -2.6f, 0.8727f, 0.0f, 1.7017f, 1.0f, 1.0f, 1.0f}},
+    {"right_fin", 526, 505, 1, {-1.8f, 0.85f, -2.6f, 0.8727f, 0.0f, -1.7017f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 526, 506, 1, {0.0f, 1.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail_fin", 532, 507, 1, {0.0f, 0.0f, 6.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 508, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 534, 508, 2, {0.0f, 11.0f, -10.0f, 1.5707964f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"egg_belly", 534, 510, 1, {0.0f, 11.0f, -10.0f, 1.5707964f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 534, 511, 1, {0.0f, 19.0f, -10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 534, 512, 1, {5.0f, 21.0f, -4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 534, 513, 1, {3.5f, 22.0f, 11.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 534, 514, 1, {-5.0f, 21.0f, -4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 534, 515, 1, {-3.5f, 22.0f, 11.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 516, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 542, 516, 1, {0.0f, 22.9f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 542, 517, 1, {0.0f, 22.9f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 542, 518, 1, {2.0f, 23.9f, -0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 542, 519, 1, {2.0f, 23.9f, 2.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 542, 520, 1, {-2.0f, 23.9f, -0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 542, 521, 1, {-2.0f, 23.9f, 2.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 522, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 549, 522, 2, {0.0f, 19.5f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 550, 524, 1, {0.0f, 0.0f, -9.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_gills", 551, 525, 1, {-4.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_gills", 551, 526, 1, {4.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_gills", 551, 527, 1, {0.0f, -3.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 550, 528, 1, {3.5f, 1.0f, -8.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 550, 529, 1, {3.5f, 1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 550, 530, 1, {-3.5f, 1.0f, -8.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 550, 531, 1, {-3.5f, 1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 550, 532, 1, {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 533, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", 560, 533, 0, {0.0f, 24.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 561, 533, 2, {0.0f, -1.25f, 1.75f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 562, 535, 1, {0.0f, 0.25f, -2.75f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_gills", 563, 536, 1, {3.0f, -0.5f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_gills", 563, 537, 1, {-3.0f, -0.5f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"top_gills", 563, 538, 1, {0.0f, -2.0f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 562, 539, 1, {2.0f, 0.25f, -1.25f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 562, 540, 1, {2.0f, 0.25f, 1.75f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 562, 541, 1, {-2.0f, 0.25f, -1.25f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 562, 542, 0, {-2.0f, 0.25f, 1.75f, 0.0f, 1.5708f, 1.5708f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg_r1", 570, 542, 1, {0.0f, 0.0f, 0.0f, -1.5708f, 0.0f, 1.5708f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 562, 543, 1, {0.0f, -0.25f, 3.25f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 544, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 573, 544, 1, {0.0f, 22.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 573, 545, 1, {0.0f, 22.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 546, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 576, 546, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 576, 546, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 578, 547, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 576, 548, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 576, 548, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 576, 548, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 576, 548, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 548, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 584, 548, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 584, 549, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 586, 549, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 584, 549, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 584, 550, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 584, 550, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 584, 551, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 551, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 592, 551, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 592, 552, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 594, 552, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 592, 552, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 592, 552, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 592, 553, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 592, 553, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 554, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 600, 554, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 600, 554, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 602, 554, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 600, 554, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 600, 554, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 600, 555, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 600, 555, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 556, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 608, 556, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 608, 556, 1, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 610, 557, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 608, 557, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 608, 557, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 608, 557, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 614, 557, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 608, 557, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 608, 557, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 617, 557, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 608, 557, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 557, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 620, 557, 1, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 620, 558, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 622, 558, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 620, 558, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 620, 558, 1, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 620, 559, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 626, 559, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 620, 559, 1, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 620, 560, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 629, 560, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 620, 560, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 560, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 632, 560, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 632, 560, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 634, 560, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 632, 560, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 632, 560, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 632, 560, 1, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 638, 561, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 632, 561, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 632, 561, 1, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 641, 562, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 632, 562, 1, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 563, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 644, 563, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 644, 563, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 646, 563, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 644, 563, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 644, 563, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 644, 563, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 650, 563, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 644, 564, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 644, 564, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 653, 564, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 644, 565, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 565, 0, {0.0f, -1.501f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0625f, 1.0625f, 1.0625f}},
+    {"body", 656, 565, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 656, 565, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 658, 566, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 656, 567, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 656, 567, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 656, 567, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 656, 567, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 567, 0, {0.0f, -1.501f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0625f, 1.0625f, 1.0625f}},
+    {"body", 664, 567, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 664, 568, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 666, 568, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 664, 568, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 664, 569, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 664, 569, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 664, 570, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 570, 0, {0.0f, -1.501f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0625f, 1.0625f, 1.0625f}},
+    {"body", 672, 570, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 672, 571, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 674, 571, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 672, 571, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 672, 571, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 672, 572, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 672, 572, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 573, 0, {0.0f, -1.501f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0625f, 1.0625f, 1.0625f}},
+    {"body", 680, 573, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 680, 573, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 682, 573, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 680, 573, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 680, 573, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 680, 574, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 680, 574, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 575, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 688, 575, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 688, 575, 1, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 690, 576, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 688, 576, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 688, 576, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 688, 576, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 694, 576, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 688, 576, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 688, 576, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 697, 576, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 688, 576, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 576, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 700, 576, 1, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 700, 577, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 702, 577, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 700, 577, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 700, 577, 1, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 700, 578, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 706, 578, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 700, 578, 1, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 700, 579, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 709, 579, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 700, 579, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 579, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 712, 579, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 712, 579, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 714, 579, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 712, 579, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 712, 579, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 712, 579, 1, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 718, 580, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 712, 580, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 712, 580, 1, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 721, 581, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 712, 581, 1, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 582, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 724, 582, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 724, 582, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 726, 582, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 724, 582, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 724, 582, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 724, 582, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 730, 582, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 724, 583, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 724, 583, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 733, 583, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 724, 584, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 584, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 736, 584, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 736, 584, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 738, 585, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 736, 586, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 736, 586, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 736, 586, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 736, 586, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 586, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 744, 586, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 744, 587, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 746, 587, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 744, 587, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 744, 588, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 744, 588, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 744, 589, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 589, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 752, 589, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 752, 590, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 754, 590, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 752, 590, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 752, 590, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 752, 591, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 752, 591, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 592, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 760, 592, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 760, 592, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 762, 592, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 760, 592, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 760, 592, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 760, 593, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 760, 593, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 594, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 768, 594, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 768, 594, 1, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 770, 595, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 768, 595, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 768, 595, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 768, 595, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 774, 595, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 768, 595, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 768, 595, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 777, 595, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 768, 595, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 595, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 780, 595, 1, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 780, 596, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 782, 596, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 780, 596, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 780, 596, 1, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 780, 597, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 786, 597, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 780, 597, 1, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 780, 598, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 789, 598, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 780, 598, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 598, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 792, 598, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 792, 598, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 794, 598, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 792, 598, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 792, 598, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 792, 598, 1, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 798, 599, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 792, 599, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 792, 599, 1, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 801, 600, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 792, 600, 1, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 601, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 804, 601, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 804, 601, 0, {0.0f, 15.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 806, 601, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inner_body", 804, 601, 0, {0.0f, 18.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 804, 601, 0, {3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 804, 601, 0, {1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_foot", 810, 601, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 804, 602, 0, {-3.5f, 15.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 804, 602, 0, {-1.5f, 20.0f, 0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_foot", 813, 602, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"waist", 804, 603, 0, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 603, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 816, 603, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 816, 603, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 818, 604, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 816, 605, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 816, 605, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 816, 605, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 816, 605, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 605, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 824, 605, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 824, 606, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 826, 606, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 824, 606, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 824, 607, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 824, 607, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 824, 608, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 608, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 832, 608, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 832, 609, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 834, 609, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 832, 609, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 832, 609, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 832, 610, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 832, 610, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 611, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 840, 611, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 840, 611, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 842, 611, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 840, 611, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 840, 611, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 840, 612, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 840, 612, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 613, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 848, 613, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 848, 613, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 850, 614, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 848, 615, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 848, 615, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 848, 615, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 848, 615, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 615, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 856, 615, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 856, 616, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 858, 616, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 856, 616, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 856, 617, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 856, 617, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 856, 618, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 618, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 864, 618, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 864, 619, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 866, 619, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 864, 619, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 864, 619, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 864, 620, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 864, 620, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 621, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 872, 621, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 872, 621, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 874, 621, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 872, 621, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 872, 621, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 872, 622, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 872, 622, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 623, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 880, 623, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 880, 623, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 882, 624, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 880, 625, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 880, 625, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 880, 625, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 880, 625, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 625, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 888, 625, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 888, 626, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 890, 626, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 888, 626, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 888, 627, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 888, 627, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 888, 628, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 628, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 896, 628, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 896, 629, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 898, 629, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 896, 629, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 896, 629, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 896, 630, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 896, 630, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 631, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 904, 631, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 904, 631, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 906, 631, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 904, 631, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 904, 631, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 904, 632, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 904, 632, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 633, 0, {0.0f, -4.803201f, 0.0f, 0.0f, 0.0f, 0.0f, 1.2f, 1.2f, 1.2f}},
+    {"body", 912, 633, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 912, 633, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 914, 634, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 912, 635, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 912, 635, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 912, 635, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 912, 635, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 635, 0, {0.0f, -4.803201f, 0.0f, 0.0f, 0.0f, 0.0f, 1.2f, 1.2f, 1.2f}},
+    {"body", 920, 635, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 920, 636, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 922, 636, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 920, 636, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 920, 637, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 920, 637, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 920, 638, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 638, 0, {0.0f, -4.803201f, 0.0f, 0.0f, 0.0f, 0.0f, 1.2f, 1.2f, 1.2f}},
+    {"body", 928, 638, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 928, 639, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 930, 639, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 928, 639, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 928, 639, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 928, 640, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 928, 640, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 641, 0, {0.0f, -4.803201f, 0.0f, 0.0f, 0.0f, 0.0f, 1.2f, 1.2f, 1.2f}},
+    {"body", 936, 641, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 936, 641, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 938, 641, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 936, 641, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 936, 641, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 936, 642, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 936, 642, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 643, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 944, 643, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 945, 643, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 944, 643, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 947, 644, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 944, 645, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_sleeve", 949, 645, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 944, 645, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_pants", 951, 645, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 944, 645, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_sleeve", 953, 645, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 944, 645, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_pants", 955, 645, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 645, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 957, 645, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 958, 646, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 957, 646, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 960, 646, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 957, 646, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_sleeve", 962, 647, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 957, 647, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_pants", 964, 647, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 957, 647, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_sleeve", 966, 648, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 957, 648, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_pants", 968, 648, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 648, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 970, 648, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 971, 649, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 970, 649, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 973, 649, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 970, 649, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_sleeve", 975, 649, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 970, 649, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_pants", 977, 650, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 970, 650, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_sleeve", 979, 650, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 970, 650, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_pants", 981, 651, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 651, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 983, 651, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 984, 651, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 983, 651, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 986, 651, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 983, 651, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_sleeve", 988, 651, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 983, 651, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_pants", 990, 652, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 983, 652, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_sleeve", 992, 652, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 983, 652, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_pants", 994, 653, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 653, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 996, 653, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 997, 653, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 996, 653, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 999, 654, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 996, 655, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_sleeve", 1001, 655, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 996, 655, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_pants", 1003, 655, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 996, 655, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_sleeve", 1005, 655, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 996, 655, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_pants", 1007, 655, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 655, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1009, 655, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 1010, 656, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1009, 656, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 1012, 656, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 1009, 656, 1, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_sleeve", 1014, 657, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 1009, 657, 0, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_pants", 1016, 657, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 1009, 657, 1, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_sleeve", 1018, 658, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 1009, 658, 0, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_pants", 1020, 658, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 658, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1022, 658, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 1023, 659, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1022, 659, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 1025, 659, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 1022, 659, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_sleeve", 1027, 659, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 1022, 659, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_pants", 1029, 660, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 1022, 660, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_sleeve", 1031, 660, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 1022, 660, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_pants", 1033, 661, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 661, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1035, 661, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 1036, 661, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1035, 661, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 1038, 661, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 1035, 661, 0, {5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_sleeve", 1040, 661, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 1035, 661, 1, {1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_pants", 1042, 662, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 1035, 662, 0, {-5.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_sleeve", 1044, 662, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 1035, 662, 1, {-1.9f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_pants", 1046, 663, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 663, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1048, 663, 2, {0.0f, -7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1048, 665, 2, {0.0f, -7.0f, -2.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 1048, 667, 1, {0.0f, -7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 1048, 668, 1, {5.0f, 11.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 1048, 669, 1, {0.0f, -7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 1048, 670, 1, {-4.0f, 11.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 671, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1055, 671, 1, {0.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 1055, 672, 1, {5.0f, 6.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f}},
+    {"lower_body", 1055, 673, 1, {0.0f, 24.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 1055, 674, 1, {-5.0f, 6.0f, -1.0f, 0.0f, 3.1415927f, -1.0f, 1.0f, 1.0f, 1.0f}},
+    {"upper_body", 1055, 675, 1, {0.0f, 13.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 676, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1061, 676, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part0", 1061, 677, 1, {9.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part1", 1061, 678, 1, {1.1021821e-15f, -1.1224087f, 9.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part10", 1061, 679, 1, {-4.455076f, 11.34671f, -2.269867f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part11", 1061, 680, 1, {2.269867f, 10.614307f, -4.455076f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part2", 1061, 681, 1, {-9.0f, -1.4596672f, 1.1021821e-15f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part3", 1061, 682, 1, {0.0f, -1.9292085f, -9.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part4", 1061, 683, 1, {4.9497476f, 1.5839192f, 4.9497476f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part5", 1061, 684, 1, {-4.9497476f, 1.1989107f, 4.9497476f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part6", 1061, 685, 1, {-4.9497476f, 1.0100093f, -4.9497476f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part7", 1061, 686, 1, {4.9497476f, 1.0635324f, -4.9497476f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part8", 1061, 687, 1, {4.455076f, 11.960163f, 2.269867f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"part9", 1061, 688, 1, {-2.269867f, 11.893008f, 4.455076f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 689, 0, {0.0f, -84.056f, 0.0f, 0.0f, 0.0f, 0.0f, 4.5f, 4.5f, 4.5f}},
+    {"body", 1075, 689, 1, {0.0f, 17.6f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle0", 1075, 690, 1, {-3.75f, 24.6f, -5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle1", 1075, 691, 1, {1.25f, 24.6f, -5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle2", 1075, 692, 1, {6.25f, 24.6f, -5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle3", 1075, 693, 1, {-6.25f, 24.6f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle4", 1075, 694, 1, {-1.25f, 24.6f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle5", 1075, 695, 1, {3.75f, 24.6f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle6", 1075, 696, 1, {-3.75f, 24.6f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle7", 1075, 697, 1, {1.25f, 24.6f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tentacle8", 1075, 698, 1, {6.25f, 24.6f, 5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 699, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"layer0", 1086, 699, 1, {0.0f, 16.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"layer1", 1086, 700, 1, {0.0f, 20.0f, 7.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"layer2", 1086, 701, 1, {0.0f, 19.0f, -1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment0", 1086, 702, 1, {0.0f, 22.0f, -3.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment1", 1086, 703, 1, {0.0f, 21.0f, -1.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment2", 1086, 704, 1, {0.0f, 20.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment3", 1086, 705, 1, {0.0f, 21.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment4", 1086, 706, 1, {0.0f, 22.0f, 7.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment5", 1086, 707, 1, {0.0f, 23.0f, 9.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment6", 1086, 708, 1, {0.0f, 23.0f, 11.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 709, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment0", 1097, 709, 1, {0.0f, 21.0f, -3.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment1", 1097, 710, 1, {0.0f, 20.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment2", 1097, 711, 1, {0.0f, 21.0f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"segment3", 1097, 712, 1, {0.0f, 22.0f, 4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 713, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1102, 713, 1, {0.0f, 0.0f, 0.0f, -0.1f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1103, 714, 1, {0.0f, 1.0f, -7.0f, 0.2f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_wing_base", 1103, 715, 1, {2.0f, -2.0f, -8.0f, 0.0f, 0.0f, 0.1f, 1.0f, 1.0f, 1.0f}},
+    {"left_wing_tip", 1105, 716, 1, {6.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.1f, 1.0f, 1.0f, 1.0f}},
+    {"right_wing_base", 1103, 717, 1, {-3.0f, -2.0f, -8.0f, 0.0f, 0.0f, -0.1f, 1.0f, 1.0f, 1.0f}},
+    {"right_wing_tip", 1107, 718, 1, {-6.0f, 0.0f, 0.0f, 0.0f, 0.0f, -0.1f, 1.0f, 1.0f, 1.0f}},
+    {"tail_base", 1103, 719, 1, {0.0f, -2.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail_tip", 1109, 720, 1, {0.0f, 0.5f, 6.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 721, 0, {0.0f, -4.803201f, 0.0f, 0.0f, 0.0f, 0.0f, 1.2f, 1.2f, 1.2f}},
+    {"body", 1111, 721, 2, {-2.0f, 9.0f, 12.0f, 1.5707964f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1111, 723, 4, {0.0f, 10.0f, -16.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 1111, 727, 1, {3.5f, 14.0f, -8.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 1111, 728, 1, {4.5f, 14.0f, 6.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 1111, 729, 1, {-3.5f, 14.0f, -8.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 1111, 730, 1, {-4.5f, 14.0f, 6.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 731, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1118, 731, 1, {0.0f, 17.5f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1118, 732, 4, {0.0f, 18.625f, -5.75f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 1118, 736, 1, {2.5f, 21.5f, -4.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 1118, 737, 1, {2.5f, 21.5f, 4.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 1118, 738, 1, {-2.5f, 21.5f, -4.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 1118, 739, 1, {-2.5f, 21.5f, 4.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 740, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1125, 740, 1, {0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"mane", 1126, 741, 1, {0.0f, -14.0f, -7.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1125, 742, 1, {0.0f, 2.0f, -12.0f, 0.87266463f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_ear", 1128, 743, 1, {6.0f, -2.0f, -3.0f, 0.0f, 0.0f, 0.6981317f, 1.0f, 1.0f, 1.0f}},
+    {"left_horn", 1128, 744, 1, {7.0f, 2.0f, -12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_ear", 1128, 745, 1, {-6.0f, -2.0f, -3.0f, 0.0f, 0.0f, -0.6981317f, 1.0f, 1.0f, 1.0f}},
+    {"right_horn", 1128, 746, 1, {-7.0f, 2.0f, -12.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 1125, 747, 1, {4.0f, 10.0f, -8.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 1125, 748, 1, {5.0f, 13.0f, 10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 1125, 749, 1, {-4.0f, 10.0f, -8.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 1125, 750, 1, {-5.0f, 13.0f, 10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 751, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1137, 751, 2, {0.0f, 24.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1137, 753, 3, {0.0f, 13.0f, -7.0f, 0.8727f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_ear", 1139, 756, 1, {5.0f, -1.0f, -1.5f, 0.0f, 0.0f, 0.8727f, 1.0f, 1.0f, 1.0f}},
+    {"right_ear", 1139, 757, 1, {-5.0f, -1.0f, -1.5f, 0.0f, 0.0f, -0.8727f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 1137, 758, 1, {2.5f, 18.0f, -4.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 1137, 759, 1, {2.5f, 18.0f, 4.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 1137, 760, 1, {-2.5f, 18.0f, -4.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 1137, 761, 1, {-2.5f, 18.0f, 4.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 762, 0, {0.0f, 1.501f, 0.0f, 0.0f, 0.0f, 0.0f, 0.9375f, 0.9375f, 0.9375f}},
+    {"arms", 1146, 762, 3, {0.0f, 3.0f, -1.0f, -0.75f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1146, 765, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"jacket", 1148, 766, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1146, 767, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 1150, 768, 1, {-5.0f, -10.03125f, -5.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat2", 1151, 769, 1, {1.75f, -4.0f, 2.0f, -0.05235988f, 0.0f, 0.02617994f, 1.0f, 1.0f, 1.0f}},
+    {"hat3", 1152, 770, 1, {1.75f, -4.0f, 2.0f, -0.10471976f, 0.0f, 0.05235988f, 1.0f, 1.0f, 1.0f}},
+    {"hat4", 1153, 771, 1, {1.75f, -2.0f, 2.0f, -0.20943952f, 0.0f, 0.10471976f, 1.0f, 1.0f, 1.0f}},
+    {"hat_rim", 1151, 772, 1, {0.0f, 0.0f, 0.0f, -1.5707964f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"nose", 1150, 773, 1, {0.0f, -2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"mole", 1156, 774, 1, {0.0f, -2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 1146, 775, 1, {2.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 1146, 776, 1, {-2.0f, 12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 777, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1160, 777, 1, {0.0f, 14.0f, 2.0f, 1.5707964f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1160, 778, 0, {-1.0f, 13.5f, -7.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"real_head", 1162, 778, 4, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 1160, 782, 1, {0.5f, 16.0f, -4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 1160, 783, 1, {0.5f, 16.0f, 7.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 1160, 784, 1, {-2.5f, 16.0f, -4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 1160, 785, 1, {-2.5f, 16.0f, 7.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 1160, 786, 0, {-1.0f, 12.0f, 8.0f, 0.62831855f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"real_tail", 1168, 786, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"upper_body", 1160, 787, 1, {-1.0f, 14.0f, -3.0f, 1.5707964f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 788, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1171, 788, 1, {0.0f, 19.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1171, 789, 2, {0.0f, 18.25f, -4.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_ear", 1173, 791, 1, {2.0f, -4.25f, -0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_ear", 1173, 792, 1, {-2.0f, -4.25f, -0.5f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_front_leg", 1171, 793, 1, {1.5f, 21.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_hind_leg", 1171, 794, 1, {1.5f, 21.0f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_front_leg", 1171, 795, 1, {-1.5f, 21.0f, -3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_hind_leg", 1171, 796, 1, {-1.5f, 21.0f, 3.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail", 1171, 797, 0, {0.0f, 19.0f, 3.0f, -0.5236f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"tail_r1", 1180, 797, 1, {0.0f, -0.6f, 0.2f, -3.1f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 798, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"body", 1182, 798, 1, {0.0f, -14.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"head", 1182, 799, 1, {0.0f, -13.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"hat", 1184, 800, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_arm", 1182, 801, 1, {5.0f, -12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_leg", 1182, 802, 1, {2.0f, -5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_arm", 1182, 803, 1, {-5.0f, -12.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_leg", 1182, 804, 1, {-2.0f, -5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 805, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube", 1190, 805, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"left_eye", 1190, 806, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"mouth", 1190, 807, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"right_eye", 1190, 808, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 809, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube", 1195, 809, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"root", -1, 810, 0, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube0", 1197, 810, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube1", 1197, 811, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube2", 1197, 812, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube3", 1197, 813, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube4", 1197, 814, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube5", 1197, 815, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube6", 1197, 816, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"cube7", 1197, 817, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
+    {"inside_cube", 1197, 818, 1, {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}},
 };
 static const EmLayer EM_LAYERS[] = {
     {"pig#main", 64, 64, 0, 7},
@@ -10735,6 +12242,97 @@ static const EmLayer EM_LAYERS[] = {
     {"villager_no_hat#main", 64, 64, 336, 10},
     {"villager_baby_no_hat#main", 64, 64, 346, 12},
     {"wandering_trader#main", 64, 64, 358, 10},
+    {"arrow#main", 32, 32, 368, 4},
+    {"trident#main", 32, 32, 372, 6},
+    {"wind_charge#main", 64, 32, 378, 4},
+    {"cod#main", 32, 32, 382, 8},
+    {"salmon#main", 32, 32, 390, 9},
+    {"salmon_small#main", 32, 32, 399, 9},
+    {"salmon_large#main", 32, 32, 408, 9},
+    {"pufferfish_big#main", 32, 32, 417, 14},
+    {"pufferfish_medium#main", 32, 32, 431, 12},
+    {"pufferfish_small#main", 32, 32, 443, 7},
+    {"tropical_fish_small#main", 32, 32, 450, 6},
+    {"tropical_fish_small#pattern", 32, 32, 456, 6},
+    {"tropical_fish_large#main", 32, 32, 462, 7},
+    {"tropical_fish_large#pattern", 32, 32, 469, 7},
+    {"squid#main", 64, 32, 476, 10},
+    {"squid_baby#main", 32, 32, 486, 10},
+    {"glow_squid#main", 64, 32, 496, 10},
+    {"glow_squid_baby#main", 32, 32, 506, 10},
+    {"dolphin#main", 64, 64, 516, 9},
+    {"dolphin_baby#main", 64, 64, 525, 9},
+    {"turtle#main", 128, 64, 534, 8},
+    {"turtle_baby#main", 16, 16, 542, 7},
+    {"axolotl#main", 64, 64, 549, 11},
+    {"axolotl_baby#main", 32, 32, 560, 13},
+    {"tadpole#main", 16, 16, 573, 3},
+    {"zombie#helmet", 64, 32, 576, 8},
+    {"zombie#chestplate", 64, 32, 584, 8},
+    {"zombie#leggings", 64, 32, 592, 8},
+    {"zombie#boots", 64, 32, 600, 8},
+    {"zombie_baby#helmet", 64, 64, 608, 12},
+    {"zombie_baby#chestplate", 64, 64, 620, 12},
+    {"zombie_baby#leggings", 64, 64, 632, 12},
+    {"zombie_baby#boots", 64, 64, 644, 12},
+    {"husk#helmet", 64, 32, 656, 8},
+    {"husk#chestplate", 64, 32, 664, 8},
+    {"husk#leggings", 64, 32, 672, 8},
+    {"husk#boots", 64, 32, 680, 8},
+    {"husk_baby#helmet", 64, 64, 688, 12},
+    {"husk_baby#chestplate", 64, 64, 700, 12},
+    {"husk_baby#leggings", 64, 64, 712, 12},
+    {"husk_baby#boots", 64, 64, 724, 12},
+    {"drowned#helmet", 64, 32, 736, 8},
+    {"drowned#chestplate", 64, 32, 744, 8},
+    {"drowned#leggings", 64, 32, 752, 8},
+    {"drowned#boots", 64, 32, 760, 8},
+    {"drowned_baby#helmet", 64, 64, 768, 12},
+    {"drowned_baby#chestplate", 64, 64, 780, 12},
+    {"drowned_baby#leggings", 64, 64, 792, 12},
+    {"drowned_baby#boots", 64, 64, 804, 12},
+    {"skeleton#helmet", 64, 32, 816, 8},
+    {"skeleton#chestplate", 64, 32, 824, 8},
+    {"skeleton#leggings", 64, 32, 832, 8},
+    {"skeleton#boots", 64, 32, 840, 8},
+    {"stray#helmet", 64, 32, 848, 8},
+    {"stray#chestplate", 64, 32, 856, 8},
+    {"stray#leggings", 64, 32, 864, 8},
+    {"stray#boots", 64, 32, 872, 8},
+    {"bogged#helmet", 64, 32, 880, 8},
+    {"bogged#chestplate", 64, 32, 888, 8},
+    {"bogged#leggings", 64, 32, 896, 8},
+    {"bogged#boots", 64, 32, 904, 8},
+    {"wither_skeleton#helmet", 64, 32, 912, 8},
+    {"wither_skeleton#chestplate", 64, 32, 920, 8},
+    {"wither_skeleton#leggings", 64, 32, 928, 8},
+    {"wither_skeleton#boots", 64, 32, 936, 8},
+    {"player#helmet", 64, 32, 944, 13},
+    {"player#chestplate", 64, 32, 957, 13},
+    {"player#leggings", 64, 32, 970, 13},
+    {"player#boots", 64, 32, 983, 13},
+    {"player_slim#helmet", 64, 32, 996, 13},
+    {"player_slim#chestplate", 64, 32, 1009, 13},
+    {"player_slim#leggings", 64, 32, 1022, 13},
+    {"player_slim#boots", 64, 32, 1035, 13},
+    {"iron_golem#main", 128, 128, 1048, 7},
+    {"snow_golem#main", 64, 64, 1055, 6},
+    {"blaze#main", 64, 32, 1061, 14},
+    {"ghast#main", 64, 32, 1075, 11},
+    {"silverfish#main", 64, 32, 1086, 11},
+    {"endermite#main", 64, 32, 1097, 5},
+    {"phantom#main", 64, 64, 1102, 9},
+    {"polar_bear#main", 128, 64, 1111, 7},
+    {"polar_bear_baby#main", 64, 64, 1118, 7},
+    {"hoglin#main", 128, 64, 1125, 12},
+    {"hoglin_baby#main", 64, 64, 1137, 9},
+    {"witch#main", 64, 128, 1146, 14},
+    {"wolf#main", 64, 32, 1160, 11},
+    {"wolf_baby#main", 32, 32, 1171, 11},
+    {"enderman#main", 64, 32, 1182, 8},
+    {"slime#main", 64, 32, 1190, 5},
+    {"slime#outer", 64, 32, 1195, 2},
+    {"magma_cube#main", 64, 64, 1197, 10},
 };
 /* EM_GENERATED_END */
 
@@ -10879,6 +12477,16 @@ typedef struct {
     float flap, flapSpeed;                              /* ChickenRenderState */
     float swelling;                                     /* CreeperRenderState */
     int isUnhappy;                                      /* VillagerRenderState */
+    int isInWater, isMoving, isOnLand, isLayingEgg, hasEgg;   /* LivingEntityRenderState.isInWater, DolphinRenderState, TurtleRenderState */
+    float tentacleAngle, xBodyRot, zBodyRot;            /* SquidRenderState */
+    float attackTicksRemaining; int offerFlowerTick;    /* IronGolemRenderState */
+    float flapTime;                                     /* PhantomRenderState */
+    float standScale;                                   /* PolarBearRenderState */
+    int attackAnimationRemainingTicks;                  /* HoglinRenderState */
+    int entityId, isHoldingItem;                        /* WitchRenderState */
+    int isAngry, isSitting, isCreepy;                   /* WolfRenderState, EndermanRenderState */
+    float tailAngle, headRollAngle, shakeAnim;          /* WolfRenderState */
+    float cubeSize, squish;                             /* SlimeRenderState */
     PmState hm;                                         /* HumanoidRenderState */
 } EmState;
 
@@ -11027,7 +12635,388 @@ static void em_anim_humanoid(const EmLayer *L, EmPose *po, const EmState *s)
     (void)k;
 }
 
+/* CodModel.setupAnim */
+static void em_anim_cod(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int tf = em_p(L, "tail_fin");
+    float amp = s->isInWater ? 1.0f : 1.5f;
+
+    if (tf >= 0) po->v[tf][EM_RY] = -amp * 0.45f * pm_sin((double)(0.6f * s->ageInTicks));
+}
+
+/* TropicalFishSmallModel / TropicalFishLargeModel.setupAnim */
+static void em_anim_tropical(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int t = em_p(L, "tail");
+    float amp = s->isInWater ? 1.0f : 1.5f;
+
+    if (t >= 0) po->v[t][EM_RY] = -amp * 0.45f * pm_sin((double)(0.6f * s->ageInTicks));
+}
+
+/* SalmonModel.setupAnim */
+static void em_anim_salmon(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int bb = em_p(L, "body_back");
+    float amp = 1.0f, ang = 1.0f;
+
+    if (!s->isInWater) { amp = 1.3f; ang = 1.7f; }
+    if (bb >= 0) po->v[bb][EM_RY] = -amp * 0.25f * pm_sin((double)(ang * 0.6f * s->ageInTicks));
+}
+
+/* PufferfishBigModel / PufferfishMidModel / PufferfishSmallModel.setupAnim */
+static void em_anim_puffer(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int r = em_p(L, "right_blue_fin"), l = em_p(L, "left_blue_fin");
+
+    if (r < 0) { r = em_p(L, "right_fin"); l = em_p(L, "left_fin"); }
+    if (r >= 0) po->v[r][EM_RZ] = -0.2f + 0.4f * pm_sin((double)(s->ageInTicks * 0.2f));
+    if (l >= 0) po->v[l][EM_RZ] = 0.2f - 0.4f * pm_sin((double)(s->ageInTicks * 0.2f));
+}
+
+/* TadpoleModel.setupAnim */
+static void em_anim_tadpole(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int t = em_p(L, "tail");
+    float amp = s->isInWater ? 1.0f : 1.5f;
+
+    if (t >= 0) po->v[t][EM_RY] = -amp * 0.25f * pm_sin((double)(0.3f * s->ageInTicks));
+}
+
+/* SquidModel.setupAnim */
+static void em_anim_squid(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    char name[16];
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        int t;
+
+        snprintf(name, sizeof(name), "tentacle%d", i);
+        t = em_p(L, name);
+        if (t >= 0) po->v[t][EM_RX] = s->tentacleAngle;
+    }
+}
+
+/* DolphinModel.setupAnim */
+static void em_anim_dolphin(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int body = em_p(L, "body"), tail = em_p(L, "tail"), tf = em_p(L, "tail_fin");
+
+    po->v[body][EM_RX] = s->xRot * EM_RAD;
+    po->v[body][EM_RY] = s->yRot * EM_RAD;
+    if (s->isMoving) {
+        po->v[body][EM_RX] = po->v[body][EM_RX] + (-0.05f - 0.05f * pm_cos((double)(s->ageInTicks * 0.3f)));
+        po->v[tail][EM_RX] = -0.1f * pm_cos((double)(s->ageInTicks * 0.3f));
+        po->v[tf][EM_RX] = -0.2f * pm_cos((double)(s->ageInTicks * 0.3f));
+    }
+}
+
+/* TurtleModel.setupAnim: the quadruped, then the legs by where the turtle is */
+static void em_anim_turtle(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int rf = em_p(L, "right_front_leg"), lf = em_p(L, "left_front_leg"), rh = em_p(L, "right_hind_leg"), lh = em_p(L, "left_hind_leg");
+    float pos = s->walkAnimationPos, spd = s->walkAnimationSpeed;
+
+    em_anim_quadruped(L, po, s);
+    if (em_p(L, "egg_belly") >= 0 && s->hasEgg) po->v[0][EM_Y] -= 1.0f;   /* AdultTurtleModel: the egg belly is shown, the model sinks */
+    if (s->isOnLand) {
+        float layEgg = s->isLayingEgg ? 4.0f : 1.0f, layAmp = s->isLayingEgg ? 2.0f : 1.0f;
+        float swingPos = pos * 5.0f;
+        float frontSwing = pm_cos((double)(layEgg * swingPos)), hindSwing = pm_cos((double)swingPos);
+
+        po->v[rf][EM_RY] = -frontSwing * 8.0f * spd * layAmp;
+        po->v[lf][EM_RY] = frontSwing * 8.0f * spd * layAmp;
+        po->v[rh][EM_RY] = -hindSwing * 3.0f * spd;
+        po->v[lh][EM_RY] = hindSwing * 3.0f * spd;
+    } else {
+        float swingScale = 0.5f * spd;
+        float swing = pm_cos((double)(pos * 0.6662f * 0.6f)) * swingScale;
+
+        po->v[rh][EM_RX] = swing;
+        po->v[lh][EM_RX] = -swing;
+        po->v[rf][EM_RZ] = -swing;
+        po->v[lf][EM_RZ] = swing;
+    }
+}
+
 static void em_anim_none(const EmLayer *L, EmPose *po, const EmState *s) { (void)L; (void)po; (void)s; }
+
+
+/* ---- B batch: golems, nether and end mobs, wolf, bears ---- */
+
+
+/* Mth.triangleWave */
+static float em_tri_wave(float index, float period)
+{
+    return (fabsf(fmodf(index, period) - period * 0.5f) - period * 0.25f) / (period * 0.25f);
+}
+
+/* IronGolemModel.setupAnim */
+static void em_anim_irongolem(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int ra = em_p(L, "right_arm"), la = em_p(L, "left_arm"), rl = em_p(L, "right_leg"), ll = em_p(L, "left_leg"), hd = em_p(L, "head");
+    float spd = s->walkAnimationSpeed, pos = s->walkAnimationPos;
+
+    if (s->attackTicksRemaining > 0.0f) {
+        po->v[ra][EM_RX] = -2.0f + 1.5f * em_tri_wave(s->attackTicksRemaining, 10.0f);
+        po->v[la][EM_RX] = -2.0f + 1.5f * em_tri_wave(s->attackTicksRemaining, 10.0f);
+    } else if (s->offerFlowerTick > 0) {
+        po->v[ra][EM_RX] = -0.8f + 0.025f * em_tri_wave((float)s->offerFlowerTick, 70.0f);
+        po->v[la][EM_RX] = 0.0f;
+    } else {
+        po->v[ra][EM_RX] = (-0.2f + 1.5f * em_tri_wave(pos, 13.0f)) * spd;
+        po->v[la][EM_RX] = (-0.2f - 1.5f * em_tri_wave(pos, 13.0f)) * spd;
+    }
+    po->v[hd][EM_RY] = s->yRot * EM_RAD;
+    po->v[hd][EM_RX] = s->xRot * EM_RAD;
+    po->v[rl][EM_RX] = -1.5f * em_tri_wave(pos, 13.0f) * spd;
+    po->v[ll][EM_RX] = 1.5f * em_tri_wave(pos, 13.0f) * spd;
+    po->v[rl][EM_RY] = 0.0f;
+    po->v[ll][EM_RY] = 0.0f;
+}
+
+/* SnowGolemModel.setupAnim */
+static void em_anim_snowgolem(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int hd = em_p(L, "head"), ub = em_p(L, "upper_body"), la = em_p(L, "left_arm"), ra = em_p(L, "right_arm");
+    float sn, cs;
+
+    po->v[hd][EM_RY] = s->yRot * EM_RAD;
+    po->v[hd][EM_RX] = s->xRot * EM_RAD;
+    po->v[ub][EM_RY] = s->yRot * EM_RAD * 0.25f;
+    sn = pm_sin((double)po->v[ub][EM_RY]);
+    cs = pm_cos((double)po->v[ub][EM_RY]);
+    po->v[la][EM_RY] = po->v[ub][EM_RY];
+    po->v[ra][EM_RY] = po->v[ub][EM_RY] + PM_PI;
+    po->v[la][EM_X] = cs * 5.0f;
+    po->v[la][EM_Z] = -sn * 5.0f;
+    po->v[ra][EM_X] = -cs * 5.0f;
+    po->v[ra][EM_Z] = sn * 5.0f;
+}
+
+/* BlazeModel.setupAnim */
+static void em_anim_blaze(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int hd = em_p(L, "head"), i;
+    float angle = s->ageInTicks * PM_PI * -0.1f;
+
+    for (i = 0; i < 12; i++) {
+        char nm[16];
+        int pi;
+
+        snprintf(nm, sizeof(nm), "part%d", i);
+        pi = em_p(L, nm);
+        if (pi < 0) continue;
+        if (i < 4) {
+            po->v[pi][EM_Y] = -2.0f + pm_cos((double)(((float)(i * 2) + s->ageInTicks) * 0.25f));
+            po->v[pi][EM_X] = pm_cos((double)angle) * 9.0f;
+            po->v[pi][EM_Z] = pm_sin((double)angle) * 9.0f;
+        } else if (i < 8) {
+            if (i == 4) angle = (float)(3.14159265358979323846 / 4) + s->ageInTicks * PM_PI * 0.03f;
+            po->v[pi][EM_Y] = 2.0f + pm_cos((double)(((float)(i * 2) + s->ageInTicks) * 0.25f));
+            po->v[pi][EM_X] = pm_cos((double)angle) * 7.0f;
+            po->v[pi][EM_Z] = pm_sin((double)angle) * 7.0f;
+        } else {
+            if (i == 8) angle = 0.47123894f + s->ageInTicks * PM_PI * -0.05f;
+            po->v[pi][EM_Y] = 11.0f + pm_cos((double)(((float)i * 1.5f + s->ageInTicks) * 0.5f));
+            po->v[pi][EM_X] = pm_cos((double)angle) * 5.0f;
+            po->v[pi][EM_Z] = pm_sin((double)angle) * 5.0f;
+        }
+        angle += (float)(3.14159265358979323846 / 2);   /* the oracle spaces the rods a quarter turn apart */
+    }
+    po->v[hd][EM_RY] = s->yRot * EM_RAD;
+    po->v[hd][EM_RX] = s->xRot * EM_RAD;
+}
+
+/* GhastModel.animateTentacles */
+static void em_anim_ghast(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int i;
+
+    for (i = 0; i < 9; i++) {
+        char nm[16];
+        int pi;
+
+        snprintf(nm, sizeof(nm), "tentacle%d", i);
+        pi = em_p(L, nm);
+        if (pi >= 0) po->v[pi][EM_RX] = 0.2f * pm_sin((double)(s->ageInTicks * 0.3f + (float)i)) + 0.4f;
+    }
+}
+
+/* SilverfishModel.setupAnim / EndermiteModel.setupAnim */
+static void em_anim_segments(const EmLayer *L, EmPose *po, const EmState *s, int fish)
+{
+    int i, n = fish ? 7 : 4, seg[7];
+    float ry = fish ? 0.05f : 0.01f, sx = fish ? 0.2f : 0.1f;
+
+    for (i = 0; i < n; i++) {
+        char nm[16];
+        float ph, d = (float)abs(i - 2);
+
+        snprintf(nm, sizeof(nm), "segment%d", i);
+        seg[i] = em_p(L, nm);
+        if (seg[i] < 0) continue;
+        ph = s->ageInTicks * 0.9f + (float)i * 0.15f * PM_PI;
+        po->v[seg[i]][EM_RY] = pm_cos((double)ph) * PM_PI * ry * (float)(1 + abs(i - 2));
+        po->v[seg[i]][EM_X] = pm_sin((double)ph) * PM_PI * sx * d;
+    }
+    if (fish) {
+        int l0 = em_p(L, "layer0"), l1 = em_p(L, "layer1"), l2 = em_p(L, "layer2");
+
+        po->v[l0][EM_RY] = po->v[seg[2]][EM_RY];
+        po->v[l1][EM_RY] = po->v[seg[4]][EM_RY];
+        po->v[l1][EM_X] = po->v[seg[4]][EM_X];
+        po->v[l2][EM_RY] = po->v[seg[1]][EM_RY];
+        po->v[l2][EM_X] = po->v[seg[1]][EM_X];
+    }
+}
+static void em_anim_silverfish(const EmLayer *L, EmPose *po, const EmState *s) { em_anim_segments(L, po, s, 1); }
+static void em_anim_endermite(const EmLayer *L, EmPose *po, const EmState *s) { em_anim_segments(L, po, s, 0); }
+
+/* PhantomModel.setupAnim */
+static void em_anim_phantom(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int lb = em_p(L, "left_wing_base"), lt = em_p(L, "left_wing_tip"), rb = em_p(L, "right_wing_base"), rt = em_p(L, "right_wing_tip");
+    int tb = em_p(L, "tail_base"), tt = em_p(L, "tail_tip");
+    float anim = s->flapTime * 7.448451f * EM_RAD;
+
+    po->v[lb][EM_RZ] = pm_cos((double)anim) * 16.0f * EM_RAD;
+    po->v[lt][EM_RZ] = pm_cos((double)anim) * 16.0f * EM_RAD;
+    po->v[rb][EM_RZ] = -po->v[lb][EM_RZ];
+    po->v[rt][EM_RZ] = -po->v[lt][EM_RZ];
+    po->v[tb][EM_RX] = -(5.0f + pm_cos((double)(anim * 2.0f)) * 5.0f) * EM_RAD;
+    po->v[tt][EM_RX] = -(5.0f + pm_cos((double)(anim * 2.0f)) * 5.0f) * EM_RAD;
+}
+
+/* PolarBearModel.setupAnim (QuadrupedModel, then the standing pose) */
+static void em_anim_polarbear(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int bd = em_p(L, "body"), hd = em_p(L, "head"), rf = em_p(L, "right_front_leg"), lf = em_p(L, "left_front_leg");
+    float ss = s->standScale * s->standScale, ag = s->ageScale;
+
+    em_anim_quadruped(L, po, s);
+    po->v[bd][EM_RX] -= ss * PM_PI * 0.35f;
+    po->v[bd][EM_Y] += ss * ag * 2.0f;
+    po->v[rf][EM_Y] -= ss * ag * 20.0f;
+    po->v[rf][EM_Z] += ss * ag * 4.0f;
+    po->v[rf][EM_RX] -= ss * PM_PI * 0.45f;
+    po->v[lf][EM_Y] = po->v[rf][EM_Y];
+    po->v[lf][EM_Z] = po->v[rf][EM_Z];
+    po->v[lf][EM_RX] -= ss * PM_PI * 0.45f;
+    po->v[hd][EM_Y] -= ss * 24.0f;
+    po->v[hd][EM_Z] += ss * 13.0f;
+    po->v[hd][EM_RX] += ss * PM_PI * 0.15f;
+}
+
+/* HoglinModel.setupAnim (+ BabyHoglinModel.animateHeadbutt) */
+static void em_anim_hoglin_x(const EmLayer *L, EmPose *po, const EmState *s, int baby)
+{
+    int re = em_p(L, "right_ear"), le = em_p(L, "left_ear"), hd = em_p(L, "head");
+    int rf = em_p(L, "right_front_leg"), lf = em_p(L, "left_front_leg"), rh = em_p(L, "right_hind_leg"), lh = em_p(L, "left_hind_leg");
+    float spd = s->walkAnimationSpeed, pos = s->walkAnimationPos, f;
+
+    po->v[re][EM_RZ] = (float)(-3.14159265358979323846 * 2.0 / 9.0) - spd * pm_sin((double)pos);
+    po->v[le][EM_RZ] = (float)(3.14159265358979323846 * 2.0 / 9.0) + spd * pm_sin((double)pos);
+    po->v[hd][EM_RY] = s->yRot * EM_RAD;
+    f = 1.0f - fabsf((float)(10 - 2 * s->attackAnimationRemainingTicks)) / 10.0f;
+    po->v[hd][EM_RX] = 0.87266463f + (-(float)(3.14159265358979323846 / 9.0) - 0.87266463f) * f;   /* Mth.lerp */
+    if (baby) po->v[hd][EM_Y] += f * 2.5f;
+    po->v[rf][EM_RX] = pm_cos((double)pos) * 1.2f * spd;
+    po->v[lf][EM_RX] = pm_cos((double)(pos + PM_PI)) * 1.2f * spd;
+    po->v[rh][EM_RX] = po->v[lf][EM_RX];
+    po->v[lh][EM_RX] = po->v[rf][EM_RX];
+}
+static void em_anim_hoglin(const EmLayer *L, EmPose *po, const EmState *s) { em_anim_hoglin_x(L, po, s, 0); }
+static void em_anim_hoglin_baby(const EmLayer *L, EmPose *po, const EmState *s) { em_anim_hoglin_x(L, po, s, 1); }
+
+/* WitchModel.setupAnim */
+static void em_anim_witch(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int hd = em_p(L, "head"), rl = em_p(L, "right_leg"), ll = em_p(L, "left_leg"), nose = em_p(L, "nose");
+    float speed = 0.01f * (float)(s->entityId % 10);
+
+    po->v[hd][EM_RY] = s->yRot * EM_RAD;
+    po->v[hd][EM_RX] = s->xRot * EM_RAD;
+    po->v[rl][EM_RX] = pm_cos((double)(s->walkAnimationPos * 0.6662f)) * 1.4f * s->walkAnimationSpeed * 0.5f;
+    po->v[ll][EM_RX] = pm_cos((double)(s->walkAnimationPos * 0.6662f + PM_PI)) * 1.4f * s->walkAnimationSpeed * 0.5f;
+    po->v[nose][EM_RX] = pm_sin((double)(s->ageInTicks * speed)) * 4.5f * EM_RAD;
+    po->v[nose][EM_RZ] = pm_cos((double)(s->ageInTicks * speed)) * 2.5f * EM_RAD;
+    if (s->isHoldingItem) {
+        po->v[nose][EM_X] = 0.0f; po->v[nose][EM_Y] = 1.0f; po->v[nose][EM_Z] = -1.5f;
+        po->v[nose][EM_RX] = -0.9f;
+    }
+}
+
+/* WolfRenderState.getBodyRollAngle */
+static float em_wolf_roll(const EmState *s, float offset)
+{
+    float p = (s->shakeAnim + offset) / 1.8f;
+
+    p = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
+    return pm_sin((double)(p * PM_PI)) * pm_sin((double)(p * PM_PI * 11.0f)) * 0.15f * PM_PI;
+}
+
+/* WolfModel / AdultWolfModel / BabyWolfModel.setupAnim */
+static void em_anim_wolf(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int hd = em_p(L, "head"), bd = em_p(L, "body"), tl = em_p(L, "tail");
+    int rh = em_p(L, "right_hind_leg"), lh = em_p(L, "left_hind_leg"), rf = em_p(L, "right_front_leg"), lf = em_p(L, "left_front_leg");
+    int ub = em_p(L, "upper_body"), rhd = em_p(L, "real_head"), rtl = em_p(L, "real_tail");
+    float pos = s->walkAnimationPos, spd = s->walkAnimationSpeed, a = s->ageScale;
+
+    po->v[tl][EM_RY] = s->isAngry ? 0.0f : pm_cos((double)(pos * 0.6662f)) * 1.4f * spd;
+    if (s->isSitting) {
+        po->v[bd][EM_Y] += 4.0f * a; po->v[bd][EM_Z] -= 2.0f * a;
+        po->v[bd][EM_RX] = (float)(3.14159265358979323846 / 4);
+        po->v[tl][EM_Y] += 9.0f * a; po->v[tl][EM_Z] -= 2.0f * a;
+        po->v[rh][EM_Y] += 6.7f * a; po->v[rh][EM_Z] -= 5.0f * a; po->v[rh][EM_RX] = (float)(3.14159265358979323846 * 3.0 / 2.0);
+        po->v[lh][EM_Y] += 6.7f * a; po->v[lh][EM_Z] -= 5.0f * a; po->v[lh][EM_RX] = (float)(3.14159265358979323846 * 3.0 / 2.0);
+        po->v[rf][EM_RX] = 5.811947f; po->v[rf][EM_X] += 0.01f * a; po->v[rf][EM_Y] += 1.0f * a;
+        po->v[lf][EM_RX] = 5.811947f; po->v[lf][EM_X] -= 0.01f * a; po->v[lf][EM_Y] += 1.0f * a;
+        if (ub >= 0) {
+            po->v[ub][EM_Y] += 2.0f;
+            po->v[ub][EM_RX] = (float)(3.14159265358979323846 * 2.0 / 5.0);
+            po->v[ub][EM_RY] = 0.0f;
+        } else {
+            po->v[bd][EM_RX] -= (float)(3.14159265358979323846 / 2);   /* BabyWolfModel: the source shows "xRot--", the oracle a quarter turn */
+        }
+    } else {
+        po->v[rh][EM_RX] = pm_cos((double)(pos * 0.6662f)) * 1.4f * spd;
+        po->v[lh][EM_RX] = pm_cos((double)(pos * 0.6662f + PM_PI)) * 1.4f * spd;
+        po->v[rf][EM_RX] = pm_cos((double)(pos * 0.6662f + PM_PI)) * 1.4f * spd;
+        po->v[lf][EM_RX] = pm_cos((double)(pos * 0.6662f)) * 1.4f * spd;
+    }
+    po->v[bd][EM_RZ] = em_wolf_roll(s, -0.16f);
+    if (rhd >= 0) {
+        po->v[rhd][EM_RZ] = s->headRollAngle + em_wolf_roll(s, 0.0f);
+        po->v[ub][EM_RZ] = em_wolf_roll(s, -0.08f);
+        po->v[rtl][EM_RZ] = em_wolf_roll(s, -0.2f);
+    } else {
+        po->v[hd][EM_RZ] = s->headRollAngle + em_wolf_roll(s, 0.0f);
+        po->v[tl][EM_RZ] = em_wolf_roll(s, -0.2f);
+    }
+    po->v[hd][EM_RX] = s->xRot * EM_RAD;
+    po->v[hd][EM_RY] = s->yRot * EM_RAD;
+    po->v[tl][EM_RX] = s->tailAngle;
+}
+
+/* EndermanModel.setupAnim (HumanoidModel, then the arm and leg clamps; the carried block is not drawn) */
+static float em_clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void em_anim_enderman(const EmLayer *L, EmPose *po, const EmState *s)
+{
+    int ra = em_p(L, "right_arm"), la = em_p(L, "left_arm"), rl = em_p(L, "right_leg"), ll = em_p(L, "left_leg");
+    int hd = em_p(L, "head"), hat = em_p(L, "hat");
+
+    em_anim_humanoid(L, po, s);
+    po->v[ra][EM_RX] = em_clampf(po->v[ra][EM_RX] * 0.5f, -0.4f, 0.4f);
+    po->v[la][EM_RX] = em_clampf(po->v[la][EM_RX] * 0.5f, -0.4f, 0.4f);
+    po->v[rl][EM_RX] = em_clampf(po->v[rl][EM_RX] * 0.5f, -0.4f, 0.4f);
+    po->v[ll][EM_RX] = em_clampf(po->v[ll][EM_RX] * 0.5f, -0.4f, 0.4f);
+    if (s->isCreepy) {
+        po->v[hd][EM_Y] -= 5.0f;
+        if (hat >= 0) po->v[hat][EM_Y] += 5.0f;
+    }
+}
 
 static const struct { const char *name; EmAnimFn fn; } EM_ANIMS[] = {
     {"pig", em_anim_quadruped}, {"pig_baby", em_anim_quadruped}, {"cow", em_anim_quadruped}, {"cow_baby", em_anim_quadruped},
@@ -11036,6 +13025,16 @@ static const struct { const char *name; EmAnimFn fn; } EM_ANIMS[] = {
     {"creeper", em_anim_creeper}, {"spider", em_anim_spider},
     {"villager", em_anim_villager}, {"villager_baby", em_anim_villager},
     {"zombie", em_anim_humanoid}, {"zombie_baby", em_anim_humanoid}, {"skeleton", em_anim_humanoid},
+    {"cod", em_anim_cod}, {"tropical", em_anim_tropical}, {"salmon", em_anim_salmon}, {"puffer", em_anim_puffer},
+    {"tadpole", em_anim_tadpole}, {"squid", em_anim_squid}, {"dolphin", em_anim_dolphin}, {"turtle", em_anim_turtle},
+    {"none", em_anim_none},
+    {"tropical_large", em_anim_tropical}, {"tropical_small", em_anim_tropical}, {"puffer_big", em_anim_puffer}, {"puffer_mid", em_anim_puffer},
+    {"puffer_small", em_anim_puffer}, {"turtle_baby", em_anim_turtle},
+    {"iron_golem", em_anim_irongolem}, {"snow_golem", em_anim_snowgolem}, {"blaze", em_anim_blaze}, {"ghast", em_anim_ghast},
+    {"silverfish", em_anim_silverfish}, {"endermite", em_anim_endermite}, {"phantom", em_anim_phantom},
+    {"polar_bear", em_anim_polarbear}, {"polar_bear_baby", em_anim_polarbear}, {"hoglin", em_anim_hoglin},
+    {"hoglin_baby", em_anim_hoglin_baby}, {"witch", em_anim_witch}, {"wolf", em_anim_wolf}, {"wolf_baby", em_anim_wolf},
+    {"enderman", em_anim_enderman},
 };
 
 static EmAnimFn em_anim_by_name(const char *name)
@@ -11102,6 +13101,16 @@ static void em_rot_y(EmMat *a, double deg)
     em_mul(a, a, &t);
 }
 
+static void em_rot_x(EmMat *a, double deg)
+{
+    EmMat t;
+    double c = cos(deg * 3.14159265358979323846 / 180.0), s = sin(deg * 3.14159265358979323846 / 180.0);
+
+    em_ident(&t);
+    t.m[5] = c; t.m[6] = -s; t.m[9] = s; t.m[10] = c;
+    em_mul(a, a, &t);
+}
+
 static void em_rot_z(EmMat *a, double deg)
 {
     EmMat t;
@@ -11144,6 +13153,7 @@ typedef struct {
 /* Lighting.Entry.LEVEL: entity.vsh's minecraft_mix_light with the two fixed directions, on a world normal */
 static float em_light(const double n[3])
 {
+    if (pm_flat) return 1.0f;
     static const double l0[3] = {0.2, 1.0, -0.7}, l1[3] = {-0.2, 1.0, 0.7};
     double a = (l0[0] * n[0] + l0[1] * n[1] + l0[2] * n[2]) / sqrt(0.2 * 0.2 + 1.0 + 0.7 * 0.7);
     double b = (l1[0] * n[0] + l1[1] * n[1] + l1[2] * n[2]) / sqrt(0.2 * 0.2 + 1.0 + 0.7 * 0.7);
@@ -11157,15 +13167,26 @@ static float em_light(const double n[3])
 
 /* Model.renderToBuffer of one layer with the given pose: every cube of every part, transformed by `base` and
  * the part stack. Polygons of a mirrored cube keep their vertex order (the player's port draws unculled too). */
-static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, const EmMat *base, const EmPaint *pt)
+static void em_layer_mats(const EmLayer *L, const EmPose *po, const EmMat *base, EmMat *mats)
 {
-    EmMat mats[EM_MAX_PARTS];
-    int i, c, k, q;
+    int i;
 
     for (i = 0; i < L->nparts && i < EM_MAX_PARTS; i++) {
         const EmPart *part = em_part(L, i);
 
         em_part_mat(&mats[i], i == 0 ? base : &mats[part->parent - L->part0], po->v[i]);
+    }
+}
+
+static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, const EmMat *base, const EmPaint *pt)
+{
+    EmMat mats[EM_MAX_PARTS];
+    int i, c, k, q;
+
+    em_layer_mats(L, po, base, mats);
+    for (i = 0; i < L->nparts && i < EM_MAX_PARTS; i++) {
+        const EmPart *part = em_part(L, i);
+
         for (c = 0; c < part->ncubes; c++) {
             EmPoly polys[6];
             int np = em_cube_polys(L, &EM_CUBES[part->cube0 + c], polys);
@@ -11206,15 +13227,24 @@ enum {
     EMT_CAVE_SPIDER = 22, EMT_CHICKEN = 26, EMT_COW = 30, EMT_CREEPER = 32, EMT_DROWNED = 39, EMT_HUSK = 68,
     EMT_MOOSHROOM = 87, EMT_PIG = 101, EMT_SHEEP = 114, EMT_SKELETON = 118, EMT_SPIDER = 127, EMT_STRAY = 131,
     EMT_VILLAGER = 143, EMT_WANDERING_TRADER = 145, EMT_WITHER_SKELETON = 150, EMT_ZOMBIE = 154, EMT_ZOMBIE_VILLAGER = 157,
-    EMT_BOGGED = 16
+    EMT_BOGGED = 16, EMT_AXOLOTL = 7, EMT_COD = 27, EMT_DOLPHIN = 36, EMT_GLOW_SQUID = 62, EMT_PUFFERFISH = 110, EMT_SALMON = 113,
+    EMT_SQUID = 130, EMT_TADPOLE = 134, EMT_TROPICAL_FISH = 140, EMT_TURTLE = 141,
+    EMT_IRON_GOLEM = 71, EMT_SNOW_GOLEM = 124, EMT_BLAZE = 14, EMT_GHAST = 58, EMT_ENDERMAN = 42, EMT_SILVERFISH = 117,
+    EMT_ENDERMITE = 43, EMT_PHANTOM = 100, EMT_POLAR_BEAR = 105, EMT_HOGLIN = 65, EMT_ZOGLIN = 153, EMT_WITCH = 148,
+    EMT_WOLF = 152, EMT_SLIME = 120, EMT_MAGMA_CUBE = 81
 };
 
 /* SynchedEntityData indices (tools/entity_model_oracle checks them against the real accessors) */
 enum {
     EMD_MOB_FLAGS = 15, EMD_BABY = 16, EMD_SHEEP_WOOL = 18, EMD_CREEPER_SWELL_DIR = 16, EMD_CREEPER_POWERED = 17,
     EMD_CREEPER_IGNITED = 18, EMD_PIG_VARIANT = 19, EMD_COW_VARIANT = 18, EMD_CHICKEN_VARIANT = 18, EMD_MOOSHROOM_TYPE = 18,
-    EMD_VILLAGER_UNHAPPY = 18, EMD_VILLAGER_DATA = 19, EMD_ZOMBIE_VILLAGER_DATA = 20
+    EMD_VILLAGER_UNHAPPY = 18, EMD_VILLAGER_DATA = 19, EMD_ZOMBIE_VILLAGER_DATA = 20,
+    EMD_FISH_VARIANT = 17, EMD_AXOLOTL_VARIANT = 17,
+    EMD_TAMABLE_FLAGS = 18, EMD_WOLF_VARIANT = 23, EMD_GHAST_CHARGING = 16, EMD_PHANTOM_SIZE = 16, EMD_CUBE_SIZE = 18,
+    EMD_ENDERMAN_CREEPY = 17, EMD_POLAR_STANDING = 18
 };
+
+enum { EMR_NONE, EMR_COD, EMR_SALMON, EMR_TROPICAL, EMR_PUFFER, EMR_SQUID, EMR_IRON_GOLEM, EMR_PHANTOM, EMR_SLIME };
 
 typedef struct {
     const char *layer;          /* tables key: "pig" for "pig#main", "sheep#wool" ... */
@@ -11222,6 +13252,7 @@ typedef struct {
     char tex[80];               /* textures/<this>.png */
     float tint[3];
     int emissive;
+    const char *hide;           /* a part that is not drawn (the egg of a turtle) */
 } EmPass;
 
 typedef struct {
@@ -11231,6 +13262,8 @@ typedef struct {
     float flip;                 /* LivingEntityRenderer.getFlipDegrees */
     float bodyScale;            /* the entity's scale (WitherSkeletonRenderer 1.2) */
     int swell;                  /* CreeperRenderer.scale */
+    int rot;                    /* EMR_*: the renderer's own setupRotations */
+    int fullBlock;              /* block light 15 (the glow squid) */
 } EmDesc;
 
 /* the registry id of a variant (pig_variant ...) -> its short name ("cold"), from the registry_data packets */
@@ -11263,6 +13296,16 @@ typedef struct {
     double eye;
     float walkScale;
     double lastDeltaY;
+    int inWater, onGround;        /* LivingEntityRenderState.isInWater, Entity.onGround */
+    int fishVariant;              /* salmon size, tropical fish packed variant, pufferfish puff state, axolotl variant */
+    float tentMove, tentMoveO, tentSpeed, rotateSpeed, tentAngle, tentAngleO, xBody, xBodyO, zBody, zBodyO;   /* Squid.aiStep */
+    double velX, velY, velZ;      /* Entity.deltaMovement */
+    int equip[8];                 /* McEquipmentSlot item ids */
+    int tamFlags, wolfVariant;    /* TamableAnimal.DATA_FLAGS_ID (1 sitting, 4 tame), Wolf variant registry id */
+    int charging, creepy, standing, size;   /* Ghast, Enderman, PolarBear, Phantom / slime size */
+    int attackTick, offerFlower;  /* IronGolem.attackAnimationTick / offerFlowerTick, Hoglin.attackAnimationRemainingTicks */
+    float standAnim, standAnimO;  /* PolarBear.clientSideStandAnimation */
+    float squish, squishO, targetSquish; int wasOnGround;   /* Slime.squish */
 } EmEnt;
 
 #define EM_MAX_ENTS 1024
@@ -11319,6 +13362,7 @@ static void em_pass(EmDesc *d, const char *layer, const char *anim, const char *
 {
     EmPass *p = &d->pass[d->npass++];
 
+    p->hide = NULL;
     p->layer = layer; p->anim = anim;
     snprintf(p->tex, sizeof(p->tex), "%s", tex);
     p->tint[0] = r; p->tint[1] = g; p->tint[2] = b;
@@ -11448,6 +13492,141 @@ static int em_describe(const EmCtx *cx, const EmEnt *e, EmDesc *d)
         if (e->baby) d->shadow *= 0.5f;
         return 1;
     }
+    case EMT_COD:
+        em_pass(d, "cod#main", "cod", "entity/fish/cod", 1, 1, 1, 0);
+        d->shadow = 0.3f; d->rot = EMR_COD;
+        return 1;
+    case EMT_SALMON: {
+        static const char *const lay[3] = {"salmon_small#main", "salmon#main", "salmon_large#main"};
+
+        em_pass(d, lay[e->fishVariant >= 0 && e->fishVariant < 3 ? e->fishVariant : 1], "salmon", "entity/fish/salmon", 1, 1, 1, 0);
+        d->shadow = 0.4f; d->rot = EMR_SALMON;
+        return 1;
+    }
+    case EMT_TROPICAL_FISH: {
+        int pat = e->fishVariant & 65535, large = pat & 255;
+        uint32_t bc = EM_DYE[(e->fishVariant >> 16) & 15], pc = EM_DYE[(e->fishVariant >> 24) & 15];
+
+        em_pass(d, large ? "tropical_fish_large#main" : "tropical_fish_small#main", "tropical", large ? "entity/fish/tropical_b" : "entity/fish/tropical_a",
+            (float)((bc >> 16) & 255U) / 255.0f, (float)((bc >> 8) & 255U) / 255.0f, (float)(bc & 255U) / 255.0f, 0);
+        snprintf(tex, sizeof(tex), "entity/fish/tropical_%c_pattern_%d", large ? 'b' : 'a', ((pat >> 8) & 255) % 6 + 1);
+        em_pass(d, large ? "tropical_fish_large#pattern" : "tropical_fish_small#pattern", "tropical", tex,
+            (float)((pc >> 16) & 255U) / 255.0f, (float)((pc >> 8) & 255U) / 255.0f, (float)(pc & 255U) / 255.0f, 0);
+        d->shadow = 0.15f; d->rot = EMR_TROPICAL;
+        return 1;
+    }
+    case EMT_PUFFERFISH: {
+        static const char *const lay[3] = {"pufferfish_small#main", "pufferfish_medium#main", "pufferfish_big#main"};
+        int ps = e->fishVariant < 0 ? 0 : e->fishVariant > 2 ? 2 : e->fishVariant;
+
+        em_pass(d, lay[ps], "puffer", "entity/fish/pufferfish", 1, 1, 1, 0);
+        d->shadow = 0.1f + 0.1f * (float)ps; d->rot = EMR_PUFFER;
+        return 1;
+    }
+    case EMT_IRON_GOLEM:
+        em_pass(d, "iron_golem#main", "iron_golem", "entity/iron_golem/iron_golem", 1, 1, 1, 0);
+        d->shadow = 0.7f; d->rot = EMR_IRON_GOLEM;
+        return 1;
+    case EMT_SNOW_GOLEM:
+        em_pass(d, "snow_golem#main", "snow_golem", "entity/snow_golem/snow_golem", 1, 1, 1, 0);
+        d->shadow = 0.5f;
+        return 1;
+    case EMT_BLAZE:
+        em_pass(d, "blaze#main", "blaze", "entity/blaze/blaze", 1, 1, 1, 0);
+        d->shadow = 0.5f; d->fullBlock = 1;   /* BlazeRenderer.getBlockLightLevel */
+        return 1;
+    case EMT_GHAST:
+        em_pass(d, "ghast#main", "ghast", e->charging ? "entity/ghast/ghast_shooting" : "entity/ghast/ghast", 1, 1, 1, 0);
+        d->shadow = 1.5f;
+        return 1;
+    case EMT_ENDERMAN:
+        em_pass(d, "enderman#main", "enderman", "entity/enderman/enderman", 1, 1, 1, 0);
+        em_pass(d, "enderman#main", "enderman", "entity/enderman/enderman_eyes", 1, 1, 1, 1);
+        d->shadow = 0.5f;
+        return 1;
+    case EMT_SILVERFISH:
+        em_pass(d, "silverfish#main", "silverfish", "entity/silverfish/silverfish", 1, 1, 1, 0);
+        d->shadow = 0.3f; d->flip = 180.0f;
+        return 1;
+    case EMT_ENDERMITE:
+        em_pass(d, "endermite#main", "endermite", "entity/endermite/endermite", 1, 1, 1, 0);
+        d->shadow = 0.3f; d->flip = 180.0f;
+        return 1;
+    case EMT_PHANTOM:
+        em_pass(d, "phantom#main", "phantom", "entity/phantom/phantom", 1, 1, 1, 0);
+        em_pass(d, "phantom#main", "phantom", "entity/phantom/phantom_eyes", 1, 1, 1, 1);
+        d->shadow = 0.75f + 0.1f * (float)e->size;   /* PhantomRenderer.extractRenderState: 0.2 * size, approximate */
+        d->rot = EMR_PHANTOM;
+        return 1;
+    case EMT_POLAR_BEAR:
+        em_pass(d, e->baby ? "polar_bear_baby#main" : "polar_bear#main", e->baby ? "polar_bear_baby" : "polar_bear",
+            e->baby ? "entity/bear/polarbear_baby" : "entity/bear/polarbear", 1, 1, 1, 0);
+        d->shadow = 0.9f * (e->baby ? 0.5f : 1.0f); d->bodyScale = 1.2f;   /* PolarBearRenderer.scale */
+        return 1;
+    case EMT_HOGLIN: case EMT_ZOGLIN:
+        snprintf(tex, sizeof(tex), "entity/hoglin/%s%s", e->type == EMT_ZOGLIN ? "zoglin" : "hoglin", e->baby ? "_baby" : "");
+        em_pass(d, e->baby ? "hoglin_baby#main" : "hoglin#main", e->baby ? "hoglin_baby" : "hoglin", tex, 1, 1, 1, 0);
+        d->shadow = 0.7f * (e->baby ? 0.5f : 1.0f);
+        return 1;
+    case EMT_WITCH:
+        em_pass(d, "witch#main", "witch", "entity/witch/witch", 1, 1, 1, 0);
+        d->shadow = 0.5f; d->bodyScale = 0.9375f;   /* WitchRenderer.scale */
+        return 1;
+    case EMT_WOLF: {
+        int tame = (e->tamFlags & 4) != 0;
+
+        vn = em_registry_name(cx, "wolf_variant", e->wolfVariant);
+        if (vn[0] == '\0' || strcmp(vn, "pale") == 0) snprintf(tex, sizeof(tex), "entity/wolf/wolf");
+        else snprintf(tex, sizeof(tex), "entity/wolf/wolf_%s", vn);
+        if (tame) { size_t n = strlen(tex); snprintf(tex + n, sizeof(tex) - n, "_tame"); }
+        if (e->baby) { size_t n = strlen(tex); snprintf(tex + n, sizeof(tex) - n, "_baby"); }
+        em_pass(d, e->baby ? "wolf_baby#main" : "wolf#main", e->baby ? "wolf_baby" : "wolf", tex, 1, 1, 1, 0);
+        if (tame) {
+            /* WolfCollarLayer: the collar, red when no dye component says otherwise */
+            em_pass(d, e->baby ? "wolf_baby#main" : "wolf#main", e->baby ? "wolf_baby" : "wolf",
+                e->baby ? "entity/wolf/wolf_collar_baby" : "entity/wolf/wolf_collar", 0.69f, 0.18f, 0.15f, 0);
+        }
+        d->shadow = 0.5f * (e->baby ? 0.5f : 1.0f);
+        return 1;
+    }
+    case EMT_SLIME:
+        em_pass(d, "slime#main", "none", "entity/slime/slime", 1, 1, 1, 0);
+        em_pass(d, "slime#outer", "none", "entity/slime/slime", 1, 1, 1, 0);
+        d->shadow = (float)(e->size > 0 ? e->size : 1) * 0.25f; d->rot = EMR_SLIME;
+        return 1;
+    case EMT_MAGMA_CUBE:
+        em_pass(d, "magma_cube#main", "none", "entity/slime/magmacube", 1, 1, 1, 0);
+        d->shadow = (float)(e->size > 0 ? e->size : 1) * 0.25f; d->rot = EMR_SLIME; d->fullBlock = 1;
+        return 1;
+    case EMT_SQUID: case EMT_GLOW_SQUID: {
+        int glow = e->type == EMT_GLOW_SQUID;
+
+        snprintf(tex, sizeof(tex), "entity/squid/%ssquid%s", glow ? "glow_" : "", e->baby ? "_baby" : "");
+        em_pass(d, glow ? (e->baby ? "glow_squid_baby#main" : "glow_squid#main") : (e->baby ? "squid_baby#main" : "squid#main"), "squid", tex, 1, 1, 1, 0);
+        d->shadow = 0.7f * (e->baby ? 0.5f : 1.0f); d->rot = EMR_SQUID; d->fullBlock = glow;
+        return 1;
+    }
+    case EMT_DOLPHIN:
+        em_pass(d, e->baby ? "dolphin_baby#main" : "dolphin#main", "dolphin", e->baby ? "entity/dolphin/dolphin_baby" : "entity/dolphin/dolphin", 1, 1, 1, 0);
+        d->shadow = 0.7f;
+        return 1;
+    case EMT_TURTLE:
+        em_pass(d, e->baby ? "turtle_baby#main" : "turtle#main", "turtle", e->baby ? "entity/turtle/turtle_baby" : "entity/turtle/turtle", 1, 1, 1, 0);
+        if (!e->baby) d->pass[0].hide = "egg_belly";
+        d->shadow = e->baby ? 0.7f * 0.83f : 0.7f;
+        return 1;
+    case EMT_AXOLOTL: {
+        static const char *const names[5] = {"lucy", "wild", "gold", "cyan", "blue"};
+
+        snprintf(tex, sizeof(tex), "entity/axolotl/axolotl_%s%s", names[e->fishVariant >= 0 && e->fishVariant < 5 ? e->fishVariant : 0], e->baby ? "_baby" : "");
+        em_pass(d, e->baby ? "axolotl_baby#main" : "axolotl#main", "none", tex, 1, 1, 1, 0);
+        d->shadow = 0.5f;
+        return 1;
+    }
+    case EMT_TADPOLE:
+        em_pass(d, "tadpole#main", "tadpole", "entity/tadpole/tadpole", 1, 1, 1, 0);
+        d->shadow = 0.14f;
+        return 1;
     default:
         return 0;
     }
@@ -11459,6 +13638,11 @@ static int em_has_model(int type)
     case EMT_PIG: case EMT_COW: case EMT_MOOSHROOM: case EMT_SHEEP: case EMT_CHICKEN: case EMT_CREEPER: case EMT_SPIDER:
     case EMT_CAVE_SPIDER: case EMT_ZOMBIE: case EMT_HUSK: case EMT_DROWNED: case EMT_SKELETON: case EMT_STRAY: case EMT_BOGGED:
     case EMT_WITHER_SKELETON: case EMT_VILLAGER:
+    case EMT_COD: case EMT_SALMON: case EMT_TROPICAL_FISH: case EMT_PUFFERFISH: case EMT_SQUID: case EMT_GLOW_SQUID: case EMT_DOLPHIN:
+    case EMT_TURTLE: case EMT_AXOLOTL: case EMT_TADPOLE:
+    case EMT_IRON_GOLEM: case EMT_SNOW_GOLEM: case EMT_BLAZE: case EMT_GHAST: case EMT_ENDERMAN: case EMT_SILVERFISH:
+    case EMT_ENDERMITE: case EMT_PHANTOM: case EMT_POLAR_BEAR: case EMT_HOGLIN: case EMT_ZOGLIN: case EMT_WITCH: case EMT_WOLF:
+    case EMT_SLIME: case EMT_MAGMA_CUBE:
         return 1;
     default:
         return 0;
@@ -11640,6 +13824,12 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
         slot->swellDir = -1;
         slot->variant = -1;   /* the accessor default is TEMPERATE; it is only sent when it differs */
         slot->villagerType = 2;
+        slot->fishVariant = type == EMT_SALMON ? 1 : 0;   /* Salmon.Variant.DEFAULT is MEDIUM */
+        {
+            float rnd = (float)(((uint32_t)eid * 2654435761U) >> 8 & 0xFFFFU) / 65536.0f;
+
+            slot->tentSpeed = 1.0f / (rnd + 1.0f) * 0.2f;   /* Squid's constructor: the client's own random */
+        }
         slot->walkScale = 1.0f;
         break;
     }
@@ -11668,6 +13858,18 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
         }
         break;
     }
+    case 34:
+        /* ClientboundEntityEventPacket: Squid.handleEntityEvent 19 restarts the tentacle movement */
+        if (size >= 5U) {
+            int32_t who = (int32_t)(((uint32_t)payload[0] << 24) | ((uint32_t)payload[1] << 16) | ((uint32_t)payload[2] << 8) | payload[3]);
+
+            if ((e = em_find(cx, who)) != NULL && (e->type == EMT_SQUID || e->type == EMT_GLOW_SQUID) && payload[4] == 19U) e->tentMove = 0.0f;
+            /* IronGolem.handleEntityEvent 4 attack, 11 offer a flower, 34 stop; Hoglin / Zoglin 4 attack */
+            if (e != NULL && (e->type == EMT_IRON_GOLEM || e->type == EMT_HOGLIN || e->type == EMT_ZOGLIN) && payload[4] == 4U) e->attackTick = 10;
+            if (e != NULL && e->type == EMT_IRON_GOLEM && payload[4] == 11U) e->offerFlower = 400;
+            if (e != NULL && e->type == EMT_IRON_GOLEM && payload[4] == 34U) e->offerFlower = 0;
+        }
+        break;
     case 25:
         if (pm_read_varint(&p, end, &eid) && (e = em_find(cx, eid)) != NULL) {
             e->a.walkSpeed = 1.5f;
@@ -11704,6 +13906,9 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
                 else if (entry.index == EMD_CREEPER_POWERED && v < vend) e->powered = v[0];
                 else if (entry.index == EMD_CREEPER_IGNITED && v < vend) e->ignited = v[0];
                 break;
+            case EMT_SALMON: case EMT_TROPICAL_FISH: case EMT_PUFFERFISH: case EMT_AXOLOTL:
+                if (entry.index == EMD_FISH_VARIANT && pm_read_varint(&v, vend, &num)) e->fishVariant = num;
+                break;
             case EMT_PIG:
                 if (entry.index == EMD_PIG_VARIANT && pm_read_varint(&v, vend, &num)) e->variant = num;
                 break;
@@ -11715,6 +13920,25 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
                 break;
             case EMT_MOOSHROOM:
                 if (entry.index == EMD_MOOSHROOM_TYPE && pm_read_varint(&v, vend, &num)) e->mooshroom = num;
+                break;
+            case EMT_WOLF:
+                if (entry.index == EMD_TAMABLE_FLAGS && v < vend) e->tamFlags = v[0];
+                else if (entry.index == EMD_WOLF_VARIANT && pm_read_varint(&v, vend, &num)) e->wolfVariant = num;
+                break;
+            case EMT_GHAST:
+                if (entry.index == EMD_GHAST_CHARGING && v < vend) e->charging = v[0];
+                break;
+            case EMT_ENDERMAN:
+                if (entry.index == EMD_ENDERMAN_CREEPY && v < vend) e->creepy = v[0];
+                break;
+            case EMT_POLAR_BEAR:
+                if (entry.index == EMD_POLAR_STANDING && v < vend) e->standing = v[0];
+                break;
+            case EMT_PHANTOM:
+                if (entry.index == EMD_PHANTOM_SIZE && pm_read_varint(&v, vend, &num)) e->size = num;
+                break;
+            case EMT_SLIME: case EMT_MAGMA_CUBE:
+                if (entry.index == EMD_CUBE_SIZE && pm_read_varint(&v, vend, &num)) e->size = num;
                 break;
             case EMT_VILLAGER:
             case EMT_WANDERING_TRADER:
@@ -11781,6 +14005,9 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
     PmAnim *a = &e->a;
     float distance;
 
+    e->velX = es->delta_x; e->velY = es->delta_y; e->velZ = es->delta_z;
+    memcpy(e->equip, es->equipment_item, sizeof(e->equip));
+    e->onGround = fabs(es->delta_y) < 0.003;
     e->baby = es->baby;
     e->health = es->health;
     e->alive = es->alive && es->health > 0.0f;
@@ -11834,7 +14061,33 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
     while (a->yHeadRot - a->yHeadRotO >= 180.0f) a->yHeadRotO += 360.0f;
     if (e->alive) a->deathTime = 0; else if (a->deathTime < 20) a->deathTime++;
     /* the per type tick */
-    if (e->type == EMT_CREEPER) {
+    if (e->type == EMT_SQUID || e->type == EMT_GLOW_SQUID) {
+        /* Squid.aiStep on the client */
+        float pi_ = 3.14159265f;
+
+        e->xBodyO = e->xBody; e->zBodyO = e->zBody; e->tentMoveO = e->tentMove; e->tentAngleO = e->tentAngle;
+        e->tentMove += e->tentSpeed;
+        if (e->tentMove > pi_ * 2.0f) e->tentMove = pi_ * 2.0f;
+        if (e->inWater) {
+            float h = (float)sqrt(e->velX * e->velX + e->velZ * e->velZ);
+
+            if (e->tentMove < pi_) {
+                float f = e->tentMove / pi_;
+
+                e->tentAngle = pm_sin((double)(f * f * pi_)) * pi_ * 0.25f;
+                if (f > 0.75f) e->rotateSpeed = 1.0f; else e->rotateSpeed *= 0.8f;
+            } else {
+                e->tentAngle = 0.0f;
+                e->rotateSpeed *= 0.99f;
+            }
+            a->yBodyRot += (-(float)atan2(e->velX, e->velZ) * (180.0f / pi_) - a->yBodyRot) * 0.1f;
+            e->zBody += pi_ * e->rotateSpeed * 1.5f;
+            e->xBody += (-(float)atan2((double)h, e->velY) * (180.0f / pi_) - e->xBody) * 0.1f;
+        } else {
+            e->tentAngle = fabsf(pm_sin((double)e->tentMove)) * pi_ * 0.25f;
+            e->xBody += (-90.0f - e->xBody) * 0.02f;
+        }
+    } else if (e->type == EMT_CREEPER) {
         e->swellO = e->swell;
         if (e->ignited) e->swellDir = 1;
         e->swell += e->swellDir;
@@ -11852,9 +14105,27 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
         e->flapping *= 0.9f;
         e->flap += e->flapping * 2.0f;
     }
+    if (e->attackTick > 0) e->attackTick--;
+    if (e->offerFlower > 0) e->offerFlower--;
+    if (e->type == EMT_POLAR_BEAR) {
+        /* PolarBear.tick: the stand animation follows the standing flag */
+        e->standAnimO = e->standAnim;
+        e->standAnim = pm_clamp(e->standAnim + (e->standing ? 1.0f : -1.0f), 0.0f, 6.0f);
+    }
+    if (e->type == EMT_SLIME || e->type == EMT_MAGMA_CUBE) {
+        /* Slime.tick / decreaseSquish */
+        e->squish += (e->targetSquish - e->squish) * 0.5f;
+        e->squishO = e->squish;
+        if (e->onGround && !e->wasOnGround) e->targetSquish = -0.5f;
+        else if (!e->onGround && e->wasOnGround) e->targetSquish = 1.0f;
+        e->wasOnGround = e->onGround;
+        e->targetSquish *= 0.6f;
+    }
 }
 
-static void em_tick(EmCtx *cx, const McWorld *world)
+typedef int (*EmFluidFn)(void *ctx, int x, int y, int z);
+
+static void em_tick(EmCtx *cx, const McWorld *world, EmFluidFn fluid, void *fctx)
 {
     int i;
 
@@ -11871,6 +14142,11 @@ static void em_tick(EmCtx *cx, const McWorld *world)
             e->lastStable = head;
         }
         e->eye = hud_entity_eye(&es);
+        if (fluid != NULL) {
+            int r = fluid(fctx, (int)floor((es.min_x + es.max_x) * 0.5), (int)floor((es.min_y + es.max_y) * 0.5), (int)floor((es.min_z + es.max_z) * 0.5));
+
+            if (r >= 0) e->inWater = r;   /* -1: the mesher was busy, keep the last answer */
+        }
         em_tick_one(e, &es);
     }
 }
@@ -11902,6 +14178,24 @@ static void em_make_state(const EmEnt *e, float partial, EmState *s, float *body
     s->flapSpeed = pm_lerp(partial, e->flapSpeedO, e->flapSpeed);
     s->swelling = pm_lerp(partial, (float)e->swellO, (float)e->swell) / 28.0f;
     s->isUnhappy = e->unhappy;
+    s->isInWater = e->inWater;
+    s->isOnLand = !e->inWater && e->onGround;
+    s->isMoving = e->velX * e->velX + e->velZ * e->velZ > 1.0e-7;
+    s->tentacleAngle = pm_lerp(partial, e->tentAngleO, e->tentAngle);
+    s->xBodyRot = pm_lerp(partial, e->xBodyO, e->xBody);
+    s->zBodyRot = pm_lerp(partial, e->zBodyO, e->zBody);
+    s->attackTicksRemaining = e->attackTick > 0 ? (float)e->attackTick - partial : 0.0f;   /* IronGolem.getAttackAnimationTick */
+    s->offerFlowerTick = e->offerFlower;
+    s->attackAnimationRemainingTicks = e->attackTick;                                         /* Hoglin */
+    s->standScale = pm_lerp(partial, e->standAnimO, e->standAnim) / 6.0f;                     /* PolarBear.getStandingAnimationScale */
+    s->flapTime = (float)(e->id * 3) + (float)a->tickCount + partial;                         /* Phantom.getUniqueFlapTickOffset */
+    s->entityId = e->id;
+    s->isCreepy = e->creepy;
+    s->isSitting = (e->tamFlags & 1) != 0;
+    s->tailAngle = (float)(3.14159265358979323846 / 5.0);
+    if ((e->tamFlags & 4) != 0) s->tailAngle = (0.55f - (40.0f - e->health) * 0.02f) * (float)3.14159265358979323846;   /* Wolf.getTailAngle */
+    s->cubeSize = (float)(e->size > 0 ? e->size : 1);
+    s->squish = pm_lerp(partial, e->squishO, e->squish);
     {
         PmState *h = &s->hm;
 
@@ -11916,13 +14210,21 @@ static void em_make_state(const EmEnt *e, float partial, EmState *s, float *body
         h->swingAnimation = pm_swing_animation(a, partial);
         h->isBabyMob = e->baby;
         h->aggressive = (e->mobFlags & 4) != 0;
-        h->hasMainItem = 0;
+        h->hasMainItem = e->equip[0] > 0;
+        h->mainArm = (e->mobFlags & 2) != 0;   /* Mob.isLeftHanded */
+        {
+            const char *mk = e->equip[0] > 0 ? mc_item_key(e->equip[0]) : NULL;
+
+            h->holdingBow = mk != NULL && strcmp(mk, "minecraft:bow") == 0;   /* SkeletonRenderState.isHoldingBow */
+        }
         switch (e->type) {
         case EMT_ZOMBIE: case EMT_HUSK: case EMT_DROWNED: case EMT_ZOMBIE_VILLAGER:
             h->mobArms = 1;
             break;
         case EMT_SKELETON: case EMT_STRAY: case EMT_BOGGED: case EMT_WITHER_SKELETON:
             h->mobArms = h->aggressive ? 2 : 0;
+            /* AbstractSkeletonRenderer.getArmPose */
+            if (h->aggressive && h->holdingBow) { if (h->mainArm == 0) h->rightPose = PM_ARM_BOW; else h->leftPose = PM_ARM_BOW; }
             break;
         default:
             break;
@@ -11935,11 +14237,43 @@ static void em_frame(EmMat *m, const EmDesc *d, const EmEnt *e, const EmState *s
 {
     em_ident(m);
     em_translate(m, pos[0], pos[1], pos[2]);
+    if (d->rot == EMR_PUFFER) em_translate(m, 0.0, (double)(pm_cos((double)(s->ageInTicks * 0.05f)) * 0.08f), 0.0);
+    if (d->rot == EMR_SQUID) {
+        /* SquidRenderer.setupRotations */
+        em_translate(m, 0.0, e->baby ? 0.25 : 0.5, 0.0);
+        em_rot_y(m, (double)(180.0f - bodyRot));
+        em_rot_x(m, (double)s->xBodyRot);
+        em_rot_y(m, (double)s->zBodyRot);
+        em_translate(m, 0.0, e->baby ? -0.6 : -1.2, 0.0);
+    } else {
     em_rot_y(m, (double)(180.0f - bodyRot));
     if (!e->alive && e->a.deathTime > 0) {
         float fall = pm_sqrtf(((float)e->a.deathTime + partial - 1.0f) / 20.0f * 1.6f);
 
         em_rot_z(m, (double)((fall < 1.0f ? fall : 1.0f) * d->flip));
+    }
+    if (d->rot == EMR_COD || d->rot == EMR_TROPICAL) {
+        /* CodRenderer / TropicalFishRenderer.setupRotations */
+        em_rot_y(m, (double)(4.3f * pm_sin((double)(0.6f * s->ageInTicks))));
+        if (!s->isInWater) {
+            if (d->rot == EMR_COD) em_translate(m, 0.1, 0.1, -0.1); else em_translate(m, 0.2, 0.1, 0.0);
+            em_rot_z(m, 90.0);
+        }
+    } else if (d->rot == EMR_IRON_GOLEM) {
+        /* IronGolemRenderer.setupRotations: the waddle */
+        if (s->walkAnimationSpeed >= 0.01f) {
+            float wp = s->walkAnimationPos + 6.0f;
+
+            em_rot_z(m, (double)(6.5f * (fabsf(fmodf(wp, 13.0f) - 6.5f) - 3.25f) / 3.25f));
+        }
+    } else if (d->rot == EMR_PHANTOM) {
+        em_rot_x(m, (double)s->xRot);   /* PhantomRenderer.setupRotations */
+    } else if (d->rot == EMR_SALMON) {
+        float amp = s->isInWater ? 1.0f : 1.3f, ang = s->isInWater ? 1.0f : 1.7f;
+
+        em_rot_y(m, (double)(amp * 4.3f * pm_sin((double)(ang * 0.6f * s->ageInTicks))));
+        if (!s->isInWater) { em_translate(m, 0.2, 0.1, 0.0); em_rot_z(m, 90.0); }
+    }
     }
     em_scale(m, -1.0, -1.0, 1.0);
     if (d->swell) {
@@ -11953,6 +14287,20 @@ static void em_frame(EmMat *m, const EmDesc *d, const EmEnt *e, const EmState *s
         sc = (1.0f + g * 0.4f) * wobble;
         hs = (1.0f + g * 0.1f) / wobble;
         em_scale(m, (double)sc, (double)hs, (double)sc);
+    }
+    if (d->bodyScale != 1.0f) em_scale(m, (double)d->bodyScale, (double)d->bodyScale, (double)d->bodyScale);
+    if (d->rot == EMR_PHANTOM) {
+        /* PhantomRenderer.scale */
+        float ps = 1.0f + 0.15f * (float)(e->size > 0 ? e->size : 0);
+
+        em_scale(m, (double)ps, (double)ps, (double)ps);
+        em_translate(m, 0.0, 1.3125, 0.1875);
+    }
+    if (d->rot == EMR_SLIME) {
+        /* AbstractCubeMobRenderer.applySizeAndSquish */
+        float ss = s->squish / (s->cubeSize * 0.5f + 1.0f), w = 1.0f / (ss + 1.0f);
+
+        em_scale(m, (double)(w * s->cubeSize), (double)(1.0f / w * s->cubeSize), (double)(w * s->cubeSize));
     }
     em_translate(m, 0.0, -1.501, 0.0);
 }
@@ -11976,18 +14324,216 @@ static const EmSprite *em_sprite(EmSpriteCache *c, HMesher *mesher, const char *
 
     for (i = 0; i < c->n; i++) if (strcmp(c->s[i].path, path) == 0) return &c->s[i];
     if (c->n >= EM_MAX_SPRITES || mesher == NULL) return NULL;
-    pthread_mutex_lock(&mesher->lock);
+    if (!pm_lock_held) pthread_mutex_lock(&mesher->lock);
     sp = get_sprite(mesher, path);
-    pthread_mutex_unlock(&mesher->lock);
+    if (!pm_lock_held) pthread_mutex_unlock(&mesher->lock);
     if (sp == NULL) return NULL;
     snprintf(c->s[c->n].path, sizeof(c->s[c->n].path), "%s", path);
     c->s[c->n].u0 = sp->u0; c->s[c->n].v0 = sp->v0; c->s[c->n].u1 = sp->u1; c->s[c->n].v1 = sp->v1;
     return &c->s[c->n++];
 }
 
+/* ItemStackRenderState.LayerRenderState.submit: the model of an item (THIRD_PERSON display transform) under m, lit
+ * like an entity (the normal in world space) */
+static void em_emit_item(HVertexBuf *buf, const HItemMesh *mesh, const EmMat *m, int left, int sky, int blk)
+{
+    int pi, qi, k, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        HDisp d = part->disp[left && part->disp[HD_TP_LEFT].present ? HD_TP_LEFT : HD_TP_RIGHT];
+
+        if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }   /* ItemTransform.apply(leftHand) */
+        for (qi = 0; qi < part->nq; qi++) {
+            const Quad *q = &part->q[qi];
+            double w[4][3], e1[3], e2[3], n[3], len, shade;
+            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            HVertex vt[4];
+
+            for (k = 0; k < 4; k++) {
+                float loc[3];
+
+                hud_display_point(&d, q->p[k], loc);
+                for (c = 0; c < 3; c++) {
+                    w[k][c] = m->m[c * 4] * (double)loc[0] + m->m[c * 4 + 1] * (double)loc[1] + m->m[c * 4 + 2] * (double)loc[2] + m->m[c * 4 + 3];
+                }
+            }
+            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (len < 1e-12) continue;
+            for (c = 0; c < 3; c++) n[c] /= len;
+            shade = (double)em_light(n);
+            for (k = 0; k < 4; k++) {
+                hv_set(buf, &vt[k], w[k][0], w[k][1], w[k][2], q->uv[k][0], q->uv[k][1], (float)((double)((tint >> 16) & 255U) * shade),
+                    (float)((double)((tint >> 8) & 255U) * shade), (float)((double)(tint & 255U) * shade), 255, (float)sky * 17.0f, (float)blk * 17.0f);
+            }
+            vbuf_push(buf, vt);
+        }
+    }
+}
+
+/* the GROUND/THIRD_PERSON mesh of an item id, baked under the mesher lock when it is not cached yet */
+static const HItemMesh *em_item_mesh(HMesher *mesher, int item, int ctx)
+{
+    const HItemMesh *mesh;
+
+    if (item > 0 && item < HUD_ITEM_CACHE && hud_cache[ctx] != NULL && hud_cache[ctx][item].state == 1) return &hud_cache[ctx][item].mesh;
+    if (mesher == NULL || item <= 0) return NULL;
+    if (!pm_lock_held) pthread_mutex_lock(&mesher->lock);
+    mesh = hud_item_cached(mesher, item, ctx);
+    if (!pm_lock_held) pthread_mutex_unlock(&mesher->lock);
+    return mesh;
+}
+
+/* ItemInHandLayer.submit: the items of both hands of a humanoid model. hands: 1 HumanoidModel.translateToHand,
+ * 2 SkeletonModel.translateToHand (the arm pivot moves one unit toward the body) */
+static void em_emit_hands(HVertexBuf *itm, HMesher *mesher, const EmLayer *L, const EmPose *po, const EmMat *frame, const EmEnt *e,
+    int hands, int sky, int blk)
+{
+    int arm;
+
+    for (arm = 0; arm < 2; arm++) {   /* HumanoidArm.RIGHT, LEFT */
+        int pi = em_p(L, arm == 0 ? "right_arm" : "left_arm");
+        int mainArm = (e->mobFlags & 2) != 0;
+        int item = e->equip[arm == mainArm ? 0 : 1];   /* ArmedEntityRenderState: the main hand is on the main arm */
+        const HItemMesh *mesh;
+        EmPose p2;
+        EmMat mats[EM_MAX_PARTS], hm;
+        float offX = e->baby ? 0.0f : 1.0f, offY = e->baby ? 1.0f : 2.0f, offZ = e->baby ? -4.5f : -10.0f;
+
+        if (pi < 0 || item <= 0) continue;
+        mesh = em_item_mesh(mesher, item, arm == 0 ? HC_TP_RIGHT : HC_TP_LEFT);
+        if (mesh == NULL) continue;
+        p2 = *po;
+        if (hands == 2) p2.v[pi][EM_X] += arm == 0 ? 1.0f : -1.0f;
+        em_layer_mats(L, &p2, frame, mats);
+        hm = mats[pi];
+        em_rot_x(&hm, -90.0);
+        em_rot_y(&hm, 180.0);
+        em_translate(&hm, (double)((arm == 1 ? -1.0f : 1.0f) * offX / 16.0f), (double)(offY / 16.0f), (double)(offZ / 16.0f));
+        em_emit_item(itm, mesh, &hm, arm == 1, sky, blk);
+    }
+}
+
+/* ---- HumanoidArmorLayer ---- */
+
+/* the equipment asset of an armour item worn in a slot (the item's equippable component: 2 feet, 3 legs, 4 chest, 5 head) */
+static const char *em_armor_asset(int item, int slot)
+{
+    static const struct { const char *suffix; int slot; } SUF[4] = {{"_boots", 2}, {"_leggings", 3}, {"_chestplate", 4}, {"_helmet", 5}};
+    static const struct { const char *item; const char *asset; } MAT[] = {
+        {"leather", "leather"}, {"chainmail", "chainmail"}, {"iron", "iron"}, {"golden", "gold"}, {"diamond", "diamond"},
+        {"netherite", "netherite"}, {"copper", "copper"}, {"turtle", "turtle_scute"}
+    };
+    const char *key = item > 0 ? mc_item_key(item) : NULL;
+    size_t kl, i, j;
+
+    if (key == NULL) return NULL;
+    if (strncmp(key, "minecraft:", 10) == 0) key += 10;
+    kl = strlen(key);
+    for (i = 0; i < 4; i++) {
+        size_t sl = strlen(SUF[i].suffix);
+
+        if (SUF[i].slot != slot || kl <= sl || strcmp(key + kl - sl, SUF[i].suffix) != 0) continue;
+        for (j = 0; j < sizeof(MAT) / sizeof(MAT[0]); j++) {
+            if (strlen(MAT[j].item) == kl - sl && strncmp(key, MAT[j].item, kl - sl) == 0) return MAT[j].asset;
+        }
+    }
+    return NULL;
+}
+
+/* HumanoidArmorLayer.submit: the four armour models posed like the body (the same setupAnim on the same state),
+ * each with its equipment textures (leather: the undyed colour, then the overlay) */
+static void em_emit_armor(HVertexBuf *buf, EmSpriteCache *sc, HMesher *mesher, const char *prefix, int baby, const int32_t equip[8],
+    const PmPose *pp, const EmMat *frame, int sky, int blk, float tr, float tg, float tb)
+{
+    static const char *const partNames[PM_NPARTS] = {"head", "body", "right_arm", "left_arm", "right_leg", "left_leg"};
+    static const int order[4] = {4, 3, 2, 5};   /* chest, legs, feet, head */
+    static const char *const slotName[6] = {NULL, NULL, "boots", "leggings", "chestplate", "helmet"};
+    int n, k, i;
+
+    for (n = 0; n < 4; n++) {
+        int slot = order[n];
+        const char *asset = em_armor_asset(equip[slot], slot);
+        char lname[64], tex[2][96];
+        const EmLayer *L;
+        EmPose po;
+        int passes = 0;
+
+        if (asset == NULL) continue;
+        snprintf(lname, sizeof(lname), "%s#%s", prefix, slotName[slot]);
+        L = em_layer(lname);
+        if (L == NULL) continue;
+        em_pose_reset(L, &po);
+        for (i = 0; i < PM_NPARTS; i++) {
+            int pi = em_p(L, partNames[i]);
+
+            if (pi < 0) continue;
+            po.v[pi][EM_X] = pp->p[i].x; po.v[pi][EM_Y] = pp->p[i].y; po.v[pi][EM_Z] = pp->p[i].z;
+            po.v[pi][EM_RX] = pp->p[i].rx; po.v[pi][EM_RY] = pp->p[i].ry; po.v[pi][EM_RZ] = pp->p[i].rz;
+        }
+        {
+            const char *dir = baby ? "humanoid_baby" : slot == 3 ? "humanoid_leggings" : "humanoid";
+
+            snprintf(tex[0], sizeof(tex[0]), "entity/equipment/%s/%s", dir, asset);
+            passes = 1;
+            if (strcmp(asset, "leather") == 0) { snprintf(tex[1], sizeof(tex[1]), "entity/equipment/%s/leather_overlay", dir); passes = 2; }
+        }
+        for (k = 0; k < passes; k++) {
+            const EmSprite *sp = em_sprite(sc, mesher, tex[k]);
+            EmPaint pt;
+
+            if (sp == NULL) continue;
+            pt.su0 = sp->u0; pt.sv0 = sp->v0; pt.su1 = sp->u1; pt.sv1 = sp->v1;
+            /* Equippable dyeable: color_when_undyed -6265536 (0xA06540) on the first layer of leather */
+            pt.r = (k == 0 && passes == 2 ? 160.0f / 255.0f : 1.0f) * tr;
+            pt.g = (k == 0 && passes == 2 ? 101.0f / 255.0f : 1.0f) * tg;
+            pt.b = (k == 0 && passes == 2 ? 64.0f / 255.0f : 1.0f) * tb;
+            pt.sky = sky; pt.blk = blk; pt.emissive = 0;
+            em_emit_layer(buf, L, &po, frame, &pt);
+        }
+    }
+}
+
+static EmSpriteCache em_sprites;
+
+/* the armour of a player: the LivingEntityRenderer stack of pm_frame_point as a matrix */
+static void em_emit_player_armor(HVertexBuf *buf, HMesher *mesher, const PmEnt *e, const PmPose *pose, const PmFrame *fr, int sky, int blk)
+{
+    EmMat m;
+    double sc = (double)fr->scale;
+
+    em_ident(&m);
+    em_translate(&m, fr->pos[0], fr->pos[1], fr->pos[2]);
+    em_rot_y(&m, (double)(180.0f - fr->bodyRot));
+    if (fr->deathRoll != 0.0f) em_rot_z(&m, (double)fr->deathRoll);
+    if (fr->swimAngle != 0.0f) em_rot_x(&m, (double)fr->swimAngle);
+    if (fr->swimming) em_translate(&m, 0.0, -1.0, 0.3);
+    em_scale(&m, -sc, -sc, sc);
+    em_translate(&m, 0.0, -1.501, 0.0);
+    em_emit_armor(buf, &em_sprites, mesher, pm_skin_slim(e->skin) ? "player_slim" : "player", 0, e->equip, pose, &m, sky, blk, 1.0f, 1.0f, 1.0f);
+}
+
+static const char *em_armor_prefix(int type, int baby)
+{
+    switch (type) {
+    case EMT_ZOMBIE: return baby ? "zombie_baby" : "zombie";
+    case EMT_HUSK: return baby ? "husk_baby" : "husk";
+    case EMT_DROWNED: return baby ? "drowned_baby" : "drowned";
+    case EMT_SKELETON: return "skeleton";
+    case EMT_STRAY: return "stray";
+    case EMT_BOGGED: return "bogged";
+    case EMT_WITHER_SKELETON: return "wither_skeleton";
+    default: return NULL;
+    }
+}
+
 /* Draws one entity: every pass of its renderer (the body, then the layers), the animation of each model
  * ticked and posed for this frame. pos is the interpolated position, sky and blk the light there. */
-static void em_emit_entity(HVertexBuf *buf, EmCtx *cx, EmSpriteCache *sc, HMesher *mesher, const EmEnt *e, float partial,
+static void em_emit_entity(HVertexBuf *buf, HVertexBuf *itm, EmCtx *cx, EmSpriteCache *sc, HMesher *mesher, const EmEnt *e, float partial,
     const double pos[3], int sky, int blk)
 {
     EmDesc d;
@@ -12013,18 +14559,377 @@ static void em_emit_entity(HVertexBuf *buf, EmCtx *cx, EmSpriteCache *sc, HMeshe
         if (st.hm.mobArms == 0 && e->type >= 0) { /* nothing: mobArms is already set per type */ }
         em_pose_reset(L, &po);
         fn(L, &po, &pst);
+        if (ps->hide != NULL) {
+            int hp = em_p(L, ps->hide);
+
+            if (hp >= 0) { po.v[hp][EM_SX] = 0.0f; po.v[hp][EM_SY] = 0.0f; po.v[hp][EM_SZ] = 0.0f; }
+        }
         pt.su0 = sp->u0; pt.sv0 = sp->v0; pt.su1 = sp->u1; pt.sv1 = sp->v1;
         pt.r = ps->tint[0] * tr; pt.g = ps->tint[1] * tg; pt.b = ps->tint[2] * tb;
-        pt.sky = sky; pt.blk = blk;
+        pt.sky = sky; pt.blk = d.fullBlock ? 15 : blk;
         pt.emissive = ps->emissive;
         em_emit_layer(buf, L, &po, &frame, &pt);
+        if (fn == em_anim_humanoid && k == 0 && itm != NULL) {
+            em_emit_hands(itm, mesher, L, &po, &frame, e, e->type == EMT_SKELETON || e->type == EMT_STRAY || e->type == EMT_BOGGED ||
+                e->type == EMT_WITHER_SKELETON ? 2 : 1, sky, blk);
+        }
+        if (fn == em_anim_humanoid && k == 0 && em_armor_prefix(e->type, e->baby) != NULL) {
+            static const char *const names[PM_NPARTS] = {"head", "body", "right_arm", "left_arm", "right_leg", "left_leg"};
+            PmPose pp;
+            int q;
+
+            memset(&pp, 0, sizeof(pp));
+            for (q = 0; q < PM_NPARTS; q++) {
+                int pi = em_p(L, names[q]);
+
+                if (pi < 0) continue;
+                pp.p[q].x = po.v[pi][EM_X]; pp.p[q].y = po.v[pi][EM_Y]; pp.p[q].z = po.v[pi][EM_Z];
+                pp.p[q].rx = po.v[pi][EM_RX]; pp.p[q].ry = po.v[pi][EM_RY]; pp.p[q].rz = po.v[pi][EM_RZ];
+            }
+            em_emit_armor(buf, sc, mesher, em_armor_prefix(e->type, e->baby), e->baby, e->equip, &pp, &frame, sky, blk, tr, tg, tb);
+        }
     }
 }
 
 static EmCtx em_ctx;
-static EmSpriteCache em_sprites;
 
 /* ===== ENTITY MODELS END ===== */
+
+/* ===== PROJECTILES BEGIN ===== */
+/* The projectiles of 26.3 (arrows, tridents, thrown items, fireballs, wind charges, fireworks): what the renderer
+ * of each type draws (ArrowRenderer / ThrownTridentRenderer / WindChargeRenderer model layers, the camera facing
+ * item of ThrownItemRenderer and FireworkEntityRenderer) and the client side tick that keeps them moving between
+ * the sparse packets the server sends for them (the vanilla client ticks a projectile with its own physics and the
+ * server only corrects it). Pure C; tests/high_projectile_test.c checks the physics and the orientation. */
+
+typedef struct {
+    int8_t noGravity;            /* Entity.DATA_NO_GRAVITY (index 5) */
+    int8_t inGround;             /* AbstractArrow.IN_GROUND (index 10) */
+    int8_t foil;                 /* ThrownTrident.ID_FOIL (index 12) */
+    int8_t angled;               /* FireworkRocketEntity.DATA_SHOT_AT_ANGLE (index 10) */
+    int32_t color;               /* Arrow.ID_EFFECT_COLOR (index 11), -1 none */
+} PjMeta;
+
+enum { PJK_NONE, PJK_ARROW, PJK_TRIDENT, PJK_WIND, PJK_ITEM };
+enum {
+    PJT_ARROW = 6, PJT_BREEZE_WIND_CHARGE = 18, PJT_EGG = 40, PJT_ENDER_PEARL = 45, PJT_EXPERIENCE_BOTTLE = 49,
+    PJT_EYE_OF_ENDER = 51, PJT_FIREBALL = 53, PJT_FIREWORK_ROCKET = 54, PJT_SPLASH_POTION = 108, PJT_LINGERING_POTION = 109,
+    PJT_SMALL_FIREBALL = 121, PJT_SNOWBALL = 123, PJT_SPECTRAL_ARROW = 126, PJT_TRIDENT = 139, PJT_WIND_CHARGE = 147
+};
+
+typedef struct {
+    int type, kind;
+    const char *item;            /* the item whose model a thrown item shows (the entity's own stack wins) */
+    float scale;                 /* ThrownItemRenderer.scale */
+    int fullBright;              /* ThrownItemRenderer.fullBright: block light 15 */
+    double gravity, inertia;     /* Entity.getDefaultGravity, the air inertia of the type's tick */
+    int rotates;                 /* Projectile.updateRotation: the rotation follows the velocity */
+    int firework;                /* FireworkRocketEntity.tick: *1.15 horizontal, +0.04 up */
+} PjDesc;
+
+static const PjDesc PJ_TYPES[] = {
+    {PJT_ARROW, PJK_ARROW, NULL, 1.0f, 0, 0.05, 0.99, 1, 0},
+    {PJT_SPECTRAL_ARROW, PJK_ARROW, NULL, 1.0f, 0, 0.05, 0.99, 1, 0},
+    {PJT_TRIDENT, PJK_TRIDENT, NULL, 1.0f, 0, 0.05, 0.99, 1, 0},
+    {PJT_WIND_CHARGE, PJK_WIND, NULL, 1.0f, 0, 0.0, 1.0, 0, 0},
+    {PJT_BREEZE_WIND_CHARGE, PJK_WIND, NULL, 1.0f, 0, 0.0, 1.0, 0, 0},
+    {PJT_SNOWBALL, PJK_ITEM, "minecraft:snowball", 1.0f, 0, 0.03, 0.99, 0, 0},
+    {PJT_EGG, PJK_ITEM, "minecraft:egg", 1.0f, 0, 0.03, 0.99, 0, 0},
+    {PJT_ENDER_PEARL, PJK_ITEM, "minecraft:ender_pearl", 1.0f, 0, 0.03, 0.99, 0, 0},
+    {PJT_EXPERIENCE_BOTTLE, PJK_ITEM, "minecraft:experience_bottle", 1.0f, 0, 0.07, 0.99, 0, 0},
+    {PJT_SPLASH_POTION, PJK_ITEM, "minecraft:splash_potion", 1.0f, 0, 0.05, 0.99, 0, 0},
+    {PJT_LINGERING_POTION, PJK_ITEM, "minecraft:lingering_potion", 1.0f, 0, 0.05, 0.99, 0, 0},
+    {PJT_FIREBALL, PJK_ITEM, "minecraft:fire_charge", 3.0f, 1, 0.0, 1.0, 0, 0},
+    {PJT_SMALL_FIREBALL, PJK_ITEM, "minecraft:fire_charge", 0.75f, 1, 0.0, 1.0, 0, 0},
+    {PJT_EYE_OF_ENDER, PJK_ITEM, "minecraft:ender_eye", 1.0f, 1, 0.0, 1.0, 0, 0},
+    {PJT_FIREWORK_ROCKET, PJK_ITEM, "minecraft:firework_rocket", 1.0f, 0, 0.0, 1.0, 0, 1},
+};
+
+static const PjDesc *pj_describe(int type_id)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(PJ_TYPES) / sizeof(PJ_TYPES[0]); i++) if (PJ_TYPES[i].type == type_id) return &PJ_TYPES[i];
+    return NULL;
+}
+
+/* what the tracker of a projectile keeps between client ticks */
+typedef struct {
+    int init;
+    long tick;                   /* the client tick of the last update */
+    int stuck;                   /* the simulation ran into a block: it waits for the world's word */
+    double pos[3], prev[3], vel[3];
+    double off[3], offPrev[3];   /* the visual offset that hides the correction by a server packet (decays) */
+    double apos[3], avel[3];     /* the last position and delta the world reported */
+    float yRot, xRot, yRotO, xRotO;
+} PjTrack;
+
+/* Projectile.lerpRotation */
+static float pj_lerp_rotation(float rotO, float rot)
+{
+    while (rot - rotO < -180.0f) rotO -= 360.0f;
+    while (rot - rotO >= 180.0f) rotO += 360.0f;
+    return rotO + 0.2f * (rot - rotO);
+}
+
+typedef int (*PjSolidFn)(void *ctx, int x, int y, int z);
+
+/* the movement of one tick from `from` by `vel`: stops at the surface of the first solid block on the way (bisection
+ * on the segment); returns 1 when it hit one */
+static int pj_move(double pos[3], const double vel[3], PjSolidFn solid, void *ctx)
+{
+    double to[3];
+    int k;
+
+    for (k = 0; k < 3; k++) to[k] = pos[k] + vel[k];
+    if (solid == NULL || !solid(ctx, (int)floor(to[0]), (int)floor(to[1]), (int)floor(to[2]))) {
+        for (k = 0; k < 3; k++) pos[k] = to[k];
+        return 0;
+    }
+    if (solid(ctx, (int)floor(pos[0]), (int)floor(pos[1]), (int)floor(pos[2]))) return 1;
+    {
+        double lo = 0.0, hi = 1.0;
+        int it;
+
+        for (it = 0; it < 10; it++) {
+            double mid = (lo + hi) * 0.5;
+
+            if (solid(ctx, (int)floor(pos[0] + vel[0] * mid), (int)floor(pos[1] + vel[1] * mid), (int)floor(pos[2] + vel[2] * mid))) hi = mid;
+            else lo = mid;
+        }
+        for (k = 0; k < 3; k++) pos[k] += vel[k] * hi;   /* just inside the block, like an arrow stuck in it */
+    }
+    return 1;
+}
+
+/* One client tick of a projectile. The world's position and delta (apos, avel: Entity.position, deltaMovement as the
+ * packets and their interpolation left them) correct the simulation whenever they changed since the last tick; in
+ * between the projectile is moved like the vanilla client tick does: position += delta, delta *= inertia,
+ * delta.y -= gravity (an arrow in the ground stays, a block stops the movement), the rotation of an arrow or trident
+ * following the delta. A correction of the position leaves a visual offset that fades, so the packet does not
+ * jerk the projectile. */
+static void pj_tick(PjTrack *t, const PjDesc *d, const double apos[3], const double avel[3], float ayRot, float axRot,
+    const PjMeta *m, PjSolidFn solid, void *ctx)
+{
+    int k, posChanged = 0, velChanged = 0;
+
+    for (k = 0; k < 3; k++) {
+        if (apos[k] != t->apos[k]) posChanged = 1;
+        if (avel[k] != t->avel[k]) velChanged = 1;
+    }
+    if (!t->init) {
+        for (k = 0; k < 3; k++) { t->pos[k] = t->prev[k] = apos[k]; t->vel[k] = avel[k]; t->off[k] = t->offPrev[k] = 0.0; }
+        t->yRot = t->yRotO = ayRot; t->xRot = t->xRotO = axRot;
+        t->init = 1;
+    } else {
+        double sim[3];
+        double ox = 0.0;
+
+        for (k = 0; k < 3; k++) { t->prev[k] = t->pos[k]; t->offPrev[k] = t->off[k]; sim[k] = t->pos[k]; }
+        t->yRotO = t->yRot; t->xRotO = t->xRot;
+        if (velChanged) for (k = 0; k < 3; k++) t->vel[k] = avel[k];
+        if (!t->stuck && !m->inGround) {
+            if (pj_move(sim, t->vel, solid, ctx)) { t->stuck = 1; }
+            else if (d->firework) {
+                t->vel[0] *= 1.15; t->vel[2] *= 1.15;
+                t->vel[1] += 0.04;
+            } else {
+                for (k = 0; k < 3; k++) t->vel[k] *= d->inertia;
+                if (!m->noGravity) t->vel[1] -= d->gravity;
+            }
+        }
+        if (posChanged) {
+            double err2 = 0.0;
+
+            for (k = 0; k < 3; k++) err2 += (sim[k] - apos[k]) * (sim[k] - apos[k]);
+            for (k = 0; k < 3; k++) {
+                t->off[k] = err2 < 4.0 ? t->off[k] + sim[k] - apos[k] : 0.0;
+                t->pos[k] = apos[k];
+            }
+            t->stuck = 0;
+        } else {
+            for (k = 0; k < 3; k++) t->pos[k] = sim[k];
+        }
+        for (k = 0; k < 3; k++) t->off[k] *= 0.5;
+        (void)ox;
+        if (m->inGround) {
+            t->yRot = ayRot; t->xRot = axRot;
+            t->yRotO = t->yRot; t->xRotO = t->xRot;
+        } else if (d->rotates) {
+            double h = sqrt(t->vel[0] * t->vel[0] + t->vel[2] * t->vel[2]);
+
+            if (h > 1e-7 || fabs(t->vel[1]) > 1e-7) {
+                t->xRot = pj_lerp_rotation(t->xRotO, (float)(atan2(t->vel[1], h) * 180.0 / 3.14159265358979323846));
+                t->yRot = pj_lerp_rotation(t->yRotO, (float)(atan2(t->vel[0], t->vel[2]) * 180.0 / 3.14159265358979323846));
+            }
+        }
+    }
+    for (k = 0; k < 3; k++) { t->apos[k] = apos[k]; t->avel[k] = avel[k]; }
+}
+
+/* the interpolated position and rotation (Entity.getPosition / getYRot / getXRot with a partial tick) */
+static void pj_interp(const PjTrack *t, float partial, double pos[3], float *yRot, float *xRot)
+{
+    int k;
+
+    for (k = 0; k < 3; k++) {
+        pos[k] = t->prev[k] + (t->pos[k] - t->prev[k]) * (double)partial +
+            t->offPrev[k] + (t->off[k] - t->offPrev[k]) * (double)partial;
+    }
+    *yRot = t->yRotO + (t->yRot - t->yRotO) * partial;
+    *xRot = t->xRotO + (t->xRot - t->xRotO) * partial;
+}
+
+/* The transform of a model projectile: ArrowRenderer.submit (YP yRot - 90, ZP xRot), ThrownTridentRenderer.submit
+ * (YP yRot - 90, ZP xRot + 90); the wind charge model is drawn at the entity position unrotated. */
+static void pj_model_frame(EmMat *m, int kind, const double pos[3], float yRot, float xRot)
+{
+    em_ident(m);
+    em_translate(m, pos[0], pos[1], pos[2]);
+    if (kind == PJK_ARROW) { em_rot_y(m, (double)(yRot - 90.0f)); em_rot_z(m, (double)xRot); }
+    else if (kind == PJK_TRIDENT) { em_rot_y(m, (double)(yRot - 90.0f)); em_rot_z(m, (double)(xRot + 90.0f)); }
+}
+
+/* the arrow model, the trident and the wind charge, at pos (camera relative like the rest of the entities) */
+static void pj_emit_model(HVertexBuf *buf, EmSpriteCache *sc, HMesher *mesher, const PjDesc *d, const PjMeta *meta,
+    const double pos[3], float yRot, float xRot, float age, int sky, int blk)
+{
+    const char *layer, *tex;
+    const EmLayer *L;
+    const EmSprite *sp;
+    EmMat frame;
+    EmPose po;
+    EmPaint pt;
+
+    switch (d->kind) {
+    case PJK_ARROW:
+        layer = "arrow#main";
+        tex = d->type == PJT_SPECTRAL_ARROW ? "entity/projectiles/arrow_spectral" : meta->color != -1 ? "entity/projectiles/arrow_tipped" : "entity/projectiles/arrow";
+        break;
+    case PJK_TRIDENT: layer = "trident#main"; tex = "entity/trident/trident"; break;
+    case PJK_WIND: layer = "wind_charge#main"; tex = "entity/projectiles/wind_charge"; break;
+    default: return;
+    }
+    L = em_layer(layer);
+    sp = em_sprite(sc, mesher, tex);
+    if (L == NULL || sp == NULL) return;
+    pj_model_frame(&frame, d->kind, pos, yRot, xRot);
+    em_pose_reset(L, &po);
+    if (d->kind == PJK_WIND) {
+        /* WindChargeModel.setupAnim */
+        int w = em_p(L, "wind"), c = em_p(L, "wind_charge");
+
+        if (c >= 0) po.v[c][EM_RY] = -age * 16.0f * EM_RAD;
+        if (w >= 0) po.v[w][EM_RY] = age * 16.0f * EM_RAD;
+    }
+    pt.su0 = sp->u0; pt.sv0 = sp->v0; pt.su1 = sp->u1; pt.sv1 = sp->v1;
+    pt.r = pt.g = pt.b = 1.0f;
+    pt.sky = sky; pt.blk = blk;
+    pt.emissive = 0;
+    em_emit_layer(buf, L, &po, &frame, &pt);
+}
+
+/* ThrownItemRenderer.submit / FireworkEntityRenderer.submit: the item model (GROUND display) scaled and turned to
+ * face the camera (poseStack.rotate(camera.orientation): model x to the camera's right, y to its up, z to the
+ * viewer) at pos. Flat sprites are lit flat; fullBright is block light 15. */
+static void pj_emit_billboard(HVertexBuf *buf, const HItemMesh *mesh, const double pos[3], const float right[3],
+    const float up[3], const float back[3], float scale, int fullBright, int sky, int blk)
+{
+    int pi, qi, k, c;
+
+    if (fullBright) blk = 15;
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        const HDisp *d = &part->disp[HD_GROUND];
+
+        for (qi = 0; qi < part->nq; qi++) {
+            const Quad *q = &part->q[qi];
+            float loc[4][3], e1[3], e2[3], n[3], len, shade;
+            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            HVertex vt[4];
+
+            for (k = 0; k < 4; k++) {
+                hud_display_point(d, q->p[k], loc[k]);
+                for (c = 0; c < 3; c++) loc[k][c] *= scale;
+            }
+            for (c = 0; c < 3; c++) { e1[c] = loc[1][c] - loc[0][c]; e2[c] = loc[2][c] - loc[1][c]; }
+            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (len < 1e-8f) continue;
+            for (c = 0; c < 3; c++) n[c] /= len;
+            shade = n[2] > 0.99f ? 1.0f : hud_diffuse(n, HUD_LIGHT_ITEMS_3D[0], HUD_LIGHT_ITEMS_3D[1]);
+            for (k = 0; k < 4; k++) {
+                double w[3];
+
+                for (c = 0; c < 3; c++) w[c] = (double)(loc[k][0] * right[c] + loc[k][1] * up[c] + loc[k][2] * back[c]);
+                hv_set(buf, &vt[k], pos[0] + w[0], pos[1] + w[1], pos[2] + w[2], q->uv[k][0], q->uv[k][1],
+                    (float)((tint >> 16) & 255U) * shade, (float)((tint >> 8) & 255U) * shade, (float)(tint & 255U) * shade,
+                    255, (float)sky * 17.0f, (float)blk * 17.0f);
+            }
+            vbuf_push(buf, vt);
+        }
+    }
+}
+
+typedef struct { const McWorld *world; HMesher *mesher; } PjWorld;
+
+/* EmFluidFn: 1 when the cell holds water (a waterlogged block counts), 0 when not, -1 when the mesher is busy */
+static int pj_water(void *ctx, int x, int y, int z)
+{
+    const PjWorld *w = (const PjWorld *)ctx;
+    int st = mc_world_get_block(w->world, x, y, z), r;
+    BakedState *bs;
+
+    if (st <= 0) return 0;
+    if (pthread_mutex_trylock(&w->mesher->lock) != 0) return -1;
+    bs = state_get(w->mesher, st);
+    r = bs != NULL && bs->fluid == 1;
+    pthread_mutex_unlock(&w->mesher->lock);
+    return r;
+}
+
+/* a full opaque cube (the shadow code's test): what stops a projectile */
+static int pj_solid(void *ctx, int x, int y, int z)
+{
+    const PjWorld *w = (const PjWorld *)ctx;
+    int st = mc_world_get_block(w->world, x, y, z);
+
+    return st > 0 && hm_state_occlusion(w->mesher, st) == 63;
+}
+
+/* the item id of a registry key, cached (the item table does not change) */
+static int pj_item_id(const char *key)
+{
+    static const char *keys[32];
+    static int ids[32];
+    static int n;
+    int i;
+
+    for (i = 0; i < n; i++) if (strcmp(keys[i], key) == 0) return ids[i];
+    for (i = 1; i < 1658; i++) {
+        const char *k = mc_item_key(i);
+
+        if (k != NULL && strcmp(k, key) == 0) {
+            if (n < 32) { keys[n] = key; ids[n++] = i; }
+            return i;
+        }
+    }
+    return 0;
+}
+
+/* the GROUND mesh of an item: once baked it is read without the mesher lock (the cache entries never move),
+ * so a frame with the lock busy does not drop the projectile */
+static const HItemMesh *pj_mesh(HMesher *m, int item, int locked)
+{
+    if (item > 0 && item < HUD_ITEM_CACHE && hud_cache[HC_GROUND] != NULL && hud_cache[HC_GROUND][item].state == 1) {
+        return &hud_cache[HC_GROUND][item].mesh;
+    }
+    return locked ? hud_item_cached(m, item, HC_GROUND) : NULL;
+}
+
+/* ===== PROJECTILES END ===== */
 
 /* END PURE C */
 
@@ -12617,6 +15522,8 @@ static const char *assets_find(const char *arg)
     int32_t entityStack[4096];     /* the stack size of a dropped item (ItemStack.getCount; 0 = gone) */
     float entityBob[4096];         /* ItemEntity.bobOffs */
     long entityBorn[4096];         /* the client tick the entity was added: tickCount = ticks - born */
+    PjMeta entityPj[4096];         /* the projectile fields of the entity data (parallel to entityIds) */
+    PjTrack pjTrack[4096];         /* the client tick state of a projectile */
     int32_t localEntityId;         /* the entity id of the local player (Login) */
     /* ItemPickupParticle: a picked-up item flies to its collector for 3 ticks. The render state is
      * frozen when the packet arrives (EntityRenderDispatcher.extractEntity at partial 1) */
@@ -13205,6 +16112,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
             entityStack[entityCount] = 1;
             entityBob[entityCount] = hud_item_bob_offset(eid);
             entityBorn[entityCount] = ticks;
+            memset(&entityPj[entityCount], 0, sizeof(entityPj[0]));
+            entityPj[entityCount].color = -1;
+            memset(&pjTrack[entityCount], 0, sizeof(pjTrack[0]));
             entityIds[entityCount++] = eid;
         }
         break;
@@ -13243,9 +16153,15 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 mc_item_stack_clear(&st);
             } else if (ser == 0 || ser == 8) {
                 if (r.n < 1U) break;
+                /* the projectile fields: NO_GRAVITY 5, IN_GROUND 10 (arrows), FOIL 12 (trident), SHOT_AT_ANGLE 10 (firework) */
+                if (ser == 8 && idx == 5U) entityPj[k].noGravity = r.p[0] != 0U;
+                else if (ser == 8 && idx == 10U) { entityPj[k].inGround = r.p[0] != 0U; entityPj[k].angled = r.p[0] != 0U; }
+                else if (ser == 8 && idx == 12U) entityPj[k].foil = r.p[0] != 0U;
                 r.p++; r.n--;
             } else if (ser == 1 || ser == 12 || ser == 20) {
-                (void)pr_varint(&r);
+                int32_t iv = pr_varint(&r);
+
+                if (ser == 1 && idx == 11U) entityPj[k].color = iv;
             } else if (ser == 3) {
                 (void)pr_int(&r);
             } else if (ser == 2) {
@@ -13274,6 +16190,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                     entityStack[k] = entityStack[entityCount];
                     entityBob[k] = entityBob[entityCount];
                     entityBorn[k] = entityBorn[entityCount];
+                    entityPj[k] = entityPj[entityCount];
+                    pjTrack[k] = pjTrack[entityCount];
                     break;
                 }
             }
@@ -13733,11 +16651,23 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
     mc_local_player_state(mc_session_player(session), &curState);
     {
         McInventory *pinv = mc_session_inventory(session);
-        const McItemStack *heldItem = pinv != NULL ? mc_inventory_item(pinv, mc_inventory_selected_slot(pinv)) : NULL;
+        int32_t localEquip[8];
+        int slotMap[8] = {-1, MC_INVENTORY_SLOT_OFFHAND, 36, 37, 38, 39, -1, -1}, q;
 
+        slotMap[0] = pinv != NULL ? mc_inventory_selected_slot(pinv) : 0;
+        for (q = 0; q < 8; q++) {   /* Inventory: 36 boots, 37 leggings, 38 chestplate, 39 helmet, 40 off hand */
+            const McItemStack *st = pinv != NULL && slotMap[q] >= 0 ? mc_inventory_item(pinv, slotMap[q]) : NULL;
+
+            localEquip[q] = st != NULL && st->count > 0 ? st->item_id : 0;
+        }
         pm_tick(&pm, mesher, mc_session_world(session), mc_session_player(session), &curState, gotPosition,
-            opt.name, heldItem != NULL && heldItem->count > 0 ? heldItem->item_id : 0);
-        em_tick(&em_ctx, mc_session_world(session));
+            opt.name, localEquip);
+        {
+            PjWorld fw;
+
+            fw.world = mc_session_world(session); fw.mesher = mesher;
+            em_tick(&em_ctx, fw.world, pj_water, &fw);
+        }
     }
     /* A dead player gets no more chunks from the server until it requests a respawn; there is
      * no death screen yet, so ask after 1.5 s like the vanilla Respawn button would. */
@@ -14266,6 +17196,8 @@ static int cmp_far_first(const void *a, const void *b)
         tmp.origin[0] = camOrigin[0]; tmp.origin[1] = camOrigin[1]; tmp.origin[2] = camOrigin[2];
         itm = tmp;
         shd = tmp;
+        struct { const PjDesc *d; PjMeta meta; double pos[3]; float yRot, xRot, age; int sky, blk; } pjDraw[128];
+        int npj = 0;
         /* the item models come from the mesher cache (atlas, lock): skipped for a frame when it is busy */
         itemsLocked = pthread_mutex_trylock(&mesher->lock) == 0;
         if (itemsLocked) hud_mesher = mesher;
@@ -14283,6 +17215,8 @@ static int cmp_far_first(const void *a, const void *b)
                 entityStack[i] = entityStack[entityCount];
                 entityBob[i] = entityBob[entityCount];
                 entityBorn[i] = entityBorn[entityCount];
+                entityPj[i] = entityPj[entityCount];
+                pjTrack[i] = pjTrack[entityCount];
                 i--;
                 continue;
             }
@@ -14314,6 +17248,53 @@ static int cmp_far_first(const void *a, const void *b)
                 PmEnt *pe = pm_find(&pm, entityIds[i]);
 
                 if (pe != NULL && pe->hasSprite && pe->a.init) continue;   /* drawn as a model below */
+            }
+            {
+                const PjDesc *pd = pj_describe(es.type_id);
+
+                if (pd != NULL) {
+                    /* a projectile: the client tick state, then the model (drawn below, outside the mesher lock)
+                     * or the camera facing item */
+                    PjTrack *pt = &pjTrack[i];
+                    double ppos[3], eyeD[3];
+                    float pyaw, ppitch;
+                    int psky, pblk;
+                    double ad[3] = {es.delta_x, es.delta_y, es.delta_z}, ap[3] = {es.x, es.y, es.z};
+
+                    if (!pt->init) pt->tick = ticks - 1;
+                    if (pt->tick < ticks - 4) pt->tick = ticks - 4;
+                    while (pt->tick < ticks) {
+                        PjWorld pw;
+
+                        pw.world = world; pw.mesher = mesher;
+                        pj_tick(pt, pd, ap, ad, es.y_rot, es.x_rot, &entityPj[i], itemsLocked ? pj_solid : NULL, &pw);
+                        pt->tick++;
+                    }
+                    pj_interp(pt, (float)partial, ppos, &pyaw, &ppitch);
+                    (void)eyeD;
+                    if (fabs(ppos[0] - ex) > 60.0 || fabs(ppos[1] - ey) > 60.0 || fabs(ppos[2] - ez) > 60.0) continue;
+                    hud_entity_light(world, ppos[0], ppos[1] + 0.1, ppos[2], &psky, &pblk);
+                    if (pd->kind == PJK_ITEM) {
+                        int item = entityItem[i] > 0 ? entityItem[i] : pj_item_id(pd->item);
+                        const HItemMesh *pmesh = pj_mesh(mesher, item, itemsLocked);
+
+                        if (pmesh != NULL) {
+                            float back[3] = {-fwd[0], -fwd[1], -fwd[2]};
+
+                            pj_emit_billboard(&itm, pmesh, ppos, right, up, back, pd->scale, pd->fullBright, psky, pblk);
+                            entsDrawn++;
+                        }
+                    } else if (npj < 128) {
+                        pjDraw[npj].d = pd; pjDraw[npj].meta = entityPj[i];
+                        memcpy(pjDraw[npj].pos, ppos, sizeof(ppos));
+                        pjDraw[npj].yRot = pyaw; pjDraw[npj].xRot = ppitch;
+                        pjDraw[npj].age = (float)(ticks - entityBorn[i]) + (float)partial;
+                        pjDraw[npj].sky = psky; pjDraw[npj].blk = pblk;
+                        npj++;
+                        entsDrawn++;
+                    }
+                    continue;
+                }
             }
             if (es.type_id == ENTITY_TYPE_ITEM && itemsLocked) {
                 /* a dropped item: its model, or a generic sprite while the stack is unknown;
@@ -14431,8 +17412,8 @@ static int cmp_far_first(const void *a, const void *b)
                 psky = 15; pblk = 0;
                 mc_world_light(world, (int32_t)floor(pos[0]), (int32_t)floor(pos[1] + 1.0), (int32_t)floor(pos[2]),
                     &psky, &pblk);
-                pm_emit_player(&tmp, &pm, pe, (float)partial, pos, 0, 0.0f, 0.0f, pe->pose == MC_POSE_SWIMMING, (int)psky,
-                    (int)pblk);
+                pm_emit_player(&tmp, &itm, mesher, &pm, pe, (float)partial, pos, 0, 0.0f, 0.0f, pe->pose == MC_POSE_SWIMMING, (int)psky,
+                    (int)pblk, NULL);
                 entsDrawn++;
             }
             for (k = 0; k < em_ctx.n; k++) {
@@ -14447,16 +17428,21 @@ static int cmp_far_first(const void *a, const void *b)
                 psky = 15; pblk = 0;
                 mc_world_light(world, (int32_t)floor(pos[0]), (int32_t)floor(pos[1] + me->eye), (int32_t)floor(pos[2]),
                     &psky, &pblk);
-                em_emit_entity(&tmp, &em_ctx, &em_sprites, mesher, me, (float)partial, pos, (int)psky, (int)pblk);
+                em_emit_entity(&tmp, &itm, &em_ctx, &em_sprites, mesher, me, (float)partial, pos, (int)psky, (int)pblk);
                 entsDrawn++;
+            }
+            for (k = 0; k < npj; k++) {
+                if (tmp.count + 400U > capVerts) break;
+                pj_emit_model(&tmp, &em_sprites, mesher, pjDraw[k].d, &pjDraw[k].meta, pjDraw[k].pos, pjDraw[k].yRot,
+                    pjDraw[k].xRot, pjDraw[k].age, pjDraw[k].sky, pjDraw[k].blk);
             }
             if (pm.hasLocal && pm.perspective != 0 && gotPosition && pm.local.a.init && pm.local.hasSprite &&
                     tmp.count + 400U <= capVerts) {
                 psky = 15; pblk = 0;
                 mc_world_light(world, (int32_t)floor(playerPos[0]), (int32_t)floor(playerPos[1] + 1.0),
                     (int32_t)floor(playerPos[2]), &psky, &pblk);
-                pm_emit_player(&tmp, &pm, &pm.local, (float)partial, playerPos, 1, yaw, pitch,
-                    (b.flags & MC_PLAYER_FLAG_IN_WATER) != 0U, (int)psky, (int)pblk);
+                pm_emit_player(&tmp, &itm, mesher, &pm, &pm.local, (float)partial, playerPos, 1, yaw, pitch,
+                    (b.flags & MC_PLAYER_FLAG_IN_WATER) != 0U, (int)psky, (int)pblk, NULL);
                 entsDrawn++;
             }
         }
@@ -15040,6 +18026,12 @@ static int item_id_by_name(const char *name)
             if (colon != NULL) { *colon = '\0'; f.hand_view.slim = 1; }
             f.hand_view.skin = skinName;
         }
+    }
+    {
+        static PmPreview pvCtx;
+
+        pvCtx.pm = &pm; pvCtx.mesher = mesher;
+        f.preview = pm_preview; f.preview_ctx = &pvCtx;
     }
     if (pthread_mutex_trylock(&mesher->lock) != 0) { free(f3Left); free(f3Right); return; }
     [self hcPrepareWidth:w height:h];

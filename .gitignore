@@ -32,3 +32,4 @@ tests/high_item_test
 tests/high_sky_test
 tests/high_chat_test
 tests/high_entity_test
+tests/high_projectile_test

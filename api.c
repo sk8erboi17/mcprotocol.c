@@ -55551,6 +55551,7 @@ static bool mc777_ent_state(const McWorld *world, int32_t entity_id, McEntitySta
         }
         mc777_shape_list_free(&shapes);
     }
+    for (int i = 0; i < 8; i++) state->equipment_item[i] = entity->equipment_item[i];
     return true;
 }
 

@@ -205,6 +205,9 @@ public final class EntityModelOracle {
             {"npc.villager.AbstractVillager", "DATA_UNHAPPY_COUNTER"}, {"npc.villager.Villager", "DATA_VILLAGER_DATA"},
             {"monster.zombie.ZombieVillager", "DATA_VILLAGER_DATA"}, {"monster.zombie.Zombie", "DATA_BABY_ID"},
             {"monster.spider.Spider", "DATA_FLAGS_ID"}, {"monster.skeleton.Bogged", "DATA_SHEARED"},
+            {"TamableAnimal", "DATA_FLAGS_ID"}, {"animal.wolf.Wolf", "DATA_VARIANT_ID"}, {"monster.Ghast", "DATA_IS_CHARGING"},
+            {"monster.Phantom", "ID_SIZE"}, {"monster.cubemob.AbstractCubeMob", "ID_SIZE"}, {"monster.Enderman", "DATA_CREEPY"},
+            {"animal.polarbear.PolarBear", "DATA_STANDING_ID"},
         };
         for (String[] m : list) meta(m[0], m[1]);
         for (net.minecraft.world.entity.npc.villager.VillagerProfession p : net.minecraft.core.registries.BuiltInRegistries.VILLAGER_PROFESSION) {
