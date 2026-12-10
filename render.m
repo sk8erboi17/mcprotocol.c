@@ -7217,9 +7217,60 @@ static void pm_emit_model(HVertexBuf *buf, const PmCube cubes[PM_NCUBES], const 
     }
 }
 
+static const HItemMesh *em_item_mesh(HMesher *mesher, int item, int ctx);
+
+/* PlayerItemInHandLayer / ItemInHandLayer.submitArmWithItem for a player: the item of one arm (the arm pivot of a
+ * slim model moves half a unit, PlayerModel.translateToHand), THIRD_PERSON display transform, lit by the face normal */
+static void pm_emit_held(HVertexBuf *itm, const HItemMesh *mesh, const PmPart *arm, const PmFrame *fr, int left, int slim,
+    int sky, int blk)
+{
+    int pi, qi, k, c;
+    float pivot[3];
+
+    pivot[0] = (arm->x + (slim ? (left ? -0.5f : 0.5f) : 0.0f)) / 16.0f; pivot[1] = arm->y / 16.0f; pivot[2] = arm->z / 16.0f;
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        HDisp d = part->disp[left && part->disp[HD_TP_LEFT].present ? HD_TP_LEFT : HD_TP_RIGHT];
+
+        if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }
+        for (qi = 0; qi < part->nq; qi++) {
+            const Quad *q = &part->q[qi];
+            double w[4][3], e1[3], e2[3], n[3], len;
+            float shade;
+            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            HVertex vt[4];
+
+            for (k = 0; k < 4; k++) {
+                float v[3], t;
+
+                hud_display_point(&d, q->p[k], v);
+                v[0] += (left ? -1.0f : 1.0f) / 16.0f; v[1] += 2.0f / 16.0f; v[2] += -10.0f / 16.0f;
+                v[0] = -v[0]; v[2] = -v[2];            /* rotY(180) */
+                t = v[1]; v[1] = v[2]; v[2] = -t;      /* rotX(-90) */
+                pm_part_xform(arm, v, v);
+                for (c = 0; c < 3; c++) v[c] += pivot[c];
+                pm_frame_point(fr, v, w[k], 0);
+            }
+            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            if (len < 1e-12) continue;
+            for (c = 0; c < 3; c++) n[c] /= len;
+            shade = pm_normal_shade(n);
+            for (k = 0; k < 4; k++) {
+                hv_set(itm, &vt[k], w[k][0], w[k][1], w[k][2], q->uv[k][0], q->uv[k][1], (float)((tint >> 16) & 255U) * shade,
+                    (float)((tint >> 8) & 255U) * shade, (float)(tint & 255U) * shade, 255, (float)(sky * 17), (float)(blk * 17));
+            }
+            vbuf_push(itm, vt);
+        }
+    }
+}
+
 /* One player for this frame. live yaw/pitch (degrees) replace the ticked head rotation of the local
  * player so that the mouse turns the head without waiting for the next tick. */
-static void pm_emit_player(HVertexBuf *buf, PmCtx *pm, PmEnt *e, float partial, const double pos[3],
+static void pm_emit_player(HVertexBuf *buf, HVertexBuf *itm, HMesher *mesher, PmCtx *pm, PmEnt *e, float partial, const double pos[3],
     int isLocal, float liveYaw, float livePitch, int inWater, int sky, int blk)
 {
     PmRender r;
@@ -7264,6 +7315,16 @@ static void pm_emit_player(HVertexBuf *buf, PmCtx *pm, PmEnt *e, float partial, 
     }
     cubes = pm->cubes[pm_skin_slim(e->skin) ? 1 : 0];
     pm_emit_model(buf, cubes, &pose, &fr, e, isLocal && pm->perspective == 0, sky, blk);
+    if (itm != NULL && !(isLocal && pm->perspective == 0)) {
+        int arm;
+
+        for (arm = 0; arm < 2; arm++) {   /* HumanoidArm.RIGHT, LEFT */
+            int item = e->item[arm == e->mainArm ? 0 : 1];
+            const HItemMesh *mesh = item > 0 ? em_item_mesh(mesher, item, arm == 0 ? HC_TP_RIGHT : HC_TP_LEFT) : NULL;
+
+            if (mesh != NULL) pm_emit_held(itm, mesh, &pose.p[arm == 0 ? PM_RARM : PM_LARM], &fr, arm == 1, pm_skin_slim(e->skin), sky, blk);
+        }
+    }
 }
 
 /* ===== PLAYER MODEL END ===== */
@@ -13991,7 +14052,7 @@ static int cmp_far_first(const void *a, const void *b)
                 psky = 15; pblk = 0;
                 mc_world_light(world, (int32_t)floor(pos[0]), (int32_t)floor(pos[1] + 1.0), (int32_t)floor(pos[2]),
                     &psky, &pblk);
-                pm_emit_player(&tmp, &pm, pe, (float)partial, pos, 0, 0.0f, 0.0f, pe->pose == MC_POSE_SWIMMING, (int)psky,
+                pm_emit_player(&tmp, &itm, mesher, &pm, pe, (float)partial, pos, 0, 0.0f, 0.0f, pe->pose == MC_POSE_SWIMMING, (int)psky,
                     (int)pblk);
                 entsDrawn++;
             }
@@ -14020,7 +14081,7 @@ static int cmp_far_first(const void *a, const void *b)
                 psky = 15; pblk = 0;
                 mc_world_light(world, (int32_t)floor(playerPos[0]), (int32_t)floor(playerPos[1] + 1.0),
                     (int32_t)floor(playerPos[2]), &psky, &pblk);
-                pm_emit_player(&tmp, &pm, &pm.local, (float)partial, playerPos, 1, yaw, pitch,
+                pm_emit_player(&tmp, &itm, mesher, &pm, &pm.local, (float)partial, playerPos, 1, yaw, pitch,
                     (b.flags & MC_PLAYER_FLAG_IN_WATER) != 0U, (int)psky, (int)pblk);
                 entsDrawn++;
             }
