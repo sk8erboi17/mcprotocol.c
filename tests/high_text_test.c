@@ -79,33 +79,43 @@ static void test_metrics(HMesher *m)
     check(adv('f') == 5, "f advances 5");
     check(adv('k') == 5, "k advances 5");
     check(adv('0') == 6 && adv('9') == 6, "digits advance 6");
-    check(hud_glyph_w['i'] == 1, "i is 1 texel wide");
-    check(hud_glyph_w['A'] == 5, "A is 5 texels wide");
-    check(hud_glyph_w[' '] == 0, "space has no glyph");
+    check(hf_get(hf_cur(), ' ')->kind == HFG_EMPTY, "space has no glyph (space provider)");
+    check(hf_get(hf_cur(), 'A')->kind == HFG_BITMAP, "A comes from a bitmap provider");
     check(hud_text_width("") == 0, "empty string has no width");
     check(hud_text_width("Hello") == adv('H') + adv('e') + adv('l') * 2 + adv('o'),
         "text width is the sum of the advances");
-    /* a character the ASCII page does not have falls back to '?' */
-    check(hud_text_width("\xC3\xA9") == adv('?'), "an unsupported character is as wide as ?");
-    check(hud_text_width("\xE2\x96\x88") == adv('?'), "a CJK or block character falls back to ?");
-    check(hud_glyph_w['?'] > 0U, "? is a real glyph");
-    /* the glyph pixels agree with the computed width: the last column of A is lit */
-    sp = get_sprite(m, "font/ascii");
-    check(sp != NULL, "the ascii page is in the atlas");
-    if (sp != NULL) {
-        int cx = ('A' & 15) * 8, cy = ('A' >> 4) * 8, x, y, lit_last = 0, lit_after = 0;
+    /* a character of accented.png is a bitmap glyph, one the bitmap fonts do not have is not '?' */
+    check(hf_get(hf_cur(), 0xE9)->kind == HFG_BITMAP, "e acute comes from accented.png");
+    check(hud_glyph_advance(0xE9) == 6, "e acute advances 6 like e");
+    check(hf_get(hf_cur(), 0x3B1)->kind == HFG_BITMAP, "alpha comes from nonlatin_european.png");
+    check(hf_get(hf_cur(), '?')->kind == HFG_BITMAP, "? is a real glyph");
+    check(hud_next_char(&(const char *){"\xE2\x96\x88"}) == 0x2588, "UTF-8 is decoded to a code point");
+    sp = NULL;
+    {
+        /* the glyph pixels agree with the computed width: the last column of A is lit, none after it */
+        HudBatch tb;
+        const HFGlyph *g = hf_get(hf_cur(), 'A');
+        int x, y, lit_last = 0, lit_after = 0, ox, oy;
 
+        memset(&tb, 0, sizeof(tb));
+        hud_batch = &tb;
+        hf_emit(hf_cur(), g, 0.0f, 0.0f, 0xFFFFFFFFU, 0, 0);
+        hud_batch = NULL;
+        free(tb.v);
+        check(g->tile >= 0, "A is baked into the pool");
+        ox = (hf_pool.cx + g->tile % hf_pool.cw) * 16;
+        oy = (hf_pool.cy + g->tile / hf_pool.cw) * 16;
         for (y = 0; y < 8; y++) {
             for (x = 0; x < 8; x++) {
-                const uint8_t *p = m->atlas + ((size_t)(sp->y + cy + y) * ATLAS_SIZE +
-                    (size_t)(sp->x + cx + x)) * 4U;
+                const uint8_t *p = m->atlas + ((size_t)(oy + y) * ATLAS_SIZE + (size_t)(ox + x)) * 4U;
 
-                if (p[3] != 0U && x == hud_glyph_w['A'] - 1) lit_last = 1;
-                if (p[3] != 0U && x >= hud_glyph_w['A']) lit_after = 1;
+                if (p[3] != 0U && x == (int)g->advance - 2) lit_last = 1;
+                if (p[3] != 0U && x >= (int)g->advance - 1) lit_after = 1;
             }
         }
         check(lit_last && !lit_after, "no visible pixel past the computed width of A");
     }
+    (void)sp;
 }
 
 static void test_builder(HMesher *m)
@@ -131,7 +141,7 @@ static void test_builder(HMesher *m)
         const HudVert *q = b.v + k * 4U;   /* TL, BL, BR, TR */
 
         check(q[0].y == 20.0f && q[1].y == 28.0f, "glyph quads are 8 pixels high at the line top");
-        check(q[2].x > q[0].x && q[2].x - q[0].x <= 8.0f, "glyph quad width is 1..8 pixels");
+        check(q[2].x - q[0].x == 8.0f, "a bitmap glyph quad is its whole 8 pixel cell (BakedSheetGlyph)");
         check(q[0].x == q[1].x && q[2].x == q[3].x, "quads are axis aligned");
         check(q[0].r == 255 && q[0].a == 255, "plain colour");
     }
@@ -139,7 +149,6 @@ static void test_builder(HMesher *m)
     check(b.v[4].x == 10.0f + (float)adv('H'), "the second glyph is one advance later");
     check(b.v[8].x == 10.0f + (float)(adv('H') + adv('i') + adv(' ')),
         "the glyph after a space skips its advance");
-    check(b.v[2].x - b.v[0].x == (float)hud_glyph_w['H'], "H is as wide as its visible texels");
 
     /* the shadow: the same quads one pixel right and down, a quarter bright, drawn first */
     b.n = 0;
@@ -158,18 +167,11 @@ static void test_builder(HMesher *m)
         check(fg[0].r == 0xE0 && fg[0].g == 0xE0, "foreground colour");
     }
 
-    /* an unsupported character draws the '?' quad */
+    /* a code point no provider has draws the missing glyph box, advance 6 */
     b.n = 0;
-    hud_draw_text(0, 0, "\xC3\xA9", 0xFFFFFFFFU, 0);
-    check(b.n == 4U, "an unsupported character builds one quad");
-    {
-        size_t n1 = b.n;
-        float ue = b.v[0].u, ve = b.v[0].v;
-
-        b.n = 0;
-        hud_draw_text(0, 0, "?", 0xFFFFFFFFU, 0);
-        check(b.n == n1 && b.v[0].u == ue && b.v[0].v == ve, "it samples the ? glyph");
-    }
+    hud_draw_text(0, 0, "\xF4\x8F\xBF\xBF", 0xFFFFFFFFU, 0);
+    check(b.n == 4U, "a missing code point builds one quad");
+    check(hud_text_width("\xF4\x8F\xBF\xBF") == 6, "the missing glyph advances 6");
 
     /* a rectangle samples the solid pixel of the atlas */
     b.n = 0;
@@ -287,8 +289,9 @@ static void test_f3_lines(HMesher *m, HBlocks *blocks)
         size_t k;
 
         for (k = 0; k < b.n; k++) {
-            check(b.v[k].x >= 0.0f && b.v[k].x <= 427.0f, "everything stays inside the HUD");
-            if (b.v[k].x > maxx) maxx = b.v[k].x;
+            /* a glyph quad is its whole cell: its blank right part may pass the edge (vanilla too) */
+            check(b.v[k].x >= 0.0f && b.v[k].x <= 427.0f + (b.v[k].a == 0x90 ? 0.0f : 8.0f), "everything stays inside the HUD");
+            if (b.v[k].a == 0x90 && b.v[k].x > maxx) maxx = b.v[k].x;
         }
         check(maxx == 427.0f - 1.0f, "the right strip ends one pixel from the edge (2 - 1)");
     }

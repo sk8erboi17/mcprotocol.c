@@ -4263,61 +4263,1041 @@ static void hud_armor_pos(const HudBars *b, int index, int *x, int *y)
     *y = b->armor_y;
 }
 
-/* ---- text: the ascii.png bitmap font with vanilla glyph widths ---- */
+/* ---- text: the font providers of 26.3 (FontManager, FontSet, BitmapProvider, SpaceProvider, UnihexProvider) ---- */
 
-static uint8_t hud_glyph_w[128];     /* pixel width of each glyph, 0 for none */
+/* The default font is read from font/default.json of the assets: the providers of its
+ * references (include/space, include/default, include/unifont) in order, each with the
+ * filter (the FontOption values uniform and jp) merged from its references. A glyph comes from
+ * the first active provider that has it (FontSet.computeGlyphInfo); the bitmap providers cut
+ * it out of their texture, the unihex provider reads the .hex files of its zip lazily (only
+ * when a code point is not in the bitmap fonts), and a code point that no provider has is
+ * the missing glyph box. The pixels of a glyph go into a pool of 16x16 tiles of the HUD atlas
+ * the first time it is drawn (FontTexture.add); the Metal side uploads the new tiles. */
+
+#define HF_NPROV 24
+#define HF_NOV 24
+
+enum { HFP_SPACE = 1, HFP_BITMAP, HFP_UNIHEX };
+enum { HFG_EMPTY = 1, HFG_BITMAP, HFG_UNIHEX, HFG_MISSING };
+
+typedef struct { int from, to, left, right; } HFOverride;
+
+typedef struct {
+    uint8_t *buf;            /* the .hex text of the zip */
+    size_t n;
+    uint32_t *key;           /* code point + 1, 0 is a free slot */
+    uint32_t *off;           /* offset of the hex digits of the bitmap */
+    uint8_t *len;            /* 32, 64, 96 or 128 digits */
+    size_t cap, count;
+} HFHex;
+
+typedef struct {
+    int kind;
+    int fu, fj;              /* the filter: -1 no condition, else the required value of uniform and jp */
+    int *sp_cp;              /* space: the advances */
+    float *sp_adv;
+    int sp_n;
+    HImage img;              /* bitmap: the texture, the grid of code points */
+    int cell_w, cell_h, height, ascent;
+    float scale;
+    int *grid;
+    int gcols, grows;
+    char *hex_path;          /* unihex: the zip */
+    HFHex *hex;
+    int hex_tried;
+    HFOverride ov[HF_NOV];
+    int nov;
+} HFProvider;
+
+typedef struct {
+    int cp;
+    int kind;
+    int prov;
+    float advance, shadow, bold;     /* GlyphInfo: advance, shadow offset, bold offset */
+    float left, right, up, down;     /* the quad from the pen position, in GUI pixels */
+    int sx, sy, sw, sh;              /* bitmap: the cell in the texture; unihex: sw = pixel width */
+    int uleft;                       /* unihex: first column */
+    uint32_t rows[16];               /* unihex: the 16 rows, left aligned in 32 bits */
+    int tile;                        /* pool tile of the baked glyph, -1 when none */
+    unsigned epoch;                  /* pool epoch of tile */
+    float u0, v0, u1, v1;
+    int nodraw;                      /* nothing to draw (space, empty, too big for a tile) */
+} HFGlyph;
+
+typedef struct HFont {
+    char *root;
+    HFProvider prov[HF_NPROV];
+    int nprov;
+    int opt_uniform, opt_jp;         /* the FontOption set: uniform, japanese variants */
+    HFGlyph **tab;
+    size_t tabcap, tabn;
+    int *byw[34];                    /* code points by ceil(advance), for the obfuscated style */
+    int nbyw[34];
+    int byw_built;
+} HFont;
+
+static pthread_mutex_t hf_mx = PTHREAD_MUTEX_INITIALIZER;
+
+/* a UTF-8 sequence at p (len bytes left) to a code point; also the modified UTF-8 of the font
+ * grids and of network strings (C0 80 is U+0000, a supplementary character is two surrogates of
+ * three bytes). Returns the bytes used (at least 1); a bad sequence is U+FFFD. */
+static int hf_utf8(const unsigned char *p, size_t len, int *cp)
+{
+    unsigned c = p[0];
+
+    *cp = 0xFFFD;
+    if (c < 0x80U) { *cp = (int)c; return 1; }
+    if (c == 0xC0U && len >= 2U && p[1] == 0x80U) { *cp = 0; return 2; }
+    if (c >= 0xC2U && c < 0xE0U && len >= 2U && (p[1] & 0xC0U) == 0x80U) {
+        *cp = (int)(((c & 0x1FU) << 6) | (p[1] & 0x3FU));
+        return 2;
+    }
+    if (c >= 0xE0U && c < 0xF0U && len >= 3U && (p[1] & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U) {
+        unsigned v = ((c & 0x0FU) << 12) | ((p[1] & 0x3FU) << 6) | (p[2] & 0x3FU);
+
+        if (v < 0x800U) return 1;
+        if (v >= 0xD800U && v < 0xDC00U && len >= 6U && p[3] == 0xEDU && (p[4] & 0xF0U) == 0xB0U &&
+                (p[5] & 0xC0U) == 0x80U) {
+            unsigned lo = ((p[3] & 0x0FU) << 12) | ((p[4] & 0x3FU) << 6) | (p[5] & 0x3FU);
+
+            *cp = (int)(0x10000U + ((v - 0xD800U) << 10) + (lo - 0xDC00U));
+            return 6;
+        }
+        if (v >= 0xD800U && v < 0xE000U) return 3;
+        *cp = (int)v;
+        return 3;
+    }
+    if (c >= 0xF0U && c < 0xF5U && len >= 4U && (p[1] & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U &&
+            (p[3] & 0xC0U) == 0x80U) {
+        unsigned v = ((c & 0x07U) << 18) | ((p[1] & 0x3FU) << 12) | ((p[2] & 0x3FU) << 6) | (p[3] & 0x3FU);
+
+        if (v >= 0x10000U && v <= 0x10FFFFU) { *cp = (int)v; return 4; }
+    }
+    return 1;
+}
+
+/* ---- unihex: the .hex files (UnihexProvider.readFromStream) ---- */
+
+static int hf_hexdigit(unsigned char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* The rows of one bitmap: digits is the hex text after the colon, 32 (8x16), 64 (16x16), 96 or
+ * 128 digits; the rows are left aligned in 32 bits (ByteContents, ShortContents, IntContents).
+ * Returns the width in bits, or 0 when the text is not a bitmap. */
+static int hf_hex_rows(const char *digits, size_t n, uint32_t rows[16])
+{
+    int per = n == 32U ? 2 : n == 64U ? 4 : n == 96U ? 6 : n == 128U ? 8 : 0, i, k;
+
+    if (per == 0) return 0;
+    for (i = 0; i < 16; i++) {
+        uint32_t v = 0;
+
+        for (k = 0; k < per; k++) {
+            int d = hf_hexdigit((unsigned char)digits[i * per + k]);
+
+            if (d < 0) return 0;
+            v = (v << 4) | (uint32_t)d;
+        }
+        rows[i] = v << (32 - per * 4);
+    }
+    return per * 4;
+}
+
+/* One line "XXXX:HEX" (4, 5 or 6 digits of the code point): the code point, the rows and the
+ * width in bits; 0 when the line is invalid (Java throws, the loader skips the line). */
+__attribute__((unused)) static int hf_hex_parse_line(const char *line, size_t n, int *cp, uint32_t rows[16], int *bits)
+{
+    size_t i = 0;
+    int v = 0, w;
+
+    while (n > 0U && (line[n - 1U] == '\r' || line[n - 1U] == '\n')) n--;
+    while (i < n && line[i] != ':') {
+        int d = hf_hexdigit((unsigned char)line[i]);
+
+        if (d < 0) return 0;
+        v = (v << 4) | d;
+        i++;
+    }
+    if (i < 4U || i > 6U || i >= n) return 0;
+    w = hf_hex_rows(line + i + 1U, n - i - 1U, rows);
+    if (w == 0) return 0;
+    *cp = v;
+    *bits = w;
+    return 1;
+}
+
+/* UnihexProvider.LineData.calculateWidth: first and last column that has a bit set; an empty
+ * bitmap takes its whole width. */
+static void hf_hex_dims(const uint32_t rows[16], int bits, int *left, int *right)
+{
+    uint32_t mask = 0;
+    int i;
+
+    for (i = 0; i < 16; i++) mask |= rows[i];
+    if (mask == 0U) { *left = 0; *right = bits; return; }
+    *left = __builtin_clz(mask);
+    *right = 32 - __builtin_ctz(mask) - 1;
+}
+
+static void hf_hex_free(HFHex *h)
+{
+    if (h == NULL) return;
+    free(h->buf);
+    free(h->key);
+    free(h->off);
+    free(h->len);
+    free(h);
+}
+
+static void hf_hex_put(HFHex *h, uint32_t cp, uint32_t off, uint8_t len)
+{
+    size_t i = ((size_t)cp * 2654435761U) & (h->cap - 1U);
+
+    while (h->key[i] != 0U && h->key[i] != cp + 1U) i = (i + 1U) & (h->cap - 1U);
+    if (h->key[i] == 0U) h->count++;
+    h->key[i] = cp + 1U;
+    h->off[i] = off;
+    h->len[i] = len;
+}
+
+/* The digits of the bitmap of cp, or NULL. */
+static const char *hf_hex_find(const HFHex *h, int cp, size_t *len)
+{
+    size_t i;
+
+    if (h == NULL || cp < 0) return NULL;
+    i = ((size_t)(uint32_t)cp * 2654435761U) & (h->cap - 1U);
+    while (h->key[i] != 0U) {
+        if (h->key[i] == (uint32_t)cp + 1U) {
+            *len = h->len[i];
+            return (const char *)h->buf + h->off[i];
+        }
+        i = (i + 1U) & (h->cap - 1U);
+    }
+    return NULL;
+}
+
+/* Indexes the text of a .hex file (the buffer is kept; lines that are not a bitmap are skipped). */
+static HFHex *hf_hex_index(uint8_t *buf, size_t n)
+{
+    HFHex *h = calloc(1, sizeof(*h));
+    size_t i, lines = 1, cap = 1024;
+
+    if (h == NULL) { free(buf); return NULL; }
+    for (i = 0; i < n; i++) if (buf[i] == '\n') lines++;
+    while (cap < lines * 2U) cap <<= 1;
+    h->buf = buf;
+    h->n = n;
+    h->cap = cap;
+    h->key = calloc(cap, sizeof(uint32_t));
+    h->off = calloc(cap, sizeof(uint32_t));
+    h->len = calloc(cap, 1);
+    if (h->key == NULL || h->off == NULL || h->len == NULL) { hf_hex_free(h); return NULL; }
+    i = 0;
+    while (i < n) {
+        size_t s = i, colon = 0, e;
+        uint32_t cp = 0;
+        int ok = 1;
+
+        while (i < n && buf[i] != '\n') i++;
+        e = i;
+        if (i < n) i++;
+        while (e > s && buf[e - 1U] == '\r') e--;
+        for (colon = s; colon < e && buf[colon] != ':'; colon++) {
+            int d = hf_hexdigit(buf[colon]);
+
+            if (d < 0) { ok = 0; break; }
+            cp = (cp << 4) | (uint32_t)d;
+        }
+        if (!ok || colon >= e || colon - s < 4U || colon - s > 6U) continue;
+        {
+            size_t dl = e - colon - 1U;
+
+            if (dl != 32U && dl != 64U && dl != 96U && dl != 128U) continue;
+            hf_hex_put(h, cp, (uint32_t)(colon + 1U), (uint8_t)dl);
+        }
+    }
+    return h;
+}
+
+static uint32_t hf_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static unsigned hf_le16(const uint8_t *p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+/* The concatenated text of the *.hex entries of a zip (stored or deflated), malloc'd. */
+static uint8_t *hf_zip_hex(const uint8_t *z, size_t n, size_t *out_n)
+{
+    size_t eocd, cd, count, i, pos, total = 0;
+    uint8_t *out = NULL;
+
+    *out_n = 0;
+    if (n < 22U) return NULL;
+    for (eocd = n - 22U;; eocd--) {
+        if (hf_le32(z + eocd) == 0x06054B50U) break;
+        if (eocd == 0U || n - eocd > 70000U) return NULL;
+    }
+    count = hf_le16(z + eocd + 10U);
+    cd = hf_le32(z + eocd + 16U);
+    pos = cd;
+    for (i = 0; i < count; i++) {
+        unsigned method, nlen, xlen, clen;
+        uint32_t csize, usize, lho;
+        const char *name;
+        size_t data, ds;
+
+        if (pos + 46U > n || hf_le32(z + pos) != 0x02014B50U) break;
+        method = hf_le16(z + pos + 10U);
+        csize = hf_le32(z + pos + 20U);
+        usize = hf_le32(z + pos + 24U);
+        nlen = hf_le16(z + pos + 28U);
+        xlen = hf_le16(z + pos + 30U);
+        clen = hf_le16(z + pos + 32U);
+        lho = hf_le32(z + pos + 42U);
+        name = (const char *)z + pos + 46U;
+        pos += 46U + nlen + xlen + clen;
+        if (pos > n || nlen < 4U || strncmp(name + nlen - 4U, ".hex", 4) != 0) continue;
+        if ((size_t)lho + 30U > n || hf_le32(z + lho) != 0x04034B50U) continue;
+        ds = (size_t)lho + 30U + hf_le16(z + lho + 26U) + hf_le16(z + lho + 28U);
+        data = ds;
+        if (data + csize > n || usize > 64U * 1024U * 1024U) continue;
+        {
+            uint8_t *g = realloc(out, total + usize + 1U);
+
+            if (g == NULL) break;
+            out = g;
+        }
+        if (method == 0U && csize == usize) {
+            memcpy(out + total, z + data, usize);
+        } else if (method == 8U) {
+            z_stream zs;
+
+            memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, -15) != Z_OK) continue;
+            zs.next_in = (Bytef *)(uintptr_t)(z + data);
+            zs.avail_in = csize;
+            zs.next_out = out + total;
+            zs.avail_out = usize;
+            if (inflate(&zs, Z_FINISH) != Z_STREAM_END || zs.total_out != usize) { inflateEnd(&zs); continue; }
+            inflateEnd(&zs);
+        } else {
+            continue;
+        }
+        total += usize;
+        out[total] = '\0';
+    }
+    *out_n = total;
+    return out;
+}
+
+static HFHex *hf_hex_load(const char *path)
+{
+    size_t n = 0, hn = 0;
+    char *zip = read_file(path, &n);
+    uint8_t *text;
+
+    if (zip == NULL) return NULL;
+    text = hf_zip_hex((const uint8_t *)zip, n, &hn);
+    free(zip);
+    if (text == NULL || hn == 0U) { free(text); return NULL; }
+    return hf_hex_index(text, hn);
+}
+
+/* ---- the definition files ---- */
+
+static char *hf_read(const char *root, const char *rel, size_t *n)
+{
+    char path[1100];
+
+    snprintf(path, sizeof(path), "%s/minecraft/%s", root, rel);
+    return read_file(path, n);
+}
+
+/* ExtraCodecs.CODEPOINT: a string of one code point (or a number). */
+static int hf_json_cp(const HJson *j, int *cp)
+{
+    if (j == NULL) return 0;
+    if (j->type == HJ_NUM) { *cp = (int)j->num; return 1; }
+    if (j->type == HJ_STR && j->str != NULL && j->str[0] != '\0') {
+        (void)hf_utf8((const unsigned char *)j->str, strlen(j->str), cp);
+        return 1;
+    }
+    return 0;
+}
+
+static int hf_filter_value(const HJson *flt, const char *key)
+{
+    const HJson *v = flt != NULL ? hjson_get(flt, key) : NULL;
+
+    return v != NULL && v->type == HJ_BOOL ? (v->num != 0.0 ? 1 : 0) : -1;
+}
+
+static void hf_load_def(HFont *f, const char *name, int fu, int fj, int depth);
+
+static void hf_add_provider(HFont *f, const HJson *def, int fu, int fj, int depth)
+{
+    const char *type = hjson_str(hjson_get(def, "type"), "");
+    const HJson *flt = hjson_get(def, "filter");
+    HFProvider *p;
+    int u = hf_filter_value(flt, "uniform"), j = hf_filter_value(flt, "jp");
+
+    if (fu >= 0) u = fu;                     /* FontOption.Filter.merge: the outer filter wins */
+    if (fj >= 0) j = fj;
+    if (strcmp(type, "reference") == 0) {
+        const char *id = hjson_str(hjson_get(def, "id"), NULL);
+
+        if (id != NULL && depth < 8) {
+            char name[200];
+
+            snprintf(name, sizeof(name), "%s", strip_ns(id));
+            hf_load_def(f, name, u, j, depth + 1);
+        }
+        return;
+    }
+    if (f->nprov >= HF_NPROV) return;
+    p = &f->prov[f->nprov];
+    memset(p, 0, sizeof(*p));
+    p->fu = u;
+    p->fj = j;
+    if (strcmp(type, "space") == 0) {
+        const HJson *adv = hjson_get(def, "advances");
+        size_t i;
+
+        if (adv == NULL || adv->type != HJ_OBJ) return;
+        p->kind = HFP_SPACE;
+        p->sp_cp = calloc(adv->count + 1U, sizeof(int));
+        p->sp_adv = calloc(adv->count + 1U, sizeof(float));
+        if (p->sp_cp == NULL || p->sp_adv == NULL) { free(p->sp_cp); free(p->sp_adv); memset(p, 0, sizeof(*p)); return; }
+        for (i = 0; i < adv->count; i++) {
+            int cp;
+
+            (void)hf_utf8((const unsigned char *)adv->keys[i], strlen(adv->keys[i]), &cp);
+            p->sp_cp[p->sp_n] = cp;
+            p->sp_adv[p->sp_n] = (float)hjson_num(adv->items[i], 0.0);
+            p->sp_n++;
+        }
+        f->nprov++;
+    } else if (strcmp(type, "bitmap") == 0) {
+        const char *file = hjson_str(hjson_get(def, "file"), NULL);
+        const HJson *chars = hjson_get(def, "chars");
+        char rel[300];
+        size_t n = 0, r, c;
+        uint8_t *data;
+        int cols = 0;
+
+        if (file == NULL || chars == NULL || chars->type != HJ_ARR || chars->count == 0U) return;
+        snprintf(rel, sizeof(rel), "textures/%s", strip_ns(file));
+        data = (uint8_t *)hf_read(f->root, rel, &n);
+        if (data == NULL) return;
+        if (hpng_decode(data, n, &p->img) != 0) { free(data); return; }
+        free(data);
+        p->kind = HFP_BITMAP;
+        p->height = (int)hjson_num(hjson_get(def, "height"), 8.0);
+        p->ascent = (int)hjson_num(hjson_get(def, "ascent"), 0.0);
+        p->grows = (int)chars->count;
+        for (r = 0; r < chars->count; r++) {
+            const char *s = hjson_str(chars->items[r], "");
+            const unsigned char *q = (const unsigned char *)s, *end = q + strlen(s);
+            int n_here = 0;
+
+            while (q < end) { int cp; q += hf_utf8(q, (size_t)(end - q), &cp); n_here++; }
+            if (r == 0U) { cols = n_here; p->gcols = n_here; p->grid = calloc((size_t)cols * chars->count, sizeof(int)); }
+            if (p->grid == NULL || n_here != cols) { himage_free(&p->img); free(p->grid); memset(p, 0, sizeof(*p)); return; }
+            q = (const unsigned char *)s;
+            for (c = 0; q < end; c++) {
+                int cp;
+
+                q += hf_utf8(q, (size_t)(end - q), &cp);
+                p->grid[r * (size_t)cols + c] = cp;
+            }
+        }
+        p->cell_w = p->img.width / cols;
+        p->cell_h = p->img.height / p->grows;
+        if (p->cell_w < 1 || p->cell_h < 1 || p->ascent > p->height) {
+            himage_free(&p->img); free(p->grid); memset(p, 0, sizeof(*p)); return;
+        }
+        p->scale = (float)p->height / (float)p->cell_h;
+        f->nprov++;
+    } else if (strcmp(type, "unihex") == 0) {
+        const char *file = hjson_str(hjson_get(def, "hex_file"), NULL);
+        const HJson *ov = hjson_get(def, "size_overrides");
+        char path[1100];
+        size_t i;
+
+        if (file == NULL) return;
+        snprintf(path, sizeof(path), "%s/minecraft/%s", f->root, strip_ns(file));
+        p->kind = HFP_UNIHEX;
+        p->hex_path = str_dup(path);
+        for (i = 0; ov != NULL && ov->type == HJ_ARR && i < ov->count && p->nov < HF_NOV; i++) {
+            const HJson *o = ov->items[i];
+            HFOverride *r = &p->ov[p->nov];
+
+            if (!hf_json_cp(hjson_get(o, "from"), &r->from) || !hf_json_cp(hjson_get(o, "to"), &r->to)) continue;
+            r->left = (int)hjson_num(hjson_get(o, "left"), 0.0);
+            r->right = (int)hjson_num(hjson_get(o, "right"), 0.0);
+            if (r->from >= r->to) continue;          /* UnihexProvider.OverrideRange: an invalid range */
+            p->nov++;
+        }
+        f->nprov++;
+    }
+}
+
+static void hf_load_def(HFont *f, const char *name, int fu, int fj, int depth)
+{
+    char rel[260];
+    size_t n = 0, i;
+    char *text;
+    HJson *j;
+    const HJson *list;
+
+    snprintf(rel, sizeof(rel), "font/%s.json", name);
+    text = hf_read(f->root, rel, &n);
+    if (text == NULL) return;
+    j = hjson_parse(text, n);
+    free(text);
+    if (j == NULL) return;
+    list = hjson_get(j, "providers");
+    for (i = 0; list != NULL && list->type == HJ_ARR && i < list->count; i++) {
+        hf_add_provider(f, list->items[i], fu, fj, depth);
+    }
+    hjson_free(j);
+}
+
+static void hf_free_glyphs(HFont *f)
+{
+    size_t i;
+    int w;
+
+    for (i = 0; i < f->tabcap; i++) free(f->tab[i]);
+    free(f->tab);
+    f->tab = NULL;
+    f->tabcap = f->tabn = 0;
+    for (w = 0; w < 34; w++) { free(f->byw[w]); f->byw[w] = NULL; f->nbyw[w] = 0; }
+    f->byw_built = 0;
+}
+
+static void hf_close(HFont *f)
+{
+    int i;
+
+    if (f == NULL) return;
+    hf_free_glyphs(f);
+    for (i = 0; i < f->nprov; i++) {
+        HFProvider *p = &f->prov[i];
+
+        free(p->sp_cp);
+        free(p->sp_adv);
+        free(p->grid);
+        free(p->hex_path);
+        hf_hex_free(p->hex);
+        if (p->kind == HFP_BITMAP) himage_free(&p->img);
+    }
+    free(f->root);
+    free(f);
+}
+
+/* A font of the assets (name is "default", "uniform", "alt", ...) with the given options. */
+static HFont *hf_open(const char *root, const char *name, int uniform, int jp)
+{
+    HFont *f = calloc(1, sizeof(*f));
+
+    if (f == NULL) return NULL;
+    f->root = str_dup(root);
+    f->opt_uniform = uniform != 0;
+    f->opt_jp = jp != 0;
+    if (f->root == NULL) { free(f); return NULL; }
+    hf_load_def(f, name, -1, -1, 0);
+    return f;
+}
+
+static int hf_active(const HFont *f, const HFProvider *p)
+{
+    if (p->fu >= 0 && f->opt_uniform != p->fu) return 0;
+    if (p->fj >= 0 && f->opt_jp != p->fj) return 0;
+    return 1;
+}
+
+/* ---- glyphs ---- */
+
+static int hf_ceil_width(float advance)
+{
+    int w = (int)ceilf(advance);
+
+    return w < 0 ? 0 : (w > 33 ? 33 : w);
+}
+
+/* BitmapProvider.Definition.getActualGlyphWidth: the last column with an opaque texel, plus one. */
+static int hf_actual_width(const HFProvider *p, int sx, int sy)
+{
+    int x, y;
+
+    for (x = p->cell_w - 1; x >= 0; x--) {
+        for (y = 0; y < p->cell_h; y++) {
+            int px = sx + x, py = sy + y;
+
+            if (px < p->img.width && py < p->img.height &&
+                p->img.rgba[((size_t)py * (size_t)p->img.width + (size_t)px) * 4U + 3U] != 0U) return x + 1;
+        }
+    }
+    return 0;
+}
+
+static int hf_unihex_dims(const HFProvider *p, int cp, const char *digits, size_t dl, uint32_t rows[16], int *left);
+
+static HFGlyph *hf_make(HFont *f, int cp)
+{
+    HFGlyph *g = calloc(1, sizeof(*g));
+    int i, k;
+
+    if (g == NULL) return NULL;
+    g->cp = cp;
+    g->tile = -1;
+    g->shadow = 1.0f;
+    g->bold = 1.0f;
+    for (i = 0; i < f->nprov; i++) {
+        HFProvider *p = &f->prov[i];
+
+        if (!hf_active(f, p)) continue;
+        if (p->kind == HFP_SPACE) {
+            for (k = 0; k < p->sp_n; k++) {
+                if (p->sp_cp[k] == cp) {
+                    g->kind = HFG_EMPTY;               /* EmptyGlyph */
+                    g->prov = i;
+                    g->advance = p->sp_adv[k];
+                    g->nodraw = 1;
+                    return g;
+                }
+            }
+        } else if (p->kind == HFP_BITMAP) {
+            int slot;
+
+            for (slot = 0; slot < p->gcols * p->grows; slot++) {
+                if (p->grid[slot] == cp && cp != 0) {
+                    int sx = (slot % p->gcols) * p->cell_w, sy = (slot / p->gcols) * p->cell_h;
+                    int actual = hf_actual_width(p, sx, sy);
+
+                    g->kind = HFG_BITMAP;
+                    g->prov = i;
+                    g->advance = (float)((int)(0.5f + (float)actual * p->scale) + 1);    /* BitmapProvider.Glyph */
+                    g->left = 0.0f;
+                    g->right = (float)p->cell_w * p->scale;
+                    g->up = 7.0f - (float)p->ascent;
+                    g->down = g->up + (float)p->cell_h * p->scale;
+                    g->sx = sx; g->sy = sy; g->sw = p->cell_w; g->sh = p->cell_h;
+                    g->nodraw = p->cell_w > 16 || p->cell_h > 16;
+                    return g;
+                }
+            }
+        } else if (p->kind == HFP_UNIHEX) {
+            const char *digits;
+            size_t dl = 0;
+
+            if (p->hex == NULL && !p->hex_tried) {
+                p->hex_tried = 1;
+                p->hex = hf_hex_load(p->hex_path);
+            }
+            digits = hf_hex_find(p->hex, cp, &dl);
+            if (digits != NULL) {
+                int left, width = hf_unihex_dims(p, cp, digits, dl, g->rows, &left);
+
+                if (width == 0) continue;
+                g->kind = HFG_UNIHEX;
+                g->prov = i;
+                g->uleft = left;
+                g->sw = width;
+                g->advance = (float)(g->sw / 2 + 1);       /* UnihexProvider.Glyph: width() / 2 + 1 */
+                g->shadow = 0.5f;
+                g->bold = 0.5f;
+                g->left = 0.0f;
+                g->right = (float)g->sw / 2.0f;            /* oversample 2 */
+                g->up = 0.0f;
+                g->down = 8.0f;
+                g->nodraw = g->sw < 1 || g->sw > 16;
+                return g;
+            }
+        }
+    }
+    g->kind = HFG_MISSING;                                 /* SpecialGlyphs.MISSING: a 5x8 box */
+    g->advance = 6.0f;
+    g->right = 5.0f;
+    g->down = 8.0f;
+    return g;
+}
+
+static HFGlyph *hf_get_locked(HFont *f, int cp)
+{
+    size_t i;
+
+    if (f->tabn * 2U >= f->tabcap) {
+        size_t cap = f->tabcap == 0U ? 512U : f->tabcap * 2U, k;
+        HFGlyph **t = calloc(cap, sizeof(*t));
+
+        if (t == NULL) return NULL;
+        for (k = 0; k < f->tabcap; k++) {
+            if (f->tab[k] != NULL) {
+                size_t j = ((size_t)(uint32_t)f->tab[k]->cp * 2654435761U) & (cap - 1U);
+
+                while (t[j] != NULL) j = (j + 1U) & (cap - 1U);
+                t[j] = f->tab[k];
+            }
+        }
+        free(f->tab);
+        f->tab = t;
+        f->tabcap = cap;
+    }
+    i = ((size_t)(uint32_t)cp * 2654435761U) & (f->tabcap - 1U);
+    while (f->tab[i] != NULL) {
+        if (f->tab[i]->cp == cp) return f->tab[i];
+        i = (i + 1U) & (f->tabcap - 1U);
+    }
+    f->tab[i] = hf_make(f, cp);
+    if (f->tab[i] != NULL) f->tabn++;
+    return f->tab[i];
+}
+
+static HFGlyph hf_none_glyph = { 0, HFG_MISSING, 0, 6.0f, 1.0f, 1.0f, 0.0f, 5.0f, 0.0f, 8.0f, 0, 0, 0, 0, 0,
+    {0}, -1, 0U, 0.0f, 0.0f, 0.0f, 0.0f, 1 };
+
+/* The glyph of a code point (never NULL: the missing glyph when no provider has it). */
+static const HFGlyph *hf_get(HFont *f, int cp)
+{
+    HFGlyph *g;
+
+    if (f == NULL) return &hf_none_glyph;
+    pthread_mutex_lock(&hf_mx);
+    g = hf_get_locked(f, cp);
+    pthread_mutex_unlock(&hf_mx);
+    return g != NULL ? g : &hf_none_glyph;
+}
+
+/* The width (columns) of the unihex bitmap of cp in provider p, after the size overrides;
+ * 0 when the bitmap is invalid. left gets the first column. */
+static int hf_unihex_dims(const HFProvider *p, int cp, const char *digits, size_t dl, uint32_t rows[16], int *left)
+{
+    int bits = hf_hex_rows(digits, dl, rows), l, r, o;
+
+    if (bits == 0) return 0;
+    hf_hex_dims(rows, bits, &l, &r);
+    for (o = 0; o < p->nov; o++) {         /* the first size override that covers the code point */
+        if (cp >= p->ov[o].from && cp <= p->ov[o].to) { l = p->ov[o].left; r = p->ov[o].right; break; }
+    }
+    *left = l;
+    return r - l + 1;
+}
+
+static void hf_width_add(HFont *f, int cp, float advance)
+{
+    int w = hf_ceil_width(advance);
+
+    if (f->nbyw[w] % 256 == 0) {
+        int *grown = realloc(f->byw[w], (size_t)(f->nbyw[w] + 256) * sizeof(int));
+
+        if (grown == NULL) return;
+        f->byw[w] = grown;
+    }
+    f->byw[w][f->nbyw[w]++] = cp;
+}
+
+/* FontSet.glyphsByWidth: the code points of the active providers by ceil(advance), each in
+ * the provider that has it first. Built when the first obfuscated text is drawn. */
+static void hf_build_widths(HFont *f)
+{
+    enum { SEEN = 8192 };
+    int *seen = calloc(SEEN, sizeof(int));          /* code points + 1 of the bitmap and space providers so far */
+    int i, k;
+
+    if (f->byw_built || seen == NULL) { free(seen); return; }
+    f->byw_built = 1;
+    for (i = 0; i < f->nprov; i++) {
+        HFProvider *p = &f->prov[i];
+
+        if (!hf_active(f, p)) continue;
+        if (p->kind == HFP_UNIHEX) {
+            size_t slot;
+
+            if (p->hex == NULL && !p->hex_tried) { p->hex_tried = 1; p->hex = hf_hex_load(p->hex_path); }
+            if (p->hex == NULL) continue;
+            for (slot = 0; slot < p->hex->cap; slot++) {
+                int cp, left, w, j;
+                uint32_t rows[16];
+                size_t dl = 0;
+                const char *digits;
+                int blocked = 0;
+
+                if (p->hex->key[slot] == 0U) continue;
+                cp = (int)p->hex->key[slot] - 1;
+                for (j = (cp * 31) & (SEEN - 1); seen[j] != 0; j = (j + 1) & (SEEN - 1)) if (seen[j] == cp + 1) { blocked = 1; break; }
+                for (k = 0; k < i && !blocked; k++) {
+                    const HFProvider *q = &f->prov[k];
+
+                    if (q->kind == HFP_UNIHEX && hf_active(f, q) && hf_hex_find(q->hex, cp, &dl) != NULL) blocked = 1;
+                }
+                if (blocked) continue;
+                digits = hf_hex_find(p->hex, cp, &dl);
+                w = digits != NULL ? hf_unihex_dims(p, cp, digits, dl, rows, &left) : 0;
+                if (w > 0) hf_width_add(f, cp, (float)(w / 2 + 1));
+            }
+        } else {
+            int n = p->kind == HFP_BITMAP ? p->gcols * p->grows : p->sp_n;
+
+            for (k = 0; k < n; k++) {
+                int cp = p->kind == HFP_BITMAP ? p->grid[k] : p->sp_cp[k], j;
+                const HFGlyph *g;
+
+                if (cp == 0) continue;
+                g = hf_get_locked(f, cp);
+                if (g == NULL || g->prov != i || g->kind == HFG_MISSING) continue;
+                hf_width_add(f, cp, g->advance);
+                for (j = (cp * 31) & (SEEN - 1); seen[j] != 0; j = (j + 1) & (SEEN - 1)) {}
+                seen[j] = cp + 1;
+            }
+        }
+    }
+    free(seen);
+}
+
+/* FontSet.getRandomGlyph: a code point of the same ceil(advance) as c, picked by h. */
+static int hf_random_of_width(HFont *f, int c, uint32_t h)
+{
+    const HFGlyph *g;
+    int w, cp = c;
+
+    if (f == NULL) return c;
+    pthread_mutex_lock(&hf_mx);
+    g = hf_get_locked(f, c);
+    w = g != NULL ? hf_ceil_width(g->advance) : 0;
+    hf_build_widths(f);
+    if (f->nbyw[w] > 0) cp = f->byw[w][h % (uint32_t)f->nbyw[w]];
+    pthread_mutex_unlock(&hf_mx);
+    return cp;
+}
+
+/* ---- the glyph pool in the HUD atlas ---- */
+
+static struct {
+    HMesher *m;
+    int ready, failed;
+    int cx, cy, cw, ch;           /* the cells of the pool */
+    int ntiles, next;
+    unsigned epoch;
+    int *dirty;
+    int ndirty;
+} hf_pool;
+
+static int hf_pool_ensure(HMesher *m)
+{
+    static const int try_w[4] = { ATLAS_CELLS, 64, 32, 16 }, try_h[4] = { 24, 24, 16, 8 };
+    int i;
+
+    if (hf_pool.m == m && hf_pool.ready) return 1;
+    if (hf_pool.m == m && hf_pool.failed) return 0;
+    free(hf_pool.dirty);
+    memset(&hf_pool, 0, sizeof(hf_pool));
+    hf_pool.m = m;
+    hf_pool.epoch = 1U;
+    for (i = 0; i < 4; i++) {
+        if (atlas_place(m, try_w[i], try_h[i], &hf_pool.cx, &hf_pool.cy)) {
+            hf_pool.cw = try_w[i];
+            hf_pool.ch = try_h[i];
+            hf_pool.ntiles = try_w[i] * try_h[i];
+            hf_pool.dirty = malloc((size_t)hf_pool.ntiles * sizeof(int));
+            if (hf_pool.dirty == NULL) { hf_pool.failed = 1; return 0; }
+            if ((hf_pool.cy + hf_pool.ch) * 16 > m->used_height) m->used_height = (hf_pool.cy + hf_pool.ch) * 16;
+            m->version++;
+            hf_pool.ready = 1;
+            return 1;
+        }
+    }
+    hf_pool.failed = 1;
+    return 0;
+}
+
+/* The tiles written since the last call, as atlas pixel positions (x, y of the 16x16 tile);
+ * the Metal side copies their texels to the GPU. At most cap tiles; the rest stay pending. */
+__attribute__((unused)) static int hf_take_dirty(HMesher *m, int *xy, int cap)
+{
+    int n, i;
+
+    pthread_mutex_lock(&hf_mx);
+    if (hf_pool.m != m || !hf_pool.ready) { pthread_mutex_unlock(&hf_mx); return 0; }
+    n = hf_pool.ndirty < cap ? hf_pool.ndirty : cap;
+    for (i = 0; i < n; i++) {
+        int t = hf_pool.dirty[i];
+
+        xy[i * 2] = (hf_pool.cx + t % hf_pool.cw) * 16;
+        xy[i * 2 + 1] = (hf_pool.cy + t / hf_pool.cw) * 16;
+    }
+    memmove(hf_pool.dirty, hf_pool.dirty + n, (size_t)(hf_pool.ndirty - n) * sizeof(int));
+    hf_pool.ndirty -= n;
+    pthread_mutex_unlock(&hf_mx);
+    return n;
+}
+
+/* Puts the pixels of the glyph into a pool tile (FontTexture.add + GlyphBitmap.upload); 1 when
+ * the glyph has a tile. Called with hf_mx held, from a draw that holds the mesher lock. */
+static int hf_bake_locked(HFont *f, HFGlyph *g)
+{
+    HMesher *m = hud_mesher;
+    uint8_t *t;
+    int ox, oy, x, y, w, h;
+
+    if (g->nodraw || m == NULL || !hf_pool_ensure(m)) return 0;
+    if (g->tile >= 0 && g->epoch == hf_pool.epoch) return 1;
+    if (hf_pool.next >= hf_pool.ntiles) {                  /* full: start over, the glyphs bake again */
+        hf_pool.epoch++;
+        hf_pool.next = 0;
+        hf_pool.ndirty = 0;
+    }
+    g->tile = hf_pool.next++;
+    g->epoch = hf_pool.epoch;
+    ox = (hf_pool.cx + g->tile % hf_pool.cw) * 16;
+    oy = (hf_pool.cy + g->tile / hf_pool.cw) * 16;
+    for (y = 0; y < 16; y++) {
+        for (x = 0; x < 16; x++) {
+            t = m->atlas + ((size_t)(oy + y) * ATLAS_SIZE + (size_t)(ox + x)) * 4U;
+            t[0] = t[1] = t[2] = 255U;
+            t[3] = 0U;
+        }
+    }
+    if (g->kind == HFG_BITMAP) {
+        const HFProvider *p = &f->prov[g->prov];
+
+        w = g->sw; h = g->sh;
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                int px = g->sx + x, py = g->sy + y;
+
+                if (px < p->img.width && py < p->img.height) {
+                    memcpy(m->atlas + ((size_t)(oy + y) * ATLAS_SIZE + (size_t)(ox + x)) * 4U,
+                        p->img.rgba + ((size_t)py * (size_t)p->img.width + (size_t)px) * 4U, 4U);
+                }
+            }
+        }
+    } else if (g->kind == HFG_UNIHEX) {
+        w = g->sw; h = 16;
+        for (y = 0; y < 16; y++) {
+            for (x = 0; x < w; x++) {
+                int bit = 31 - (g->uleft + x);              /* UnihexProvider.unpackBitsToBytes */
+
+                if (bit >= 0 && bit < 32 && ((g->rows[y] >> bit) & 1U) != 0U) {
+                    m->atlas[((size_t)(oy + y) * ATLAS_SIZE + (size_t)(ox + x)) * 4U + 3U] = 255U;
+                }
+            }
+        }
+    } else {                                               /* the missing glyph: a box of 5x8 */
+        w = 5; h = 8;
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                if (x == 0 || x == 4 || y == 0 || y == 7) {
+                    m->atlas[((size_t)(oy + y) * ATLAS_SIZE + (size_t)(ox + x)) * 4U + 3U] = 255U;
+                }
+            }
+        }
+    }
+    g->u0 = ((float)ox + 0.01f) / (float)ATLAS_SIZE;
+    g->v0 = ((float)oy + 0.01f) / (float)ATLAS_SIZE;
+    g->u1 = ((float)(ox + w) - 0.01f) / (float)ATLAS_SIZE;
+    g->v1 = ((float)(oy + h) - 0.01f) / (float)ATLAS_SIZE;
+    hf_pool.dirty[hf_pool.ndirty++] = g->tile;
+    return 1;
+}
+
+/* BakedSheetGlyph.render: the quad of glyph g with its pen at (x, y) (top of the line), in GUI
+ * pixels. italic shears the quad (shearTop and shearBottom), bold adds 0.1 of thickness all around. */
+static void hf_emit(HFont *f, const HFGlyph *cg, float x, float y, uint32_t argb, int italic, int bold)
+{
+    HFGlyph *g = (HFGlyph *)(uintptr_t)cg;
+    float x0, x1, y0, y1, s0 = 0.0f, s1 = 0.0f, et = bold ? 0.1f : 0.0f;
+    float u0, v0, u1, v1;
+
+    if (f == NULL || g == &hf_none_glyph || g->nodraw) return;
+    pthread_mutex_lock(&hf_mx);
+    if (!hf_bake_locked(f, g)) { pthread_mutex_unlock(&hf_mx); return; }
+    u0 = g->u0; v0 = g->v0; u1 = g->u1; v1 = g->v1;
+    pthread_mutex_unlock(&hf_mx);
+    x0 = x + g->left; x1 = x + g->right;
+    y0 = y + g->up; y1 = y + g->down;
+    if (hud_clip_on) { hud_quad(x0 - et, y0 - et, x1 + et, y1 + et, u0, v0, u1, v1, argb); return; }    /* inside a scissored list */
+    if (italic) { s0 = 1.0f - 0.25f * g->up; s1 = 1.0f - 0.25f * g->down; }
+    hud_vert(x0 + s0 - et, y0 - et, 0.0f, u0, v0, argb);
+    hud_vert(x0 + s1 - et, y1 + et, 0.0f, u0, v1, argb);
+    hud_vert(x1 + s1 + et, y1 + et, 0.0f, u1, v1, argb);
+    hud_vert(x1 + s0 + et, y0 - et, 0.0f, u1, v0, argb);
+}
+
+/* ---- the default font of the HUD ---- */
+
+static HFont *hf_default;
 static int hud_font_ready;
+static int hf_opt_uniform, hf_opt_jp;     /* the font options of the game (Options.forceUnicodeFont, japaneseGlyphVariants) */
+
+static HFont *hf_cur(void)
+{
+    const char *root = hud_mesher != NULL ? hud_mesher->root : NULL;
+
+    if (root == NULL) return hf_default;
+    if (hf_default != NULL && strcmp(hf_default->root, root) == 0 && hf_default->opt_uniform == hf_opt_uniform &&
+            hf_default->opt_jp == hf_opt_jp) return hf_default;
+    pthread_mutex_lock(&hf_mx);
+    if (hf_default != NULL && strcmp(hf_default->root, root) == 0 && hf_default->opt_uniform == hf_opt_uniform &&
+            hf_default->opt_jp == hf_opt_jp) { pthread_mutex_unlock(&hf_mx); return hf_default; }
+    hf_close(hf_default);
+    hf_default = hf_open(root, "default", hf_opt_uniform, hf_opt_jp);
+    hud_font_ready = 0;
+    pthread_mutex_unlock(&hf_mx);
+    return hf_default;
+}
 
 static void hud_font_init(void)
 {
-    Sprite *s;
-    int c, x, y;
+    HFont *f = hf_cur();
+    int i;
 
     if (hud_font_ready) return;
-    s = get_sprite(hud_mesher, "font/ascii");
-    if (s == NULL || s->w < 128 || s->h < 128) return;
-    for (c = 0; c < 128; c++) {
-        int cx = (c & 15) * 8, cy = (c >> 4) * 8, last = -1;
+    for (i = 0; f != NULL && i < f->nprov; i++) if (f->prov[i].kind == HFP_BITMAP) hud_font_ready = 1;
+}
 
-        for (x = 0; x < 8; x++) {
-            for (y = 0; y < 8; y++) {
-                const uint8_t *p = hud_mesher->atlas +
-                    ((size_t)(s->y + cy + y) * ATLAS_SIZE + (size_t)(s->x + cx + x)) * 4U;
-
-                if (p[3] > 0U) last = x;
-            }
-        }
-        hud_glyph_w[c] = (uint8_t)(last + 1);
-    }
-    hud_font_ready = 1;
+/* GlyphInfo.getAdvance of a code point (plain, not bold). */
+static float hud_glyph_advance_f(int c)
+{
+    return hf_get(hf_cur(), c)->advance;
 }
 
 static int hud_glyph_advance(int c)
 {
-    if (c == ' ') return 4;
-    if (c < 32 || c > 126) c = '?';
-    return (int)hud_glyph_w[c] + 1;
+    return (int)hud_glyph_advance_f(c);
 }
 
+/* The next code point of a UTF-8 string (0 at the end); a malformed sequence is U+FFFD. */
 static int hud_next_char(const char **s)
 {
     const unsigned char *p = (const unsigned char *)*s;
-    int c = *p;
+    int c, n;
 
-    if (c == 0) return 0;
-    *s += 1;
-    if (c < 0x80) return c;
-    while ((*(const unsigned char *)*s & 0xC0U) == 0x80U) *s += 1;
-    return '?';
+    if (*p == 0U) return 0;
+    for (n = 1; n < 6 && p[n] != 0U; n++) {}
+    n = hf_utf8(p, (size_t)n, &c);
+    *s += n;
+    return c == 0 ? 0xFFFD : c;
 }
 
 static int hud_text_width(const char *s)
 {
-    int w = 0, c;
+    float w = 0.0f;
+    int c;
 
     hud_font_init();
-    while ((c = hud_next_char(&s)) != 0) w += hud_glyph_advance(c);
-    return w;
+    while ((c = hud_next_char(&s)) != 0) w += hud_glyph_advance_f(c);
+    return (int)ceilf(w);
 }
 
 static uint32_t hud_scale_rgb(uint32_t argb, float f)
@@ -4331,27 +5311,27 @@ static uint32_t hud_scale_rgb(uint32_t argb, float f)
 
 /* The one text entry point of the HUD: draws string at (x, y) in GUI pixels,
  * top-left of the line. color is ARGB (alpha 0 is taken as opaque); shadow
- * draws the vanilla drop shadow (one pixel, a quarter of the brightness). */
+ * draws the vanilla drop shadow (the glyph's shadow offset, a quarter of the brightness). */
 static void hud_draw_text(int x, int y, const char *string, uint32_t color, int shadow)
 {
+    HFont *f;
     const char *p;
     int pass, c;
 
     hud_font_init();
+    f = hf_cur();
     if ((color & 0xFF000000U) == 0U) color |= 0xFF000000U;
     for (pass = shadow ? 0 : 1; pass < 2; pass++) {
-        int cx = x + (pass == 0 ? 1 : 0), cy = y + (pass == 0 ? 1 : 0);
+        float cx = (float)x;
         uint32_t col = pass == 0 ? hud_scale_rgb(color, 0.25f) : color;
 
         p = string;
         while ((c = hud_next_char(&p)) != 0) {
-            int g = (c < 32 || c > 126) ? '?' : c;
+            const HFGlyph *g = hf_get(f, c);                    /* Font.StringRenderOutput.accept */
+            float off = pass == 0 ? g->shadow : 0.0f;
 
-            if (c != ' ' && hud_glyph_w[g] > 0U) {
-                hud_blit_sub("font/ascii", (float)cx, (float)cy, (float)hud_glyph_w[g], 8.0f,
-                    (float)((g & 15) * 8), (float)((g >> 4) * 8), (float)hud_glyph_w[g], 8.0f, col);
-            }
-            cx += hud_glyph_advance(c);
+            if (c != ' ') hf_emit(f, g, cx + off, (float)y + off, col, 0, 0);
+            cx += g->advance;
         }
     }
 }
@@ -6379,9 +7359,12 @@ static void hc_text_plain_set(HcText *t, const char *s, HcStyle st)
 
 /* ---- widths and wrapping ---- */
 
-static int hc_char_adv(int c, uint8_t fl)
+/* GlyphInfo.getAdvance(bold): the advance of the glyph, plus its bold offset (1, or 0.5 for unihex). */
+static float hc_char_adv(int c, uint8_t fl)
 {
-    return hud_glyph_advance(c) + ((fl & HC_BOLD) != 0U ? 1 : 0);
+    const HFGlyph *g = hf_get(hf_cur(), c);
+
+    return g->advance + ((fl & HC_BOLD) != 0U ? g->bold : 0.0f);
 }
 
 static const HcSpan *hc_span_at(const HcText *t, int byte)
@@ -6396,7 +7379,8 @@ static const HcSpan *hc_span_at(const HcText *t, int byte)
 
 static int hc_text_width_range(const HcText *t, int from, int to)
 {
-    int w = 0, i = from;
+    float w = 0.0f;
+    int i = from;
 
     hud_font_init();
     while (i < to) {
@@ -6407,7 +7391,7 @@ static int hc_text_width_range(const HcText *t, int from, int to)
         w += hc_char_adv(c, sp != NULL ? sp->fl : 0U);
         i = (int)(p - t->s);
     }
-    return w;
+    return (int)ceilf(w);            /* Font.width: Mth.ceil of the splitter's width */
 }
 
 /* Font.width(Component) */
@@ -6468,19 +7452,21 @@ static void hc_wrap(const HcText *t, int maxw, int indent, HcLines *out)
     if (maxw < 1) maxw = 1;
     hud_font_init();
     while (start < len) {
-        int i = start, w = 0, last_space = -1, had_nz = 0, brk = -1;
+        int i = start, last_space = -1, had_nz = 0, brk = -1;
+        float w = 0.0f;
 
         while (i < len) {
             const char *p = t->s + i;
             const HcSpan *sp = hc_span_at(t, i);
-            int c = hud_next_char(&p), adv, next = (int)(p - t->s);
+            int c = hud_next_char(&p), next = (int)(p - t->s);
+            float adv;
 
             if (c == '\n') { brk = i; break; }
             if (c == ' ') last_space = i;
             adv = hc_char_adv(c, sp != NULL ? sp->fl : 0U);
             w += adv;
-            if (!had_nz || !(w > maxw)) {
-                if (adv != 0) had_nz = 1;
+            if (!had_nz || !(w > (float)maxw)) {
+                if (adv != 0.0f) had_nz = 1;
                 i = next;
                 continue;
             }
@@ -6516,53 +7502,30 @@ static void hc_wrap(const HcText *t, int maxw, int indent, HcLines *out)
 
 static uint32_t hc_obf_seed;     /* changes every frame: ObfuscatedFont picks a new glyph each time */
 
-static void hc_glyph(int g, float x, float y, uint32_t argb, int italic)
-{
-    Sprite *s = get_sprite(hud_mesher, "font/ascii");
-    float w, h, du, dv, u0, u1, v0, v1, gw = (float)hud_glyph_w[g];
-    float st = italic ? 1.0f : 0.0f, sb = italic ? -1.0f : 0.0f;   /* BakedSheetGlyph.shearTop/Bottom for a glyph 0..8 */
-
-    if (s == NULL) return;
-    w = (float)s->w; h = (float)s->h;
-    du = s->u1 - s->u0; dv = s->v1 - s->v0;
-    u0 = s->u0 + (float)((g & 15) * 8) / w * du;
-    u1 = s->u0 + ((float)((g & 15) * 8) + gw) / w * du;
-    v0 = s->v0 + (float)((g >> 4) * 8) / h * dv;
-    v1 = s->v0 + (float)((g >> 4) * 8 + 8) / h * dv;
-    if (hud_clip_on) { hud_quad(x, y, x + gw, y + 8.0f, u0, v0, u1, v1, argb); return; }    /* inside a scissored list */
-    hud_vert(x + st, y, 0.0f, u0, v0, argb);
-    hud_vert(x + sb, y + 8.0f, 0.0f, u0, v1, argb);
-    hud_vert(x + gw + sb, y + 8.0f, 0.0f, u1, v1, argb);
-    hud_vert(x + gw + st, y, 0.0f, u1, v0, argb);
-}
-
-/* A glyph of the same advance as c, picked from the frame seed and the position. */
+/* A glyph of the same ceil(advance) as c, picked from the frame seed and the position
+ * (FontSet.getRandomGlyph: any glyph of the font, the unifont ones too). */
 static int hc_obfuscated(int c, int pos)
 {
-    int cand[96], n = 0, g, adv = hud_glyph_advance(c);
+    uint32_t h = hc_obf_seed + (uint32_t)pos * 2654435761U;
 
-    for (g = 33; g < 127; g++) if (hud_glyph_w[g] > 0U && hud_glyph_advance(g) == adv) cand[n++] = g;
-    if (n == 0) return c;
-    {
-        uint32_t h = hc_obf_seed + (uint32_t)pos * 2654435761U;
-
-        h ^= h >> 16; h *= 0x7feb352dU; h ^= h >> 15; h *= 0x846ca68bU; h ^= h >> 16;
-        return cand[h % (uint32_t)n];
-    }
+    h ^= h >> 16; h *= 0x7feb352dU; h ^= h >> 15; h *= 0x846ca68bU; h ^= h >> 16;
+    return hf_random_of_width(hf_cur(), c, h);
 }
 
 /* Font.drawInBatch of a styled text at (x, y), the top-left of the line, in GUI pixels.
- * alpha 0..255 multiplies the text; the shadow is a quarter of the brightness one pixel
- * down and right. Bold draws a glyph twice one pixel apart, italic shears the glyph,
- * underline and strikethrough are bars (Font.StringRenderOutput). */
+ * alpha 0..255 multiplies the text; the shadow is a quarter of the brightness, one shadow
+ * offset of the glyph down and right. Bold draws a glyph twice, one bold offset apart, italic
+ * shears the glyph, underline and strikethrough are bars (Font.StringRenderOutput). */
 static void hc_draw_text(int x, int y, const HcText *t, int alpha, int shadow)
 {
+    HFont *font;
     int pass;
 
     hud_font_init();
+    font = hf_cur();
     if (t->s == NULL || alpha < 4) return;
     for (pass = shadow ? 0 : 1; pass < 2; pass++) {
-        float off = pass == 0 ? 1.0f : 0.0f, cx = (float)x;
+        float cx = (float)x;
         int i = 0;
 
         while (i < t->len) {
@@ -6571,22 +7534,25 @@ static void hc_draw_text(int x, int y, const HcText *t, int alpha, int shadow)
             uint8_t fl = sp != NULL ? sp->fl : 0U;
             uint32_t rgb = sp != NULL && sp->color != HC_NOCOLOR ? sp->color : 0xFFFFFFU;
             uint32_t col = ((uint32_t)alpha << 24) | rgb;
-            int c = hud_next_char(&p), adv = hc_char_adv(c, fl), g = (c < 32 || c > 126) ? '?' : c;
+            int c = hud_next_char(&p), italic = (fl & HC_ITALIC) != 0U, bold = (fl & HC_BOLD) != 0U;
+            const HFGlyph *g = hf_get(font, c), *dg = g;
+            float adv = g->advance + (bold ? g->bold : 0.0f);
+            float off = pass == 0 ? g->shadow : 0.0f;
             float x0 = i == 0 ? cx - 1.0f : cx;
 
             if (pass == 0) col = hud_scale_rgb(col, 0.25f);
-            if ((fl & HC_OBFUSCATED) != 0U && c != ' ') g = hc_obfuscated(g, i);
-            if (c != ' ' && hud_glyph_w[g] > 0U) {
-                hc_glyph(g, cx + off, (float)y + off, col, (fl & HC_ITALIC) != 0U);
-                if ((fl & HC_BOLD) != 0U) hc_glyph(g, cx + off + 1.0f, (float)y + off, col, (fl & HC_ITALIC) != 0U);
+            if ((fl & HC_OBFUSCATED) != 0U && c != ' ') dg = hf_get(font, hc_obfuscated(c, i));
+            if (c != ' ') {
+                hf_emit(font, dg, cx + off, (float)y + off, col, italic, bold);
+                if (bold) hf_emit(font, dg, cx + off + g->bold, (float)y + off, col, italic, 1);
             }
             if ((fl & HC_STRIKE) != 0U) {
-                hud_fill(x0 + off, (float)y + 3.5f + off, cx + (float)adv + off, (float)y + 4.5f + off, col);
+                hud_fill(x0 + off, (float)y + 3.5f + off, cx + adv + off, (float)y + 4.5f + off, col);
             }
             if ((fl & HC_UNDERLINE) != 0U) {
-                hud_fill(x0 + off, (float)y + 8.0f + off, cx + (float)adv + off, (float)y + 9.0f + off, col);
+                hud_fill(x0 + off, (float)y + 8.0f + off, cx + adv + off, (float)y + 9.0f + off, col);
             }
-            cx += (float)adv;
+            cx += adv;
             i = (int)(p - t->s);
         }
     }
@@ -6907,17 +7873,18 @@ static void hc_edit_delete(HcEdit *e, int dir, int word)
 
 static int hc_plain_width(const char *s, int n)
 {
-    int w = 0, i = 0;
+    float w = 0.0f;
+    int i = 0;
 
     hud_font_init();
     while (i < n) {
         const char *p = s + i;
         int c = hud_next_char(&p);
 
-        w += hud_glyph_advance(c);
+        w += hud_glyph_advance_f(c);
         i = (int)(p - s);
     }
-    return w;
+    return (int)ceilf(w);
 }
 
 #define HC_EDIT_COLOR 0xFFE0E0E0U       /* EditBox.textColor */
@@ -26427,6 +27394,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
              drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb;
 - (int)runScreenshot;
 - (void)uploadAtlas:(id<MTLCommandBuffer>)cb;
+- (void)uploadGlyphs:(id<MTLCommandBuffer>)cb;
 - (int)runAudit;
 - (BOOL)skSetup:(id<MTLLibrary>)lib;
 - (void)skTick;
@@ -26746,6 +27714,7 @@ static char **g_argv;
     pthread_mutex_unlock(&mesher->lock);
     cb = [queue commandBuffer];
     [self uploadAtlas:cb];
+    [self uploadGlyphs:cb];
     enc = [cb renderCommandEncoderWithDescriptor:pass];
     nm = hudMain.n;
     {
@@ -28655,6 +29624,43 @@ static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
     atlasUploaded = version;
 }
 
+/* The font glyphs baked since the last frame (hf_bake_locked puts them into 16x16 tiles of the pool
+ * in the atlas): only those tiles go to the GPU, level 0 (the HUD samples without mips). A full
+ * atlas upload that happened first already carries them, writing them again does no harm. */
+- (void)uploadGlyphs:(id<MTLCommandBuffer>)cb
+{
+    enum { MAXT = 4096 };
+    int xy[MAXT * 2], n, i, y;
+    uint8_t *pack;
+    id<MTLBuffer> staging;
+    id<MTLBlitCommandEncoder> blit;
+
+    if (pthread_mutex_trylock(&mesher->lock) != 0) return;
+    n = hf_take_dirty(mesher, xy, MAXT);
+    if (n == 0) { pthread_mutex_unlock(&mesher->lock); return; }
+    pack = (uint8_t *)malloc((size_t)n * 1024U);
+    if (pack != NULL) {
+        for (i = 0; i < n; i++) {
+            for (y = 0; y < 16; y++) {
+                memcpy(pack + (size_t)i * 1024U + (size_t)y * 64U,
+                    mesher->atlas + ((size_t)(xy[i * 2 + 1] + y) * ATLAS_SIZE + (size_t)xy[i * 2]) * 4U, 64U);
+            }
+        }
+    }
+    pthread_mutex_unlock(&mesher->lock);
+    if (pack == NULL) return;
+    staging = [device newBufferWithBytes:pack length:(NSUInteger)n * 1024U options:MTLResourceStorageModeShared];
+    free(pack);
+    blit = [cb blitCommandEncoder];
+    for (i = 0; i < n; i++) {
+        [blit copyFromBuffer:staging sourceOffset:(NSUInteger)i * 1024U sourceBytesPerRow:64
+            sourceBytesPerImage:1024 sourceSize:MTLSizeMake(16, 16, 1)
+            toTexture:atlasTexture destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake((NSUInteger)xy[i * 2], (NSUInteger)xy[i * 2 + 1], 0)];
+    }
+    [blit endEncoding];
+}
+
 static void frustum_planes(const float *m, float planes[6][4])
 {
     /* rows of the column-major view-projection; Metal clip z is 0..1 */
@@ -30528,6 +31534,7 @@ static int item_id_by_name(const char *name)
     [self buildHudWidth:w height:h];
     cb = [queue commandBuffer];
     [self uploadAtlas:cb];
+    [self uploadGlyphs:cb];
     [self uploadAnimations:cb];
     [self installResults];
     [self renderToPass:pass width:w height:h drawable:drawable commandBuffer:cb];
