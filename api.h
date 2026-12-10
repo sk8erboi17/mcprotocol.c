@@ -3260,6 +3260,10 @@ int32_t mc_world_motion_blocking_height(const McWorld *world, int32_t x,
  * maxZ, move the wanted movement, out the movement the block collision shapes allow. */
 bool mc_world_collide_box(const McWorld *world, const double box[6], const double move[3],
     double out[3]);
+/* BlockState.getShape (the outline shape, without the block offset) of a 26.3 block state as its
+ * VoxelShape.forAllBoxes boxes (minX minY minZ maxX maxY maxZ in the block): up to capacity boxes are
+ * written, the number written is returned (0 for an empty shape or a state without physics). */
+size_t mc_block_state_outline_boxes(int32_t state_id, double boxes[][6], size_t capacity);
 bool mc_world_light_update(McWorld *world, McError *error);
 bool mc_world_set_sky_light(McWorld *world, bool has_sky_light,
     McError *error);

@@ -98286,6 +98286,30 @@ bool mc_world_collide_box(const McWorld *world, const double box[6], const doubl
     return true;
 }
 
+size_t mc_block_state_outline_boxes(int32_t state_id, double boxes[][6], size_t capacity)
+{
+    const Mc777BlockPhys *phys = mc777_block_phys(state_id);
+    Mc777Shape shape;
+    Mc777AabbList list;
+    size_t count, index;
+
+    if (phys == NULL || boxes == NULL || capacity == 0U) return 0U;
+    if (!mc777_world_shape(phys->outline_shape, &shape)) return 0U;
+    memset(&list, 0, sizeof(list));
+    if (!mc777_shape_to_aabbs(&shape, &list)) {
+        mc777_aabb_list_free(&list);
+        return 0U;
+    }
+    count = list.count < capacity ? list.count : capacity;
+    for (index = 0U; index < count; ++index) {
+        boxes[index][0] = list.items[index].min_x; boxes[index][1] = list.items[index].min_y;
+        boxes[index][2] = list.items[index].min_z; boxes[index][3] = list.items[index].max_x;
+        boxes[index][4] = list.items[index].max_y; boxes[index][5] = list.items[index].max_z;
+    }
+    mc777_aabb_list_free(&list);
+    return count;
+}
+
 bool mc_world_light_update(McWorld *world, McError *error)
 {
     mc_error_clear(error);

@@ -6,6 +6,7 @@ mc776_play_serverbound_use_item_encode
 mc_attribute_iterator_next
 mc_backend_name
 mc_block_change_iterator_next
+mc_block_state_outline_boxes
 mc_canonical_header_init
 mc_chunk_bulk_iterator_init
 mc_chunk_bulk_iterator_next
