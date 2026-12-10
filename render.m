@@ -15932,7 +15932,7 @@ static const char *assets_find(const char *arg)
     size_t skCloudQuads;
     int skCloudCx, skCloudCz, skCloudRel;
     id<MTLRenderPipelineState> psSkyC, psSkyCAdd, psSkyT, psSkyTAdd, psCloud, psCloudDepth;
-    id<MTLDepthStencilState> dsLessEqual;
+    id<MTLDepthStencilState> dsGreaterEqual;
     id<MTLSamplerState> samplerRepeat;
 
     /* the chat region: log, input, pause menu, player list (HUD CHAT) */
@@ -16184,7 +16184,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     }
     if (![self skSetup:lib]) return NO;
     dd = [[MTLDepthStencilDescriptor alloc] init];
-    dd.depthCompareFunction = MTLCompareFunctionLess;
+    /* reversed Z: the projection maps the near plane to 1 and the far plane to 0 and the depth buffer
+     * is cleared to 0, so a float depth keeps its precision far from the camera (a fire plane 0.01/16
+     * in front of a wall z-fought at 20 blocks with the standard mapping) */
+    dd.depthCompareFunction = MTLCompareFunctionGreater;
     dd.depthWriteEnabled = YES;
     dsWrite = [device newDepthStencilStateWithDescriptor:dd];
     dd.depthWriteEnabled = NO;
@@ -16621,9 +16624,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     if (psSkyC == nil || psSkyCAdd == nil || psSkyT == nil || psSkyTAdd == nil || psCloud == nil || psCloudDepth == nil) {
         return NO;
     }
-    dd.depthCompareFunction = MTLCompareFunctionLessEqual;
+    dd.depthCompareFunction = MTLCompareFunctionGreaterEqual;
     dd.depthWriteEnabled = NO;
-    dsLessEqual = [device newDepthStencilStateWithDescriptor:dd];
+    dsGreaterEqual = [device newDepthStencilStateWithDescriptor:dd];
     sd.minFilter = MTLSamplerMinMagFilterNearest;
     sd.magFilter = MTLSamplerMinMagFilterNearest;
     sd.sAddressMode = MTLSamplerAddressModeRepeat;
@@ -16941,7 +16944,7 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
     [enc setFragmentBytes:&cu length:sizeof(cu) atIndex:1];
     for (int pass_i = 0; pass_i < 2; pass_i++) {
         [enc setRenderPipelineState:pass_i == 0 ? psCloudDepth : psCloud];
-        [enc setDepthStencilState:pass_i == 0 ? dsWrite : dsLessEqual];
+        [enc setDepthStencilState:pass_i == 0 ? dsWrite : dsGreaterEqual];
         for (q = 0; q < total; q += MAX_QUADS_PER_DRAW) {
             size_t cnt = total - q < MAX_QUADS_PER_DRAW ? total - q : MAX_QUADS_PER_DRAW;
 
@@ -17503,9 +17506,9 @@ static int cmp_far_first(const void *a, const void *b)
     memset(proj, 0, sizeof(proj));
     proj[0] = f / aspect;
     proj[5] = f;
-    proj[10] = farz / (nearz - farz);
+    proj[10] = nearz / (farz - nearz);     /* reversed Z: near maps to 1, far to 0 */
     proj[11] = -1.0f;
-    proj[14] = nearz * farz / (nearz - farz);
+    proj[14] = nearz * farz / (farz - nearz);
     memset(viewm, 0, sizeof(viewm));
     viewm[0] = right[0]; viewm[1] = up[0]; viewm[2] = -fwd[0];
     viewm[4] = right[1]; viewm[5] = up[1]; viewm[6] = -fwd[1];
@@ -18986,7 +18989,7 @@ static int item_id_by_name(const char *name)
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     pass.depthAttachment.texture = depth;
     pass.depthAttachment.loadAction = MTLLoadActionClear;
-    pass.depthAttachment.clearDepth = 1.0;
+    pass.depthAttachment.clearDepth = 0.0;
     pass.depthAttachment.storeAction = MTLStoreActionDontCare;
     double measureStart = 0.0;
     BOOL measuring = NO;
@@ -19527,6 +19530,7 @@ int main(int argc, char **argv)
             view.engine = engine;
             view.colorPixelFormat = engine->colorFormat;
             view.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
+            view.clearDepth = 0.0;
             view.clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
             view.delegate = engine;
             view.preferredFramesPerSecond = 120;
