@@ -98243,6 +98243,31 @@ int32_t mc_world_motion_blocking_height(const McWorld *world, int32_t x,
     return world->min_y;
 }
 
+/* Particle.move's collision: Entity.collideBoundingBox with CollisionContext.positionContext(y) and no
+ * entities. box is minX minY minZ maxX maxY maxZ, move the wanted movement, out the allowed one. */
+bool mc_world_collide_box(const McWorld *world, const double box[6], const double move[3],
+    double out[3])
+{
+    Mc777CollisionContext context;
+    Mc777ShapeList colliders;
+    Mc777Aabb aabb;
+    Mc777Vec3 movement, result;
+
+    if (world == NULL || box == NULL || move == NULL || out == NULL) return false;
+    aabb = (Mc777Aabb){box[0], box[1], box[2], box[3], box[4], box[5]};
+    movement = mc777_move_vec3(move[0], move[1], move[2]);
+    context = mc777_collision_context_empty();
+    context.is_entity = true;
+    context.entity_bottom = box[1];
+    memset(&colliders, 0, sizeof(colliders));
+    (void)mc777_world_get_block_collisions(world, &context,
+        mc777_aabb_expand_towards(aabb, movement), &colliders);
+    result = mc777_entity_collide_with_shapes(movement, aabb, &colliders);
+    mc777_shape_list_free(&colliders);
+    out[0] = result.x; out[1] = result.y; out[2] = result.z;
+    return true;
+}
+
 bool mc_world_light_update(McWorld *world, McError *error)
 {
     mc_error_clear(error);

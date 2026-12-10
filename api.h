@@ -49,16 +49,14 @@ extern "C" {
  * thread. mc_client_disconnect() is the sole operation intended to interrupt a
  * running client from another thread. */
 
-/* ============================================================
- * LOW LEVEL
+/* ===================================================== * LOW LEVEL
  *
  * Everything from here to the MEDIUM LEVEL banner is the LOW level: wire
  * framing, codecs, typed packets, replay and the client lifecycle for every
  * supported release. LOW never simulates the game; MEDIUM below builds on it.
  * ============================================================ */
 
-/* ============================================================
- * PUBLIC TYPES
+/* ===================================================== * PUBLIC TYPES
  * ============================================================ */
 
 typedef struct McClient McClient;
@@ -89,8 +87,7 @@ typedef enum {
 } McPacketDirection;
 
 
-/* ============================================================
- * ERROR MODEL / DECODE POLICY
+/* ===================================================== * ERROR MODEL / DECODE POLICY
  * ============================================================ */
 
 /* Error codes are stable machine-readable identifiers. Diagnostic strings may
@@ -199,8 +196,7 @@ typedef struct {
 } McHandshake;
 
 
-/* ============================================================
- * PROTOCOL PROFILES / PACKET REGISTRY
+/* ===================================================== * PROTOCOL PROFILES / PACKET REGISTRY
  * ============================================================ */
 
 /* The returned protocol array and all catalog names are immutable and live for
@@ -246,8 +242,7 @@ int32_t mc_packet_id(int protocol, McState state,
     McPacketDirection direction, const char *name);
 
 
-/* ============================================================
- * READER / WRITER CODEC
+/* ===================================================== * READER / WRITER CODEC
  * ============================================================ */
 
 /* McPacket writes a packet body into storage supplied by the caller. Writers
@@ -904,8 +899,7 @@ typedef struct {
     bool has_objective_name;
 } McScoreboardReset;
 
-/* ============================================================
- * TYPED PACKET FAMILIES
+/* ===================================================== * TYPED PACKET FAMILIES
  * ============================================================ */
 
 /* Family values are stable across wire packet-ID renumbering. UNKNOWN means
@@ -1228,8 +1222,7 @@ typedef struct {
 } McBlockChangeRecord;
 
 
-/* ============================================================
- * TIER B BOUNDED PACKET ENVELOPES
+/* ===================================================== * TIER B BOUNDED PACKET ENVELOPES
  * ============================================================ */
 
 typedef struct {
@@ -1570,8 +1563,7 @@ typedef struct {
 } McChunkBulkIterator;
 
 
-/* ============================================================
- * CANONICAL PACKET IR
+/* ===================================================== * CANONICAL PACKET IR
  * ============================================================ */
 
 /* Canonical values normalize equivalent wire families while raw_payload,
@@ -1680,8 +1672,7 @@ typedef struct {
 } McCanonicalBlockChange;
 
 
-/* ============================================================
- * DETERMINISTIC REPLAY FORMAT
+/* ===================================================== * DETERMINISTIC REPLAY FORMAT
  * ============================================================ */
 
 #define MC_REPLAY_MAGIC_SIZE 4U
@@ -2409,8 +2400,7 @@ bool mc776_play_serverbound_block_dig_decode(McReader *reader, Mc776PlayServerbo
 /* MC_GENERATED_PUBLIC_END */
 
 
-/* ============================================================
- * INCREMENTAL STREAM FRAMING
+/* ===================================================== * INCREMENTAL STREAM FRAMING
  * ============================================================ */
 
 typedef struct {
@@ -2456,8 +2446,7 @@ size_t mc_stream_decoder_buffered_size(const McStreamDecoder *decoder);
 size_t mc_stream_decoder_retained_size(const McStreamDecoder *decoder);
 
 
-/* ============================================================
- * AUTH / UUID HELPERS
+/* ===================================================== * AUTH / UUID HELPERS
  * ============================================================ */
 
 /* Parse accepts canonical dashed UUIDs and compact 32-hex-digit UUIDs. Format
@@ -2467,8 +2456,7 @@ void mc_uuid_format(const McUuid *uuid, char text[MC_UUID_STRING_SIZE]);
 bool mc_offline_uuid(const char *username, McUuid *uuid);
 
 
-/* ============================================================
- * CLIENT LIFECYCLE
+/* ===================================================== * CLIENT LIFECYCLE
  * ============================================================ */
 
 /* Creation validates the protocol but opens no socket. The callbacks and
@@ -2619,8 +2607,7 @@ int mc_client_wait_closed(McClient *client, unsigned int timeout_ms,
 void mc_client_disconnect(McClient *client);
 
 
-/* ============================================================
- * NETWORK BACKENDS / CLIENT INSPECTION
+/* ===================================================== * NETWORK BACKENDS / CLIENT INSPECTION
  * ============================================================ */
 
 /* Set the backend before connect. MC_BACKEND_NONE preserves automatic native
@@ -2654,8 +2641,7 @@ McState mc_client_state(const McClient *client);
 McBackend mc_client_backend(const McClient *client);
 void mc_client_traffic(const McClient *client, McTraffic *traffic);
 
-/* ============================================================
- * MEDIUM LEVEL - protocol 777 (26.3) only
+/* ===================================================== * MEDIUM LEVEL - protocol 777 (26.3) only
  *
  * A bit-exact port of the vanilla 26.3 local player physics (LocalPlayer ->
  * Player -> LivingEntity -> Entity, VoxelShape collision, fluids) over a
@@ -3270,6 +3256,10 @@ bool mc_world_light(const McWorld *world, int32_t x, int32_t y, int32_t z,
  * fluid, the world's minimum y for an empty or an unloaded column. */
 int32_t mc_world_motion_blocking_height(const McWorld *world, int32_t x,
     int32_t z);
+/* Entity.collideBoundingBox of an entity-less box (a client particle): box is minX minY minZ maxX maxY
+ * maxZ, move the wanted movement, out the movement the block collision shapes allow. */
+bool mc_world_collide_box(const McWorld *world, const double box[6], const double move[3],
+    double out[3]);
 bool mc_world_light_update(McWorld *world, McError *error);
 bool mc_world_set_sky_light(McWorld *world, bool has_sky_light,
     McError *error);
@@ -3670,8 +3660,7 @@ bool mc_client_state_enforces_secure_chat(const McClientState *state);
 
 #endif /* MC_MEDIUM_AVAILABLE */
 
-/* ============================================================
- * HIGH LEVEL - reserved
+/* ===================================================== * HIGH LEVEL - reserved
  * ============================================================ */
 
 #ifdef __cplusplus
