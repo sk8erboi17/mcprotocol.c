@@ -32330,7 +32330,8 @@ typedef enum {                     /* Pose ordinals used by player physics */
 
 typedef enum {                     /* which Java class the player emulates */
     MC777_SIM_PLAYER = 0,
-    MC777_SIM_LOCAL_PLAYER = 1
+    MC777_SIM_LOCAL_PLAYER = 1,
+    MC777_SIM_REMOTE_ENTITY = 2        /* a tracked non-living entity the client ticks (MEDIUM REMOTE-ENTITY) */
 } Mc777SimKind;
 
 typedef enum {                     /* MoverType ordinals */
@@ -32807,6 +32808,7 @@ struct McWorld {
     Mc777PredEntry *pred;            /* serverVerifiedStates, in insertion order */
     size_t pred_count, pred_capacity;
     struct Mc777LightEngine *light;  /* the level's LevelLightEngine (LIGHT slot), set by mc777_world_init */
+    struct McLocalPlayer *rent_mover; /* MEDIUM REMOTE-ENTITY: scratch entity the tracked entities move through */
     struct McLocalPlayer *push_target; /* ClientLevel.getPushableEntities: minecraft.player, set per tick */
     Mc777EntPath move_path;          /* PositionPath of the move packet being applied */
     Mc777EntWorld *ent;              /* teams and player info (MEDIUM ENTITY), lazily allocated */
@@ -32950,6 +32952,8 @@ typedef struct {                   /* Entity */
     uint32_t inside_effects;         /* InsideBlockEffectApplier.StepBasedCollector pending types */
     bool is_passenger;               /* vehicles are out of scope: always false */
     bool removed;
+    bool remote_item;                /* MC777_SIM_REMOTE_ENTITY: ItemEntity.getBlockPosBelowThatAffectsMyMovement */
+    bool remote_in_ground;           /* MC777_SIM_REMOTE_ENTITY: AbstractArrow.isPushedByFluid is !inGround */
 } Mc777EntityFields;
 
 typedef struct {                   /* LivingEntity */
@@ -33080,6 +33084,9 @@ struct McLocalPlayer {
     Mc777LocalFields local;
     Mc777ClientFields client;
 };
+
+/* MEDIUM REMOTE-ENTITY: frees the scratch entity of a level (McWorld destroy) */
+static void mc777_rent_destroy(McWorld *world);
 
 /* Visitor callbacks; returning false stops the iteration. */
 typedef bool (*Mc777BlockShapeVisitor)(void *userdata, Mc777BlockPos pos,
@@ -47762,7 +47769,29 @@ typedef struct {                   /* one ClientChunkCache slot */
     Mc777WorldSection *sections;     /* NULL: every section is air with zero counts */
 } Mc777WorldColumn;
 
+/* MEDIUM REMOTE-ENTITY: the client side state of a ticked remote entity */
+typedef struct {
+    uint8_t cls;                     /* Mc777RentClass (valid once cls_known) */
+    bool cls_known;
+    bool started;                    /* Entity.firstTick has been cleared */
+    bool on_ground;                  /* Entity.onGround */
+    bool support_dirty;              /* setOnGround waits for checkSupportingBlock(onGround, null) */
+    bool has_support, on_ground_no_blocks;
+    Mc777BlockPos support_pos;       /* Entity.mainSupportingBlockPos */
+    bool horizontal_collision, vertical_collision, vertical_collision_below;
+    bool no_gravity;                 /* Entity.DATA_NO_GRAVITY */
+    bool touching_water;             /* Entity.wasTouchingWater */
+    Mc777Vec3 stuck_speed;           /* Entity.stuckSpeedMultiplier */
+    bool in_ground;                  /* AbstractArrow.IN_GROUND */
+    uint8_t arrow_flags;             /* AbstractArrow.ID_FLAGS */
+    double gravity;                  /* getDefaultGravity() of the class */
+    int32_t age;                     /* ItemEntity.age */
+    int32_t shake_time, in_ground_time; /* AbstractArrow */
+    int32_t pickup_delay;            /* ItemEntity.pickupDelay */
+} Mc777Rent;
+
 typedef struct {                   /* entity state that Mc777TrackedEntity does not hold */
+    Mc777Rent rent;                  /* MEDIUM REMOTE-ENTITY */
     int64_t section_key;             /* SectionPos.asLong of the entity section */
     uint64_t section_seq;            /* insertion order in that EntitySection */
     uint64_t tick_seq;               /* insertion order in ClientLevel.tickingEntities */
@@ -48746,6 +48775,7 @@ static void mc777_world_free(McWorld *world)
     world->pred = NULL;
     world->pred_count = 0U;
     world->pred_capacity = 0U;
+    mc777_rent_destroy(world);
     free(world->entities);
     free(world->ent);
     world->ent = NULL;
@@ -50213,6 +50243,12 @@ static bool mc777_ent_interpolate_to(McWorld *world, size_t index, const Mc777Ve
     float y_rot, float x_rot, bool has_rotation);
 static void mc777_ent_interpolate(McWorld *world, size_t index);
 static void mc777_ent_tick(McWorld *world, size_t index);
+/* MEDIUM REMOTE-ENTITY hooks (defined in its region at the end of MEDIUM) */
+static void mc777_rent_tick(McWorld *world, size_t index);
+static void mc777_rent_apply_data(McWorld *world, size_t index, uint32_t data_index,
+    int32_t serializer, McReader value);
+static bool mc777_rent_handle_motion(McWorld *world, McReader *reader);
+static void mc777_rent_set_on_ground(McWorld *world, size_t index, bool on_ground);
 static void mc777_ent_on_add(McWorld *world, size_t index, const unsigned char uuid[16]);
 static void mc777_ent_apply_data(McWorld *world, size_t index, uint32_t data_index,
     int32_t serializer, McReader *value);
@@ -50878,6 +50914,8 @@ static bool mc777_world_handle_move_entity(McWorld *world, int32_t packet_id, Mc
     } else {
         mc777_world_entity_move_or_interpolate_to(world, index, NULL, y_rot, x_rot, true);
     }
+    /* ClientPacketListener.handleMoveEntity: entity.setOnGround(packet.isOnGround()) */
+    mc777_rent_set_on_ground(world, index, has_position ? (properties & 1) != 0 : on_ground != 0U);
     return true;
 }
 
@@ -50941,6 +50979,8 @@ static bool mc777_world_handle_position_sync(McWorld *world, McReader *reader)
         mc777_world_entity_snap_to(world, index, end, y_rot, x_rot);
     }
     world->move_path.count = 0U;
+    /* ClientPacketListener.handleEntityPositionSync: entity.setOnGround(packet.onGround()) */
+    mc777_rent_set_on_ground(world, index, on_ground != 0U);
     return true;
 }
 
@@ -50977,6 +51017,7 @@ static bool mc777_world_handle_teleport_entity(McWorld *world, McReader *reader)
         mc777_world_entity_move_or_interpolate_to(world, index, &target.position,
             target.y_rot, target.x_rot, true);
         mc777_world_entity_set_delta_movement(&world->entities[index], target.delta);
+        mc777_rent_set_on_ground(world, index, on_ground != 0U);
         return true;
     }
     mc777_world_entity_set_pos(world, index, target.position.x, target.position.y,
@@ -50995,6 +51036,7 @@ static bool mc777_world_handle_teleport_entity(McWorld *world, McReader *reader)
     extra->old_position = old.position;
     extra->y_rot_o = old.y_rot;
     extra->x_rot_o = old.x_rot;
+    mc777_rent_set_on_ground(world, index, on_ground != 0U);
     return true;
 }
 
@@ -54334,6 +54376,7 @@ static double mc777_living_get_attribute_value(McLocalPlayer *player,
 #define MC777_ENT_CB_SET_PASSENGERS 109
 #define MC777_ENT_CB_SET_PLAYER_TEAM 111
 #define MC777_ENT_CB_UPDATE_ATTRIBUTES 134
+#define MC777_ENT_CB_SET_ENTITY_MOTION 103
 #define MC777_ENT_GAME_MODE_SPECTATOR 3
 #define MC777_ENT_INTERACT_RESULT_MASK 7U
 #define MC777_ENT_INTERACT_SHRINK 8U
@@ -55005,6 +55048,8 @@ static bool mc777_ent_apply_packet(McWorld *world, int32_t packet_id, McReader *
         return mc777_ent_handle_passengers(world, reader);
     case MC777_ENT_CB_UPDATE_ATTRIBUTES:
         return mc777_ent_handle_attributes(world, reader);
+    case MC777_ENT_CB_SET_ENTITY_MOTION:
+        return mc777_rent_handle_motion(world, reader);
     default:
         *handled = false;
         return true;
@@ -55019,6 +55064,7 @@ static void mc777_ent_apply_data(McWorld *world, size_t index, uint32_t data_ind
     uint8_t byte = 0U;
     const Mc777GenEntType *type = mc777_ent_type(entity->type_id);
     if (type == NULL) return;
+    mc777_rent_apply_data(world, index, data_index, serializer, *value);
     if (data_index == MC777_ENT_DATA_SHARED_FLAGS && serializer == MC777_ENT_SER_BYTE) {
         if (mc_reader_u8(value, &byte)) entity->shared_flags = byte;
     } else if (data_index == MC777_ENT_DATA_POSE && serializer == MC777_ENT_SER_POSE) {
@@ -55186,6 +55232,7 @@ static void mc777_ent_push_entities(McWorld *world, size_t index)
 static void mc777_ent_tick(McWorld *world, size_t index)
 {
     mc777_ent_push_entities(world, index);
+    mc777_rent_tick(world, index);
 }
 
 /* ---- aim: LocalPlayer.pick with entities ---- */
@@ -55535,8 +55582,18 @@ static bool mc777_ent_state(const McWorld *world, int32_t entity_id, McEntitySta
     state->baby = entity->is_baby;
     state->alive = mc777_ent_is_alive(world, index);
     state->interpolating = world->chunks->extras[index].step_count > 0U;
+    state->xo = world->chunks->extras[index].old_position.x;
+    state->yo = world->chunks->extras[index].old_position.y;
+    state->zo = world->chunks->extras[index].old_position.z;
+    state->y_rot_o = world->chunks->extras[index].y_rot_o;
+    state->x_rot_o = world->chunks->extras[index].x_rot_o;
+    state->tick_count = world->chunks->extras[index].tick_count;
+    state->predicted = world->chunks->extras[index].rent.cls_known
+        && world->chunks->extras[index].rent.cls != 0U;
     /* Entity.onGround as the world reports it: a block collision right under the feet */
-    {
+    if (state->predicted) {
+        state->on_ground = world->chunks->extras[index].rent.on_ground;
+    } else {
         Mc777ShapeList shapes;
         Mc777Aabb below = entity->bb;
         const Mc777CollisionContext context = mc777_collision_context_empty();
@@ -56219,7 +56276,9 @@ static bool mc777_entity_is_free(McLocalPlayer *player, double dx, double dy,
 /* Entity.canSimulateMovement */
 static bool mc777_entity_can_simulate_movement(const McLocalPlayer *player)
 {
-    /* Player.isLocalPlayer() holds for both simulated classes */
+    /* Player.isLocalPlayer() holds for both simulated classes; ItemEntity, Projectile, PrimedTnt
+     * and FallingBlockEntity report SERVER_AND_CLIENT (Entity.getMoveSimulationType), so the
+     * client simulates their movement (restitution included) though it is not authoritative */
     (void)player;
     return true;
 }
@@ -56227,9 +56286,9 @@ static bool mc777_entity_can_simulate_movement(const McLocalPlayer *player)
 /* Entity.isLocalInstanceAuthoritative */
 static bool mc777_entity_is_local_instance_authoritative(const McLocalPlayer *player)
 {
-    /* Player.isLocalInstanceAuthoritative: the local player on its own client */
-    (void)player;
-    return true;
+    /* Player.isLocalInstanceAuthoritative: the local player on its own client; Entity's is false
+     * on a client level without a controlling passenger */
+    return player->sim != (uint8_t)MC777_SIM_REMOTE_ENTITY;
 }
 
 /* Entity.isAffectedByBlocks */
@@ -56822,8 +56881,10 @@ static void mc777_entity_restitute_movement_after_collisions(McLocalPlayer *play
             if (!(-current.y <= mc777_living_get_effective_gravity(player))
                 && !mc777_entity_is_suppressing_bounce(player)
                 && phys != NULL && (phys->flags & MC777_BP_TAG_SUPPRESSES_BOUNCE) == 0U) {
-                /* getBlockBounciness: no 0.8F factor for a LivingEntity */
-                restitution = mc777_java_max(restitution, (double)phys->bounce_restitution);
+                /* getBlockBounciness: the 0.8F factor applies to everything that is not a LivingEntity */
+                const float block_bounciness = player->sim == (uint8_t)MC777_SIM_REMOTE_ENTITY
+                    ? phys->bounce_restitution * 0.8F : phys->bounce_restitution;
+                restitution = mc777_java_max(restitution, (double)block_bounciness);
             } else {
                 restitution = 0.0;
             }
@@ -56874,6 +56935,8 @@ static Mc777BlockPos mc777_entity_get_on_pos_legacy(const McLocalPlayer *player)
 /* Entity.getBlockPosBelowThatAffectsMyMovement */
 static Mc777BlockPos mc777_entity_get_block_pos_below_that_affects_my_movement(const McLocalPlayer *player)
 {
+    /* ItemEntity.getBlockPosBelowThatAffectsMyMovement: getOnPos(0.999999F) */
+    if (player->entity.remote_item) return mc777_entity_get_on_pos(player, 0.999999F);
     return mc777_entity_get_on_pos(player, 0.500001F);
 }
 
@@ -57449,7 +57512,8 @@ static void mc777_entity_move_base(McLocalPlayer *player, Mc777MoverType mover_t
             z_collision, movement);
     }
     /* Player.getMovementEmission: NONE when flying or sneaking on the ground */
-    if (!player->player.abilities.flying
+    /* (Entity.move: a client level only emits when isLocalInstanceAuthoritative) */
+    if (!player->player.abilities.flying && player->sim != (uint8_t)MC777_SIM_REMOTE_ENTITY
         && !(e->on_ground && mc777_entity_is_shift_key_down(player)) && !e->is_passenger) {
         mc777_move_apply_movement_emission(player, movement, effect_pos, effect_state);
     }
@@ -59675,9 +59739,10 @@ static void mc777_fluid_interaction_apply_current(McLocalPlayer *player,
         || mc777_vec3_length_sqr(current->accumulated_current) < (double)1.0E-5F) {
         return;
     }
-    /* The entity is always a Player: scale by 1 / currentCount instead of normalizing. */
-    Mc777Vec3 impulse = mc777_vec3_scale(current->accumulated_current,
-        1.0 / (double)current->current_count);
+    /* A Player scales by 1 / currentCount; any other entity normalizes (CurrentAccumulator.applyTo) */
+    Mc777Vec3 impulse = player->sim == (uint8_t)MC777_SIM_REMOTE_ENTITY
+        ? mc777_vec3_normalize(current->accumulated_current)
+        : mc777_vec3_scale(current->accumulated_current, 1.0 / (double)current->current_count);
     const Mc777Vec3 old_movement = player->entity.delta_movement;
     impulse = mc777_vec3_scale(impulse, scale);
     if (mc777_java_abs(old_movement.x) < 0.003
@@ -59692,6 +59757,10 @@ static void mc777_fluid_interaction_apply_current(McLocalPlayer *player,
 /* Entity.isPushedByFluid (Player override: !abilities.flying) */
 static bool mc777_entity_is_pushed_by_fluid(const McLocalPlayer *player)
 {
+    /* AbstractArrow.isPushedByFluid: !isInGround(); Entity's is true */
+    if (player != NULL && player->sim == (uint8_t)MC777_SIM_REMOTE_ENTITY) {
+        return !player->entity.remote_in_ground;
+    }
     return player != NULL && !player->player.abilities.flying;
 }
 
@@ -115481,5 +115550,566 @@ size_t mc_client_state_dump(const McClientState *state, const char *section,
 }
 
 /* ===== MEDIUM STATE END ===== */
+
+/* ===== MEDIUM REMOTE-ENTITY BEGIN ===== */
+/* Owner: client-side Entity.tick of the remote entities the client predicts between server packets.
+ *
+ * ClientLevel.tickEntities runs Entity.tick of every ticking entity; the server only sends sparse
+ * position syncs and motion packets (set_entity_motion, move_entity_*, teleport_entity,
+ * entity_position_sync), so the arc of a dropped item or a thrown projectile is predicted here.
+ * Entity.move and the fluid / inside block machinery are the local player's: the tracked entity is
+ * loaded into one scratch McLocalPlayer (sim MC777_SIM_REMOTE_ENTITY: no step height, not
+ * authoritative, Entity's block speed and fluid rules), ticked there, and stored back.
+ *
+ * Ported: ItemEntity.tick, AbstractArrow.tick (Arrow, SpectralArrow, ThrownTrident without loyalty),
+ * ThrowableProjectile.tick (snowball, egg, ender pearl, potions, experience bottle),
+ * AbstractHurtingProjectile.tick (fireballs, wither skull, wind charges), PrimedTnt.tick and
+ * FallingBlockEntity.tick (client branch).
+ * Not ported: entity hits of projectiles (getEntityHitResult) and the world border clip, bubble
+ * column entry on the first tick of a throwable, ExperienceOrb (linear interpolation handler,
+ * SERVER_AND_CLIENT simulation), FishingHook, trident return, the merge/despawn server logic. */
+
+typedef enum {                     /* the class of tick a remote entity type runs */
+    MC777_RENT_NONE = 0,
+    MC777_RENT_ITEM,                 /* ItemEntity */
+    MC777_RENT_ARROW,                /* AbstractArrow (arrow, spectral arrow, trident) */
+    MC777_RENT_THROWN,               /* ThrowableProjectile */
+    MC777_RENT_HURTING,              /* AbstractHurtingProjectile */
+    MC777_RENT_WIND,                 /* AbstractWindCharge (inertia 1, no acceleration) */
+    MC777_RENT_TNT,                  /* PrimedTnt */
+    MC777_RENT_FALLING               /* FallingBlockEntity */
+} Mc777RentClass;
+
+#define MC777_RENT_ID_FLAGS 8U            /* AbstractArrow.ID_FLAGS (bit 1 crit, bit 2 noPhysics) */
+#define MC777_RENT_IN_GROUND 10U          /* AbstractArrow.IN_GROUND */
+#define MC777_RENT_NO_GRAVITY 5U          /* Entity.DATA_NO_GRAVITY */
+#define MC777_RENT_SHAKE_TICKS 7          /* AbstractArrow.shakeTime after a hit */
+/* the compiled `atan2 * 180.0F / (float)Math.PI` of Projectile multiplies by the float 180.0F / (float)Math.PI */
+#define MC777_RENT_RAD_TO_DEG ((double)(180.0F / (float)3.14159265358979323846))
+
+/* the tick class and the default gravity of an entity type, by registry name */
+static uint8_t mc777_rent_classify(int32_t type_id, double *gravity)
+{
+    const char *name = type_id >= 0 && type_id < 161 ? mc777_gen_inv_reg_entity_type[type_id] : NULL;
+    *gravity = 0.0;
+    if (name == NULL) return (uint8_t)MC777_RENT_NONE;
+    if (strcmp(name, "minecraft:item") == 0) { *gravity = 0.04; return (uint8_t)MC777_RENT_ITEM; }
+    if (strcmp(name, "minecraft:arrow") == 0 || strcmp(name, "minecraft:spectral_arrow") == 0
+        || strcmp(name, "minecraft:trident") == 0) {
+        *gravity = 0.05;                 /* AbstractArrow.getDefaultGravity */
+        return (uint8_t)MC777_RENT_ARROW;
+    }
+    if (strcmp(name, "minecraft:snowball") == 0 || strcmp(name, "minecraft:egg") == 0
+        || strcmp(name, "minecraft:ender_pearl") == 0) {
+        *gravity = 0.03;                 /* ThrowableProjectile.getDefaultGravity */
+        return (uint8_t)MC777_RENT_THROWN;
+    }
+    if (strcmp(name, "minecraft:splash_potion") == 0 || strcmp(name, "minecraft:lingering_potion") == 0) {
+        *gravity = 0.05;                 /* AbstractThrownPotion.getDefaultGravity */
+        return (uint8_t)MC777_RENT_THROWN;
+    }
+    if (strcmp(name, "minecraft:experience_bottle") == 0) {
+        *gravity = 0.07;                 /* ThrownExperienceBottle.getDefaultGravity */
+        return (uint8_t)MC777_RENT_THROWN;
+    }
+    if (strcmp(name, "minecraft:fireball") == 0 || strcmp(name, "minecraft:small_fireball") == 0
+        || strcmp(name, "minecraft:dragon_fireball") == 0 || strcmp(name, "minecraft:wither_skull") == 0) {
+        return (uint8_t)MC777_RENT_HURTING;
+    }
+    if (strcmp(name, "minecraft:wind_charge") == 0 || strcmp(name, "minecraft:breeze_wind_charge") == 0) {
+        return (uint8_t)MC777_RENT_WIND;
+    }
+    if (strcmp(name, "minecraft:tnt") == 0) { *gravity = 0.04; return (uint8_t)MC777_RENT_TNT; }
+    if (strcmp(name, "minecraft:falling_block") == 0) { *gravity = 0.04; return (uint8_t)MC777_RENT_FALLING; }
+    return (uint8_t)MC777_RENT_NONE;
+}
+
+/* the cached class of tracked entity `index` */
+static uint8_t mc777_rent_class_of(McWorld *world, size_t index)
+{
+    Mc777Rent *rent = &world->chunks->extras[index].rent;
+    if (!rent->cls_known) {
+        rent->cls = mc777_rent_classify(world->entities[index].type_id, &rent->gravity);
+        rent->cls_known = true;
+    }
+    return rent->cls;
+}
+
+static void mc777_rent_destroy(McWorld *world)
+{
+    if (world == NULL || world->rent_mover == NULL) return;
+    mc777_entity_free(world->rent_mover);
+    free(world->rent_mover);
+    world->rent_mover = NULL;
+}
+
+/* the scratch entity: Entity (no attributes beyond STEP_HEIGHT 0, Entity.maxUpStep) */
+static McLocalPlayer *mc777_rent_mover(McWorld *world)
+{
+    McLocalPlayer *mover = world->rent_mover;
+    if (mover != NULL) return mover;
+    mover = calloc(1U, sizeof(*mover));
+    if (mover == NULL) return NULL;
+    mover->world = world;
+    mover->sim = (uint8_t)MC777_SIM_REMOTE_ENTITY;
+    if (!mc777_entity_init(mover)) {
+        mc777_entity_free(mover);
+        free(mover);
+        return NULL;
+    }
+    mc777_living_init(mover);
+    mc777_player_init(mover);
+    mc777_attribute_set_base(mover, MC777_ATTR_STEP_HEIGHT, 0.0);
+    world->rent_mover = mover;
+    return mover;
+}
+
+/* Entity.setOnGround of a packet: the supporting block is looked up at the next tick */
+static void mc777_rent_set_on_ground(McWorld *world, size_t index, bool on_ground)
+{
+    Mc777Rent *rent = &world->chunks->extras[index].rent;
+    rent->on_ground = on_ground;
+    rent->support_dirty = true;
+}
+
+/* ClientboundSetEntityMotionPacket: Entity.lerpMotion (AbstractArrow also leaves the ground) */
+static bool mc777_rent_handle_motion(McWorld *world, McReader *reader)
+{
+    int32_t id = 0;
+    Mc777Vec3 movement;
+    if (!mc_reader_varint(reader, &id) || !mc777_lp_read_lp_vec3(reader, &movement)
+        || !mc_reader_finish(reader)) {
+        return false;
+    }
+    const size_t index = mc777_world_entity_find(world, id);
+    if (index == SIZE_MAX) return true;
+    mc777_world_entity_set_delta_movement(&world->entities[index], movement);
+    Mc777Rent *rent = &world->chunks->extras[index].rent;
+    if (mc777_rent_class_of(world, index) == (uint8_t)MC777_RENT_ARROW && rent->in_ground
+        && mc777_vec3_length_sqr(movement) > 0.0) {
+        rent->in_ground = false;
+    }
+    return true;
+}
+
+/* SynchedEntityData.assignValues of the fields the remote tick reads (called before the others) */
+static void mc777_rent_apply_data(McWorld *world, size_t index, uint32_t data_index,
+    int32_t serializer, McReader value)
+{
+    Mc777Rent *rent = &world->chunks->extras[index].rent;
+    uint8_t byte = 0U;
+    if (data_index == MC777_RENT_NO_GRAVITY && serializer == MC777_ENT_SER_BOOLEAN) {
+        if (mc_reader_u8(&value, &byte)) rent->no_gravity = byte != 0U;
+        return;
+    }
+    if (mc777_rent_class_of(world, index) != (uint8_t)MC777_RENT_ARROW) return;
+    if (data_index == MC777_RENT_ID_FLAGS && serializer == MC777_ENT_SER_BYTE) {
+        if (mc_reader_u8(&value, &byte)) rent->arrow_flags = byte;
+    } else if (data_index == MC777_RENT_IN_GROUND && serializer == MC777_ENT_SER_BOOLEAN) {
+        if (mc_reader_u8(&value, &byte)) {
+            /* AbstractArrow.onSyncedDataUpdated: a shake when a settled arrow lands */
+            if (rent->started && rent->shake_time <= 0 && byte != 0U && !rent->in_ground) {
+                rent->shake_time = MC777_RENT_SHAKE_TICKS;
+            }
+            rent->in_ground = byte != 0U;
+        }
+    }
+}
+
+/* tracked entity -> scratch entity */
+static void mc777_rent_load(McWorld *world, size_t index, McLocalPlayer *mover, uint8_t cls)
+{
+    const Mc777TrackedEntity *tracked = &world->entities[index];
+    const Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    const Mc777Rent *rent = &extra->rent;
+    Mc777EntityFields *e = &mover->entity;
+    mc777_attribute_set_base(mover, MC777_ATTR_GRAVITY, world->chunks->extras[index].rent.gravity);
+    e->id = tracked->entity_id;
+    e->dimensions = tracked->dimensions;
+    e->eye_height = tracked->dimensions.eye_height;
+    mc777_entity_set_pos(mover, tracked->position);
+    e->in_block_state = -1;
+    e->delta_movement = tracked->delta_movement;
+    e->y_rot = tracked->y_rot;
+    e->x_rot = tracked->x_rot;
+    e->y_rot_o = extra->y_rot_o;
+    e->x_rot_o = extra->x_rot_o;
+    e->xo = e->x_old = extra->old_position.x;
+    e->yo = e->y_old = extra->old_position.y;
+    e->zo = e->z_old = extra->old_position.z;
+    e->on_ground = rent->on_ground;
+    e->horizontal_collision = rent->horizontal_collision;
+    e->vertical_collision = rent->vertical_collision;
+    e->vertical_collision_below = rent->vertical_collision_below;
+    e->has_main_supporting_block = rent->has_support;
+    e->main_supporting_block_pos = rent->support_pos;
+    e->on_ground_no_blocks = rent->on_ground_no_blocks;
+    e->was_touching_water = rent->touching_water;
+    e->first_tick = !rent->started;
+    e->no_gravity = rent->no_gravity;
+    e->no_physics = false;
+    e->removed = false;
+    e->tick_count = extra->tick_count;
+    e->shared_flags = tracked->shared_flags;
+    e->fall_distance = 0.0;
+    e->stuck_speed_multiplier = rent->stuck_speed;
+    e->movement_this_tick_head = 0U;
+    e->movement_this_tick_count = 0U;
+    e->final_movements_this_tick_count = 0U;
+    e->visited_blocks_count = 0U;
+    e->inside_effects = 0U;
+    e->remote_item = cls == (uint8_t)MC777_RENT_ITEM;
+    e->remote_in_ground = cls == (uint8_t)MC777_RENT_ARROW && rent->in_ground;
+    if (rent->support_dirty) {
+        /* Entity.setOnGround(onGround): checkSupportingBlock(onGround, null) */
+        mc777_entity_check_supporting_block(mover, e->on_ground, NULL);
+    }
+}
+
+/* scratch entity -> tracked entity */
+static void mc777_rent_store(McWorld *world, size_t index, McLocalPlayer *mover)
+{
+    Mc777WorldEntityExtra *extra = &world->chunks->extras[index];
+    Mc777Rent *rent = &extra->rent;
+    const Mc777EntityFields *e = &mover->entity;
+    mc777_world_entity_set_pos(world, index, e->position.x, e->position.y, e->position.z);
+    Mc777TrackedEntity *tracked = &world->entities[index];
+    mc777_world_entity_set_delta_movement(tracked, e->delta_movement);
+    tracked->y_rot = e->y_rot;
+    tracked->x_rot = e->x_rot;
+    extra->y_rot_o = e->y_rot_o;
+    extra->x_rot_o = e->x_rot_o;
+    rent->on_ground = e->on_ground;
+    rent->support_dirty = false;
+    rent->horizontal_collision = e->horizontal_collision;
+    rent->vertical_collision = e->vertical_collision;
+    rent->vertical_collision_below = e->vertical_collision_below;
+    rent->has_support = e->has_main_supporting_block;
+    rent->support_pos = e->main_supporting_block_pos;
+    rent->on_ground_no_blocks = e->on_ground_no_blocks;
+    rent->touching_water = e->was_touching_water;
+    rent->stuck_speed = e->stuck_speed_multiplier;
+    rent->started = !e->first_tick;
+}
+
+/* Entity.baseTick as a client level runs it for a remote entity (no fire, portals or swimming) */
+static void mc777_rent_base_tick(McLocalPlayer *mover)
+{
+    Mc777EntityFields *e = &mover->entity;
+    e->in_block_state = -1;
+    e->was_in_powder_snow = e->is_in_powder_snow;
+    e->is_in_powder_snow = false;
+    e->was_eye_in_water = mc777_entity_is_eye_in_fluid(mover, MC777_FLUID_TAG_WATER);
+    (void)mc777_entity_update_fluid_interaction(mover);
+    if (mc777_entity_is_in_lava(mover)) e->fall_distance *= 0.5;
+    e->first_tick = false;
+}
+
+/* Entity.applyGravity (getGravity: 0 with DATA_NO_GRAVITY) */
+static void mc777_rent_apply_gravity(McLocalPlayer *mover, double gravity)
+{
+    if (mover->entity.no_gravity || gravity == 0.0) return;
+    mc777_entity_set_delta_movement(mover, mc777_vec3_add_xyz(mover->entity.delta_movement,
+        0.0, -gravity, 0.0));
+}
+
+/* Projectile.lerpRotation */
+static float mc777_rent_lerp_rotation(float rot_o, float rot)
+{
+    while (rot - rot_o < -180.0F) rot_o -= 360.0F;
+    while (rot - rot_o >= 180.0F) rot_o += 360.0F;
+    return mc777_mth_lerpf(0.2F, rot_o, rot);
+}
+
+/* (float)(Mth.atan2(y, x) * 180.0F / (float)Math.PI) */
+static float mc777_rent_degrees(double y, double x)
+{
+    return (float)(mc777_mth_atan2(y, x) * MC777_RENT_RAD_TO_DEG);
+}
+
+/* Projectile.updateRotation */
+static void mc777_rent_update_rotation(McLocalPlayer *mover)
+{
+    Mc777EntityFields *e = &mover->entity;
+    const Mc777Vec3 movement = e->delta_movement;
+    const double sd = mc777_vec3_horizontal_distance(movement);
+    mc777_entity_set_x_rot(mover, mc777_rent_lerp_rotation(e->x_rot_o, mc777_rent_degrees(movement.y, sd)));
+    mc777_entity_set_y_rot(mover, mc777_rent_lerp_rotation(e->y_rot_o,
+        mc777_rent_degrees(movement.x, movement.z)));
+}
+
+/* ProjectileUtil.rotateTowardsMovement */
+static void mc777_rent_rotate_towards_movement(McLocalPlayer *mover, float rotation_speed)
+{
+    Mc777EntityFields *e = &mover->entity;
+    const Mc777Vec3 movement = e->delta_movement;
+    if (mc777_vec3_length_sqr(movement) == 0.0) return;
+    const double sd = mc777_vec3_horizontal_distance(movement);
+    mc777_entity_set_y_rot(mover, mc777_rent_degrees(movement.z, movement.x) + 90.0F);
+    mc777_entity_set_x_rot(mover, mc777_rent_degrees(sd, movement.y) - 90.0F);
+    while (e->x_rot - e->x_rot_o < -180.0F) e->x_rot_o -= 360.0F;
+    while (e->x_rot - e->x_rot_o >= 180.0F) e->x_rot_o += 360.0F;
+    while (e->y_rot - e->y_rot_o < -180.0F) e->y_rot_o -= 360.0F;
+    while (e->y_rot - e->y_rot_o >= 180.0F) e->y_rot_o += 360.0F;
+    mc777_entity_set_x_rot(mover, mc777_mth_lerpf(rotation_speed, e->x_rot_o, e->x_rot));
+    mc777_entity_set_y_rot(mover, mc777_mth_lerpf(rotation_speed, e->y_rot_o, e->y_rot));
+}
+
+/* Level.clip(ClipContext(from, to, COLLIDER, NONE, entity)) */
+static Mc777BlockHitResult mc777_rent_clip(McLocalPlayer *mover, Mc777Vec3 from, Mc777Vec3 to)
+{
+    Mc777ClipContext clip;
+    Mc777BlockHitResult hit;
+    memset(&clip, 0, sizeof(clip));
+    memset(&hit, 0, sizeof(hit));
+    clip.from = from;
+    clip.to = to;
+    clip.block = (uint8_t)MC777_CLIP_BLOCK_COLLIDER;
+    clip.fluid = (uint8_t)MC777_CLIP_FLUID_NONE;
+    clip.collision = mc777_collision_context_of(mover);
+    hit.miss = true;
+    hit.location = to;
+    (void)mc777_world_clip(mover->world, &clip, &hit);
+    return hit;
+}
+
+/* ---- ItemEntity.tick ---- */
+
+/* ItemEntity.setFluidMovement */
+static void mc777_rent_item_fluid_movement(McLocalPlayer *mover, double multiplier)
+{
+    const Mc777Vec3 movement = mover->entity.delta_movement;
+    mc777_entity_set_delta_movement(mover, mc777_vec3(movement.x * multiplier,
+        movement.y + (movement.y < (double)0.06F ? (double)5.0E-4F : (double)0.0F),
+        movement.z * multiplier));
+}
+
+static void mc777_rent_tick_item(McWorld *world, size_t index, McLocalPlayer *mover, double gravity)
+{
+    Mc777Rent *rent = &world->chunks->extras[index].rent;
+    Mc777EntityFields *e = &mover->entity;
+    mc777_rent_base_tick(mover);                      /* Entity.tick -> baseTick */
+    if (rent->pickup_delay > 0 && rent->pickup_delay != 32767) rent->pickup_delay--;
+    /* xo/yo/zo = position (already the old position of commonTick) */
+    if (mc777_entity_is_in_water(mover)
+        && mc777_entity_get_fluid_height(mover, MC777_FLUID_TAG_WATER) > (double)0.1F) {
+        mc777_rent_item_fluid_movement(mover, (double)0.99F);       /* setUnderwaterMovement */
+    } else if (mc777_entity_is_in_lava(mover)
+        && mc777_entity_get_fluid_height(mover, MC777_FLUID_TAG_LAVA) > (double)0.1F) {
+        mc777_rent_item_fluid_movement(mover, (double)0.95F);       /* setUnderLavaMovement */
+    } else {
+        mc777_rent_apply_gravity(mover, gravity);
+    }
+    e->no_physics = false;                            /* client side */
+    if (e->on_ground && !(mc777_vec3_horizontal_distance_sqr(e->delta_movement) > (double)1.0E-5F)
+        && (e->tick_count + e->id) % 4 != 0) {
+        mc777_entity_apply_effects_from_blocks_for_last_movements(mover);
+    } else {
+        mc777_entity_move_base(mover, MC777_MOVER_SELF, e->delta_movement);
+        mc777_entity_apply_effects_from_blocks(mover);
+        const float air_drag = 0.98F;                 /* Entity.getAirDrag */
+        float ground_friction = air_drag;
+        if (e->on_ground) {
+            const Mc777BlockPos below = mc777_entity_get_block_pos_below_that_affects_my_movement(mover);
+            ground_friction = air_drag * mc777_world_get_block_phys(world, below)->friction;
+        }
+        mc777_entity_set_delta_movement(mover, mc777_vec3_multiply_xyz(e->delta_movement,
+            (double)ground_friction, (double)air_drag, (double)ground_friction));
+        if (e->on_ground) {
+            const Mc777Vec3 movement = e->delta_movement;
+            if (movement.y < 0.0) {
+                mc777_entity_set_delta_movement(mover, mc777_vec3_multiply_xyz(movement, 1.0, -0.5, 1.0));
+            }
+        }
+    }
+    if (rent->age != -32768) rent->age++;
+    (void)mc777_entity_update_fluid_interaction(mover);   /* needsSync |= updateFluidInteraction() */
+}
+
+/* ---- AbstractArrow.tick ---- */
+
+/* AbstractArrow.applyInertia */
+static void mc777_rent_scale_delta(McLocalPlayer *mover, float inertia)
+{
+    mc777_entity_set_delta_movement(mover, mc777_vec3_scale(mover->entity.delta_movement, (double)inertia));
+}
+
+/* AbstractArrow.onHitBlock (the client part: the arrow sticks) */
+static void mc777_rent_arrow_hit_block(McLocalPlayer *mover, Mc777Rent *rent)
+{
+    const Mc777Vec3 movement = mover->entity.delta_movement;
+    const Mc777Vec3 offset = mc777_vec3_scale(mc777_vec3(mc777_java_signum(movement.x),
+        mc777_java_signum(movement.y), mc777_java_signum(movement.z)), (double)0.05F);
+    mc777_entity_set_pos(mover, mc777_vec3_subtract(mover->entity.position, offset));
+    mc777_entity_set_delta_movement(mover, mc777_vec3(0.0, 0.0, 0.0));
+    rent->in_ground = true;
+    mover->entity.remote_in_ground = true;
+    rent->shake_time = MC777_RENT_SHAKE_TICKS;
+    rent->arrow_flags = (uint8_t)(rent->arrow_flags & ~1U);   /* setCritArrow(false) */
+}
+
+static void mc777_rent_tick_arrow(McWorld *world, size_t index, McLocalPlayer *mover, double gravity)
+{
+    Mc777Rent *rent = &world->chunks->extras[index].rent;
+    Mc777EntityFields *e = &mover->entity;
+    const bool physics = (rent->arrow_flags & 2U) == 0U;          /* !isNoPhysics() */
+    const Mc777Vec3 movement = e->delta_movement;
+    const Mc777BlockPos block_pos = e->block_position;
+    const int32_t block_state = mc777_world_get_block_state(world, block_pos);
+    const Mc777BlockPhys *phys = mc777_block_phys(block_state);
+    if (phys != NULL && (phys->flags & MC777_BP_AIR) == 0U && physics) {
+        Mc777Shape shape;
+        const Mc777CollisionContext none = mc777_collision_context_empty();
+        if (mc777_block_collision_shape(world, block_state, block_pos, &none, &shape)
+            && !mc777_shape_is_empty(&shape)) {
+            Mc777AabbList boxes;
+            memset(&boxes, 0, sizeof(boxes));
+            (void)mc777_shape_to_aabbs(&shape, &boxes);
+            for (size_t i = 0U; i < boxes.count; i++) {
+                const Mc777Aabb moved = mc777_aabb_move(boxes.items[i], (double)block_pos.x,
+                    (double)block_pos.y, (double)block_pos.z);
+                if (mc777_aabb_contains(moved, e->position)) {
+                    mc777_entity_set_delta_movement(mover, mc777_vec3(0.0, 0.0, 0.0));
+                    rent->in_ground = true;
+                    break;
+                }
+            }
+            mc777_aabb_list_free(&boxes);
+        }
+    }
+    e->remote_in_ground = rent->in_ground;
+    if (rent->shake_time > 0) rent->shake_time--;
+    if (rent->in_ground && physics) {
+        rent->in_ground_time++;
+        mc777_entity_apply_effects_from_blocks(mover);
+        return;
+    }
+    rent->in_ground_time = 0;
+    const Mc777Vec3 original = e->position;
+    if (mc777_entity_is_in_water(mover)) mc777_rent_scale_delta(mover, 0.6F);   /* getWaterInertia */
+    float y_rot;
+    if (!physics) {
+        y_rot = mc777_rent_degrees(-movement.x, -movement.z);
+    } else {
+        y_rot = mc777_rent_degrees(movement.x, movement.z);
+    }
+    const float x_rot = mc777_rent_degrees(movement.y, mc777_vec3_horizontal_distance(movement));
+    mc777_entity_set_x_rot(mover, mc777_rent_lerp_rotation(e->x_rot, x_rot));
+    mc777_entity_set_y_rot(mover, mc777_rent_lerp_rotation(e->y_rot, y_rot));
+    if (physics) {
+        /* stepMoveAndHit without entity hits */
+        const Mc777BlockHitResult hit = mc777_rent_clip(mover, original, mc777_vec3_add(original, movement));
+        mc777_entity_set_pos(mover, hit.location);
+        mc777_entity_apply_effects_from_blocks_between(mover, original, hit.location);
+        if (!hit.miss) {
+            const int32_t collided = mc777_world_get_block_state(world, hit.pos);
+            const Mc777BlockPhys *collided_phys = mc777_block_phys(collided);
+            /* Projectile.hitTargetOrDeflectSelf: air is no hit; onHit -> AbstractArrow.onHitBlock */
+            if (collided_phys != NULL && (collided_phys->flags & MC777_BP_AIR) == 0U) {
+                mc777_rent_arrow_hit_block(mover, rent);
+            }
+        }
+    } else {
+        mc777_entity_set_pos(mover, mc777_vec3_add(original, movement));
+        mc777_entity_apply_effects_from_blocks(mover);
+    }
+    if (!mc777_entity_is_in_water(mover)) mc777_rent_scale_delta(mover, 0.99F);   /* getAirDrag */
+    if (physics && !rent->in_ground) mc777_rent_apply_gravity(mover, gravity);
+    mc777_rent_base_tick(mover);                          /* Projectile.tick -> Entity.tick */
+}
+
+/* ---- ThrowableProjectile.tick ---- */
+
+static void mc777_rent_tick_thrown(McLocalPlayer *mover, double gravity)
+{
+    Mc777EntityFields *e = &mover->entity;
+    mc777_rent_apply_gravity(mover, gravity);
+    /* applyInertia: 0.8F in water, getAirDrag() 0.99F otherwise */
+    mc777_rent_scale_delta(mover, mc777_entity_is_in_water(mover) ? 0.8F : 0.99F);
+    const Mc777Vec3 from = e->position;
+    const Mc777BlockHitResult hit = mc777_rent_clip(mover, from, mc777_vec3_add(from, e->delta_movement));
+    const Mc777Vec3 next = hit.miss ? mc777_vec3_add(from, e->delta_movement) : hit.location;
+    mc777_entity_set_pos(mover, next);
+    mc777_rent_update_rotation(mover);
+    mc777_entity_apply_effects_from_blocks(mover);
+    mc777_rent_base_tick(mover);
+}
+
+/* ---- AbstractHurtingProjectile.tick ---- */
+
+static void mc777_rent_tick_hurting(McLocalPlayer *mover, bool wind)
+{
+    Mc777EntityFields *e = &mover->entity;
+    /* applyInertia: (movement + movement.normalize() * accelerationPower) * inertia */
+    const double acceleration = wind ? 0.0 : 0.1;
+    const float inertia = wind ? 1.0F : (mc777_entity_is_in_water(mover) ? 0.8F : 0.95F);
+    const Mc777Vec3 movement = e->delta_movement;
+    mc777_entity_set_delta_movement(mover, mc777_vec3_scale(mc777_vec3_add(movement,
+        mc777_vec3_scale(mc777_vec3_normalize(movement), acceleration)), (double)inertia));
+    const Mc777Vec3 from = e->position;
+    const Mc777BlockHitResult hit = mc777_rent_clip(mover, from, mc777_vec3_add(from, e->delta_movement));
+    const Mc777Vec3 next = hit.miss ? mc777_vec3_add(from, e->delta_movement) : hit.location;
+    mc777_rent_rotate_towards_movement(mover, 0.2F);
+    mc777_entity_set_pos(mover, next);
+    mc777_entity_apply_effects_from_blocks(mover);
+    mc777_rent_base_tick(mover);
+}
+
+/* ---- PrimedTnt.tick and FallingBlockEntity.tick (client branches) ---- */
+
+static void mc777_rent_tick_block(McLocalPlayer *mover, double gravity, bool tnt)
+{
+    Mc777EntityFields *e = &mover->entity;
+    mc777_rent_apply_gravity(mover, gravity);
+    mc777_entity_move_base(mover, MC777_MOVER_SELF, e->delta_movement);
+    mc777_entity_apply_effects_from_blocks(mover);
+    mc777_entity_set_delta_movement(mover, mc777_vec3_scale(e->delta_movement, (double)0.98F));
+    if (tnt) {
+        if (e->on_ground) {
+            mc777_entity_set_delta_movement(mover, mc777_vec3_multiply_xyz(e->delta_movement, 0.7, -0.5, 0.7));
+        }
+        (void)mc777_entity_update_fluid_interaction(mover);   /* fuse > 0 */
+    }
+}
+
+/* ClientLevel.tickNonPassenger -> Entity.tick of a remote entity (after commonTick) */
+static void mc777_rent_tick(McWorld *world, size_t index)
+{
+    const uint8_t cls = mc777_rent_class_of(world, index);
+    if (cls == (uint8_t)MC777_RENT_NONE) return;
+    McLocalPlayer *mover = mc777_rent_mover(world);
+    if (mover == NULL) return;
+    const double gravity = world->chunks->extras[index].rent.gravity;
+    mc777_rent_load(world, index, mover, cls);
+    switch ((Mc777RentClass)cls) {
+    case MC777_RENT_ITEM:
+        mc777_rent_tick_item(world, index, mover, gravity);
+        break;
+    case MC777_RENT_ARROW:
+        mc777_rent_tick_arrow(world, index, mover, gravity);
+        break;
+    case MC777_RENT_THROWN:
+        mc777_rent_tick_thrown(mover, gravity);
+        break;
+    case MC777_RENT_HURTING:
+        mc777_rent_tick_hurting(mover, false);
+        break;
+    case MC777_RENT_WIND:
+        mc777_rent_tick_hurting(mover, true);
+        break;
+    case MC777_RENT_TNT:
+        mc777_rent_tick_block(mover, gravity, true);
+        break;
+    case MC777_RENT_FALLING:
+        mc777_rent_tick_block(mover, gravity, false);
+        break;
+    case MC777_RENT_NONE:
+    default:
+        break;
+    }
+    mc777_rent_store(world, index, mover);
+}
+
+/* ===== MEDIUM REMOTE-ENTITY END ===== */
 
 #endif /* MC_MEDIUM_AVAILABLE */

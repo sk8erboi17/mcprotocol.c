@@ -31,7 +31,7 @@ FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 	-fsanitize=fuzzer,address,undefined -DMC_FUZZ_LIBFUZZER
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
 	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
-	medium_entity \
+	medium_entity medium_remote \
 	medium_place medium_state
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 # These tests `#include "api.c"` to reach its static internals. Each one is a
@@ -39,7 +39,7 @@ MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 # symbol twice.
 MEDIUM_INTERNAL_TESTS = medium_math medium_world medium_move \
 	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
-	medium_entity \
+	medium_entity medium_remote \
 	medium_place
 MEDIUM_INTERNAL_BINARIES = \
 	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INTERNAL_TESTS)))
@@ -61,7 +61,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics live-equip render-compare \
-	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check live-entity live-place place-oracle-check live-state state-oracle-check \
+	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check remote-oracle-check live-entity live-remote live-place place-oracle-check live-state state-oracle-check \
 	fuzz-build fuzz-smoke check high high-data test-high
 
 all: libmcprotocol.a
@@ -361,6 +361,10 @@ world-oracle-check:
 # Same for the entity oracle (tests/fixtures/world/entity.trace).
 entity-oracle-check:
 	sh tools/entity_oracle/run.sh --check
+
+# Same for the remote entity oracle (tests/fixtures/world/remote.trace).
+remote-oracle-check:
+	sh tools/remote_oracle/run.sh --check
 # Live check of block placement and use on a block against a local vanilla
 # 26.3 server (tools/live/place_live.c). Own port and work directory. Not part
 # of `test`.
@@ -377,6 +381,24 @@ live-place: build/place_live
 	@./build/place_live --port $(PLACE_LIVE_PORT) --server-dir $(PLACE_LIVE_DIR) $(LIVE_ARGS); \
 		status=$$?; \
 		$(PYTHON) tools/live/local_server.py --port $(PLACE_LIVE_PORT) --dir $(PLACE_LIVE_DIR) stop; \
+		exit $$status
+
+# Live check of the client side prediction of remote entities (dropped items,
+# thrown projectiles, arrows) against a local vanilla 26.3 server
+# (tools/live/remote_live.c). Own port and work directory. Not part of `test`.
+REMOTE_LIVE_PORT ?= 25651
+REMOTE_LIVE_DIR ?= tools/live/.work/remote-live
+
+build/remote_live: tools/live/remote_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/remote_live.c api.c -lz -lm -o $@
+
+live-remote: build/remote_live
+	$(PYTHON) tools/live/local_server.py --port $(REMOTE_LIVE_PORT) --dir $(REMOTE_LIVE_DIR) start --fresh
+	@./build/remote_live --port $(REMOTE_LIVE_PORT) --server-dir $(REMOTE_LIVE_DIR) $(LIVE_ARGS); \
+		status=$$?; \
+		$(PYTHON) tools/live/local_server.py --port $(REMOTE_LIVE_PORT) --dir $(REMOTE_LIVE_DIR) stop; \
 		exit $$status
 
 # Regenerates the block placement oracle fixture from Mojang's code and
