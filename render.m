@@ -1108,6 +1108,8 @@ typedef struct HMesher {
     uint8_t cells[ATLAS_CELLS * ATLAS_CELLS];
     unsigned version;
     int used_height;
+    struct HAnim *anims; /* the animated sprites; the tick and the upload run under lock */
+    int nanims, capanims;
     BakedState **states;
     HJson **bs_json;
     uint8_t *bs_loaded;
@@ -1240,50 +1242,351 @@ static Sprite *sprite_add(HMesher *m, const char *name, const uint8_t *rgba, int
     return s;
 }
 
-/* Animation strip of a texture (name.png.mcmeta): the size of one frame and
- * the position of the frame the animation starts with. Returns 1 when the
- * texture is animated. A texture without such a file is used whole. */
-static int sprite_animation(const HMesher *m, const char *name, int iw, int ih, int *fw,
-    int *fh, int *fx, int *fy)
-{
-    char rel[512];
-    size_t n = 0;
-    uint8_t *data;
-    HJson *j;
-    const HJson *anim, *frames;
-    int w, h, index = 0, cols, idx_x, idx_y;
+/* ---- animated textures (SpriteContents.AnimatedTexture / AnimationState) ---- */
 
-    snprintf(rel, sizeof(rel), "textures/%s.png.mcmeta", name);
-    data = read_asset(m, rel, &n);
-    if (data == NULL) return 0;
-    j = hjson_parse((const char *)data, n);
-    free(data);
+/* The mip chain of one 16x16 atlas tile (levels 1..4, 8x8 .. 1x1), built like the vanilla cutout
+ * mipmaps: colours are weighted by alpha, and a tile whose alpha is only 0 or 255 (a cutout: grass,
+ * flowers, leaves) has the alpha of each level scaled until as many texels pass the 0.5 cutoff as at
+ * level 0. A plain box filter lets thin plants drop under the cutoff, and flicker, as the camera
+ * moves. out[L] holds (16 >> L)^2 RGBA texels; out[0] is not used. The atlas (atlas_build_mips) and
+ * the frames of the animated sprites use this one function, so a frame has the mips it would have
+ * as a static texture. */
+static void hatlas_tile_mips(const uint8_t *tile, uint8_t *out[5])
+{
+    int L, x, y, solid = 0, bin = 1;
+    float cover;
+
+    for (y = 0; y < 16 && bin; y++) {
+        const uint8_t *p = tile + (size_t)y * 64U;
+
+        for (x = 0; x < 16; x++, p += 4) {
+            if (p[3] != 0 && p[3] != 255) { bin = 0; break; }
+            if (p[3] == 255) solid++;
+        }
+    }
+    cover = (float)solid / 256.0f;
+    for (L = 1; L <= 4; L++) {
+        int w = 16 >> L, bs = w, n = w * w, sw = 32 >> L, j;
+        const uint8_t *src = L == 1 ? tile : out[L - 1];
+        uint8_t *dst = out[L];
+
+        for (y = 0; y < w; y++) {
+            for (x = 0; x < w; x++) {
+                const uint8_t *p0 = src + ((size_t)(2 * y) * (size_t)sw + (size_t)(2 * x)) * 4U;
+                const uint8_t *p1 = p0 + 4, *p2 = p0 + (size_t)sw * 4U, *p3 = p2 + 4;
+                unsigned sa = (unsigned)p0[3] + p1[3] + p2[3] + p3[3];
+                uint8_t *o = dst + ((size_t)y * (size_t)w + (size_t)x) * 4U;
+                int c;
+
+                for (c = 0; c < 3; c++) {
+                    unsigned v;
+
+                    if (sa == 0U) v = ((unsigned)p0[c] + p1[c] + p2[c] + p3[c] + 2U) / 4U;
+                    else v = ((unsigned)p0[c] * p0[3] + (unsigned)p1[c] * p1[3] +
+                              (unsigned)p2[c] * p2[3] + (unsigned)p3[c] * p3[3] + sa / 2U) / sa;
+                    o[c] = (uint8_t)v;
+                }
+                o[3] = (uint8_t)((sa + 2U) / 4U);
+            }
+        }
+        if (bin) {
+            int target = (int)(cover * (float)n + 0.5f), i;
+            float lo = 0.25f, hi = 16.0f, scale = 1.0f;
+
+            if (target > 0) {
+                for (i = 0; i < 14; i++) {
+                    float mid = sqrtf(lo * hi);
+                    int count = 0;
+
+                    for (j = 0; j < n; j++) if ((float)dst[(size_t)j * 4U + 3U] * mid >= 127.5f) count++;
+                    if (count >= target) { hi = mid; scale = mid; } else lo = mid;
+                }
+                for (j = 0; j < n; j++) {
+                    float v = (float)dst[(size_t)j * 4U + 3U] * scale;
+
+                    dst[(size_t)j * 4U + 3U] = (uint8_t)(v > 255.0f ? 255.0f : v);
+                }
+            }
+        }
+        (void)bs;
+    }
+}
+
+/* The "animation" section of name.png.mcmeta: AnimationMetadataSection + the frame list that
+ * SpriteContents.createAnimatedTexture derives from it. */
+typedef struct {
+    int index;           /* frame of the strip (row-major, frames of fw x fh) */
+    int time;            /* game ticks */
+} HAnimFrame;
+
+typedef struct {
+    int fw, fh;          /* size of one frame (FrameSize) */
+    int cols, total;     /* frames per row of the strip, frames in the strip */
+    int nframes;         /* length of the playlist */
+    int interpolate;
+    HAnimFrame *frames;  /* the playlist; owned */
+} HAnimInfo;
+
+/* AnimationState: frame is the position in the playlist, sub the ticks spent on it. */
+typedef struct {
+    int frame, sub, dirty;
+} HAnimState;
+
+static void hanim_info_free(HAnimInfo *a)
+{
+    free(a->frames);
+    a->frames = NULL;
+    a->nframes = 0;
+}
+
+/* Reads the animation section of an .mcmeta of a texture of iw x ih pixels. Returns -1 when the
+ * file has no animation section, 0 when it has one but the playlist has at most one frame (vanilla
+ * then draws the texture still, cut to the frame size) and 1 when the texture is animated. fw/fh
+ * are set for 0 and 1. */
+static int hanim_parse(const char *text, size_t n, int iw, int ih, HAnimInfo *out)
+{
+    HJson *j = hjson_parse(text, n);
+    const HJson *anim, *frames;
+    int w, h, dtime;
+
+    memset(out, 0, sizeof(*out));
     anim = hjson_get(j, "animation");
-    if (anim == NULL) { hjson_free(j); return 0; }
-    w = (int)hjson_num(hjson_get(anim, "width"), 0.0);
-    h = (int)hjson_num(hjson_get(anim, "height"), 0.0);
-    if (w <= 0 && h <= 0) { w = iw; h = iw < ih ? iw : ih; }
-    else if (w <= 0) w = iw;
-    else if (h <= 0) h = ih < w ? ih : w;
+    if (anim == NULL) { hjson_free(j); return -1; }
+    w = hjson_get(anim, "width") != NULL ? (int)hjson_num(hjson_get(anim, "width"), 0.0) : 0;
+    h = hjson_get(anim, "height") != NULL ? (int)hjson_num(hjson_get(anim, "height"), 0.0) : 0;
+    /* AnimationMetadataSection.calculateFrameSize */
+    if (w > 0) { if (h <= 0) h = ih; }
+    else if (h > 0) w = iw;
+    else { w = iw < ih ? iw : ih; h = w; }
     if (w > iw) w = iw;
     if (h > ih) h = ih;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    out->fw = w;
+    out->fh = h;
+    out->cols = iw / w;
+    if (out->cols < 1) out->cols = 1;
+    out->total = out->cols * (ih / h);
+    if (out->total < 1) out->total = 1;
+    dtime = (int)hjson_num(hjson_get(anim, "frametime"), 1.0);
+    if (dtime < 1) dtime = 1;
+    out->interpolate = hjson_get(anim, "interpolate") != NULL &&
+        hjson_get(anim, "interpolate")->type == HJ_BOOL && hjson_get(anim, "interpolate")->num != 0.0;
     frames = hjson_get(anim, "frames");
-    if (frames != NULL && frames->type == HJ_ARR && frames->count > 0U) {
-        const HJson *f0 = hjson_at(frames, 0);
+    if (frames != NULL && frames->type == HJ_ARR) {
+        size_t i;
 
-        index = (int)hjson_num(f0->type == HJ_OBJ ? hjson_get(f0, "index") : f0, 0.0);
+        out->frames = calloc(frames->count + 1U, sizeof(HAnimFrame));
+        for (i = 0; i < frames->count && out->frames != NULL; i++) {
+            const HJson *f = hjson_at(frames, i);
+            int index, t;
+
+            if (f == NULL) continue;
+            if (f->type == HJ_OBJ) {
+                index = (int)hjson_num(hjson_get(f, "index"), -1.0);
+                t = hjson_get(f, "time") != NULL ? (int)hjson_num(hjson_get(f, "time"), 0.0) : dtime;
+            } else {
+                index = (int)hjson_num(f, -1.0);
+                t = dtime;
+            }
+            /* a frame with a time under 1 or an index outside the strip is dropped */
+            if (t <= 0 || index < 0 || index >= out->total) continue;
+            out->frames[out->nframes].index = index;
+            out->frames[out->nframes].time = t;
+            out->nframes++;
+        }
+    } else {
+        int i;
+
+        out->frames = calloc((size_t)out->total + 1U, sizeof(HAnimFrame));
+        for (i = 0; i < out->total && out->frames != NULL; i++) {
+            out->frames[i].index = i;
+            out->frames[i].time = dtime;
+        }
+        if (out->frames != NULL) out->nframes = out->total;
     }
-    cols = iw / w;
-    if (cols < 1) cols = 1;
-    idx_x = index % cols;
-    idx_y = index / cols;
-    if ((idx_y + 1) * h > ih) { idx_x = 0; idx_y = 0; }
-    *fw = w;
-    *fh = h;
-    *fx = idx_x * w;
-    *fy = idx_y * h;
     hjson_free(j);
+    if (out->nframes <= 1) { hanim_info_free(out); return 0; }
     return 1;
+}
+
+static void hanim_state_init(HAnimState *s)
+{
+    s->frame = 0;
+    s->sub = 0;
+    s->dirty = 1;
+}
+
+/* SpriteContents.AnimationState.tick, once per client game tick (20 Hz). */
+static void hanim_tick(const HAnimInfo *a, HAnimState *s)
+{
+    const HAnimFrame *cur = &a->frames[s->frame];
+
+    s->sub++;
+    s->dirty = 0;
+    if (s->sub >= cur->time) {
+        int old = cur->index;
+
+        s->frame = (s->frame + 1) % a->nframes;
+        s->sub = 0;
+        if (old != a->frames[s->frame].index) s->dirty = 1;
+    }
+}
+
+/* AnimationState.needsToDraw */
+static int hanim_needs_draw(const HAnimInfo *a, const HAnimState *s)
+{
+    return a->interpolate || s->dirty;
+}
+
+/* What drawToAtlas draws: the strip frame now showing, the next one (the same when the sprite is
+ * not interpolated) and the mix of the two as a count of thousandths (frameProgressAsInt). */
+static void hanim_draw_params(const HAnimInfo *a, const HAnimState *s, int *cur, int *next, int *permille)
+{
+    float progress = (float)s->sub / (float)a->frames[s->frame].time;
+
+    *cur = a->frames[s->frame].index;
+    *next = a->interpolate ? a->frames[(s->frame + 1) % a->nframes].index : *cur;
+    *permille = a->interpolate ? (int)(progress * 1000.0f) : 0;
+}
+
+/* animate_sprite_interpolate.fsh: mix(current, next, progress) in float on the unorm texels, written
+ * to an RGBA8 target (round to nearest). */
+static void hanim_mix(const uint8_t *a, const uint8_t *b, int permille, uint8_t *out, size_t texels)
+{
+    float t = (float)permille / 1000.0f;
+    size_t i;
+
+    for (i = 0; i < texels * 4U; i++) {
+        float x = (float)a[i] / 255.0f, y = (float)b[i] / 255.0f;
+        float r = (x * (1.0f - t) + y * t) * 255.0f + 0.5f;
+
+        out[i] = (uint8_t)(r > 255.0f ? 255.0f : (r < 0.0f ? 0.0f : r));
+    }
+}
+
+/* One animated sprite of the atlas: the playlist, where it is, and the mip chains of the frames
+ * the playlist uses (levels 0..4, padded to whole 16x16 tiles like the sprite's cells). */
+typedef struct HAnim {
+    int sprite;          /* index in HMesher.sprites */
+    HAnimInfo info;
+    HAnimState st;
+    int pending;         /* the atlas still shows another frame than the state */
+    int tw, th;          /* size of level 0 of a chain: the cells of the sprite */
+    int *slot;           /* strip frame -> chain, -1 when the playlist never shows it */
+    uint8_t **lv;        /* chain c, level L: lv[c * 5 + L] */
+    int nchain;
+} HAnim;
+
+static void hanim_free(HAnim *a)
+{
+    int i;
+
+    if (a->lv != NULL) for (i = 0; i < a->nchain * 5; i++) free(a->lv[i]);
+    free(a->lv);
+    free(a->slot);
+    hanim_info_free(&a->info);
+    memset(a, 0, sizeof(*a));
+}
+
+/* The mip chain of frame f of the strip: the frame cut out, the texels of the transparent ones
+ * given the average colour of the opaque ones (as sprite_add does) and the tiles mipped. */
+static int hanim_build_chain(HAnim *a, const uint8_t *strip, int iw, int f, int chain)
+{
+    int fx = (f % a->info.cols) * a->info.fw, fy = (f / a->info.cols) * a->info.fh;
+    int x, y, L, tx, ty, w = a->info.fw, h = a->info.fh;
+    long sum[3] = {0, 0, 0}, opaque = 0;
+    uint8_t **lv = &a->lv[chain * 5];
+
+    for (L = 0; L < 5; L++) {
+        lv[L] = calloc((size_t)(a->tw >> L) * (size_t)(a->th >> L), 4U);
+        if (lv[L] == NULL) return 0;
+    }
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            const uint8_t *s = strip + ((size_t)(fy + y) * (size_t)iw + (size_t)(fx + x)) * 4U;
+
+            if (s[3] > 0U) { sum[0] += s[0]; sum[1] += s[1]; sum[2] += s[2]; opaque++; }
+        }
+    }
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            const uint8_t *s = strip + ((size_t)(fy + y) * (size_t)iw + (size_t)(fx + x)) * 4U;
+            uint8_t *d = lv[0] + ((size_t)y * (size_t)a->tw + (size_t)x) * 4U;
+
+            memcpy(d, s, 4);
+            if (s[3] == 0U && opaque > 0) {
+                d[0] = (uint8_t)(sum[0] / opaque);
+                d[1] = (uint8_t)(sum[1] / opaque);
+                d[2] = (uint8_t)(sum[2] / opaque);
+            }
+        }
+    }
+    for (ty = 0; ty < a->th / 16; ty++) {
+        for (tx = 0; tx < a->tw / 16; tx++) {
+            uint8_t tile[16 * 16 * 4], m1[8 * 8 * 4], m2[4 * 4 * 4], m3[2 * 2 * 4], m4[4];
+            uint8_t *o[5];
+
+            o[0] = NULL; o[1] = m1; o[2] = m2; o[3] = m3; o[4] = m4;
+            for (y = 0; y < 16; y++) {
+                memcpy(tile + (size_t)y * 64U,
+                    lv[0] + ((size_t)(ty * 16 + y) * (size_t)a->tw + (size_t)tx * 16U) * 4U, 64U);
+            }
+            hatlas_tile_mips(tile, o);
+            for (L = 1; L <= 4; L++) {
+                int bs = 16 >> L, lw = a->tw >> L;
+
+                for (y = 0; y < bs; y++) {
+                    memcpy(lv[L] + ((size_t)(ty * bs + y) * (size_t)lw + (size_t)(tx * bs)) * 4U,
+                        o[L] + (size_t)y * (size_t)bs * 4U, (size_t)bs * 4U);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+/* Registers the animation of a sprite whose first frame is already in the atlas. The strip is the
+ * decoded texture. The info passes into the animation (it is cleared in the caller). */
+static int hanim_init(HAnim *a, int sprite, HAnimInfo *info, const uint8_t *strip, int iw, int cw, int ch)
+{
+    int i, n = 0;
+
+    memset(a, 0, sizeof(*a));
+    a->sprite = sprite;
+    a->info = *info;
+    memset(info, 0, sizeof(*info));
+    hanim_state_init(&a->st);
+    a->st.dirty = 0;
+    a->tw = cw * 16;
+    a->th = ch * 16;
+    a->slot = malloc((size_t)a->info.total * sizeof(int));
+    if (a->slot == NULL) { hanim_free(a); return 0; }
+    for (i = 0; i < a->info.total; i++) a->slot[i] = -1;
+    for (i = 0; i < a->info.nframes; i++) {
+        if (a->slot[a->info.frames[i].index] < 0) a->slot[a->info.frames[i].index] = n++;
+    }
+    a->lv = calloc((size_t)n * 5U, sizeof(uint8_t *));
+    if (a->lv == NULL) { hanim_free(a); return 0; }
+    a->nchain = n;
+    for (i = 0; i < a->info.total; i++) {
+        if (a->slot[i] >= 0 && !hanim_build_chain(a, strip, iw, i, a->slot[i])) { hanim_free(a); return 0; }
+    }
+    return 1;
+}
+
+/* The texels of level L of what the sprite shows now (tw >> L by th >> L, RGBA). */
+static void hanim_level_pixels(const HAnim *a, int L, uint8_t *out)
+{
+    int cur, next, permille;
+    size_t texels = (size_t)(a->tw >> L) * (size_t)(a->th >> L);
+
+    hanim_draw_params(&a->info, &a->st, &cur, &next, &permille);
+    if (a->info.interpolate) {
+        hanim_mix(a->lv[a->slot[cur] * 5 + L], a->lv[a->slot[next] * 5 + L], permille, out, texels);
+    } else {
+        memcpy(out, a->lv[a->slot[cur] * 5 + L], texels * 4U);
+    }
 }
 
 static void missing_pixels(uint8_t px[16 * 16 * 4])
@@ -1298,6 +1601,39 @@ static void missing_pixels(uint8_t px[16 * 16 * 4])
 
             p[0] = on ? 248 : 0; p[1] = 0; p[2] = on ? 248 : 0; p[3] = 255;
         }
+    }
+}
+
+/* ---- the animated sprites of a mesher ---- */
+
+static void hm_anim_register(HMesher *m, int sprite, HAnimInfo *info, const uint8_t *strip, int iw)
+{
+    const Sprite *s = &m->sprites[sprite];
+    HAnim a;
+
+    /* a frame chain is 1.33 x the cells of the sprite; the playlists of vanilla are far below this */
+    if (!hanim_init(&a, sprite, info, strip, iw, (s->w + 15) / 16, (s->h + 15) / 16)) return;
+    if (m->nanims == m->capanims) {
+        int cap = m->capanims == 0 ? 16 : m->capanims * 2;
+        struct HAnim *grown = realloc(m->anims, (size_t)cap * sizeof(*grown));
+
+        if (grown == NULL) { hanim_free(&a); return; }
+        m->anims = grown;
+        m->capanims = cap;
+    }
+    m->anims[m->nanims++] = a;
+}
+
+/* One client game tick for every animated sprite. The caller holds the lock. */
+static void hm_anim_tick(HMesher *m)
+{
+    int i;
+
+    for (i = 0; i < m->nanims; i++) {
+        struct HAnim *a = &m->anims[i];
+
+        hanim_tick(&a->info, &a->st);
+        if (hanim_needs_draw(&a->info, &a->st)) a->pending = 1;
     }
 }
 
@@ -1330,10 +1666,23 @@ static Sprite *get_sprite(HMesher *m, const char *name)
     }
     free(data);
     {
-        int fw, fh, fx, fy;
+        HAnimInfo ai;
+        char mrel[512];
+        size_t mn = 0;
+        uint8_t *md;
+        int ar = -1;
 
-        if (sprite_animation(m, name, img.width, img.height, &fw, &fh, &fx, &fy)) {
-            /* animated strips: keep the first frame, cropped to the frame size */
+        snprintf(mrel, sizeof(mrel), "textures/%s.png.mcmeta", name);
+        md = read_asset(m, mrel, &mn);
+        if (md != NULL) {
+            ar = hanim_parse((const char *)md, mn, img.width, img.height, &ai);
+            free(md);
+        }
+        if (ar >= 0) {
+            /* the first frame of the playlist, cropped to the frame size */
+            int fw = ai.fw, fh = ai.fh;
+            int first = ar == 1 ? ai.frames[0].index : 0;
+            int fx = (first % ai.cols) * fw, fy = (first / ai.cols) * fh;
             uint8_t *crop = malloc((size_t)fw * (size_t)fh * 4U);
 
             if (crop != NULL) {
@@ -1346,10 +1695,15 @@ static Sprite *get_sprite(HMesher *m, const char *name)
                 }
                 s = sprite_add(m, name, crop, fw, fh);
                 free(crop);
-                if (s != NULL) s->animated = 1;
+                if (s != NULL) {
+                    s->animated = 1;
+                    if (ar == 1) hm_anim_register(m, (int)(s - m->sprites), &ai, img.rgba, img.width);
+                }
+                hanim_info_free(&ai);
                 himage_free(&img);
                 return s != NULL ? s : &m->sprites[0];
             }
+            hanim_info_free(&ai);
         }
     }
     s = sprite_add(m, name, img.rgba, img.width, img.height);
@@ -2905,6 +3259,8 @@ static void hm_destroy(HMesher *m)
     free(m->models);
     for (i = 0; i < m->nsprites; i++) free(m->sprites[i].name);
     free(m->sprites);
+    for (i = 0; i < m->nanims; i++) hanim_free(&m->anims[i]);
+    free(m->anims);
     for (i = 0; i < hb_state_count(m->blocks); i++) {
         BakedState *bs = m->states[i];
 
@@ -2986,7 +3342,7 @@ enum {
     HA_STANDIN = 1 << 6,     /* block entity in vanilla: a stand-in cuboid here */
     HA_HIDDEN = 1 << 7,      /* vanilla draws nothing: air, barrier, light, ... */
     HA_FLUID = 1 << 8,       /* water or lava, or a waterlogged block */
-    HA_ANIMATED = 1 << 9,    /* uses an animated texture, the first frame is drawn */
+    HA_ANIMATED = 1 << 9,    /* uses an animated texture (the atlas holds the first frame, the client plays it) */
     HA_EMPTYMODEL = 1 << 10, /* its models are only a particle texture: vanilla draws nothing */
     HA_EMPTYMP = 1 << 11,    /* multipart blockstate where no part applies: vanilla draws nothing */
     HA_NOTINT = 1 << 12,     /* a tint index with no colour rule: a grey texture would show grey */
@@ -3238,7 +3594,7 @@ static int hm_audit_report(HMesher *m, const HAuditRow *rows, int n, FILE *out, 
     fprintf(out, "HIGH block audit: %d states, %d blocks\n", n, nb);
     fprintf(out, "  NO-MODEL %d, MISSING-TEXTURE %d, UNRESOLVED %d, NO-QUADS %d, BAD-PARENT %d\n",
         cls[0], cls[1], cls[2], cls[3], cls[4]);
-    fprintf(out, "  stand-in %d, nothing to draw on purpose %d, animated (first frame) %d, ok %d\n",
+    fprintf(out, "  stand-in %d, nothing to draw on purpose %d, animated %d, ok %d\n",
         cls[5], cls[6], cls[7], cls[8]);
     fprintf(out, "  states with a problem: %d\n\n", problems);
     fprintf(out, "%-5s %-34s %6s %9s  %s\n", "class", "block", "states", "quads", "flags / example");
@@ -3288,7 +3644,7 @@ static int hm_audit_report(HMesher *m, const HAuditRow *rows, int n, FILE *out, 
             }
         }
     }
-    fprintf(out, "\nanimated textures drawn as their first frame (cropped to the frame size):\n");
+    fprintf(out, "\nanimated textures (first frame in the atlas, cropped to the frame size):\n");
     for (i = 0; i < m->nsprites; i++) {
         if (m->sprites[i].animated) fprintf(out, "  %s (%dx%d)\n", m->sprites[i].name, m->sprites[i].w, m->sprites[i].h);
     }
@@ -15535,6 +15891,8 @@ static const char *assets_find(const char *arg)
     dispatch_semaphore_t inflightSemaphore;
     int frameSlot;
     unsigned atlasUploaded;
+    unsigned animAtlasSeen;   /* atlasUploaded when the animated sprites were last written */
+    int animPendingTicks;     /* client ticks the animated sprites have not run yet */
     MTLPixelFormat colorFormat;
 
     McSession *session;
@@ -15625,7 +15983,7 @@ static const char *assets_find(const char *arg)
     size_t skCloudQuads;
     int skCloudCx, skCloudCz, skCloudRel;
     id<MTLRenderPipelineState> psSkyC, psSkyCAdd, psSkyT, psSkyTAdd, psCloud, psCloudDepth;
-    id<MTLDepthStencilState> dsLessEqual;
+    id<MTLDepthStencilState> dsGreaterEqual;
     id<MTLSamplerState> samplerRepeat;
 
     /* the chat region: log, input, pause menu, player list (HUD CHAT) */
@@ -15877,7 +16235,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     }
     if (![self skSetup:lib]) return NO;
     dd = [[MTLDepthStencilDescriptor alloc] init];
-    dd.depthCompareFunction = MTLCompareFunctionLess;
+    /* reversed Z: the projection maps the near plane to 1 and the far plane to 0 and the depth buffer
+     * is cleared to 0, so a float depth keeps its precision far from the camera (a fire plane 0.01/16
+     * in front of a wall z-fought at 20 blocks with the standard mapping) */
+    dd.depthCompareFunction = MTLCompareFunctionGreater;
     dd.depthWriteEnabled = YES;
     dsWrite = [device newDepthStencilStateWithDescriptor:dd];
     dd.depthWriteEnabled = NO;
@@ -16314,9 +16675,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     if (psSkyC == nil || psSkyCAdd == nil || psSkyT == nil || psSkyTAdd == nil || psCloud == nil || psCloudDepth == nil) {
         return NO;
     }
-    dd.depthCompareFunction = MTLCompareFunctionLessEqual;
+    dd.depthCompareFunction = MTLCompareFunctionGreaterEqual;
     dd.depthWriteEnabled = NO;
-    dsLessEqual = [device newDepthStencilStateWithDescriptor:dd];
+    dsGreaterEqual = [device newDepthStencilStateWithDescriptor:dd];
     sd.minFilter = MTLSamplerMinMagFilterNearest;
     sd.magFilter = MTLSamplerMinMagFilterNearest;
     sd.sAddressMode = MTLSamplerAddressModeRepeat;
@@ -16634,7 +16995,7 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
     [enc setFragmentBytes:&cu length:sizeof(cu) atIndex:1];
     for (int pass_i = 0; pass_i < 2; pass_i++) {
         [enc setRenderPipelineState:pass_i == 0 ? psCloudDepth : psCloud];
-        [enc setDepthStencilState:pass_i == 0 ? dsWrite : dsLessEqual];
+        [enc setDepthStencilState:pass_i == 0 ? dsWrite : dsGreaterEqual];
         for (q = 0; q < total; q += MAX_QUADS_PER_DRAW) {
             size_t cnt = total - q < MAX_QUADS_PER_DRAW ? total - q : MAX_QUADS_PER_DRAW;
 
@@ -16737,6 +17098,7 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
         deadTicks = 0;
     }
     [self skTick];
+    if (animPendingTicks < 400) animPendingTicks++;
     ticks++;
 }
 
@@ -16944,93 +17306,109 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
 
 /* ---- rendering ---- */
 
-/* The atlas mip chain (levels 1..4), built on the CPU like the vanilla cutout mipmaps: colours are
- * weighted by alpha, and in every 16x16 tile whose alpha is only 0 or 255 (a cutout: grass, flowers,
- * leaves) the alpha of each level is scaled until as many texels pass the 0.5 cutoff as at level 0.
- * A plain box filter lets thin plants drop under the cutoff, and flicker, as the camera moves. */
+/* The atlas mip chain (levels 1..4), built on the CPU tile by tile with hatlas_tile_mips (the
+ * vanilla cutout mipmaps, see there). */
 static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
 {
-    int tilesX = ATLAS_SIZE / 16, tilesY = rows / 16, L, tx, ty;
-    uint8_t *binary = (uint8_t *)calloc((size_t)tilesX * (size_t)tilesY, 1);
-    float *cover = (float *)calloc((size_t)tilesX * (size_t)tilesY, sizeof(float));
+    int tilesX = ATLAS_SIZE / 16, tilesY = rows / 16, L, tx, ty, y;
 
     lv[0] = (uint8_t *)base;
-    for (ty = 0; ty < tilesY && binary != NULL; ty++) {
+    for (L = 1; L <= 4; L++) lv[L] = (uint8_t *)malloc((size_t)(ATLAS_SIZE >> L) * (size_t)(rows >> L) * 4U);
+    for (L = 1; L <= 4; L++) if (lv[L] == NULL) return;
+    for (ty = 0; ty < tilesY; ty++) {
         for (tx = 0; tx < tilesX; tx++) {
-            int x, y, solid = 0, bin = 1;
+            uint8_t tile[16 * 16 * 4], m1[8 * 8 * 4], m2[4 * 4 * 4], m3[2 * 2 * 4], m4[4];
+            uint8_t *o[5];
 
-            for (y = 0; y < 16 && bin; y++) {
-                const uint8_t *p = base + ((size_t)(ty * 16 + y) * ATLAS_SIZE + (size_t)tx * 16U) * 4U;
-
-                for (x = 0; x < 16; x++, p += 4) {
-                    if (p[3] != 0 && p[3] != 255) { bin = 0; break; }
-                    if (p[3] == 255) solid++;
-                }
+            o[0] = NULL; o[1] = m1; o[2] = m2; o[3] = m3; o[4] = m4;
+            for (y = 0; y < 16; y++) {
+                memcpy(tile + (size_t)y * 64U,
+                    base + ((size_t)(ty * 16 + y) * ATLAS_SIZE + (size_t)tx * 16U) * 4U, 64U);
             }
-            binary[ty * tilesX + tx] = (uint8_t)bin;
-            cover[ty * tilesX + tx] = (float)solid / 256.0f;
-        }
-    }
-    for (L = 1; L <= 4; L++) {
-        int w = ATLAS_SIZE >> L, h = rows >> L, x, y, bs = 16 >> L;
-        const uint8_t *src = lv[L - 1];
-        int sw = ATLAS_SIZE >> (L - 1);
-        uint8_t *dst = (uint8_t *)malloc((size_t)w * (size_t)h * 4U);
+            hatlas_tile_mips(tile, o);
+            for (L = 1; L <= 4; L++) {
+                int bs = 16 >> L, lw = ATLAS_SIZE >> L;
 
-        lv[L] = dst;
-        if (dst == NULL) continue;
-        for (y = 0; y < h; y++) {
-            for (x = 0; x < w; x++) {
-                const uint8_t *p0 = src + ((size_t)(2 * y) * (size_t)sw + (size_t)(2 * x)) * 4U;
-                const uint8_t *p1 = p0 + 4, *p2 = p0 + (size_t)sw * 4U, *p3 = p2 + 4;
-                unsigned sa = (unsigned)p0[3] + p1[3] + p2[3] + p3[3];
-                uint8_t *o = dst + ((size_t)y * (size_t)w + (size_t)x) * 4U;
-                int c;
-
-                for (c = 0; c < 3; c++) {
-                    unsigned v;
-
-                    if (sa == 0U) v = ((unsigned)p0[c] + p1[c] + p2[c] + p3[c] + 2U) / 4U;
-                    else v = ((unsigned)p0[c] * p0[3] + (unsigned)p1[c] * p1[3] +
-                              (unsigned)p2[c] * p2[3] + (unsigned)p3[c] * p3[3] + sa / 2U) / sa;
-                    o[c] = (uint8_t)v;
-                }
-                o[3] = (uint8_t)((sa + 2U) / 4U);
-            }
-        }
-        if (binary == NULL) continue;
-        for (ty = 0; ty < tilesY; ty++) {
-            for (tx = 0; tx < tilesX; tx++) {
-                int n = bs * bs, target, i, j;
-                float lo = 0.25f, hi = 16.0f, scale = 1.0f;
-
-                if (!binary[ty * tilesX + tx]) continue;
-                target = (int)(cover[ty * tilesX + tx] * (float)n + 0.5f);
-                if (target <= 0) continue;
-                for (i = 0; i < 14; i++) {
-                    float mid = sqrtf(lo * hi);
-                    int count = 0;
-
-                    for (j = 0; j < n; j++) {
-                        const uint8_t *q = dst + (((size_t)(ty * bs + j / bs) * (size_t)w) +
-                                                  (size_t)(tx * bs + j % bs)) * 4U;
-
-                        if ((float)q[3] * mid >= 127.5f) count++;
-                    }
-                    if (count >= target) { hi = mid; scale = mid; } else lo = mid;
-                }
-                for (j = 0; j < n; j++) {
-                    uint8_t *q = dst + (((size_t)(ty * bs + j / bs) * (size_t)w) +
-                                        (size_t)(tx * bs + j % bs)) * 4U;
-                    float v = (float)q[3] * scale;
-
-                    q[3] = (uint8_t)(v > 255.0f ? 255.0f : v);
+                for (y = 0; y < bs; y++) {
+                    memcpy(lv[L] + ((size_t)(ty * bs + y) * (size_t)lw + (size_t)(tx * bs)) * 4U,
+                        o[L] + (size_t)y * (size_t)bs * 4U, (size_t)bs * 4U);
                 }
             }
         }
     }
-    free(binary);
-    free(cover);
+}
+
+/* The animated sprites of the atlas (blocks, items, GUI sprites): the pending client ticks advance
+ * their state like TextureAtlas.cycleAnimationFrames, and every sprite whose frame (or interpolated
+ * mix) changed has its cells rewritten on all five mip levels, from the mip chains of its frames.
+ * Runs on the render thread before anything is encoded, after the full atlas upload, which it
+ * follows with every animated sprite when that upload happened (it brings back the first frame). */
+- (void)uploadAnimations:(id<MTLCommandBuffer>)cb
+{
+    typedef struct { int x, y, w, h, level; size_t off; } Region;
+    Region *reg = NULL;
+    uint8_t *pack = NULL;
+    size_t total = 0;
+    int nreg = 0, i, L;
+
+    if (mesher->nanims == 0) { animPendingTicks = 0; return; }
+    if (pthread_mutex_trylock(&mesher->lock) != 0) return;
+    if (animAtlasSeen != atlasUploaded) {
+        for (i = 0; i < mesher->nanims; i++) mesher->anims[i].pending = 1;
+        animAtlasSeen = atlasUploaded;
+    }
+    while (animPendingTicks > 0) { hm_anim_tick(mesher); animPendingTicks--; }
+    for (i = 0; i < mesher->nanims; i++) {
+        const struct HAnim *a = &mesher->anims[i];
+
+        if (a->pending) total += (size_t)a->tw * (size_t)a->th * 4U * 4U / 3U + 5U * 64U;
+    }
+    if (total > 0) {
+        reg = (Region *)malloc((size_t)mesher->nanims * 5U * sizeof(Region));
+        pack = (uint8_t *)malloc(total);
+    }
+    if (reg != NULL && pack != NULL) {
+        size_t off = 0;
+
+        for (i = 0; i < mesher->nanims; i++) {
+            struct HAnim *a = &mesher->anims[i];
+            const Sprite *s = &mesher->sprites[a->sprite];
+
+            if (!a->pending) continue;
+            a->pending = 0;
+            for (L = 0; L < 5; L++) {
+                Region *r = &reg[nreg++];
+
+                r->x = s->x >> L;
+                r->y = s->y >> L;
+                r->w = a->tw >> L;
+                r->h = a->th >> L;
+                r->level = L;
+                r->off = off;
+                hanim_level_pixels(a, L, pack + off);
+                off += (size_t)r->w * (size_t)r->h * 4U;
+            }
+        }
+        total = off;
+    }
+    pthread_mutex_unlock(&mesher->lock);
+    if (nreg > 0) {
+        id<MTLBuffer> staging = [device newBufferWithBytes:pack length:total
+                                                    options:MTLResourceStorageModeShared];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+
+        for (i = 0; i < nreg; i++) {
+            [blit copyFromBuffer:staging sourceOffset:reg[i].off
+                sourceBytesPerRow:(NSUInteger)reg[i].w * 4U
+                sourceBytesPerImage:(NSUInteger)reg[i].w * (NSUInteger)reg[i].h * 4U
+                sourceSize:MTLSizeMake((NSUInteger)reg[i].w, (NSUInteger)reg[i].h, 1)
+                toTexture:atlasTexture destinationSlice:0 destinationLevel:(NSUInteger)reg[i].level
+                destinationOrigin:MTLOriginMake((NSUInteger)reg[i].x, (NSUInteger)reg[i].y, 0)];
+        }
+        [blit endEncoding];
+    }
+    free(reg);
+    free(pack);
 }
 
 - (void)uploadAtlas:(id<MTLCommandBuffer>)cb
@@ -17179,9 +17557,9 @@ static int cmp_far_first(const void *a, const void *b)
     memset(proj, 0, sizeof(proj));
     proj[0] = f / aspect;
     proj[5] = f;
-    proj[10] = farz / (nearz - farz);
+    proj[10] = nearz / (farz - nearz);     /* reversed Z: near maps to 1, far to 0 */
     proj[11] = -1.0f;
-    proj[14] = nearz * farz / (nearz - farz);
+    proj[14] = nearz * farz / (farz - nearz);
     memset(viewm, 0, sizeof(viewm));
     viewm[0] = right[0]; viewm[1] = up[0]; viewm[2] = -fwd[0];
     viewm[4] = right[1]; viewm[5] = up[1]; viewm[6] = -fwd[1];
@@ -18579,6 +18957,7 @@ static int item_id_by_name(const char *name)
     [self buildHudWidth:w height:h];
     cb = [queue commandBuffer];
     [self uploadAtlas:cb];
+    [self uploadAnimations:cb];
     [self installResults];
     [self renderToPass:pass width:w height:h drawable:drawable commandBuffer:cb];
     {
@@ -18690,7 +19069,7 @@ static int item_id_by_name(const char *name)
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     pass.depthAttachment.texture = depth;
     pass.depthAttachment.loadAction = MTLLoadActionClear;
-    pass.depthAttachment.clearDepth = 1.0;
+    pass.depthAttachment.clearDepth = 0.0;
     pass.depthAttachment.storeAction = MTLStoreActionDontCare;
     double measureStart = 0.0;
     BOOL measuring = NO;
@@ -19235,6 +19614,7 @@ int main(int argc, char **argv)
             view.engine = engine;
             view.colorPixelFormat = engine->colorFormat;
             view.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
+            view.clearDepth = 0.0;
             view.clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
             view.delegate = engine;
             view.preferredFramesPerSecond = 120;

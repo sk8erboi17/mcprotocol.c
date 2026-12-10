@@ -1454,8 +1454,11 @@ alone in a cell of air, whether a texture fell back to the missing texture (the 
 magenta and black checkerboard, so a defect is visible and not a hole), whether a
 `#variable` was unresolved, and whether it was skipped on purpose. The same core
 (`hm_audit`, pure C) runs on all 35723 states of the table in `make test-high`, which
-fails on any state with a problem. Animated textures (`.mcmeta`) are drawn as their
-first frame, cropped to the frame size, and listed in the report.
+fails on any state with a problem. Animated textures (`.mcmeta`) are listed in the
+report and play in the client: the atlas keeps the first frame, and the render thread runs the
+vanilla animation state (frametime, per-frame times, interpolation) once per 20 Hz game tick and
+rewrites the cells of every sprite whose frame changed, on all mip levels (fire, water, lava, magma,
+sea lantern, prismarine, command blocks, kelp, lanterns, GUI sprites).
 
 Blocks that vanilla draws with a block entity renderer have no geometry in the chunk
 mesh (the blockstate model is only a particle texture). They are drawn here as a
