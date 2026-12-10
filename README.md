@@ -1354,7 +1354,13 @@ not part of `api.c`, `make test` or the Linux CI.
 
 Mojang assets are never committed: `--assets DIR` (or `./assets`, or
 `$MC_ASSETS`) must hold `minecraft/{blockstates,models,textures}` extracted from
-the 26.3 client and `reports/blocks.json` (made by `make high-data`). Click the
+the 26.3 client and `reports/blocks.json` (made by `make high-data`). The Unifont
+data (`font/unifont.zip`, `unifont_jp.zip`, `unifont_pua.zip` and the real
+`font/include/unifont.json`, `unifont_pua.json`) is not in `client.jar`: `make high-fonts`
+(`tools/fetch_unifont_assets.sh [ASSETS_DIR]`) copies it from the official launcher
+asset store on this machine (`~/Library/Application Support/minecraft/assets`, read
+only, newest index that lists it; nothing is downloaded). Without it HIGH draws only
+the bitmap fonts and the missing-glyph box for the rest. Click the
 window to capture the mouse; WASD, Space, Shift (sneak), Ctrl (sprint), left and
 right click (attack/use), Esc releases the mouse, Cmd-Q quits. F3 toggles the
 debug screen (also while the mouse is free; on a laptop keyboard it may need
@@ -1429,10 +1435,30 @@ Dev flags: `--size WxH`, `--fov DEG`, `--hotbar N`, `--inventory`,
 `--no-hud`, `--fake-menu chest|bigchest|furnace|crafting|dispenser|hopper`,
 `--tick N --partial F` (pin the hand animation: the swing at tick N, or with
 `--use eat|drink|bow|block|brush|trident|crossbow` that use animation with N
-ticks used), `--skin`, `--left-handed`, `--wait S`. `make test-high` runs the
-mesher, text (F3: glyph metrics from the real `ascii.png`, text-to-quads, F3 lines), HUD and player model unit tests (`tests/high_mesh_test.c`, `tests/high_text_test.c`, `tests/high_hud_test.c`, `tests/high_model_test.c`
+ticks used), `--skin`, `--left-handed`, `--wait S`, `--screen fonttest` (a sheet of
+text in every font style, for screenshots). `make test-high` runs the
+mesher, text (F3: glyph metrics, text-to-quads, F3 lines), font, HUD and player model unit tests (`tests/high_mesh_test.c`, `tests/high_text_test.c`, `tests/high_font_test.c`, `tests/high_hud_test.c`, `tests/high_model_test.c`
 include `render.m` with `RENDER_NO_METAL`, so they need no GPU; the HUD tests
 need the assets for the model checks).
+
+Fonts (region `text` of `render.m`, `HFont`): the font is built from `font/default.json` of
+the assets like vanilla's `FontManager`: `reference` providers (include files), the `uniform`
+and `jp` filter conditions (the game defaults, both off), `space`, `bitmap` (own height and
+ascent, the glyph advance from the opaque columns) and `unihex` providers. The Unifont zips are
+read lazily (11 ms, only when a code point is not in the bitmap fonts), each `.hex` line is
+8x16 or 16x16 (24 and 32 bit rows parse too), `size_overrides` and the width/2+1 advance are
+`UnihexProvider`'s, with its shadow and bold offset of 0.5. A glyph is baked into a 16x16 tile of
+a pool in the HUD atlas the first time it is drawn and only that tile is uploaded; a code point
+that no provider has is vanilla's 5x8 missing glyph box. Widths (`hud_text_width`,
+`hc_text_width`, the word wrap) use the real float advances, bold included.
+`tests/high_font_test.c` checks the hex parser, UTF-8 (and modified UTF-8) decoding, the zip
+reader, the fallback order and filters, and compares every glyph of the main Unifont provider
+(114432 of them: advance, width, columns, a hash of the rows) with the real `UnihexProvider`
+through `tools/font_oracle` (`tests/fixtures/font/unihex.txt`, numbers only). Approximate: the
+`font` field of a text style (`uniform`, `alt`, `illageralt`) is not applied (the default font
+is used), there is no UI for the two font options, a `.hex` line that is invalid is skipped (the
+Java loader fails the whole file), glyphs wider than 16 pixels are not drawn, and the
+obfuscated style picks from all glyphs of the same advance with a hash, not Java's random.
 
 Not done or approximate: the spear use and stab animations
 (`SpearAnimations`), maps in hand (drawn as plain items), the spyglass scope

@@ -55,7 +55,7 @@ MEDIUM_INVENTORY_TEST_BINARIES = \
 MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	tests/medium_light_trace_test
 
-.PHONY: all clean shared benchmark benchmark-codec benchmark-network \
+.PHONY: all clean high-fonts shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile \
@@ -551,6 +551,10 @@ build/high: render.m api.h build/api_high.o
 		-Wall -Wextra -Wshadow -I. render.m -x none build/api_high.o \
 		$(HIGH_FRAMEWORKS) -lz -o $@
 
+# The Unifont data is not in client.jar: copy it from the local launcher asset store.
+high-fonts:
+	tools/fetch_unifont_assets.sh "$(HIGH_ASSETS)"
+
 high-data:
 	@mkdir -p "$(HIGH_ASSETS)/reports" build/high-data
 	java -DbundlerMainClass=net.minecraft.data.Main \
@@ -564,6 +568,10 @@ tests/high_mesh_test: tests/high_mesh_test.c render.m api.h build/api_high.o
 tests/high_text_test: tests/high_text_test.c render.m api.h build/api_high.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
 		tests/high_text_test.c build/api_high.o -lz -lm -o $@
+
+tests/high_font_test: tests/high_font_test.c render.m api.h build/api_high.o tests/fixtures/font/unihex.txt
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
+		tests/high_font_test.c build/api_high.o -lz -lm -o $@
 
 tests/high_hud_test: tests/high_hud_test.c render.m api.h build/api_high.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
@@ -619,10 +627,11 @@ tests/high_weather_test: tests/high_weather_test.c render.m api.h build/api_high
 		tests/high_weather_test.c build/api_high.o -lz -lm -o $@
 
 
-test-high: tests/high_feedback_test tests/high_weather_test tests/high_particle_test tests/high_mesh_test tests/high_text_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_falling_test tests/high_sky_test tests/high_anim_test
+test-high: tests/high_font_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test tests/high_mesh_test tests/high_text_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_falling_test tests/high_sky_test tests/high_anim_test
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP test-high (macOS only)"; exit 0; fi
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_mesh_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_text_test
+	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_font_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_hud_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_chat_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_menu_test
@@ -640,7 +649,7 @@ test-high: tests/high_feedback_test tests/high_weather_test tests/high_particle_
 	./tests/high_particle_test
 
 clean:
-	rm -f build/high build/api_high.o tests/high_mesh_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_text_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_falling_test tests/high_sky_test tests/high_anim_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
+	rm -f build/high build/api_high.o tests/high_mesh_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_text_test tests/high_font_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_falling_test tests/high_sky_test tests/high_anim_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/item_component_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test \
