@@ -34,3 +34,4 @@ tests/high_chat_test
 tests/high_entity_test
 tests/high_projectile_test
 tests/high_anim_test
+tests/high_feedback_test

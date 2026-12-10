@@ -5497,6 +5497,8 @@ typedef struct {
     float dir[2][3];             /* the two diffuse lights in camera space */
     const char *skin;            /* textures/entity/player/{wide,slim}/NAME */
     int slim;
+    int has_bob;                 /* GameRenderer.bobHurt applies to the hand pass too */
+    float bob[9];
 } HHandsView;
 
 /* Projects the quads (camera space, the hand projection: fov 70, near 0.05), culls the back
@@ -5717,6 +5719,20 @@ static void hh_draw(const HHandIn *in, const int item_id[2], const HHandsView *v
 
             if (mesh == NULL) continue;
             n = hh_item_quads(quads, mesh, &pose, left);
+        }
+        if (v->has_bob) {
+            for (i = 0; i < n; i++) {
+                float nn[3];
+
+                for (k = 0; k < 4; k++) {
+                    float t[3];
+
+                    for (c = 0; c < 3; c++) t[c] = v->bob[c * 3] * quads[i].p[k][0] + v->bob[c * 3 + 1] * quads[i].p[k][1] + v->bob[c * 3 + 2] * quads[i].p[k][2];
+                    memcpy(quads[i].p[k], t, sizeof(t));
+                }
+                for (c = 0; c < 3; c++) nn[c] = v->bob[c * 3] * quads[i].n[0] + v->bob[c * 3 + 1] * quads[i].n[1] + v->bob[c * 3 + 2] * quads[i].n[2];
+                memcpy(quads[i].n, nn, sizeof(nn));
+            }
         }
         hh_emit(quads, n, v);
     }
@@ -8495,6 +8511,7 @@ typedef struct {
     float headTarget;
     int tickCount;
     int hurtTime, deathTime;
+    float hurtDir;           /* Player.hurtDir: ClientboundHurtAnimationPacket yaw */
     int fallFlyTicks;
     int passenger;
 } PmAnim;
@@ -8821,6 +8838,7 @@ typedef struct {
     int perspective;          /* CameraType ordinal: 0 first person, 1 third back, 2 third front */
     float eyeHeight, eyeHeightOld;
     int eyeInit;
+    int localDead;            /* the local player's health is 0: LivingEntity.isDeadOrDying */
     PmCube cubes[2][PM_NCUBES];
     int built;
 } PmCtx;
@@ -9009,6 +9027,18 @@ static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, si
             e->a.hurtTime = 10;
         }
         break;
+    case 42: { /* hurt_animation: LivingEntity.animateHurt / Player.animateHurt (hurtDir) */
+        float yaw;
+
+        if (pm_read_varint(&p, end, &eid) && end - p >= 4 && (e = pm_find(pm, eid)) != NULL) {
+            uint32_t u = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+
+            memcpy(&yaw, &u, 4);
+            e->a.hurtTime = 10;
+            e->a.hurtDir = yaw;
+        }
+        break;
+    }
     case 109: { /* set_passengers: vehicle, count, passengers */
         int32_t vehicle = 0, n = 0, k, pid;
         int i;
@@ -9134,7 +9164,7 @@ static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPla
         t.pose = c.pose;
         t.swimPose = e->lastPose;      /* Player.updatePlayerPose runs after LivingEntity.tick */
         t.local = 1;
-        t.alive = 1;
+        t.alive = !pm->localDead;
         t.passenger = e->vehicle >= 0;
         t.fallFlying = (c.flags & MC_PLAYER_FLAG_FALL_FLYING) != 0U;
         e->pose = c.pose;
@@ -14281,6 +14311,9 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
             if (e != NULL && e->type == EMT_IRON_GOLEM && payload[4] == 34U) e->offerFlower = 0;
         }
         break;
+    case 42:   /* hurt_animation: LivingEntity.animateHurt */
+        if (pm_read_varint(&p, end, &eid) && (e = em_find(cx, eid)) != NULL) e->a.hurtTime = 10;
+        break;
     case 25:
         if (pm_read_varint(&p, end, &eid) && (e = em_find(cx, eid)) != NULL) {
             e->a.walkSpeed = 1.5f;
@@ -15342,6 +15375,74 @@ static const HItemMesh *pj_mesh(HMesher *m, int item, int locked)
 
 /* ===== PROJECTILES END ===== */
 
+/* ===== FEEDBACK BEGIN ===== */
+/* Damage, death, fire and lava feedback: the pure numbers (GameRenderer.bobHurt, Camera death fov, the entity
+ * colour overlay, the flame geometry). The Metal side only draws what these produce. */
+
+static void fx_m3_mul(const float a[9], const float b[9], float out[9])
+{
+    float r[9];
+    int i, j, k;
+
+    for (i = 0; i < 3; i++) for (j = 0; j < 3; j++) {
+        float s = 0.0f;
+
+        for (k = 0; k < 3; k++) s += a[i * 3 + k] * b[k * 3 + j];
+        r[i * 3 + j] = s;
+    }
+    memcpy(out, r, sizeof(r));
+}
+
+static void fx_m3_rot(int axis, float deg, float m[9])
+{
+    float rad = deg * (float)(3.14159265358979323846 / 180.0), c = cosf(rad), s = sinf(rad);
+
+    memset(m, 0, 9 * sizeof(float));
+    if (axis == 1) { m[0] = c; m[2] = s; m[4] = 1.0f; m[6] = -s; m[8] = c; }
+    else { m[0] = c; m[1] = -s; m[3] = s; m[4] = c; m[8] = 1.0f; }   /* axis 2: Z */
+}
+
+/* GameRenderer.bobHurt: the view space rotation (row major 3x3, v' = M v) of the hurt tilt and the death roll.
+ * hurtTime and deathTime are the entity's ticks, partial the frame's partial tick, damageTiltStrength is 1. */
+static void fx_bob_hurt(int hurtTime, int hurtDuration, float hurtDir, int dying, int deathTime, float partial, float out[9])
+{
+    float m[9], t[9];
+    float hurt = (float)hurtTime - partial;
+
+    memset(out, 0, 9 * sizeof(float));
+    out[0] = out[4] = out[8] = 1.0f;
+    if (dying) {
+        float duration = (float)deathTime + partial;
+
+        if (duration > 20.0f) duration = 20.0f;
+        fx_m3_rot(2, 40.0f - 8000.0f / (duration + 200.0f), m);
+        fx_m3_mul(out, m, out);
+    }
+    if (hurt < 0.0f || hurtDuration <= 0) return;
+    hurt /= (float)hurtDuration;
+    hurt = pm_sin((double)(hurt * hurt * hurt * hurt * (float)3.14159265358979323846));
+    fx_m3_rot(1, -hurtDir, m); fx_m3_mul(out, m, out);
+    fx_m3_rot(2, -hurt * 14.0f, t); fx_m3_mul(out, t, out);
+    fx_m3_rot(1, hurtDir, m); fx_m3_mul(out, m, out);
+}
+
+/* Camera.modifyFovBasedOnDeathOrFluid: the divisor of the fov of a dying camera entity */
+static float fx_death_fov_div(int deathTime, float partial)
+{
+    float duration = (float)deathTime + partial;
+
+    if (duration > 20.0f) duration = 20.0f;
+    return (1.0f - 500.0f / (duration + 500.0f)) * 2.0f + 1.0f;
+}
+
+/* Particle hook: the particle system (another module) takes these hints; until it is linked in they are dropped.
+ * type is a vanilla particle name ("lava", "smoke", "flame", "poof"), the position is in world blocks. */
+#ifndef FX_PARTICLE_HINT
+__attribute__((unused)) static void pk_emit_hint(const char *type, double x, double y, double z) { (void)type; (void)x; (void)y; (void)z; }
+#endif
+
+/* ===== FEEDBACK END ===== */
+
 /* END PURE C */
 
 #ifndef RENDER_NO_METAL
@@ -15811,6 +15912,9 @@ typedef struct {
     int chat_enter;          /* dev: --chat-enter: press Enter in the chat screen once in the world */
     const char *send[8];     /* dev: --send TEXT (repeatable): sent as chat or command once in the world */
     int nsend;
+    int hurt;                /* dev: --hurt N pins the local hurtTime (with --tick/--partial), -1 = off */
+    float hurt_dir;          /* dev: --hurt-dir DEG */
+    int death;               /* dev: --death N pins the local deathTime (dying), -1 = off */
 } Options;
 static double recordOffset[2];   /* --record-walk: accumulated camera offset (x, z) */
 
@@ -17078,6 +17182,7 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
 
             localEquip[q] = st != NULL && st->count > 0 ? st->item_id : 0;
         }
+        pm.localDead = lastHealth <= 0.0f && joined;
         pm_tick(&pm, mesher, mc_session_world(session), mc_session_player(session), &curState, gotPosition,
             opt.name, localEquip);
         {
@@ -17497,6 +17602,19 @@ static int cmp_far_first(const void *a, const void *b)
     return x > y ? -1 : (x < y ? 1 : 0);
 }
 
+/* The camera's hurt tilt / death roll (GameRenderer.bobHurt) and the death fov divisor for this frame */
+- (void)fxCameraBob:(float *)out fovDiv:(float *)fovDiv partial:(double)partial
+{
+    int hurtTime = pm.hasLocal ? pm.local.a.hurtTime : 0, deathTime = pm.hasLocal ? pm.local.a.deathTime : 0;
+    int dying = pm.localDead;
+    float dir = pm.hasLocal ? pm.local.a.hurtDir : 0.0f;
+
+    if (opt.hurt >= 0) { hurtTime = opt.hurt; dir = opt.hurt_dir; }
+    if (opt.death >= 0) { dying = 1; deathTime = opt.death; }
+    fx_bob_hurt(hurtTime, 10, dir, dying, deathTime, (float)partial, out);
+    *fovDiv = dying ? fx_death_fov_div(deathTime, (float)partial) : 1.0f;
+}
+
 - (void)renderToPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
     drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb
 {
@@ -17504,7 +17622,7 @@ static int cmp_far_first(const void *a, const void *b)
     double partial = accumulator / 0.05, ex, ey, ez;
     double eye = 1.62;
     float fyaw = yaw * 3.14159265f / 180.0f, fpitch = pitch * 3.14159265f / 180.0f;
-    float fwd[3], right[3], up[3], proj[16], viewm[16], vp[16];
+    float fwd[3], right[3], up[3], bobRight[3], bobUp[3], bobFwd[3], proj[16], viewm[16], vp[16];
     float aspect = (float)w / (float)h, fov = (opt.fov > 0.0f ? opt.fov : 70.0f) * 3.14159265f / 180.0f;
     float f = 1.0f / tanf(fov * 0.5f), nearz = 0.05f, farz = 4096.0f;
     float planes[6][4];
@@ -17558,6 +17676,23 @@ static int cmp_far_first(const void *a, const void *b)
     up[0] = right[1] * fwd[2] - right[2] * fwd[1];
     up[1] = right[2] * fwd[0] - right[0] * fwd[2];
     up[2] = right[0] * fwd[1] - right[1] * fwd[0];
+    {
+        /* GameRenderer.bobHurt: the view matrix is rotated by the hurt tilt and the death roll */
+        float bob[9], dfov, rows[3][3], nr[3][3];
+        int r, c2, k2;
+
+        [self fxCameraBob:bob fovDiv:&dfov partial:partial];
+        fov /= dfov;
+        f = 1.0f / tanf(fov * 0.5f);
+        for (c2 = 0; c2 < 3; c2++) { rows[0][c2] = right[c2]; rows[1][c2] = up[c2]; rows[2][c2] = -fwd[c2]; }
+        for (r = 0; r < 3; r++) for (c2 = 0; c2 < 3; c2++) {
+            float sum = 0.0f;
+
+            for (k2 = 0; k2 < 3; k2++) sum += bob[r * 3 + k2] * rows[k2][c2];
+            nr[r][c2] = sum;
+        }
+        for (c2 = 0; c2 < 3; c2++) { bobRight[c2] = nr[0][c2]; bobUp[c2] = nr[1][c2]; bobFwd[c2] = -nr[2][c2]; }
+    }
 
     memset(proj, 0, sizeof(proj));
     proj[0] = f / aspect;
@@ -17566,9 +17701,9 @@ static int cmp_far_first(const void *a, const void *b)
     proj[11] = -1.0f;
     proj[14] = nearz * farz / (farz - nearz);
     memset(viewm, 0, sizeof(viewm));
-    viewm[0] = right[0]; viewm[1] = up[0]; viewm[2] = -fwd[0];
-    viewm[4] = right[1]; viewm[5] = up[1]; viewm[6] = -fwd[1];
-    viewm[8] = right[2]; viewm[9] = up[2]; viewm[10] = -fwd[2];
+    viewm[0] = bobRight[0]; viewm[1] = bobUp[0]; viewm[2] = -bobFwd[0];
+    viewm[4] = bobRight[1]; viewm[5] = bobUp[1]; viewm[6] = -bobFwd[1];
+    viewm[8] = bobRight[2]; viewm[9] = bobUp[2]; viewm[10] = -bobFwd[2];
     viewm[15] = 1.0f;
     mat_mul(proj, viewm, vp);
     frustum_planes(vp, planes);
@@ -17609,9 +17744,9 @@ static int cmp_far_first(const void *a, const void *b)
         skLavaNow = lava;
     }
     u->fogColor[3] = 1.0f;
-    memcpy(u->camRight, right, sizeof(right));
-    memcpy(u->camUp, up, sizeof(up));
-    memcpy(u->camFwd, fwd, sizeof(fwd));
+    memcpy(u->camRight, bobRight, sizeof(bobRight));
+    memcpy(u->camUp, bobUp, sizeof(bobUp));
+    memcpy(u->camFwd, bobFwd, sizeof(bobFwd));
     u->view[0] = tanf(fov * 0.5f) * aspect;
     u->view[1] = tanf(fov * 0.5f);
 
@@ -18455,6 +18590,12 @@ static int item_id_by_name(const char *name)
             if (f.hand_view.warm > 1.0f) f.hand_view.warm = 1.0f;
         }
         hh_light_dirs(yaw, pitch, f.hand_view.dir);
+        {
+            float dfov;
+
+            [self fxCameraBob:f.hand_view.bob fovDiv:&dfov partial:(double)pt];
+            f.hand_view.has_bob = 1;
+        }
         f.hand_view.skin = "steve";
         f.hand_view.slim = 0;
         if (opt.skin != NULL) {
@@ -19516,6 +19657,8 @@ int main(int argc, char **argv)
     HighEngine *engine;
 
     memset(&opt, 0, sizeof(opt));
+    opt.hurt = -1;
+    opt.death = -1;
     opt.name = "Bot";
     opt.frames = 1;
     opt.distance = 8;
@@ -19566,6 +19709,9 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--wait") == 0 && more) opt.wait = (float)atof(argv[++i]);
         else if (strcmp(a, "--inventory") == 0) opt.inventory = 1;
         else if (strcmp(a, "--hotbar") == 0 && more) opt.hotbar = atoi(argv[++i]);
+        else if (strcmp(a, "--hurt") == 0 && more) opt.hurt = atoi(argv[++i]);
+        else if (strcmp(a, "--hurt-dir") == 0 && more) opt.hurt_dir = (float)atof(argv[++i]);
+        else if (strcmp(a, "--death") == 0 && more) opt.death = atoi(argv[++i]);
         else if (strcmp(a, "--fov") == 0 && more) opt.fov = (float)atof(argv[++i]);
         else if (strcmp(a, "--tick") == 0 && more) { opt.tick = atol(argv[++i]); opt.has_tick = 1; }
         else if (strcmp(a, "--partial") == 0 && more) { opt.partial = (float)atof(argv[++i]); opt.has_tick = 1; }
