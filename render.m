@@ -20639,6 +20639,344 @@ static void em_emit_hands(HVertexBuf *itm, HMesher *mesher, const EmLayer *L, co
     }
 }
 
+/* ===== ITEM FRAMES BEGIN ===== */
+
+/* ---- item frames: ItemFrameRenderer ----
+ * minecraft:item_frame and minecraft:glow_item_frame carry the Direction (get3DDataValue) in the data field of
+ * the add entity packet and the BlockPos of the frame as its position (ItemFrame.getAddEntityPacket sends
+ * getPos(), the client puts the entity back at the centre of its bounding box). The renderer draws, in the
+ * pose of the entity: the frame model of the item frame fake block state (blockstates/item_frame.json, the
+ * map variant when a map is shown), then the item (ItemDisplayContext.FIXED) or the map texture. */
+#define IF_MAP_SLOTS 256
+#define IF_ET_GLOW_ITEM_FRAME 61
+#define IF_ET_ITEM_FRAME 74
+
+typedef struct {
+    int on;          /* an item frame or a glow item frame */
+    int glow;
+    int dir;         /* Direction.get3DDataValue: DOWN UP NORTH SOUTH WEST EAST */
+    int pos[3];      /* the BlockPos the frame stands in (the position of the add entity packet) */
+    int item;        /* ItemFrame.DATA_ITEM: the item id, 0 when empty */
+    int mapId;       /* the map_id component of that stack, -1 when it has none */
+    int rot;         /* ItemFrame.DATA_ROTATION 0..7 */
+    int invisible;   /* the shared flag Entity.isInvisible (bit 5) */
+} IfFrame;
+
+/* Direction.getStepX/Y/Z in get3DDataValue order */
+static const int IF_STEP[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
+
+/* Direction.toYRot: (get2DDataValue & 3) * 90, SOUTH 0, WEST 90, NORTH 180, EAST 270 */
+static float if_to_yrot(int dir)
+{
+    switch (dir) {
+    case 3: return 0.0f;
+    case 4: return 90.0f;
+    case 2: return 180.0f;
+    case 5: return 270.0f;
+    default: return 0.0f;
+    }
+}
+
+/* ItemFrame.createBoundingBox: the entity position is the centre of the box,
+ * Vec3.atCenterOf(blockPos).relative(direction, -0.46875) */
+static void if_entity_pos(const int bp[3], int dir, double out[3])
+{
+    int k;
+
+    for (k = 0; k < 3; k++) out[k] = (double)bp[k] + 0.5 + (double)IF_STEP[dir][k] * -0.46875;
+}
+
+/* EntityRenderer.getPackedLightCoords: the block of the eye of the entity (EntityDimensions 0.5 x 0.5: 0.85 * 0.5) */
+static void if_light_pos(const double pos[3], double out[3])
+{
+    out[0] = pos[0]; out[1] = pos[1] + 0.5 * 0.85; out[2] = pos[2];
+}
+
+/* ItemFrameRenderer.getBlockLightLevel: a glow item frame is lit at least 5 */
+static int if_block_light(int glow, int blk)
+{
+    return glow && blk < 5 ? 5 : blk;
+}
+
+/* ItemFrameRenderer.submit up to the frame model: the entity position (the renderer takes the render offset off
+ * again), the move of 0.46875 along the direction, then the rotation by the direction */
+static void if_pose(const double pos[3], int dir, EmMat *m)
+{
+    float xrot, yrot;
+
+    em_ident(m);
+    em_translate(m, pos[0] + (double)IF_STEP[dir][0] * 0.46875, pos[1] + (double)IF_STEP[dir][1] * 0.46875,
+        pos[2] + (double)IF_STEP[dir][2] * 0.46875);
+    if (dir >= 2) {
+        xrot = 0.0f;
+        yrot = 180.0f - if_to_yrot(dir);
+    } else {
+        xrot = (float)(-90 * (dir == 1 ? 1 : -1));
+        yrot = 180.0f;
+    }
+    em_rot_x(m, (double)xrot);
+    em_rot_y(m, (double)yrot);
+}
+
+/* ItemFrameRenderer.submit after the frame model: the item moves to the front of the frame (0.4375, 0.5 when the
+ * frame is invisible) and turns by the rotation; a map turns by whole quarters and fills the 128 x 128 pixels of
+ * the frame (one pixel is 1/128 block) */
+static void if_item_pose(const EmMat *frame, int invisible, int rot, int is_map, EmMat *m)
+{
+    *m = *frame;
+    em_translate(m, 0.0, 0.0, invisible ? 0.5 : 0.4375);
+    if (is_map) {
+        int quarter = rot % 4 * 2;
+
+        em_rot_z(m, (double)((float)quarter * 360.0f / 8.0f));
+        em_rot_z(m, 180.0);
+        em_scale(m, 0.0078125, 0.0078125, 0.0078125);
+        em_translate(m, -64.0, -64.0, 0.0);
+        em_translate(m, 0.0, 0.0, -1.0);
+    } else {
+        em_rot_z(m, (double)((float)rot * 360.0f / 8.0f));
+        em_scale(m, 0.5, 0.5, 0.5);
+    }
+}
+
+/* the frame model of BlockStateDefinitions.getItemFrameFakeState(glow, map), through the blockstate file */
+typedef struct { Alt alt; int state; } IfModel;
+static IfModel if_models[4];
+
+static const Alt *if_model(HMesher *m, int glow, int map)
+{
+    IfModel *e = &if_models[(glow ? 2 : 0) + (map ? 1 : 0)];
+
+    if (e->state == 0) {
+        char rel[96];
+        HJson *bs;
+        const HJson *v;
+        const char *model;
+
+        e->state = 2;
+        snprintf(rel, sizeof(rel), "blockstates/%s.json", glow ? "glow_item_frame" : "item_frame");
+        bs = load_json(m, rel);
+        v = hjson_get(hjson_get(bs, "variants"), map ? "map=true" : "map=false");
+        if (v != NULL && v->type == HJ_ARR) v = hjson_at(v, 0);
+        model = hjson_str(hjson_get(v, "model"), NULL);
+        if (model != NULL && bake_model(m, model, (int)hjson_num(hjson_get(v, "x"), 0.0), (int)hjson_num(hjson_get(v, "y"), 0.0),
+                hjson_num(hjson_get(v, "uvlock"), 0.0) != 0.0, &e->alt)) {
+            e->state = 1;
+        }
+        hjson_free(bs);
+    }
+    return e->state == 1 ? &e->alt : NULL;
+}
+
+/* the quads of a baked block model under m (translate(-0.5) first), lit like an entity by the normal in world space */
+static size_t if_emit_model(HVertexBuf *buf, const Alt *alt, const EmMat *m, int sky, int blk)
+{
+    size_t n = 0;
+    int qi, k, c;
+
+    for (qi = 0; qi < alt->nq; qi++) {
+        const Quad *q = &alt->q[qi];
+        double w[4][3], e1[3], e2[3], nrm[3], len, shade;
+        HVertex vt[4];
+
+        for (k = 0; k < 4; k++) {
+            double loc[3];
+
+            for (c = 0; c < 3; c++) loc[c] = (double)q->p[k][c] - 0.5;
+            for (c = 0; c < 3; c++) w[k][c] = m->m[c * 4] * loc[0] + m->m[c * 4 + 1] * loc[1] + m->m[c * 4 + 2] * loc[2] + m->m[c * 4 + 3];
+        }
+        for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+        nrm[0] = e1[1] * e2[2] - e1[2] * e2[1];
+        nrm[1] = e1[2] * e2[0] - e1[0] * e2[2];
+        nrm[2] = e1[0] * e2[1] - e1[1] * e2[0];
+        len = sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+        if (len < 1e-12) continue;
+        for (c = 0; c < 3; c++) nrm[c] /= len;
+        shade = (double)em_light(nrm) * 255.0;
+        for (k = 0; k < 4; k++) {
+            hv_set(buf, &vt[k], w[k][0], w[k][1], w[k][2], q->uv[k][0], q->uv[k][1], (float)shade, (float)shade, (float)shade, 255,
+                (float)sky * 17.0f, (float)blk * 17.0f);
+        }
+        vbuf_push(buf, vt);
+        n++;
+    }
+    return n;
+}
+
+/* ItemStackRenderState.submit of the framed item with the FIXED display transform under m */
+static size_t if_emit_item(HVertexBuf *buf, const HItemMesh *mesh, const EmMat *m, int sky, int blk)
+{
+    size_t n = 0;
+    int pi, qi, k, c;
+
+    for (pi = 0; pi < mesh->np; pi++) {
+        const HItemPart *part = &mesh->part[pi];
+        const HDisp *d = &part->disp[HD_FIXED];
+
+        for (qi = 0; qi < part->nq; qi++) {
+            const Quad *q = &part->q[qi];
+            double w[4][3], e1[3], e2[3], nrm[3], len, shade;
+            uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            HVertex vt[4];
+
+            for (k = 0; k < 4; k++) {
+                float loc[3];
+
+                hud_display_point(d, q->p[k], loc);
+                for (c = 0; c < 3; c++) {
+                    w[k][c] = m->m[c * 4] * (double)loc[0] + m->m[c * 4 + 1] * (double)loc[1] + m->m[c * 4 + 2] * (double)loc[2] + m->m[c * 4 + 3];
+                }
+            }
+            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+            nrm[0] = e1[1] * e2[2] - e1[2] * e2[1];
+            nrm[1] = e1[2] * e2[0] - e1[0] * e2[2];
+            nrm[2] = e1[0] * e2[1] - e1[1] * e2[0];
+            len = sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+            if (len < 1e-12) continue;
+            for (c = 0; c < 3; c++) nrm[c] /= len;
+            shade = (double)em_light(nrm);
+            for (k = 0; k < 4; k++) {
+                hv_set(buf, &vt[k], w[k][0], w[k][1], w[k][2], q->uv[k][0], q->uv[k][1], (float)((double)((tint >> 16) & 255U) * shade),
+                    (float)((double)((tint >> 8) & 255U) * shade), (float)((double)(tint & 255U) * shade), 255, (float)sky * 17.0f,
+                    (float)blk * 17.0f);
+            }
+            vbuf_push(buf, vt);
+            n++;
+        }
+    }
+    return n;
+}
+
+/* ---- maps: MapRenderer, MapTextureManager ---- */
+
+/* MapColor ids 0..61: the base colour (MapColor.col) of each; id 0 is NONE */
+static const uint32_t IF_MAP_COLORS[62] = {
+    0, 8368696, 16247203, 13092807, 16711680, 10526975, 10987431, 31744, 16777215, 10791096, 9923917, 7368816, 4210943, 9402184,
+    16776437, 14188339, 11685080, 6724056, 15066419, 8375321, 15892389, 5000268, 10066329, 5013401, 8339378, 3361970, 6704179,
+    6717235, 10040115, 1644825, 16445005, 6085589, 4882687, 55610, 8476209, 7340544, 13742497, 10441252, 9787244, 7367818,
+    12223780, 6780213, 10505550, 3746083, 8874850, 5725276, 8014168, 4996700, 4993571, 5001770, 9321518, 2430480, 12398641,
+    9715553, 6035741, 1474182, 3837580, 5647422, 1356933, 6579300, 14200723, 8365974
+};
+
+/* MapColor.Brightness modifiers by id: LOW 180, NORMAL 220, HIGH 255, LOWEST 135 */
+static const int IF_MAP_BRIGHT[4] = {180, 220, 255, 135};
+
+/* MapColor.getColorFromPackedId: ARGB, 0 for NONE (and for the ids past the table, MapColor.byIdUnsafe) */
+static uint32_t if_map_argb(int packed)
+{
+    int val = packed & 0xFF, id = val >> 2, mod = IF_MAP_BRIGHT[val & 3];
+    uint32_t col, r, g, b;
+
+    if (id == 0 || id >= 62) return 0U;
+    col = IF_MAP_COLORS[id];
+    /* ARGB.scaleRGB(int, int): channel * modifier / 255 */
+    r = (uint32_t)(((col >> 16) & 255U) * (uint32_t)mod / 255U);
+    g = (uint32_t)(((col >> 8) & 255U) * (uint32_t)mod / 255U);
+    b = (uint32_t)((col & 255U) * (uint32_t)mod / 255U);
+    return 0xFF000000U | (r << 16) | (g << 8) | b;
+}
+
+/* MapTextureManager.MapInstance.updateTextureIfNeeded: the 128 x 128 RGBA texels of the colour bytes (x + y * 128) */
+static void if_map_rgba(const uint8_t colors[16384], uint8_t *rgba)
+{
+    int i;
+
+    for (i = 0; i < 128 * 128; i++) {
+        uint32_t argb = if_map_argb(colors[i]);
+
+        rgba[i * 4 + 0] = (uint8_t)(argb >> 16);
+        rgba[i * 4 + 1] = (uint8_t)(argb >> 8);
+        rgba[i * 4 + 2] = (uint8_t)argb;
+        rgba[i * 4 + 3] = (uint8_t)(argb >> 24);
+    }
+}
+
+/* MapRenderer.render: the quad of the map texture at z = -0.01 under m (the pose of if_item_pose), vertices
+ * (0,128) (128,128) (128,0) (0,0) with the uv (0,1) (1,1) (1,0) (0,0) of the texture; uv is the rectangle of this
+ * map in the map atlas (u0 v0 u1 v1). No directional light: the text render type. */
+static void if_emit_map(HVertexBuf *buf, const EmMat *m, const float uv[4], int sky, int blk)
+{
+    static const double P[4][2] = {{0.0, 128.0}, {128.0, 128.0}, {128.0, 0.0}, {0.0, 0.0}};
+    static const int UV[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+    HVertex vt[4];
+    int k, c;
+
+    for (k = 0; k < 4; k++) {
+        double w[3];
+
+        for (c = 0; c < 3; c++) w[c] = m->m[c * 4] * P[k][0] + m->m[c * 4 + 1] * P[k][1] + m->m[c * 4 + 2] * -0.01 + m->m[c * 4 + 3];
+        hv_set(buf, &vt[k], w[0], w[1], w[2], UV[k][0] ? uv[2] : uv[0], UV[k][1] ? uv[3] : uv[1], 255.0f, 255.0f, 255.0f, 255,
+            (float)sky * 17.0f, (float)blk * 17.0f);
+    }
+    vbuf_push(buf, vt);
+}
+
+/* The map_id of an item stack the way the entity data carries it: the VarInt of the minecraft:map_id component
+ * (data component type 48) in the patch of the stack at p, -1 when it has none or the stack does not parse. */
+#define IF_DC_MAP_ID 48
+static int if_stack_map_id(const uint8_t *p, size_t n)
+{
+    McReader rd;
+    McItemStackView view;
+    McItemComponentIterator it;
+    McItemComponentView comp;
+
+    mc_reader_init(&rd, p, n);
+    memset(&view, 0, sizeof(view));
+    if (!mc_reader_item_stack(&rd, 777, MC_ITEM_WIRE_FULL, &view) || !view.present) return -1;
+    if (!mc_item_components_iterator(&view, 777, &it)) return -1;
+    while (mc_item_component_iterator_next(&it, &comp)) {
+        if (comp.type_id == IF_DC_MAP_ID && !comp.removed) {
+            const uint8_t *q = comp.data.data, *end = comp.data.data + comp.data.size;
+            int32_t id = 0;
+
+            if (!pm_read_varint(&q, end, &id)) return -1;
+            return id;
+        }
+    }
+    return -1;
+}
+
+/* ItemFrameRenderer.submit: everything of one frame. The mesher lock is held. sky/blk the light of the
+ * entity; map_uv the rectangle of the map in the map atlas or NULL while the map data is not known (the item
+ * model shows then). Frame model and item go to itm, the map quad to mapb. Returns the quads emitted. */
+static size_t if_emit(HMesher *m, const IfFrame *f, int sky, int blk, const float map_uv[4], HVertexBuf *itm, HVertexBuf *mapb)
+{
+    double pos[3];
+    EmMat frame, item;
+    size_t n = 0;
+    int has_map = map_uv != NULL && f->item > 0 && f->mapId >= 0;
+    int fblk = if_block_light(f->glow, blk);
+
+    if (!f->on || f->dir < 0 || f->dir > 5) return 0;
+    if_entity_pos(f->pos, f->dir, pos);
+    if_pose(pos, f->dir, &frame);
+    if (!f->invisible) {
+        const Alt *model = if_model(m, f->glow, has_map);
+
+        if (model != NULL) n += if_emit_model(itm, model, &frame, sky, fblk);
+    }
+    if (has_map) {
+        /* getLightCoords(isGlowFrame, 15728850, lightCoords): sky 15, block 5 for a glow frame */
+        int msky = f->glow ? 15 : sky, mblk = f->glow ? 5 : blk;
+
+        if_item_pose(&frame, f->invisible, f->rot, 1, &item);
+        if_emit_map(mapb, &item, map_uv, msky, mblk);
+        n++;
+    } else if (f->item > 0) {
+        const HItemMesh *mesh = hud_item_cached(m, f->item, HC_FIXED);
+
+        if (mesh != NULL) {
+            /* getLightCoords(isGlowFrame, 15728880, ...): sky 15, block 15 for a glow frame */
+            if_item_pose(&frame, f->invisible, f->rot, 0, &item);
+            n += if_emit_item(itm, mesh, &item, f->glow ? 15 : sky, f->glow ? 15 : blk);
+        }
+    }
+    return n;
+}
+
+/* ===== ITEM FRAMES END ===== */
+
 /* ---- HumanoidArmorLayer ---- */
 
 /* the equipment asset of an armour item worn in a slot (the item's equippable component: 2 feet, 3 legs, 4 chest, 5 head) */
@@ -26508,6 +26846,16 @@ static const char *const kShaderSource =
     }
 
     /* ParticleRenderPipelines: texture * colour (the vertex already holds colour * lightmap), alpha < 0.1 discarded, linear fog */
+    /* RenderTypes.text of a map texture: texel * light, texels with no alpha (MapColor.NONE) dropped, linear fog */
+    fragment float4 fs_map(VOut in [[stage_in]], constant Frame &f [[buffer(1)]],
+                           texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+        float4 c = tex.sample(smp, in.uv);
+        if (c.a < 0.1) discard_fragment();
+        float fv = max(linFog(length(in.rel), f.params.x, f.params.y),
+                       linFog(max(length(in.rel.xz), fabs(in.rel.y)), f.fog2.x, f.fog2.y));
+        return float4(mix(c.rgb * in.color.rgb, f.fogColor.rgb, fv), 1.0);
+    }
+
     fragment float4 fs_particle(VOut in [[stage_in]], constant Frame &f [[buffer(1)]],
                                 texture2d<float> atlas [[texture(0)]], sampler smp [[sampler(0)]]) {
         float4 c = sampleNearestAA(atlas, smp, in.uv) * in.color;
@@ -27253,7 +27601,10 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> psSolid, psCutout, psTranslucent, psSky, psOverlay;
-    id<MTLRenderPipelineState> psHud, psHudInvert, psCrumble, psAdd, psParticle, psParticleTrans;
+    id<MTLRenderPipelineState> psHud, psHudInvert, psCrumble, psAdd, psParticle, psParticleTrans, psMap;
+    id<MTLTexture> mapTexture;      /* the map atlas: 16 x 16 maps of 128 x 128 texels (MapTextureManager) */
+    struct { int32_t id; uint32_t hash; long used; } mapSlot[IF_MAP_SLOTS];
+    long mapClock;
     PkEngine pk;             /* the particle system (the PARTICLES region) */
     PkCtx pkc;
     BOOL pkInit;
@@ -27338,6 +27689,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     PjTrack pjTrack[4096];         /* the client tick state of a projectile */
     int32_t entityData[4096];      /* the data field of the add entity packet: the block state id of a falling block */
     int32_t entityStart[4096][3];  /* FallingBlockEntity.getStartPos: the block position the entity was added at */
+    IfFrame entityFrame[4096];     /* the item frame fields (parallel to entityIds; .on = 0 for every other entity) */
     int32_t localEntityId;         /* the entity id of the local player (Login) */
     /* ItemPickupParticle: a picked-up item flies to its collector for 3 ticks. The render state is
      * frozen when the packet arrives (EntityRenderDispatcher.extractEntity at partial 1) */
@@ -27955,6 +28307,48 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
 /* ---- setup ---- */
 
+/* MapTextureManager.prepareMapTexture: the texels of a map in its slot of the map atlas, uploaded when the colours
+ * changed; uv gets the rectangle of the slot (u0 v0 u1 v1), inset a hundredth of a texel against the neighbours.
+ * NO when the atlas is not there. */
+- (BOOL)mapRect:(float *)uv forId:(int)mapId colors:(const uint8_t *)colors
+{
+    uint32_t hash = 2166136261U;
+    int i, s = -1, oldest = 0;
+
+    if (mapTexture == nil) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:2048 height:2048 mipmapped:NO];
+
+        mapTexture = [device newTextureWithDescriptor:td];
+        for (i = 0; i < IF_MAP_SLOTS; i++) mapSlot[i].id = -1;
+        if (mapTexture == nil) return NO;
+    }
+    for (i = 0; i < 128 * 128; i++) hash = (hash ^ colors[i]) * 16777619U;
+    for (i = 0; i < IF_MAP_SLOTS; i++) {
+        if (mapSlot[i].id == mapId) { s = i; break; }
+        if (mapSlot[i].used < mapSlot[oldest].used) oldest = i;
+    }
+    if (s < 0) { s = oldest; mapSlot[s].id = -1; }
+    if (mapSlot[s].id != mapId || mapSlot[s].hash != hash) {
+        uint8_t *rgba = malloc(128U * 128U * 4U);
+
+        if (rgba == NULL) return NO;
+        if_map_rgba(colors, rgba);
+        [mapTexture replaceRegion:MTLRegionMake2D((NSUInteger)(s % 16) * 128U, (NSUInteger)(s / 16) * 128U, 128U, 128U)
+            mipmapLevel:0 withBytes:rgba bytesPerRow:128U * 4U];
+        free(rgba);
+        mapSlot[s].id = mapId;
+        mapSlot[s].hash = hash;
+    }
+    mapSlot[s].used = ++mapClock;
+    {
+        const float e = 0.01f / 2048.0f, x0 = (float)(s % 16) * 128.0f / 2048.0f, y0 = (float)(s / 16) * 128.0f / 2048.0f;
+
+        uv[0] = x0 + e; uv[1] = y0 + e; uv[2] = x0 + 128.0f / 2048.0f - e; uv[3] = y0 + 128.0f / 2048.0f - e;
+    }
+    return YES;
+}
+
 - (id<MTLRenderPipelineState>)pipelineWithLibrary:(id<MTLLibrary>)lib vertex:(NSString *)vs
     fragment:(NSString *)fs pass:(int)pass blend:(int)blend vertexDesc:(MTLVertexDescriptor *)vd
     depth:(BOOL)hasDepth
@@ -28114,6 +28508,8 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                                 vertexDesc:vd depth:YES];
     psParticleTrans = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_particle" pass:-1 blend:YES
                                      vertexDesc:vd depth:YES];
+    psMap = [self pipelineWithLibrary:lib vertex:@"vs_main" fragment:@"fs_map" pass:-1 blend:NO vertexDesc:vd depth:YES];
+    if (psMap == nil) return NO;
     if (psParticle == nil || psParticleTrans == nil) return NO;
     if (psSolid == nil || psCutout == nil || psTranslucent == nil || psSky == nil ||
             psOverlay == nil || psHud == nil || psHudInvert == nil || psCrumble == nil || psAdd == nil) {
@@ -28434,9 +28830,17 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
                 entityData[entityCount] = 0;
                 memset(entityStart[entityCount], 0, sizeof(entityStart[0]));
+                memset(&entityFrame[entityCount], 0, sizeof(entityFrame[0]));
                 if (fb_parse_add(payload, size, &fa)) {
                     entityData[entityCount] = fa.data;
                     fb_block_pos(fa.pos[0], fa.pos[1], fa.pos[2], entityStart[entityCount]);
+                    if (fa.type == IF_ET_ITEM_FRAME || fa.type == IF_ET_GLOW_ITEM_FRAME) {
+                        IfFrame *fr = &entityFrame[entityCount];
+
+                        fr->on = 1; fr->glow = fa.type == IF_ET_GLOW_ITEM_FRAME;
+                        fr->dir = fa.data; fr->mapId = -1;
+                        fr->pos[0] = (int)floor(fa.pos[0]); fr->pos[1] = (int)floor(fa.pos[1]); fr->pos[2] = (int)floor(fa.pos[2]);
+                    }
                 }
             }
             entityIds[entityCount++] = eid;
@@ -28467,6 +28871,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 mc_item_stack_init(&st);
                 mc_error_clear(&e);
                 mc_reader_init(&rd, r.p, r.n);
+                if (entityFrame[k].on && idx == 9U) entityFrame[k].mapId = if_stack_map_id(r.p, r.n);   /* ItemFrame.DATA_ITEM */
                 if (!mc_item_stack_read(&st, &rd, &e)) { mc_item_stack_clear(&st); break; }
                 r.p += r.n - mc_reader_remaining(&rd);
                 r.n = mc_reader_remaining(&rd);
@@ -28474,10 +28879,15 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                     entityItem[k] = mc_item_stack_is_empty(&st) ? 0 : st.item_id;
                     entityStack[k] = mc_item_stack_is_empty(&st) ? 0 : st.count;
                 }
+                if (entityFrame[k].on && idx == 9U) {
+                    entityFrame[k].item = mc_item_stack_is_empty(&st) ? 0 : st.item_id;
+                    if (entityFrame[k].item == 0) entityFrame[k].mapId = -1;
+                }
                 mc_item_stack_clear(&st);
             } else if (ser == 0 || ser == 8) {
                 if (r.n < 1U) break;
                 /* the projectile fields: NO_GRAVITY 5, IN_GROUND 10 (arrows), FOIL 12 (trident), SHOT_AT_ANGLE 10 (firework) */
+                if (ser == 0 && idx == 0U && entityFrame[k].on) entityFrame[k].invisible = (r.p[0] & 0x20U) != 0U;   /* Entity.DATA_SHARED_FLAGS_ID */
                 if (ser == 8 && idx == 5U) entityPj[k].noGravity = r.p[0] != 0U;
                 else if (ser == 8 && idx == 10U) { entityPj[k].inGround = r.p[0] != 0U; entityPj[k].angled = r.p[0] != 0U; }
                 else if (ser == 8 && idx == 12U) entityPj[k].foil = r.p[0] != 0U;
@@ -28486,6 +28896,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 int32_t iv = pr_varint(&r);
 
                 if (ser == 1 && idx == 11U) entityPj[k].color = iv;
+                if (ser == 1 && idx == 10U && entityFrame[k].on) entityFrame[k].rot = iv & 7;   /* ItemFrame.DATA_ROTATION */
             } else if (ser == 3) {
                 (void)pr_int(&r);
             } else if (ser == 2) {
@@ -28518,6 +28929,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                     pjTrack[k] = pjTrack[entityCount];
                     entityData[k] = entityData[entityCount];
                     memcpy(entityStart[k], entityStart[entityCount], sizeof(entityStart[0]));
+                    entityFrame[k] = entityFrame[entityCount];
                     break;
                 }
             }
@@ -29758,7 +30170,7 @@ static int cmp_far_first(const void *a, const void *b)
     int draws = 0, i, entsDrawn = 0;
     HVertexBuf dyn;
     int camOrigin[3];
-    size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0, transStart = 0, transQuads = 0, addStart = 0, addQuads = 0,
+    size_t mapStart = 0, mapQuads = 0, crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0, transStart = 0, transQuads = 0, addStart = 0, addQuads = 0,
         shadowStart = 0, shadowQuads = 0, pkOpStart = 0, pkOpQuads = 0, pkTrStart = 0, pkTrQuads = 0;
     double playerPos[3];
     size_t playerStart = 0;
@@ -29915,7 +30327,8 @@ static int cmp_far_first(const void *a, const void *b)
         HVertex *store = (HVertex *)dynRing[slot].contents;
         size_t capVerts = DYN_BUFFER_SIZE / sizeof(HVertex);
         McWorld *world = mc_session_world(session);
-        HVertexBuf tmp, itm, shd, etr, eadd;
+        HVertexBuf tmp, itm, shd, etr, eadd, mapb;
+        const McClientState *mapState = mc_session_state(session);
         McBlockTarget target;
         int itemsLocked = 0;
         McError err;
@@ -29926,6 +30339,7 @@ static int cmp_far_first(const void *a, const void *b)
         shd = tmp;
         etr = tmp;
         eadd = tmp;
+        mapb = tmp;
         em_buf_trans = &etr; em_buf_add = &eadd;
         em_cam[0] = ex; em_cam[1] = ey; em_cam[2] = ez;
         struct { const PjDesc *d; PjMeta meta; double pos[3]; float yRot, xRot, age; int sky, blk; } pjDraw[128];
@@ -29951,6 +30365,7 @@ static int cmp_far_first(const void *a, const void *b)
                 pjTrack[i] = pjTrack[entityCount];
                 entityData[i] = entityData[entityCount];
                 memcpy(entityStart[i], entityStart[entityCount], sizeof(entityStart[0]));
+                entityFrame[i] = entityFrame[entityCount];
                 i--;
                 continue;
             }
@@ -30032,6 +30447,32 @@ static int cmp_far_first(const void *a, const void *b)
                     }
                     continue;
                 }
+            }
+            if (entityFrame[i].on) {
+                /* ItemFrameRenderer: the frame model, the item or the map; never the box */
+                if (!itemsLocked && pthread_mutex_lock(&mesher->lock) == 0) {
+                    itemsLocked = 1;
+                    hud_mesher = mesher;
+                }
+                if (itemsLocked) {
+                    const IfFrame *fr = &entityFrame[i];
+                    double fpos[3], lp[3];
+                    float muv[4];
+                    const float *uvp = NULL;
+                    McMapData md;
+                    int fsky, fblk;
+
+                    if (fr->dir < 0 || fr->dir > 5) continue;
+                    if_entity_pos(fr->pos, fr->dir, fpos);
+                    if_light_pos(fpos, lp);
+                    hud_entity_light(world, lp[0], lp[1], lp[2], &fsky, &fblk);
+                    if (fr->item > 0 && fr->mapId >= 0 && mapState != NULL && mc_client_state_map(mapState, fr->mapId, &md) &&
+                            md.colors != NULL && [self mapRect:muv forId:fr->mapId colors:md.colors]) {
+                        uvp = muv;
+                    }
+                    if (if_emit(mesher, fr, fsky, fblk, uvp, &itm, &mapb) > 0) entsDrawn++;
+                }
+                continue;
             }
             if (es.type_id == HM_ET_FALLING_BLOCK) {
                 /* FallingBlockRenderer: the model of the block state of the add entity data, at the
@@ -30298,6 +30739,14 @@ static int cmp_far_first(const void *a, const void *b)
                 itemQuads = q / 4U;
             }
             free(itm.v);
+            if (mapb.count > 0U) {
+                size_t q, room = capVerts > tmp.count + 4096U ? capVerts - tmp.count - 4096U : 0U;
+
+                mapStart = tmp.count / 4U;
+                for (q = 0; q < mapb.count && q + 4U <= room; q += 4U) vbuf_push(&tmp, mapb.v + q);
+                mapQuads = q / 4U;
+            }
+            free(mapb.v);
             em_buf_trans = NULL; em_buf_add = NULL;
             if (etr.count > 0U && tmp.count + etr.count + 4096U <= capVerts) {
                 size_t q;
@@ -30447,6 +30896,27 @@ static int cmp_far_first(const void *a, const void *b)
                 draws++;
             }
         }
+    }
+    if (mapQuads > 0U && mapTexture != nil && psMap != nil) {
+        /* MapRenderer: the map textures of the framed maps, one atlas of them (the text render type: cut-out, unshaded) */
+        float org[4];
+
+        org[0] = (float)((double)camOrigin[0] - ex);
+        org[1] = (float)((double)camOrigin[1] - ey);
+        org[2] = (float)((double)camOrigin[2] - ez);
+        org[3] = 0.0f;
+        [enc setRenderPipelineState:psMap];
+        [enc setDepthStencilState:dsWrite];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setFragmentTexture:mapTexture atIndex:0];
+        [enc setFragmentSamplerState:samplerUI atIndex:0];
+        [enc setVertexBytes:org length:sizeof(org) atIndex:2];
+        [enc setVertexBuffer:dynRing[slot] offset:mapStart * 4U * sizeof(HVertex) atIndex:0];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:mapQuads * 6U
+            indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
+        draws++;
+        [enc setFragmentTexture:atlasTexture atIndex:0];
+        [enc setFragmentSamplerState:sampler atIndex:0];
     }
     if (pkOpQuads > 0U) {
         /* the opaque particles: depth tested and written, before the translucent terrain */
