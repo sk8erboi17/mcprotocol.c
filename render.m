@@ -7998,6 +7998,33 @@ static int hud_shadow_pieces(HMesher *m, const McWorld *world, double ex, double
 /* ===== HUD END ===== */
 
 /* ===== PLAYER MODEL BEGIN ===== */
+
+/* the vertex alpha the entity emitters write (see fx_overlay_alpha): 255 no colour overlay */
+static uint8_t fx_ov = 255;
+static int fx_pin_hurt = -1, fx_pin_death = -1;   /* dev (--hurt/--death): pinned on the mobs of odd entity id */
+
+/* The entity colour overlay (OverlayTexture): the hurt rows are 0xB2FF0000 (red, alpha 178), the others white with
+ * alpha (1 - u / 15 * 0.75); the entity shader does mix(overlay.rgb, colour.rgb, overlay.a). The vertex alpha byte
+ * carries it into the cutout pass: 255 none, 178 red, an odd value below 255 white with that alpha. */
+static uint8_t fx_overlay_alpha(int red, float whiteProgress)
+{
+    int u = (int)(whiteProgress * 15.0f), a;
+
+    if (red) return 178;
+    if (u < 0) u = 0;
+    if (u > 15) u = 15;
+    a = (int)((1.0f - (float)u / 15.0f * 0.75f) * 255.0f);
+    return (uint8_t)(a | 1);
+}
+
+/* CreeperRenderer.getWhiteOverlayProgress */
+static float fx_creeper_flash(float swelling)
+{
+    float c = swelling < 0.5f ? 0.5f : (swelling > 1.0f ? 1.0f : swelling);
+
+    return (int)(swelling * 10.0f) % 2 == 0 ? 0.0f : c;
+}
+
 /* F5 camera and the player model of 26.3 (PlayerModel / HumanoidModel, the
  * LivingEntityRenderer state and the third-person Camera), ported from the
  * real classes. Everything between the PLAYER MODEL markers is pure C: the
@@ -9286,7 +9313,7 @@ static void pm_emit_model(HVertexBuf *buf, const PmCube cubes[PM_NCUBES], const 
                 pm_part_xform(pp, lp, pt);
                 pt[0] += pp->x / 16.0f; pt[1] += pp->y / 16.0f; pt[2] += pp->z / 16.0f;
                 pm_frame_point(fr, pt, w, 0);
-                hv_set(buf, &vt[k], w[0], w[1], w[2], u, v, 255.0f * shade, 255.0f * shade, 255.0f * shade, 255,
+                hv_set(buf, &vt[k], w[0], w[1], w[2], u, v, 255.0f * shade, 255.0f * shade, 255.0f * shade, (int)fx_ov,
                     (float)(sky * 17), (float)(blk * 17));
             }
             vbuf_push(buf, vt);
@@ -9393,8 +9420,10 @@ static void pm_emit_player(HVertexBuf *buf, HVertexBuf *itm, HMesher *mesher, Pm
         fr.swimAngle = pm_clamp(t * t / 100.0f, 0.0f, 1.0f) * (-90.0f - r.st.xRot);
     }
     cubes = pm->cubes[pm_skin_slim(e->skin) ? 1 : 0];
+    fx_ov = fx_overlay_alpha(e->a.hurtTime > 0 || e->a.deathTime > 0, 0.0f);   /* LivingEntityRenderer.getOverlayCoords */
     pm_emit_model(buf, cubes, &pose, &fr, e, isLocal && pm->perspective == 0, sky, blk);
     if (!(isLocal && pm->perspective == 0)) em_emit_player_armor(buf, mesher, e, &pose, &fr, sky, blk);
+    fx_ov = 255;
     if (itm != NULL && !(isLocal && pm->perspective == 0)) {
         int arm;
 
@@ -13653,7 +13682,7 @@ static void em_emit_layer(HVertexBuf *buf, const EmLayer *L, const EmPose *po, c
                     float v = pt->sv0 + pl->v[k][4] * (pt->sv1 - pt->sv0);
 
                     hv_set(buf, &vt[k], wx, wy, wz, u, v, (float)(255.0 * shade) * pt->r, (float)(255.0 * shade) * pt->g,
-                        (float)(255.0 * shade) * pt->b, 255, (float)((pt->emissive ? 15 : pt->sky) * 17),
+                        (float)(255.0 * shade) * pt->b, pt->emissive ? 255 : (int)fx_ov, (float)((pt->emissive ? 15 : pt->sky) * 17),
                         (float)((pt->emissive ? 15 : pt->blk) * 17));
                 }
                 vbuf_push(buf, vt);
@@ -14454,7 +14483,7 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
     e->onGround = fabs(es->delta_y) < 0.003;
     e->baby = es->baby;
     e->health = es->health;
-    e->alive = es->alive && es->health > 0.0f;
+    e->alive = es->alive && es->health > 0.0f && !(fx_pin_death >= 0 && (e->id & 1));
     e->walkScale = es->baby ? 3.0f : 1.0f;
     /* LivingEntity.baseTick: swingState.tick(), setOldPosAndRot, hurt time */
     a->swingOld = a->swingAnim;
@@ -14475,6 +14504,7 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
     a->yBodyRotO = a->yBodyRot;
     a->tickCount++;
     if (a->hurtTime > 0) a->hurtTime--;
+    if (fx_pin_hurt >= 0 && (e->id & 1)) a->hurtTime = fx_pin_hurt;
     /* aiStep: the interpolated position and rotation, the head turn, then the walk animation */
     a->x = es->x; a->y = es->y; a->z = es->z;
     a->yRot = es->y_rot;
@@ -14504,6 +14534,7 @@ static void em_tick_one(EmEnt *e, const McEntityState *es)
     while (a->yHeadRot - a->yHeadRotO < -180.0f) a->yHeadRotO -= 360.0f;
     while (a->yHeadRot - a->yHeadRotO >= 180.0f) a->yHeadRotO += 360.0f;
     if (e->alive) a->deathTime = 0; else if (a->deathTime < 20) a->deathTime++;
+    if (fx_pin_death >= 0 && (e->id & 1)) a->deathTime = fx_pin_death;
     /* the per type tick */
     if (e->type == EMT_SQUID || e->type == EMT_GLOW_SQUID) {
         /* Squid.aiStep on the client */
@@ -14983,13 +15014,14 @@ static void em_emit_entity(HVertexBuf *buf, HVertexBuf *itm, EmCtx *cx, EmSprite
     EmDesc d;
     EmState st;
     EmMat frame;
-    float bodyRot, tr = 1.0f, tg = 1.0f, tb = 1.0f;
+    float bodyRot, tr = 1.0f, tg = 1.0f, tb = 1.0f;   /* the tints stay 1: the hurt colour is the overlay */
     int k;
 
     if (!e->a.init || !em_describe(cx, e, &d)) return;
     em_make_state(e, partial, &st, &bodyRot);
     em_frame(&frame, &d, e, &st, bodyRot, partial, pos);
-    if (e->a.hurtTime > 0 || e->a.deathTime > 0) { tg = 0.55f; tb = 0.55f; }   /* the red overlay (approximated by a tint) */
+    /* LivingEntityRenderer.getOverlayCoords: the red overlay on hurtTime or deathTime, the creeper's white flash */
+    fx_ov = fx_overlay_alpha(e->a.hurtTime > 0 || e->a.deathTime > 0, e->type == EMT_CREEPER ? fx_creeper_flash(st.swelling) : 0.0f);
     for (k = 0; k < d.npass; k++) {
         const EmPass *ps = &d.pass[k];
         const EmLayer *L = em_layer(ps->layer);
@@ -15033,6 +15065,7 @@ static void em_emit_entity(HVertexBuf *buf, HVertexBuf *itm, EmCtx *cx, EmSprite
             em_emit_armor(buf, sc, mesher, em_armor_prefix(e->type, e->baby), e->baby, e->equip, &pp, &frame, sky, blk, tr, tg, tb);
         }
     }
+    fx_ov = 255;
 }
 
 static EmCtx em_ctx;
@@ -15494,6 +15527,7 @@ static const char *const kShaderSource =
         float2 uv;
         float4 color;
         float3 rel;
+        float3 lm;
     };
     constant int kPass [[function_constant(0)]];
 
@@ -15510,6 +15544,7 @@ static const char *const kShaderSource =
         o.color = float4(in.color.rgb * lm, in.color.a);
         o.uv = in.uv;
         o.rel = p;
+        o.lm = lm;
         return o;
     }
 
@@ -15547,7 +15582,17 @@ static const char *const kShaderSource =
         /* fog.glsl total_fog_value: the spherical environmental fog and the cylindrical render distance fog */
         float fv = max(linFog(length(in.rel), f.params.x, f.params.y),
                        linFog(max(length(in.rel.xz), fabs(in.rel.y)), f.fog2.x, f.fog2.y));
-        float3 rgb = mix(c.rgb * in.color.rgb, f.fogColor.rgb, fv);
+        float3 base = c.rgb * in.color.rgb;
+        if (kPass == 1) {
+            /* entity.fsh: mix(overlay.rgb, colour.rgb, overlay.a) before the light; the cutout vertex alpha carries the
+             * overlay (255 none, an even byte the red hurt overlay of alpha 178, an odd one a white flash) */
+            int a8 = int(in.color.a * 255.0 + 0.5);
+            if (a8 != 255) {
+                float3 oc = (a8 & 1) != 0 ? float3(1.0) : float3(1.0, 0.0, 0.0);
+                base = mix(oc * in.lm, base, in.color.a);
+            }
+        }
+        float3 rgb = mix(base, f.fogColor.rgb, fv);
         float a = (kPass == 2) ? c.a * in.color.a : 1.0;
         return float4(rgb, a);
     }
@@ -17609,6 +17654,7 @@ static int cmp_far_first(const void *a, const void *b)
     int dying = pm.localDead;
     float dir = pm.hasLocal ? pm.local.a.hurtDir : 0.0f;
 
+    fx_pin_hurt = opt.hurt; fx_pin_death = opt.death;
     if (opt.hurt >= 0) { hurtTime = opt.hurt; dir = opt.hurt_dir; }
     if (opt.death >= 0) { dying = 1; deathTime = opt.death; }
     fx_bob_hurt(hurtTime, 10, dir, dying, deathTime, (float)partial, out);

@@ -63,9 +63,28 @@ static void test_bob_fixture(void)
     check(rows == 1100, "bob fixture rows");
 }
 
+/* OverlayTexture: the hurt pixel is 0xB2FF0000 (alpha 178), the white rows have alpha (1 - u / 15 * 0.75) * 255 */
+static void test_overlay(void)
+{
+    int u;
+
+    check(fx_overlay_alpha(1, 0.0f) == 178 && fx_overlay_alpha(1, 0.9f) == 178, "the red overlay wins over the white one");
+    check(fx_overlay_alpha(0, 0.0f) == 255, "no overlay is alpha 255");
+    for (u = 1; u <= 15; u++) {
+        int want = (int)((1.0f - (float)u / 15.0f * 0.75f) * 255.0f), got = fx_overlay_alpha(0, (float)u / 15.0f + 0.001f);
+
+        check((got & 1) == 1 && (got == want || got == (want | 1)), "white overlay alpha by u");
+    }
+    check(fx_overlay_alpha(0, 1.0f) == 63, "full white flash alpha is 63 (0.25 * 255)");
+    /* CreeperRenderer.getWhiteOverlayProgress: flashes on the odd tenths, clamped to 0.5..1 */
+    check(fx_creeper_flash(0.05f) == 0.0f && fx_creeper_flash(0.15f) == 0.5f && fx_creeper_flash(0.35f) == 0.5f, "creeper flash steps");
+    check(fx_creeper_flash(0.75f) == 0.75f && fx_creeper_flash(0.85f) == 0.0f && fx_creeper_flash(1.0f) == 0.0f, "creeper flash 0.75");
+}
+
 int main(void)
 {
     test_bob_fixture();
+    test_overlay();
     if (failures != 0) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     puts("high feedback tests passed");
     return 0;
