@@ -3265,6 +3265,11 @@ bool mc_inventory_component_hash(const McInventory *inventory,
  * follows the dimension type of its level. */
 bool mc_world_light(const McWorld *world, int32_t x, int32_t y, int32_t z,
     int32_t *sky, int32_t *block);
+/* Level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z) for the block
+ * column (x, z): one above the highest block that blocks motion or holds a
+ * fluid, the world's minimum y for an empty or an unloaded column. */
+int32_t mc_world_motion_blocking_height(const McWorld *world, int32_t x,
+    int32_t z);
 bool mc_world_light_update(McWorld *world, McError *error);
 bool mc_world_set_sky_light(McWorld *world, bool has_sky_light,
     McError *error);

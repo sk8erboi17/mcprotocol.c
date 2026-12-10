@@ -15668,6 +15668,1127 @@ __attribute__((unused)) static void pk_emit_hint(const char *type, double x, dou
 
 /* ===== FEEDBACK END ===== */
 
+/* ===== WEATHER BEGIN ===== */
+
+/* Rain, snow and lightning, a port of the 26.3 client: WeatherEffectRenderer (the rain and snow
+ * columns around the camera: the per column random and texture offsets, the alpha with distance, the
+ * lightmap light), ClientLevel.getPrecipitationAt with Biome.getPrecipitationAt (the temperature of the
+ * biome at the position: height adjustment with a SimplexNoise, the frozen modifier), the biomes of the
+ * chunk packets read through BiomeManager.getBiome (the zoom of the quarts with the hashed seed of the
+ * login packet), LightningBolt (the client tick: life, flashes, the sky flash time) and
+ * LightningBoltRenderer (the quads of the bolt from its seed). The numbers are checked against the real
+ * classes by tools/weather_oracle (tests/fixtures/weather/weather.txt, tests/high_weather_test.c).
+ *
+ * The biome registry of the configuration phase carries no climate when the client knows the pack
+ * (the server sends names only): the climate of the vanilla biomes is a table here, and a registry
+ * entry that does carry data (a data pack biome) overrides it.
+ *
+ * Approximate: the sound and the splash particles of the rain are not modelled; the height is
+ * Level.getHeight(MOTION_BLOCKING) from the loaded blocks (mc_world_motion_blocking_height). */
+
+#define WX_RADIUS 10                  /* Options.weatherRadius default (3..10) */
+#define WX_DIAM (2 * WX_RADIUS + 1)
+#define WX_MAX_BIOMES 160
+#define WX_MAX_BOLTS 16
+#define WX_BOLT_VERTS 896             /* 4 layers * 14 segments * 4 quads * 4 vertices */
+enum { WX_NONE = 0, WX_RAIN = 1, WX_SNOW = 2 };
+
+/* RandomSource.createThreadLocalInstance(seed): SingleThreadedRandomSource, the 48 bit LCG of
+ * java.util.Random with the Marsaglia polar gaussian */
+typedef struct { uint64_t seed; double nextGauss; int haveGauss; } WxRand;
+
+static void wx_seed(WxRand *r, int64_t seed)
+{
+    r->seed = ((uint64_t)seed ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1ULL);
+    r->haveGauss = 0;
+}
+
+static int32_t wx_next(WxRand *r, int bits)
+{
+    r->seed = (r->seed * 0x5DEECE66DULL + 11ULL) & ((1ULL << 48) - 1ULL);
+    return (int32_t)(int64_t)(r->seed >> (48 - bits));
+}
+
+/* BitRandomSource.nextInt(bound) */
+static int wx_next_int(WxRand *r, int bound)
+{
+    int32_t sample, modulus;
+
+    if ((bound & (bound - 1)) == 0) return (int)(((int64_t)bound * (int64_t)wx_next(r, 31)) >> 31);
+    do {
+        sample = wx_next(r, 31);
+        modulus = sample % bound;
+    } while ((int32_t)((uint32_t)sample - (uint32_t)modulus + (uint32_t)(bound - 1)) < 0);
+    return modulus;
+}
+
+static int64_t wx_next_long(WxRand *r)
+{
+    int64_t hi = (int64_t)wx_next(r, 32);
+
+    return (int64_t)((uint64_t)hi << 32) + (int64_t)wx_next(r, 32);
+}
+
+static float wx_next_float(WxRand *r) { return (float)wx_next(r, 24) * 5.9604645E-8f; }
+
+static double wx_next_double(WxRand *r)
+{
+    int64_t hi = (int64_t)wx_next(r, 26);
+
+    return (double)((hi << 27) + (int64_t)wx_next(r, 27)) * 1.1102230246251565E-16;
+}
+
+/* MarsagliaPolarGaussian.nextGaussian */
+static double wx_next_gauss(WxRand *r)
+{
+    double x, y, rr, m;
+
+    if (r->haveGauss) { r->haveGauss = 0; return r->nextGauss; }
+    do {
+        x = 2.0 * wx_next_double(r) - 1.0;
+        y = 2.0 * wx_next_double(r) - 1.0;
+        rr = x * x + y * y;
+    } while (rr >= 1.0 || rr == 0.0);
+    m = sqrt(-2.0 * log(rr) / rr);
+    r->nextGauss = y * m;
+    r->haveGauss = 1;
+    return x * m;
+}
+
+/* ---- SimplexNoise (2D) and the temperature noises of Biome ---- */
+
+typedef struct { double ox, oy; uint8_t perm[256]; } WxSimplex;
+
+/* GradientNoise(random, discardNoiseOffset) */
+static void wx_simplex_init(WxSimplex *s, WxRand *r, int discardOffset)
+{
+    double scale = discardOffset ? 0.0 : 256.0;
+    int i;
+
+    s->ox = wx_next_double(r) * scale;
+    s->oy = wx_next_double(r) * scale;
+    (void)wx_next_double(r);
+    for (i = 0; i < 256; i++) s->perm[i] = (uint8_t)i;
+    for (i = 0; i < 256; i++) {
+        int off = wx_next_int(r, 256 - i);
+        uint8_t t = s->perm[i];
+
+        s->perm[i] = s->perm[off + i];
+        s->perm[off + i] = t;
+    }
+}
+
+static const int8_t wx_grad[16][3] = {{1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0}, {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
+    {0, 1, 1}, {0, -1, 1}, {0, 1, -1}, {0, -1, -1}, {1, 1, 0}, {0, -1, 1}, {-1, 1, 0}, {0, -1, -1}};
+
+static int wx_perm(const WxSimplex *s, int x) { return s->perm[x & 0xFF]; }
+
+/* SimplexNoise.getCornerNoise3D with z = 0 */
+static double wx_corner(int index, double x, double y, double base)
+{
+    double t0 = base - x * x - y * y;
+
+    if (t0 < 0.0) return 0.0;
+    t0 *= t0;
+    return t0 * t0 * ((double)wx_grad[index][0] * x + (double)wx_grad[index][1] * y);
+}
+
+/* SimplexNoise.get(x, y) */
+static float wx_simplex2(const WxSimplex *s, double xin0, double yin0)
+{
+    const double F2 = 0.5 * (1.7320508075688772 - 1.0), G2 = (3.0 - 1.7320508075688772) / 6.0;
+    double xin = xin0 + s->ox, yin = yin0 + s->oy, sh = (xin + yin) * F2;
+    int i = (int)floor(xin + sh), j = (int)floor(yin + sh), i1, j1, ii, jj, g0, g1, g2;
+    double t = (double)(i + j) * G2, X0 = (double)i - t, Y0 = (double)j - t, x0 = xin - X0, y0 = yin - Y0;
+    double x1, y1, x2, y2;
+
+    if (x0 > y0) { i1 = 1; j1 = 0; } else { i1 = 0; j1 = 1; }
+    x1 = x0 - (double)i1 + G2; y1 = y0 - (double)j1 + G2;
+    x2 = x0 - 1.0 + 2.0 * G2; y2 = y0 - 1.0 + 2.0 * G2;
+    ii = i & 0xFF; jj = j & 0xFF;
+    g0 = wx_perm(s, ii + wx_perm(s, jj)) % 12;
+    g1 = wx_perm(s, ii + i1 + wx_perm(s, jj + j1)) % 12;
+    g2 = wx_perm(s, ii + 1 + wx_perm(s, jj + 1)) % 12;
+    return (float)(70.0 * (wx_corner(g0, x0, y0, 0.5) + wx_corner(g1, x1, y1, 0.5) + wx_corner(g2, x2, y2, 0.5)));
+}
+
+typedef struct {
+    int ready;
+    WxSimplex temp;          /* Biome.TEMPERATURE_NOISE (seed 1234) */
+    WxSimplex frozen[3];     /* Biome.FROZEN_TEMPERATURE_NOISE (seed 3456): three layers of one random */
+    WxSimplex info;          /* Biome.BIOME_INFO_NOISE (seed 2345) */
+} WxNoises;
+
+static WxNoises wx_noises;
+
+static void wx_noises_init(void)
+{
+    WxRand r;
+    int i;
+
+    if (wx_noises.ready) return;
+    wx_seed(&r, 1234);
+    wx_simplex_init(&wx_noises.temp, &r, 1);
+    wx_seed(&r, 3456);
+    for (i = 0; i < 3; i++) wx_simplex_init(&wx_noises.frozen[i], &r, 1);
+    wx_seed(&r, 2345);
+    wx_simplex_init(&wx_noises.info, &r, 1);
+    wx_noises.ready = 1;
+}
+
+/* ---- the biomes ---- */
+
+typedef struct { int hasPrecip; float temp; int frozen; } WxClimate;
+typedef struct { const char *name; int hasPrecip; float temp; int frozen; } WxBiomeDef;
+
+/* the climate of the 26.3 biomes (tools/weather_oracle, the B lines of the fixture) */
+static const WxBiomeDef wx_biome_defs[] = {
+    {"badlands", 0, 2.0f, 0}, {"bamboo_jungle", 1, 0.949999988f, 0}, {"basalt_deltas", 0, 2.0f, 0},
+    {"beach", 1, 0.800000012f, 0}, {"birch_forest", 1, 0.600000024f, 0}, {"cherry_grove", 1, 0.5f, 0},
+    {"cold_ocean", 1, 0.5f, 0}, {"crimson_forest", 0, 2.0f, 0}, {"dappled_forest", 1, 0.600000024f, 0},
+    {"dark_forest", 1, 0.699999988f, 0}, {"deep_cold_ocean", 1, 0.5f, 0}, {"deep_dark", 1, 0.800000012f, 0},
+    {"deep_frozen_ocean", 1, 0.5f, 1}, {"deep_lukewarm_ocean", 1, 0.5f, 0}, {"deep_ocean", 1, 0.5f, 0},
+    {"desert", 0, 2.0f, 0}, {"dripstone_caves", 1, 0.800000012f, 0}, {"end_barrens", 0, 0.5f, 0},
+    {"end_highlands", 0, 0.5f, 0}, {"end_midlands", 0, 0.5f, 0}, {"eroded_badlands", 0, 2.0f, 0},
+    {"flower_forest", 1, 0.699999988f, 0}, {"forest", 1, 0.699999988f, 0}, {"frozen_ocean", 1, 0.0f, 1},
+    {"frozen_peaks", 1, -0.699999988f, 0}, {"frozen_river", 1, 0.0f, 0}, {"grove", 1, -0.200000003f, 0},
+    {"ice_spikes", 1, 0.0f, 0}, {"jagged_peaks", 1, -0.699999988f, 0}, {"jungle", 1, 0.949999988f, 0},
+    {"lukewarm_ocean", 1, 0.5f, 0}, {"lush_caves", 1, 0.5f, 0}, {"mangrove_swamp", 1, 0.800000012f, 0},
+    {"meadow", 1, 0.5f, 0}, {"mushroom_fields", 1, 0.899999976f, 0}, {"nether_wastes", 0, 2.0f, 0},
+    {"ocean", 1, 0.5f, 0}, {"old_growth_birch_forest", 1, 0.600000024f, 0},
+    {"old_growth_pine_taiga", 1, 0.300000012f, 0}, {"old_growth_spruce_taiga", 1, 0.25f, 0},
+    {"pale_garden", 1, 0.699999988f, 0}, {"plains", 1, 0.800000012f, 0}, {"river", 1, 0.5f, 0},
+    {"savanna", 0, 2.0f, 0}, {"savanna_plateau", 0, 2.0f, 0}, {"small_end_islands", 0, 0.5f, 0},
+    {"snowy_beach", 1, 0.0500000007f, 0}, {"snowy_plains", 1, 0.0f, 0},
+    {"snowy_slopes", 1, -0.300000012f, 0}, {"snowy_taiga", 1, -0.5f, 0}, {"soul_sand_valley", 0, 2.0f, 0},
+    {"sparse_jungle", 1, 0.949999988f, 0}, {"stony_peaks", 1, 1.0f, 0}, {"stony_shore", 1, 0.200000003f, 0},
+    {"sulfur_caves", 1, 0.800000012f, 0}, {"sunflower_plains", 1, 0.800000012f, 0},
+    {"swamp", 1, 0.800000012f, 0}, {"taiga", 1, 0.25f, 0}, {"the_end", 0, 0.5f, 0},
+    {"the_void", 0, 0.5f, 0}, {"warm_ocean", 1, 0.5f, 0}, {"warped_forest", 0, 2.0f, 0},
+    {"windswept_forest", 1, 0.200000003f, 0}, {"windswept_gravelly_hills", 1, 0.200000003f, 0},
+    {"windswept_hills", 1, 0.200000003f, 0}, {"windswept_savanna", 0, 2.0f, 0},
+    {"wooded_badlands", 0, 2.0f, 0},
+};
+
+/* Biome.TemperatureModifier.FROZEN.modifyTemperature */
+static float wx_frozen_modifier(int x, int z, float base)
+{
+    static const double freq[3] = {1.0, 0.5, 0.25};
+    static const float amp[3] = {0.14285715f, 0.2857143f, 0.5714286f};
+    double fx = (double)x * 0.05, fz = (double)z * 0.05, large, edge, patches;
+    float stack = 0.0f;
+    int i;
+
+    wx_noises_init();
+    for (i = 0; i < 3; i++) stack += amp[i] * wx_simplex2(&wx_noises.frozen[i], fx * freq[i], fz * freq[i]);
+    large = (double)(stack * 7.0f);
+    edge = (double)wx_simplex2(&wx_noises.info, (double)x * 0.2, (double)z * 0.2);
+    patches = large + edge;
+    if (patches < 0.3) {
+        double small = (double)wx_simplex2(&wx_noises.info, (double)x * 0.09, (double)z * 0.09);
+
+        if (small < 0.8) return 0.2f;
+    }
+    return base;
+}
+
+/* Biome.getHeightAdjustedTemperature */
+static float wx_height_temperature(const WxClimate *c, int x, int y, int z, int seaLevel)
+{
+    float adjusted = c->frozen ? wx_frozen_modifier(x, z, c->temp) : c->temp;
+    int snowLevel = seaLevel + 17;
+
+    if (y > snowLevel) {
+        float v, drop;
+
+        wx_noises_init();
+        v = wx_simplex2(&wx_noises.temp, (double)((float)x / 8.0f), (double)((float)z / 8.0f)) * 8.0f;
+        drop = (v + (float)(y - snowLevel)) * 0.05f;
+        drop = drop / 40.0f;
+        return adjusted - drop;
+    }
+    return adjusted;
+}
+
+/* Biome.getPrecipitationAt: none without precipitation, snow when the temperature is below 0.15 */
+static int wx_climate_precip(const WxClimate *c, int x, int y, int z, int seaLevel)
+{
+    if (!c->hasPrecip) return WX_NONE;
+    return wx_height_temperature(c, x, y, z, seaLevel) >= 0.15f ? WX_RAIN : WX_SNOW;
+}
+
+/* ---- the chunk biomes ---- */
+
+typedef struct { int32_t x, z; int used, nsec; uint8_t *bio; } WxCol;      /* bio: nsec * 64 biome ids */
+typedef struct { WxCol *c; size_t cap, count; } WxCols;
+
+typedef struct {
+    int n;
+    char name[WX_MAX_BIOMES][48];
+    WxClimate clim[WX_MAX_BIOMES];
+    int plains;
+} WxBiomes;
+
+typedef struct {
+    int32_t id; double x, y, z;
+    int life, flashes, used;
+    int64_t seed;
+    WxRand rnd;
+} WxBolt;
+
+typedef struct { int kind, x, z, bottomY, topY, sky, blk; } WxCell;
+
+typedef struct {
+    WxBiomes biomes;
+    WxCols cols;
+    int64_t zoomSeed;                /* the hashed seed of CommonPlayerSpawnInfo */
+    int seaLevel;
+    int skyFlash;                    /* ClientLevel.skyFlashTime */
+    WxBolt bolt[WX_MAX_BOLTS];
+    /* the columns around the camera, rebuilt when the tick or the camera block changes */
+    struct { int valid, cx, cy, cz; long stamp; WxCell cell[WX_DIAM * WX_DIAM]; } cache;
+    long stamp;
+} WxWorld;
+
+static void wx_default_biomes(WxBiomes *b)
+{
+    size_t i;
+
+    memset(b, 0, sizeof(*b));
+    for (i = 0; i < sizeof(wx_biome_defs) / sizeof(wx_biome_defs[0]) && b->n < WX_MAX_BIOMES; i++) {
+        snprintf(b->name[b->n], sizeof(b->name[0]), "%s", wx_biome_defs[i].name);
+        b->clim[b->n].hasPrecip = wx_biome_defs[i].hasPrecip;
+        b->clim[b->n].temp = wx_biome_defs[i].temp;
+        b->clim[b->n].frozen = wx_biome_defs[i].frozen;
+        b->n++;
+    }
+    b->plains = -1;
+}
+
+static int wx_biome_index(const WxBiomes *b, const char *name)
+{
+    int i;
+
+    for (i = 0; i < b->n; i++) if (strcmp(b->name[i], name) == 0) return i;
+    return -1;
+}
+
+static const WxBiomeDef *wx_def_by_name(const char *name)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(wx_biome_defs) / sizeof(wx_biome_defs[0]); i++) {
+        if (strcmp(wx_biome_defs[i].name, name) == 0) return &wx_biome_defs[i];
+    }
+    return NULL;
+}
+
+static void wx_cols_free(WxCols *c)
+{
+    size_t i;
+
+    for (i = 0; i < c->cap; i++) if (c->c[i].used) free(c->c[i].bio);
+    free(c->c);
+    memset(c, 0, sizeof(*c));
+}
+
+static void wx_world_init(WxWorld *w)
+{
+    memset(w, 0, sizeof(*w));
+    wx_default_biomes(&w->biomes);
+    w->biomes.plains = wx_biome_index(&w->biomes, "plains");
+    w->seaLevel = 63;
+}
+
+static void wx_world_reset(WxWorld *w)       /* a new ClientLevel: login and respawn */
+{
+    wx_cols_free(&w->cols);
+    memset(w->bolt, 0, sizeof(w->bolt));
+    w->skyFlash = 0;
+    w->cache.valid = 0;
+}
+
+static size_t wx_col_hash(int32_t x, int32_t z, size_t mask)
+{
+    uint64_t k = ((uint64_t)(uint32_t)x << 32) | (uint64_t)(uint32_t)z;
+
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
+    return (size_t)k & mask;
+}
+
+static WxCol *wx_col_find(const WxCols *c, int32_t x, int32_t z)
+{
+    size_t i;
+
+    if (c->cap == 0) return NULL;
+    for (i = wx_col_hash(x, z, c->cap - 1U);; i = (i + 1U) & (c->cap - 1U)) {
+        if (!c->c[i].used) return NULL;
+        if (c->c[i].x == x && c->c[i].z == z) return &c->c[i];
+    }
+}
+
+static WxCol *wx_col_insert(WxCols *c, int32_t x, int32_t z)
+{
+    WxCol *f = wx_col_find(c, x, z);
+    size_t i, mask;
+
+    if (f != NULL) return f;
+    if ((c->count + 1U) * 2U > c->cap) {
+        size_t cap = c->cap == 0 ? 64U : c->cap * 2U;
+        WxCol *n = calloc(cap, sizeof(*n));
+
+        if (n == NULL) return NULL;
+        for (i = 0; i < c->cap; i++) {
+            size_t j;
+
+            if (!c->c[i].used) continue;
+            j = wx_col_hash(c->c[i].x, c->c[i].z, cap - 1U);
+            while (n[j].used) j = (j + 1U) & (cap - 1U);
+            n[j] = c->c[i];
+        }
+        free(c->c);
+        c->c = n; c->cap = cap;
+    }
+    mask = c->cap - 1U;
+    i = wx_col_hash(x, z, mask);
+    while (c->c[i].used) i = (i + 1U) & mask;
+    memset(&c->c[i], 0, sizeof(c->c[i]));
+    c->c[i].x = x; c->c[i].z = z; c->c[i].used = 1;
+    c->count++;
+    return &c->c[i];
+}
+
+static void wx_col_remove(WxCols *c, int32_t x, int32_t z)
+{
+    WxCol *f = wx_col_find(c, x, z);
+    size_t hole, i, mask;
+
+    if (f == NULL) return;
+    mask = c->cap - 1U;
+    hole = (size_t)(f - c->c);
+    free(f->bio);
+    memset(f, 0, sizeof(*f));
+    c->count--;
+    for (i = (hole + 1U) & mask; c->c[i].used; i = (i + 1U) & mask) {
+        size_t home = wx_col_hash(c->c[i].x, c->c[i].z, mask);
+        int movable = hole <= i ? (home <= hole || home > i) : (home <= hole && home > i);
+
+        if (movable) {
+            c->c[hole] = c->c[i];
+            memset(&c->c[i], 0, sizeof(c->c[i]));
+            hole = i;
+        }
+    }
+}
+
+static void wx_skip(SkR *r, size_t n)
+{
+    if ((size_t)(r->end - r->p) < n) { r->bad = 1; return; }
+    r->p += n;
+}
+
+/* PalettedContainer.read of the biomes of one section into its 4 x 4 x 4 ids (x fastest, then z, then y) */
+static void wx_read_biomes(SkR *r, uint8_t *out)
+{
+    int bits = sk_r_u8(r), i;
+    int32_t pal[8], np = 0;
+
+    if (r->bad) return;
+    if (bits == 0) {
+        int32_t id = sk_r_varint(r);
+
+        for (i = 0; i < 64; i++) out[i] = (uint8_t)(id < 0 || id > 255 ? 255 : id);
+        return;
+    }
+    if (bits > 32) { r->bad = 1; return; }
+    if (bits <= 3) {
+        np = sk_r_varint(r);
+        if (r->bad || np < 0 || np > 8) { r->bad = 1; return; }
+        for (i = 0; i < np; i++) pal[i] = sk_r_varint(r);
+    }
+    {
+        int per = 64 / bits, words = (64 + per - 1) / per;
+        uint64_t mask = bits >= 64 ? ~0ULL : ((1ULL << bits) - 1ULL);
+        uint64_t w[64];
+
+        if (words > 64) { r->bad = 1; return; }
+        for (i = 0; i < words; i++) w[i] = sk_r_u64(r);
+        if (r->bad) return;
+        for (i = 0; i < 64; i++) {
+            uint64_t v = (w[i / per] >> ((i % per) * bits)) & mask;
+            int32_t id = bits <= 3 ? ((int)v < np ? pal[v] : 0) : (int32_t)v;
+
+            out[i] = (uint8_t)(id < 0 || id > 255 ? 255 : id);
+        }
+    }
+}
+
+/* skips a block state container (4096 entries) */
+static void wx_skip_states(SkR *r)
+{
+    int bits = sk_r_u8(r), i;
+
+    if (r->bad) return;
+    if (bits == 0) { (void)sk_r_varint(r); return; }
+    if (bits > 16) { r->bad = 1; return; }
+    if (bits <= 8) {
+        int32_t n = sk_r_varint(r);
+
+        if (r->bad || n < 0 || n > 4096) { r->bad = 1; return; }
+        for (i = 0; i < n; i++) (void)sk_r_varint(r);
+    }
+    {
+        int per = 64 / bits, words = (4096 + per - 1) / per;
+
+        wx_skip(r, (size_t)words * 8U);
+    }
+}
+
+/* the sections of a chunk packet's data: counts, block states, biomes; the biomes are kept */
+static void wx_parse_chunk(WxWorld *w, int32_t cx, int32_t cz, const uint8_t *data, size_t len)
+{
+    SkR r = {data, data + len, 0};
+    uint8_t *bio = NULL;
+    int ns = 0, cap = 0;
+    WxCol *col;
+
+    while (r.p < r.end && !r.bad) {
+        if (ns == cap) {
+            uint8_t *nb;
+
+            cap = cap == 0 ? 24 : cap * 2;
+            nb = realloc(bio, (size_t)cap * 64U);
+            if (nb == NULL) { free(bio); return; }
+            bio = nb;
+        }
+        wx_skip(&r, 4);
+        wx_skip_states(&r);
+        wx_read_biomes(&r, bio + (size_t)ns * 64U);
+        ns++;
+    }
+    if (r.bad || ns == 0) { free(bio); return; }
+    col = wx_col_insert(&w->cols, cx, cz);
+    if (col == NULL) { free(bio); return; }
+    free(col->bio);
+    col->bio = bio;
+    col->nsec = ns;
+    w->cache.valid = 0;
+}
+
+/* a quart cell of the loaded chunk: ChunkAccess.getNoiseBiome (y clamped to the build height), -1 when absent */
+static int wx_noise_biome(const WxWorld *w, int qx, int qy, int qz)
+{
+    const WxCol *c = wx_col_find(&w->cols, qx >> 2, qz >> 2);
+    int minQ = WORLD_MIN_Y >> 2, maxQ, sec;
+
+    if (c == NULL || c->bio == NULL) return -1;
+    maxQ = minQ + c->nsec * 4 - 1;
+    if (qy < minQ) qy = minQ;
+    if (qy > maxQ) qy = maxQ;
+    sec = (qy >> 2) - (WORLD_MIN_Y >> 4);
+    return c->bio[sec * 64 + ((qy & 3) << 4) + ((qz & 3) << 2) + (qx & 3)];
+}
+
+/* LinearCongruentialGenerator.next */
+static int64_t wx_lcg(int64_t rval, int64_t c)
+{
+    uint64_t u = (uint64_t)rval;
+
+    u *= u * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (int64_t)u + c;
+}
+
+static double wx_fiddle(int64_t rval)
+{
+    int64_t m = (rval >> 24) % 1024;
+
+    if (m < 0) m += 1024;
+    return ((double)m / 1024.0 - 0.5) * 0.9;
+}
+
+/* BiomeManager.getBiome with the biome of a quart cell given by a callback */
+static int wx_zoom_biome(int64_t seed, int x, int y, int z, int (*get)(void *, int, int, int), void *ud)
+{
+    int ax = x - 2, ay = y - 2, az = z - 2, px = ax >> 2, py = ay >> 2, pz = az >> 2, minI = 0, i;
+    double fx = (double)(ax & 3) / 4.0, fy = (double)(ay & 3) / 4.0, fz = (double)(az & 3) / 4.0;
+    double minD = HUGE_VAL;
+
+    for (i = 0; i < 8; i++) {
+        int xe = (i & 4) == 0, ye = (i & 2) == 0, ze = (i & 1) == 0;
+        int cx = xe ? px : px + 1, cy = ye ? py : py + 1, cz = ze ? pz : pz + 1;
+        double dx = xe ? fx : fx - 1.0, dy = ye ? fy : fy - 1.0, dz = ze ? fz : fz - 1.0, d, fdx, fdy, fdz;
+        int64_t rv = wx_lcg(seed, cx);
+
+        rv = wx_lcg(rv, cy); rv = wx_lcg(rv, cz); rv = wx_lcg(rv, cx); rv = wx_lcg(rv, cy); rv = wx_lcg(rv, cz);
+        fdx = wx_fiddle(rv);
+        rv = wx_lcg(rv, seed); fdy = wx_fiddle(rv);
+        rv = wx_lcg(rv, seed); fdz = wx_fiddle(rv);
+        d = (dz + fdz) * (dz + fdz) + (dy + fdy) * (dy + fdy) + (dx + fdx) * (dx + fdx);
+        if (minD > d) { minI = i; minD = d; }
+    }
+    return get(ud, (minI & 4) == 0 ? px : px + 1, (minI & 2) == 0 ? py : py + 1, (minI & 1) == 0 ? pz : pz + 1);
+}
+
+static int wx_zoom_get(void *ud, int qx, int qy, int qz)
+{
+    const WxWorld *w = ud;
+    int id = wx_noise_biome(w, qx, qy, qz);
+
+    return id >= 0 ? id : w->biomes.plains;
+}
+
+/* Level.getBiome(pos): the biome id */
+static int wx_biome_at(const WxWorld *w, int x, int y, int z)
+{
+    return wx_zoom_biome(w->zoomSeed, x, y, z, wx_zoom_get, (void *)w);
+}
+
+static const WxClimate *wx_climate(const WxWorld *w, int id)
+{
+    static const WxClimate dflt = {1, 0.8f, 0};
+
+    return id >= 0 && id < w->biomes.n ? &w->biomes.clim[id] : &dflt;
+}
+
+/* ClientLevel.getPrecipitationAt: none while the chunk is not loaded */
+static int wx_precip_at(const WxWorld *w, int x, int y, int z)
+{
+    if (wx_col_find(&w->cols, x >> 4, z >> 4) == NULL) return WX_NONE;
+    return wx_climate_precip(wx_climate(w, wx_biome_at(w, x, y, z)), x, y, z, w->seaLevel);
+}
+
+/* ---- the packets ---- */
+
+/* the climate of a registry entry's data (network NBT of the biome codec) */
+static void wx_nbt_climate(const uint8_t *p, const uint8_t *end, WxClimate *c)
+{
+    for (;;) {
+        int type;
+        size_t n;
+        char name[40];
+
+        if (end - p < 1) return;
+        type = *p++;
+        if (type == 0 || end - p < 2) return;
+        n = ((size_t)p[0] << 8) | p[1];
+        p += 2;
+        if ((size_t)(end - p) < n) return;
+        snprintf(name, sizeof(name), "%.*s", (int)(n < sizeof(name) - 1U ? n : sizeof(name) - 1U), (const char *)p);
+        p += n;
+        if (type == 1 && end - p >= 1 && strcmp(name, "has_precipitation") == 0) {
+            c->hasPrecip = *p != 0;
+        } else if (type == 5 && end - p >= 4 && strcmp(name, "temperature") == 0) {
+            uint32_t u = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+
+            memcpy(&c->temp, &u, 4);
+        } else if (type == 8 && end - p >= 2 && strcmp(name, "temperature_modifier") == 0) {
+            size_t sl = ((size_t)p[0] << 8) | p[1];
+
+            if ((size_t)(end - p) >= 2U + sl) c->frozen = sl == 6 && memcmp(p + 2, "frozen", 6) == 0;
+        }
+        if (!em_nbt_skip(&p, end, type, 0)) return;
+    }
+}
+
+/* configuration registry_data: the biome names in id order, with the climate of a data pack entry */
+static void wx_on_registry(WxWorld *w, const uint8_t *payload, size_t size)
+{
+    const uint8_t *p = payload, *end = payload + size;
+    char key[64];
+    int32_t count = 0, i;
+    WxBiomes nb;
+
+    if (!em_read_string(&p, end, key, sizeof(key)) || strcmp(key, "minecraft:worldgen/biome") != 0) return;
+    if (!pm_read_varint(&p, end, &count) || count < 0) return;
+    memset(&nb, 0, sizeof(nb));
+    for (i = 0; i < count && nb.n < WX_MAX_BIOMES; i++) {
+        char id[64];
+        const char *nm;
+        const WxBiomeDef *d;
+        WxClimate *c;
+
+        if (!em_read_string(&p, end, id, sizeof(id)) || p >= end) break;
+        nm = strncmp(id, "minecraft:", 10) == 0 ? id + 10 : id;
+        snprintf(nb.name[nb.n], sizeof(nb.name[0]), "%s", nm);
+        c = &nb.clim[nb.n];
+        d = wx_def_by_name(nm);
+        if (d != NULL) { c->hasPrecip = d->hasPrecip; c->temp = d->temp; c->frozen = d->frozen; }
+        else { c->hasPrecip = 1; c->temp = 0.8f; c->frozen = 0; }
+        if (*p++ != 0) {
+            const uint8_t *q;
+            int nt;
+
+            if (p >= end) break;
+            nt = *p++;
+            q = p;
+            if (nt == 10) wx_nbt_climate(q, end, c);
+            if (!em_nbt_skip(&p, end, nt, 0)) break;
+        }
+        nb.n++;
+    }
+    if (nb.n == 0) return;
+    nb.plains = wx_biome_index(&nb, "plains");
+    w->biomes = nb;
+    w->cache.valid = 0;
+}
+
+/* CommonPlayerSpawnInfo: the hashed seed of the biome zoom and the sea level */
+static void wx_read_spawn(WxWorld *w, SkR *r)
+{
+    int64_t seed;
+    int sea;
+
+    (void)sk_r_varint(r);
+    if (!sk_r_string(r, NULL, 0)) return;
+    seed = (int64_t)sk_r_u64(r);
+    (void)sk_r_u8(r); (void)sk_r_u8(r); (void)sk_r_u8(r); (void)sk_r_u8(r);
+    if (sk_r_u8(r) != 0) { (void)sk_r_string(r, NULL, 0); (void)sk_r_u64(r); }
+    (void)sk_r_varint(r);
+    sea = sk_r_varint(r);
+    if (r->bad) return;
+    w->zoomSeed = seed;
+    w->seaLevel = sea;
+}
+
+/* LightningBolt (client): the constructor takes the life, the seed and the flashes from the random of the entity */
+static void wx_bolt_add(WxWorld *w, int32_t id, double x, double y, double z)
+{
+    int i, slot = -1;
+    WxBolt *b;
+
+    for (i = 0; i < WX_MAX_BOLTS; i++) {
+        if (w->bolt[i].used && w->bolt[i].id == id) { slot = i; break; }
+        if (slot < 0 && !w->bolt[i].used) slot = i;
+    }
+    if (slot < 0) return;
+    b = &w->bolt[slot];
+    memset(b, 0, sizeof(*b));
+    b->used = 1; b->id = id; b->x = x; b->y = y; b->z = z;
+    /* Entity.random is unseeded in the game; the entity id and position seed it here so that a run repeats */
+    wx_seed(&b->rnd, (int64_t)((uint64_t)(int64_t)id * 0x9E3779B97F4A7C15ULL ^ (uint64_t)(int64_t)floor(x * 31.0 + z * 17.0)));
+    b->life = 2;
+    b->seed = wx_next_long(&b->rnd);
+    b->flashes = wx_next_int(&b->rnd, 3) + 1;
+}
+
+/* LightningBolt.tick on the client: returns 0 when the entity discards itself */
+static int wx_bolt_tick(WxWorld *w, WxBolt *b)
+{
+    b->life--;
+    if (b->life < 0) {
+        if (b->flashes == 0) return 0;
+        if (b->life < -wx_next_int(&b->rnd, 10)) {
+            b->flashes--;
+            b->life = 1;
+            b->seed = wx_next_long(&b->rnd);
+        }
+    }
+    if (b->life >= 0) w->skyFlash = 2;               /* Level.setSkyFlashTime(2) */
+    return 1;
+}
+
+/* ClientLevel.tick (the sky flash counts down) and then the entity tick of the bolts */
+static void wx_tick(WxWorld *w)
+{
+    int i;
+
+    if (w->skyFlash > 0) w->skyFlash--;
+    for (i = 0; i < WX_MAX_BOLTS; i++) {
+        if (w->bolt[i].used && !wx_bolt_tick(w, &w->bolt[i])) w->bolt[i].used = 0;
+    }
+    w->stamp++;
+}
+
+#define WX_PKT_ADD_ENTITY 1
+#define WX_PKT_BIOMES 13
+#define WX_PKT_FORGET_CHUNK 38
+#define WX_PKT_LEVEL_CHUNK 46
+#define WX_PKT_REMOVE_ENTITIES 78
+#define WX_ET_LIGHTNING_BOLT 78
+
+/* the play packets of the weather: login and respawn (a new level, the zoom seed, the sea level), chunks and
+ * chunk_biomes (the biomes), forget_level_chunk, add_entity and remove_entities (the lightning bolts) */
+static void wx_on_packet(WxWorld *w, int32_t id, const uint8_t *payload, size_t size)
+{
+    SkR r = {payload, payload + size, 0};
+
+    switch (id) {
+    case SK_PKT_LOGIN: {
+        int32_t n, i;
+
+        (void)sk_r_u32(&r); (void)sk_r_u8(&r);
+        n = sk_r_varint(&r);
+        for (i = 0; i < n && !r.bad; i++) (void)sk_r_string(&r, NULL, 0);
+        (void)sk_r_varint(&r); (void)sk_r_varint(&r); (void)sk_r_varint(&r);
+        (void)sk_r_u8(&r); (void)sk_r_u8(&r); (void)sk_r_u8(&r);
+        wx_world_reset(w);
+        if (!r.bad) wx_read_spawn(w, &r);
+        break;
+    }
+    case SK_PKT_RESPAWN:
+        wx_world_reset(w);
+        wx_read_spawn(w, &r);
+        break;
+    case WX_PKT_LEVEL_CHUNK: {
+        int32_t cx = (int32_t)sk_r_u32(&r), cz = (int32_t)sk_r_u32(&r), nh, i, len;
+
+        nh = sk_r_varint(&r);
+        if (r.bad || nh < 0 || nh > 16) break;
+        for (i = 0; i < nh && !r.bad; i++) {
+            int32_t cnt;
+
+            (void)sk_r_varint(&r);
+            cnt = sk_r_varint(&r);
+            if (cnt < 0) { r.bad = 1; break; }
+            wx_skip(&r, (size_t)cnt * 8U);
+        }
+        len = sk_r_varint(&r);
+        if (r.bad || len < 0 || (size_t)(r.end - r.p) < (size_t)len) break;
+        wx_parse_chunk(w, cx, cz, r.p, (size_t)len);
+        break;
+    }
+    case WX_PKT_BIOMES: {
+        int32_t n = sk_r_varint(&r), i;
+
+        for (i = 0; i < n && !r.bad; i++) {
+            int32_t cz = (int32_t)sk_r_u32(&r), cx = (int32_t)sk_r_u32(&r), len = sk_r_varint(&r);
+            WxCol *col;
+            SkR d;
+            int s = 0;
+
+            if (r.bad || len < 0 || (size_t)(r.end - r.p) < (size_t)len) break;
+            d.p = r.p; d.end = r.p + len; d.bad = 0;
+            r.p += len;
+            col = wx_col_find(&w->cols, cx, cz);
+            if (col == NULL || col->bio == NULL) continue;
+            while (d.p < d.end && s < col->nsec && !d.bad) {
+                uint8_t tmp[64];
+
+                wx_read_biomes(&d, tmp);
+                if (!d.bad) memcpy(col->bio + (size_t)s * 64U, tmp, 64);
+                s++;
+            }
+            w->cache.valid = 0;
+        }
+        break;
+    }
+    case WX_PKT_FORGET_CHUNK: {
+        int32_t cz = (int32_t)sk_r_u32(&r), cx = (int32_t)sk_r_u32(&r);
+
+        if (!r.bad) { wx_col_remove(&w->cols, cx, cz); w->cache.valid = 0; }
+        break;
+    }
+    case WX_PKT_ADD_ENTITY: {
+        int32_t eid = sk_r_varint(&r), type;
+        double x, y, z;
+
+        wx_skip(&r, 16);
+        type = sk_r_varint(&r);
+        x = (double)0; y = x; z = x;
+        {
+            uint64_t bx = sk_r_u64(&r), by = sk_r_u64(&r), bz = sk_r_u64(&r);
+
+            memcpy(&x, &bx, 8); memcpy(&y, &by, 8); memcpy(&z, &bz, 8);
+        }
+        if (!r.bad && type == WX_ET_LIGHTNING_BOLT) wx_bolt_add(w, eid, x, y, z);
+        break;
+    }
+    case WX_PKT_REMOVE_ENTITIES: {
+        int32_t n = sk_r_varint(&r), i, k;
+
+        for (i = 0; i < n && !r.bad; i++) {
+            int32_t eid = sk_r_varint(&r);
+
+            for (k = 0; k < WX_MAX_BOLTS; k++) if (w->bolt[k].used && w->bolt[k].id == eid) w->bolt[k].used = 0;
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+/* ---- the sky flash ---- */
+
+/* the time based layers of ClientLevel.createEnvironmentAttributes: SKY_COLOR is lerped 0.22 to
+ * (0.8, 0.8, 1.0) and SKY_LIGHT_FACTOR is 1 while skyFlashTime > 0 */
+static void wx_apply_flash(SkEnv *e, int flashTime)
+{
+    static const float flash[3] = {0.8f, 0.8f, 1.0f};
+    int i;
+
+    if (flashTime <= 0) return;
+    for (i = 0; i < 3; i++) e->skyColor[i] = e->skyColor[i] + (flash[i] - e->skyColor[i]) * 0.22f;
+    e->skyLightFactor = 1.0f;
+}
+
+/* ---- the weather columns ---- */
+
+typedef struct { float p[3]; float uv[2]; float c[4]; float l[2]; } WxVert;      /* position, uv, colour, sky and block level */
+typedef struct { int x, z, bottomY, topY; float uOff, vOff; int sky, blk; } WxInst;
+
+/* the random seed and the texture offset hash of a column */
+static int32_t wx_column_seed(int x, int z)
+{
+    uint32_t ux = (uint32_t)x, uz = (uint32_t)z;
+
+    return (int32_t)((ux * ux * 3121U + ux * 45238971U) ^ (uz * uz * 418711U + uz * 13761U));
+}
+
+/* WeatherEffectRenderer.createRainColumnInstance */
+static void wx_inst_rain(WxInst *in, int64_t ticks, int x, int bottomY, int topY, int z, int sky, int blk, float partial)
+{
+    WxRand r;
+    int wrapped = (int)(ticks & 131071LL);
+    uint32_t ux = (uint32_t)x, uz = (uint32_t)z;
+    int tickOffset = (int)((ux * ux * 3121U + ux * 45238971U + uz * uz * 418711U + uz * 13761U) & 0xFFU);
+    float speed, off;
+
+    wx_seed(&r, (int64_t)wx_column_seed(x, z));
+    speed = 3.0f + wx_next_float(&r);
+    off = -((float)(wrapped + tickOffset) + partial) / 32.0f * speed;
+    in->x = x; in->z = z; in->bottomY = bottomY; in->topY = topY;
+    in->uOff = 0.0f; in->vOff = fmodf(off, 32.0f);
+    in->sky = sky; in->blk = blk;
+}
+
+/* WeatherEffectRenderer.createSnowColumnInstance */
+static void wx_inst_snow(WxInst *in, int64_t ticks, int x, int bottomY, int topY, int z, int sky, int blk, float partial)
+{
+    WxRand r;
+    int wrapped = (int)(ticks & 131071LL);
+    float time = (float)wrapped + partial, u, v, vOffset;
+
+    wx_seed(&r, (int64_t)wx_column_seed(x, z));
+    {
+        double d = wx_next_double(&r);
+        float g = (float)wx_next_gauss(&r);
+        float t1 = time * 0.01f;
+
+        u = (float)(d + (double)(t1 * g));
+    }
+    {
+        double d = wx_next_double(&r);
+        float g = (float)wx_next_gauss(&r);
+        float t1 = time * g;
+
+        v = (float)(d + (double)(t1 * 0.001f));
+    }
+    vOffset = -((float)(ticks & 511LL) + partial) / 512.0f;
+    in->x = x; in->z = z; in->bottomY = bottomY; in->topY = topY;
+    in->uOff = u; in->vOff = vOffset + v;
+    in->sky = (sky * 3 + 15) / 4; in->blk = (blk * 3 + 15) / 4;
+}
+
+/* the horizontal half sizes of the column quads (the constructor tables) */
+static void wx_half_size(int index, float *hx, float *hz)
+{
+    int x = index % 32, z = index / 32;
+    float dx = (float)(x - 16), dz = (float)(z - 16);
+    float d = sqrtf(dx * dx + dz * dz);
+
+    *hx = (-dz / d) / 2.0f;
+    *hz = (dx / d) / 2.0f;
+}
+
+/* WeatherEffectRenderer.prepareInstances for one column */
+static void wx_inst_quad(const WxInst *in, double camX, double camY, double camZ, float maxAlpha, int radius, float intensity, WxVert v[4])
+{
+    float rx = (float)((double)in->x + 0.5 - camX), rz = (float)((double)in->z + 0.5 - camZ);
+    float distSq = rx * rx + rz * rz, radiusSq = (float)(radius * radius);
+    float k = distSq / radiusSq, alpha, hx, hz, x0, x1, z0, z1, y0, y1, u0, u1, v0, v1;
+    int index = (in->z - (int)floor(camZ) + 16) * 32 + in->x - (int)floor(camX) + 16, i;
+    int a8;
+
+    if (k > 1.0f) k = 1.0f;
+    alpha = (maxAlpha + k * (0.5f - maxAlpha)) * intensity;
+    a8 = (int)floorf(alpha * 255.0f);
+    if (index < 0 || index >= 1024) index = 16 * 32 + 16;
+    wx_half_size(index, &hx, &hz);
+    x0 = rx - hx; x1 = rx + hx;
+    y1 = (float)((double)in->topY - camY); y0 = (float)((double)in->bottomY - camY);
+    z0 = rz - hz; z1 = rz + hz;
+    u0 = in->uOff + 0.0f; u1 = in->uOff + 1.0f;
+    v0 = (float)in->bottomY * 0.25f + in->vOff; v1 = (float)in->topY * 0.25f + in->vOff;
+    v[0].p[0] = x0; v[0].p[1] = y1; v[0].p[2] = z0; v[0].uv[0] = u0; v[0].uv[1] = v0;
+    v[1].p[0] = x1; v[1].p[1] = y1; v[1].p[2] = z1; v[1].uv[0] = u1; v[1].uv[1] = v0;
+    v[2].p[0] = x1; v[2].p[1] = y0; v[2].p[2] = z1; v[2].uv[0] = u1; v[2].uv[1] = v1;
+    v[3].p[0] = x0; v[3].p[1] = y0; v[3].p[2] = z0; v[3].uv[0] = u0; v[3].uv[1] = v1;
+    for (i = 0; i < 4; i++) {
+        v[i].c[0] = v[i].c[1] = v[i].c[2] = 1.0f;
+        v[i].c[3] = (float)a8 / 255.0f;
+        v[i].l[0] = (float)in->sky; v[i].l[1] = (float)in->blk;
+    }
+}
+
+/* WeatherEffectRenderer.extractRenderState: the columns around the camera block with the precipitation,
+ * the terrain height and the light of each (rescanned when the tick or the camera block changes) */
+static void wx_scan(WxWorld *w, const McWorld *world, int cx, int cy, int cz)
+{
+    int x, z, n = 0;
+
+    if (w->cache.valid && w->cache.cx == cx && w->cache.cy == cy && w->cache.cz == cz && w->cache.stamp == w->stamp) return;
+    for (z = cz - WX_RADIUS; z <= cz + WX_RADIUS; z++) {
+        for (x = cx - WX_RADIUS; x <= cx + WX_RADIUS; x++) {
+            WxCell *c = &w->cache.cell[n++];
+            int th = mc_world_motion_blocking_height(world, x, z);
+            int y0 = cy - WX_RADIUS > th ? cy - WX_RADIUS : th, y1 = cy + WX_RADIUS > th ? cy + WX_RADIUS : th;
+
+            memset(c, 0, sizeof(*c));
+            if (y1 - y0 == 0) continue;
+            c->kind = wx_precip_at(w, x, cy, z);
+            if (c->kind == WX_NONE) continue;
+            {
+                int32_t sky = 0, blk = 0;
+
+                (void)mc_world_light(world, x, cy > th ? cy : th, z, &sky, &blk);
+                c->sky = sky; c->blk = blk;
+            }
+            c->x = x; c->z = z; c->bottomY = y0; c->topY = y1;
+        }
+    }
+    w->cache.valid = 1; w->cache.cx = cx; w->cache.cy = cy; w->cache.cz = cz; w->cache.stamp = w->stamp;
+}
+
+/* the rain quads then the snow quads of the cache; returns the vertices written (4 per column) */
+static int wx_build_columns(const WxWorld *w, int64_t gameTime, float partial, double camX, double camY, double camZ, float intensity,
+    WxVert *out, int cap, int *nRain)
+{
+    int pass, n = 0;
+
+    *nRain = 0;
+    for (pass = 0; pass < 2; pass++) {
+        int i;
+
+        for (i = 0; i < WX_DIAM * WX_DIAM; i++) {
+            const WxCell *c = &w->cache.cell[i];
+            WxInst in;
+
+            if (c->kind != (pass == 0 ? WX_RAIN : WX_SNOW) || n + 4 > cap) continue;
+            if (pass == 0) wx_inst_rain(&in, gameTime, c->x, c->bottomY, c->topY, c->z, c->sky, c->blk, partial);
+            else wx_inst_snow(&in, gameTime, c->x, c->bottomY, c->topY, c->z, c->sky, c->blk, partial);
+            wx_inst_quad(&in, camX, camY, camZ, pass == 0 ? 1.0f : 0.8f, WX_RADIUS, intensity, out + n);
+            n += 4;
+        }
+        if (pass == 0) *nRain = n;
+    }
+    return n;
+}
+
+/* ---- the lightning bolt ---- */
+
+/* LightningBoltRenderer.quad */
+static void wx_bolt_quad(WxVert *v, float sx, float sz, float ex, float ez, int seg, float topR, float botR, int rx, int rz, int lx, int lz,
+    float tx, float ty, float tz)
+{
+    static const float col[4] = {114.0f / 255.0f, 114.0f / 255.0f, 127.0f / 255.0f, 76.0f / 255.0f};   /* setColor(0.45, 0.45, 0.5, 0.3) */
+    float px[4], py[4], pz[4];
+    int i;
+
+    px[0] = sx + (rx ? botR : -botR); py[0] = (float)(seg * 16); pz[0] = sz + (rz ? botR : -botR);
+    px[1] = ex + (rx ? topR : -topR); py[1] = (float)((seg + 1) * 16); pz[1] = ez + (rz ? topR : -topR);
+    px[2] = ex + (lx ? topR : -topR); py[2] = (float)((seg + 1) * 16); pz[2] = ez + (lz ? topR : -topR);
+    px[3] = sx + (lx ? botR : -botR); py[3] = (float)(seg * 16); pz[3] = sz + (lz ? botR : -botR);
+    for (i = 0; i < 4; i++) {
+        memset(&v[i], 0, sizeof(v[i]));
+        v[i].p[0] = px[i] + tx; v[i].p[1] = py[i] + ty; v[i].p[2] = pz[i] + tz;
+        memcpy(v[i].c, col, sizeof(col));
+    }
+}
+
+/* LightningBoltRenderer.submit: 896 vertices (4 layers of the trunk and two branches), translated by (tx, ty, tz) */
+static int wx_bolt_geometry(int64_t seed, float tx, float ty, float tz, WxVert *out)
+{
+    float xo[8], zo[8], x = 0.0f, z = 0.0f, finalX, finalZ;
+    WxRand r;
+    int h, layer, branch, n = 0;
+
+    wx_seed(&r, seed);
+    for (h = 7; h >= 0; h--) {
+        xo[h] = x; zo[h] = z;
+        x += (float)(wx_next_int(&r, 11) - 5);
+        z += (float)(wx_next_int(&r, 11) - 5);
+    }
+    finalX = x; finalZ = z;
+    for (layer = 0; layer < 4; layer++) {
+        WxRand rl;
+
+        wx_seed(&rl, seed);
+        for (branch = 0; branch < 3; branch++) {
+            int trunk = branch == 0, start = 7 - branch, end = trunk ? 0 : start - 3 + 1, seg;
+            float sx = xo[start] - finalX, sz = zo[start] - finalZ;
+
+            for (seg = start; seg >= end; seg--) {
+                float ex = sx, ez = sz, top, bot;
+
+                if (trunk) { sx += (float)(wx_next_int(&rl, 11) - 5); sz += (float)(wx_next_int(&rl, 11) - 5); }
+                else { sx += (float)(wx_next_int(&rl, 31) - 15); sz += (float)(wx_next_int(&rl, 31) - 15); }
+                top = 0.1f + (float)layer * 0.2f;
+                bot = top;
+                if (trunk) { top *= (float)seg * 0.1f + 1.0f; bot *= (float)(seg - 1) * 0.1f + 1.0f; }
+                wx_bolt_quad(out + n, sx, sz, ex, ez, seg, top, bot, 0, 0, 1, 0, tx, ty, tz); n += 4;
+                wx_bolt_quad(out + n, sx, sz, ex, ez, seg, top, bot, 1, 0, 1, 1, tx, ty, tz); n += 4;
+                wx_bolt_quad(out + n, sx, sz, ex, ez, seg, top, bot, 1, 1, 0, 1, tx, ty, tz); n += 4;
+                wx_bolt_quad(out + n, sx, sz, ex, ez, seg, top, bot, 0, 1, 0, 0, tx, ty, tz); n += 4;
+            }
+        }
+    }
+    return n;
+}
+
+/* the bolts within 64 blocks of the camera (LightningBolt.shouldRenderAtSqrDistance) */
+static int wx_build_bolts(const WxWorld *w, double camX, double camY, double camZ, WxVert *out, int cap)
+{
+    int i, n = 0;
+
+    for (i = 0; i < WX_MAX_BOLTS; i++) {
+        const WxBolt *b = &w->bolt[i];
+        double dx = b->x - camX, dy = b->y - camY, dz = b->z - camZ;
+
+        if (!b->used || dx * dx + dy * dy + dz * dz >= 64.0 * 64.0 || n + WX_BOLT_VERTS > cap) continue;
+        n += wx_bolt_geometry(b->seed, (float)dx, (float)dy, (float)dz, out + n);
+    }
+    return n;
+}
+
+/* Biome.hasPrecipitation of the biome at the camera block (the rain fog multiplier) */
+static int wx_rains_in_biome(const WxWorld *w, int x, int y, int z)
+{
+    return wx_climate(w, wx_biome_at(w, x, y, z))->hasPrecip;
+}
+
+/* the quads as the triangles of the sky pipelines: the vertex colour times the lightmap colour of its light
+ * levels (the particle shader multiplies the lightmap in), the alpha kept; lightBytes is the 16 x 16 RGBA lightmap */
+static size_t wx_emit_tris(const WxVert *v, int nverts, const uint8_t *lightBytes, SkVert *out)
+{
+    static const int order[6] = {0, 1, 2, 0, 2, 3};
+    size_t n = 0;
+    int q, k;
+
+    for (q = 0; q + 4 <= nverts; q += 4) {
+        for (k = 0; k < 6; k++) {
+            const WxVert *s = &v[q + order[k]];
+            SkVert *d = &out[n++];
+            float rgb[3] = {1.0f, 1.0f, 1.0f};
+
+            if (lightBytes != NULL) {
+                int sky = (int)s->l[0], blk = (int)s->l[1];
+                const uint8_t *p;
+
+                sky = sky < 0 ? 0 : (sky > 15 ? 15 : sky);
+                blk = blk < 0 ? 0 : (blk > 15 ? 15 : blk);
+                p = lightBytes + ((size_t)sky * 16U + (size_t)blk) * 4U;
+                rgb[0] = (float)p[0] / 255.0f; rgb[1] = (float)p[1] / 255.0f; rgb[2] = (float)p[2] / 255.0f;
+            }
+            memcpy(d->p, s->p, sizeof(d->p));
+            memcpy(d->uv, s->uv, sizeof(d->uv));
+            d->c[0] = s->c[0] * rgb[0]; d->c[1] = s->c[1] * rgb[1]; d->c[2] = s->c[2] * rgb[2]; d->c[3] = s->c[3];
+        }
+    }
+    return n;
+}
+
+/* ===== WEATHER END ===== */
+
 /* END PURE C */
 
 #ifndef RENDER_NO_METAL
@@ -16323,6 +17444,10 @@ static const char *assets_find(const char *arg)
     id<MTLTexture> skLightTex[FRAMES_IN_FLIGHT];
     id<MTLBuffer> skRing[FRAMES_IN_FLIGHT];
     id<MTLTexture> skSunTex, skEndTex, skMoonTex[8];
+    /* the weather region: rain and snow columns, lightning bolts (WEATHER BEGIN) */
+    WxWorld *wx;
+    id<MTLTexture> wxRainTex, wxSnowTex;
+    id<MTLBuffer> wxRing[FRAMES_IN_FLIGHT];
     id<MTLBuffer> skSunBuf, skMoonBuf, skSunriseBuf, skStarBuf, skEndBuf, skCloudBuf;
     int skSunriseVerts, skStarVerts;
     SkCloudTex skCloudTex;
@@ -16362,6 +17487,9 @@ static const char *assets_find(const char *arg)
 - (BOOL)skSetup:(id<MTLLibrary>)lib;
 - (void)skTick;
 - (void)skFrame;
+- (void)wxSetup;
+- (void)wxTick;
+- (void)wxDraw:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp ex:(double)ex ey:(double)ey ez:(double)ez slot:(NSUInteger)slot;
 - (void)skLightRgb:(int)sky block:(int)blk out:(float *)rgb;
 @end
 
@@ -16580,6 +17708,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         return NO;
     }
     if (![self skSetup:lib]) return NO;
+    [self wxSetup];
     dd = [[MTLDepthStencilDescriptor alloc] init];
     /* reversed Z: the projection maps the near plane to 1 and the far plane to 0 and the depth buffer
      * is cleared to 0, so a float depth keeps its precision far from the camera (a fire plane 0.01/16
@@ -16763,12 +17892,14 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     int sy;
 
     if (state == MC_STATE_CONFIGURATION && id == 7) em_on_registry(&em_ctx, payload, size);   /* registry_data */
+    if (state == MC_STATE_CONFIGURATION && id == 7 && wx != NULL) wx_on_registry(wx, payload, size);
     if (state != MC_STATE_PLAY) return;
     [self hcPacket:id payload:payload size:size];
     pm_on_packet(&pm, id, payload, size);
     em_on_packet(&em_ctx, id, payload, size);
     fx_on_packet(id, payload, size);
     sk_on_packet(&skw, id, payload, size);
+    if (wx != NULL) wx_on_packet(wx, id, payload, size);
     switch (id) {
     case PKT_LOGIN: {
         joined = 1; lastHealth = 20.0f; deadTicks = 0; pickupCount = 0;
@@ -17122,8 +18253,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     int eyeWater = (flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U;
 
     if (joined) sk_world_tick(&skw);
+    [self wxTick];
     skPrev = skCur;
     sk_env_compute(skw.dim, skw.clock[clk].total, sk_rain_level(&skw), sk_thunder_level(&skw), sk_can_have_weather(&skw), &skCur);
+    if (wx != NULL && skw.dim == 0) wx_apply_flash(&skCur, wx->skyFlash);
     if (!skInit) { skPrev = skCur; skInit = 1; }
     sk_flicker_tick(&skFlick);
     if (eyeWater) {
@@ -17144,7 +18277,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 (int32_t)floor(curState.z), &sky, &blk);
         }
         lvl = sk_clampf(((float)sky - 8.0f) / 7.0f, 0.0f, 1.0f);
-        target = sk_rain_level(&skw) * lvl;
+        target = sk_rain_level(&skw) * lvl * (wx != NULL && gotPosition && !wx_rains_in_biome(wx, (int)floor(curState.x), (int)floor(curState.y + 1.62), (int)floor(curState.z)) ? 0.5f : 1.0f);
         skRainFog += (target - skRainFog) * 1.0f * 0.2f;
     }
 }
@@ -17290,6 +18423,77 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)n];
     }
 }
+
+/* ===== WEATHER METAL BEGIN ===== */
+
+- (void)wxSetup
+{
+    int i;
+
+    wx = calloc(1, sizeof(*wx));
+    if (wx == NULL) return;
+    wx_world_init(wx);
+    wxRainTex = [self skTexture:@"environment/rain.png"];
+    wxSnowTex = [self skTexture:@"environment/snow.png"];
+    for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
+        wxRing[i] = [device newBufferWithLength:25000U * sizeof(SkVert) options:MTLResourceStorageModeShared];
+    }
+}
+
+/* ClientLevel.tick: the sky flash counts down, then the lightning bolts tick */
+- (void)wxTick
+{
+    if (wx != NULL && joined) wx_tick(wx);
+}
+
+/* WeatherEffectRenderer and LightningBoltRenderer: the rain and snow columns around the camera (alpha blended,
+ * the lightmap in the colour, the scrolling texture) and the bolts (additive), after the clouds */
+- (void)wxDraw:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp ex:(double)ex ey:(double)ey ez:(double)ez
+    slot:(NSUInteger)slot
+{
+    static WxVert vbuf[WX_DIAM * WX_DIAM * 4 + WX_MAX_BOLTS * WX_BOLT_VERTS];
+    McWorld *world = mc_session_world(session);
+    SkVert *dv;
+    float mod1[4] = {1, 1, 1, 1}, rain = sk_rain_level(&skw);
+    double partial = opt.has_tick ? (double)opt.partial : fmin(1.0, fmax(0.0, accumulator / 0.05));
+    int n = 0, nRain = 0, nb;
+    size_t tRain = 0, tSnow = 0, tBolt = 0;
+
+    if (wx == NULL || !joined || skw.dim != 0 || wxRing[slot] == nil) return;
+    if (rain > 0.0f && world != NULL && gotPosition) {
+        wx_scan(wx, world, (int)floor(ex), (int)floor(ey), (int)floor(ez));
+        n = wx_build_columns(wx, skw.gameTime, (float)partial, ex, ey, ez, rain, vbuf, WX_DIAM * WX_DIAM * 4, &nRain);
+    }
+    nb = wx_build_bolts(wx, ex, ey, ez, vbuf + n, WX_MAX_BOLTS * WX_BOLT_VERTS);
+    if (n == 0 && nb == 0) return;
+    dv = (SkVert *)wxRing[slot].contents;
+    tRain = wx_emit_tris(vbuf, nRain, skLightBytes, dv);
+    tSnow = wx_emit_tris(vbuf + nRain, n - nRain, skLightBytes, dv + tRain);
+    tBolt = wx_emit_tris(vbuf + n, nb, NULL, dv + tRain + tSnow);
+    [enc setDepthStencilState:dsGreaterEqual];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setVertexBytes:vp length:64 atIndex:1];
+    [enc setVertexBytes:mod1 length:sizeof(mod1) atIndex:2];
+    [enc setRenderPipelineState:psSkyT];
+    [enc setFragmentSamplerState:samplerRepeat atIndex:0];
+    if (tRain > 0U && wxRainTex != nil) {
+        [enc setVertexBuffer:wxRing[slot] offset:0 atIndex:0];
+        [enc setFragmentTexture:wxRainTex atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:tRain];
+    }
+    if (tSnow > 0U && wxSnowTex != nil) {
+        [enc setVertexBuffer:wxRing[slot] offset:tRain * sizeof(SkVert) atIndex:0];
+        [enc setFragmentTexture:wxSnowTex atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:tSnow];
+    }
+    if (tBolt > 0U) {
+        [enc setRenderPipelineState:psSkyCAdd];
+        [enc setVertexBuffer:wxRing[slot] offset:(tRain + tSnow) * sizeof(SkVert) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:tBolt];
+    }
+}
+
+/* ===== WEATHER METAL END ===== */
 
 /* CloudRenderer.prepare/render: the mesh follows the cell the camera is in, the offset the rest */
 - (void)skDrawClouds:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp fog:(const SkFog *)fog
@@ -18513,6 +19717,7 @@ static int cmp_far_first(const void *a, const void *b)
     if (!skLavaNow) {
         [self skDrawClouds:enc vp:vp fog:&skFog ex:ex ey:ey ez:ez];
     }
+    [self wxDraw:enc vp:vp ex:ex ey:ey ez:ez slot:slot];
     /* HUD: the 2D draw list over everything, then the crosshair with its inverting blend */
     {
         float m2d[16] = {2.0f / (float)w, 0, 0, 0, 0, -2.0f / (float)h, 0, 0, 0, 0, 0, 0, -1.0f, 1.0f, 0.5f, 1.0f};

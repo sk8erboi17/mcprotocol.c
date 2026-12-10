@@ -98209,6 +98209,40 @@ bool mc_world_light(const McWorld *world, int32_t x, int32_t y, int32_t z,
     return mc777_light_get(world, mc777_block_pos(x, y, z), sky, block);
 }
 
+/* Heightmap.Types.MOTION_BLOCKING from the loaded blocks. The tag blocks_motion_in_heightmap is not in the
+ * generated physics and BlockState.blocksMotion is never set, so isSolid is used (a superset of the tag by
+ * about 500 states: signs, cobweb, bamboo sapling). */
+int32_t mc_world_motion_blocking_height(const McWorld *world, int32_t x,
+    int32_t z)
+{
+    if (world == NULL || world->chunks == NULL) return 0;
+    /* Level.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z): the y above the
+     * highest block that blocks motion or holds a fluid, minY for an empty or
+     * an unloaded column */
+    Mc777WorldColumn *column = NULL;
+    if (!mc777_world_column_loaded(world, mc777_world_section_coord(x),
+            mc777_world_section_coord(z), &column)
+        || column == NULL || column->sections == NULL) {
+        return world->min_y;
+    }
+    int64_t first = mc777_world_section_coord(world->min_y);
+    for (int64_t index = world->chunks->section_count - 1; index >= 0; index--) {
+        const Mc777WorldSection *section = &column->sections[index];
+        if (section->non_empty_block_count == 0) continue;
+        for (int32_t ly = 15; ly >= 0; ly--) {
+            uint32_t local = ((uint32_t)ly << 8) | ((uint32_t)(z & 15) << 4)
+                | (uint32_t)(x & 15);
+            int32_t state = mc777_world_states_get(&section->states, local);
+            const Mc777BlockPhys *phys = mc777_block_phys(state);
+            if (phys != NULL && ((phys->flags & MC777_BP_SOLID) != 0U
+                    || phys->fluid != MC777_FLUID_EMPTY)) {
+                return (int32_t)((first + index) * 16 + ly + 1);
+            }
+        }
+    }
+    return world->min_y;
+}
+
 bool mc_world_light_update(McWorld *world, McError *error)
 {
     mc_error_clear(error);
