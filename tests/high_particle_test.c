@@ -311,6 +311,171 @@ static void test_oracle(void)
     printf("high particle oracle: %d scenarios, %d particle states compared (%d scenarios of types without a provider skipped)\n", scenarios, compared, skipped);
 }
 
+
+static int type_of_kind(int kind)
+{
+    int t;
+
+    for (t = 0; t < PKP_COUNT; t++) if (PK_TYPES[t].options == kind) return t;
+    return -1;
+}
+
+static void put_be32(uint8_t *b, uint32_t v) { b[0] = (uint8_t)(v >> 24); b[1] = (uint8_t)(v >> 16); b[2] = (uint8_t)(v >> 8); b[3] = (uint8_t)v; }
+static void put_be64d(uint8_t *b, double d)
+{
+    uint64_t u;
+    int i;
+
+    memcpy(&u, &d, 8);
+    for (i = 0; i < 8; i++) b[i] = (uint8_t)(u >> (56 - 8 * i));
+}
+static void put_bef(uint8_t *b, float f) { uint32_t u; memcpy(&u, &f, 4); put_be32(b, u); }
+
+/* the level_particles option bytes of every option codec: the values come out, a truncated body is refused */
+static void test_opts_wire(void)
+{
+    PkOpts o;
+    uint8_t d[64];
+    int t;
+
+    t = type_of_kind(PKO_DUST);
+    put_be32(d, 0x00FF8040U); put_bef(d + 4, 2.5f);
+    CHECK(pk_parse_opts(t, d, 8, 777, &o) == 1);
+    CHECK(near_f(o.from[0], 1.0f) && near_f(o.from[1], 128.0f / 255.0f) && near_f(o.from[2], 64.0f / 255.0f) && near_f(o.scale, 2.5f));
+    CHECK(pk_parse_opts(t, d, 7, 777, &o) == 0);
+    put_bef(d + 4, 9.0f);
+    CHECK(pk_parse_opts(t, d, 8, 777, &o) == 1 && near_f(o.scale, 4.0f));          /* DustParticleOptions clamps the scale to 0.01..4 */
+    t = type_of_kind(PKO_DUST_TRANSITION);
+    put_be32(d, 0x00FF0000U); put_be32(d + 4, 0x000000FFU); put_bef(d + 8, 1.0f);
+    CHECK(pk_parse_opts(t, d, 12, 777, &o) == 1);
+    CHECK(near_f(o.from[0], 1.0f) && near_f(o.to[2], 1.0f) && near_f(o.to[0], 0.0f));
+    CHECK(pk_parse_opts(t, d, 11, 777, &o) == 0);
+    t = type_of_kind(PKO_SPELL);
+    put_be32(d, 0xFF336699U); put_bef(d + 4, 0.5f);
+    CHECK(pk_parse_opts(t, d, 8, 777, &o) == 1 && o.argb == 0xFF336699U && near_f(o.power, 0.5f));
+    CHECK(pk_parse_opts(t, d, 5, 777, &o) == 0);
+    t = type_of_kind(PKO_COLOR);
+    put_be32(d, 0x80112233U);
+    CHECK(pk_parse_opts(t, d, 4, 777, &o) == 1 && o.argb == 0x80112233U);
+    CHECK(pk_parse_opts(t, d, 3, 777, &o) == 0);
+    t = type_of_kind(PKO_POWER);
+    put_bef(d, 0.25f);
+    CHECK(pk_parse_opts(t, d, 4, 777, &o) == 1 && near_f(o.power, 0.25f));
+    t = type_of_kind(PKO_SCULK_CHARGE);
+    put_bef(d, 1.5f);
+    CHECK(pk_parse_opts(t, d, 4, 777, &o) == 1 && near_f(o.roll, 1.5f));
+    CHECK(pk_parse_opts(t, d, 2, 777, &o) == 0);
+    t = type_of_kind(PKO_SHRIEK);
+    d[0] = 0x96; d[1] = 0x01;                                                      /* VarInt 150 */
+    CHECK(pk_parse_opts(t, d, 2, 777, &o) == 1 && o.delay == 150);
+    CHECK(pk_parse_opts(t, d, 1, 777, &o) == 0);
+    t = type_of_kind(PKO_GEYSER);
+    put_be32(d, 3);
+    CHECK(pk_parse_opts(t, d, 4, 777, &o) == 1 && o.water_blocks == 3);
+    CHECK(pk_parse_opts(t, d, 3, 777, &o) == 0);
+    t = type_of_kind(PKO_GEYSER_BASE);
+    put_be32(d, 2); put_bef(d + 4, 1.5f);
+    CHECK(pk_parse_opts(t, d, 8, 777, &o) == 1 && o.water_blocks == 2 && near_f(o.burst, 1.5f));
+    CHECK(pk_parse_opts(t, d, 7, 777, &o) == 0);
+    t = type_of_kind(PKO_TRAIL);
+    put_be64d(d, 1.5); put_be64d(d + 8, 70.0); put_be64d(d + 16, -2.5); put_be32(d + 24, 0x00FF8000U); d[28] = 0xAC; d[29] = 0x02;   /* 300 */
+    CHECK(pk_parse_opts(t, d, 30, 777, &o) == 1);
+    CHECK(near_d(o.target[0], 1.5) && near_d(o.target[1], 70.0) && near_d(o.target[2], -2.5) && o.argb == 0xFFFF8000U && o.duration == 300);
+    CHECK(pk_parse_opts(t, d, 29, 777, &o) == 0);
+    t = type_of_kind(PKO_VIBRATION);
+    d[0] = 0;                                                                      /* block position source */
+    {
+        /* the position is packed 26 + 26 + 12 bits (x, z, y) */
+        uint64_t pos = ((uint64_t)(10 & 0x3FFFFFF) << 38) | ((uint64_t)((uint32_t)(-3) & 0x3FFFFFF) << 12) | (uint64_t)(64 & 0xFFF);
+        int i;
+
+        for (i = 0; i < 8; i++) d[1 + i] = (uint8_t)(pos >> (56 - 8 * i));
+        d[9] = 40;                                                                 /* arrival in ticks */
+    }
+    CHECK(pk_parse_opts(t, d, 10, 777, &o) == 1);
+    CHECK(o.has_target && near_d(o.target[0], 10.5) && near_d(o.target[1], 64.5) && near_d(o.target[2], -2.5) && o.duration == 40);
+    CHECK(pk_parse_opts(t, d, 9, 777, &o) == 0);
+}
+
+typedef struct { int nbox; } ShapeCtx;
+
+static int shape_info(void *ctx, int state, PkBlockInfo *out)
+{
+    const ShapeCtx *sc = (const ShapeCtx *)ctx;
+
+    (void)state;
+    memset(out, 0, sizeof(*out));
+    out->ok = 1;
+    out->spr = (PkSpr){0.0f, 0.0f, 1.0f, 1.0f, 0};
+    out->tint[0] = 0.5f; out->tint[1] = 0.8f; out->tint[2] = 0.2f;
+    out->bmin[0] = out->bmin[1] = out->bmin[2] = 0.0f;
+    out->bmax[0] = out->bmax[1] = out->bmax[2] = 1.0f;
+    out->top = 1.0f;
+    if (sc->nbox == 2) {                   /* a full 1x1x1 box and a 0.5 cube: the boxes iterate one after the other */
+        out->nbox = 2;
+        out->box[0][3] = out->box[0][4] = out->box[0][5] = 1.0f;
+        out->box[1][0] = 0.25f; out->box[1][1] = 1.0f; out->box[1][2] = 0.25f;
+        out->box[1][3] = 0.75f; out->box[1][4] = 1.5f; out->box[1][5] = 0.75f;
+    }
+    return 1;
+}
+
+/* TerrainParticle colour, ClientLevel.addDestroyBlockEffect box counts and the crack scale */
+static void test_block_particles(void)
+{
+    PkEngine e;
+    PkWorld w;
+    ShapeCtx sc;
+    int one, two;
+
+    setup(&e, &w, PKP_BLOCK);
+    w.ctx = &sc; w.block_info = shape_info;
+    sc.nbox = 0;
+    pk_destroy_block(&e, &w, 3, 64, 3, 5);
+    one = e.q.pending_n;
+    CHECK(one == 4 * 4 * 4);                                   /* ceil(1 / 0.25) per axis */
+    CHECK(near_f(e.q.pending[0].r, 0.6f * 0.5f) && near_f(e.q.pending[0].g, 0.6f * 0.8f) && near_f(e.q.pending[0].b, 0.6f * 0.2f));
+    CHECK(e.q.pending[0].kind == PKK_TERRAIN);
+    CHECK(near_f(e.q.pending[0].quad_size, e.q.pending[0].quad_size));
+    e.q.pending_n = 0;
+    sc.nbox = 2;
+    pk_destroy_block(&e, &w, 3, 64, 3, 5);
+    two = e.q.pending_n;
+    CHECK(two == 4 * 4 * 4 + 2 * 2 * 2);                       /* the second box is 0.5 wide: max(2, ceil(0.5 / 0.25)) */
+    CHECK(e.q.pending[64].y >= 64.0 + 1.0 && e.q.pending[64].y <= 64.0 + 1.5 + 0.2);
+    e.q.pending_n = 0;
+    pk_crack_block(&e, &w, 3, 64, 3, 1, 5);
+    CHECK(e.q.pending_n == 1);
+    CHECK(near_f(e.q.pending[0].bb_w, 0.2f * 0.6f));           /* Particle.scale(0.6) on the 0.2 box */
+    pk_engine_free(&e);
+}
+
+
+static const char *leaf_name(void *ctx, int state) { (void)ctx; return state == 7 ? "minecraft:oak_leaves" : "minecraft:stone"; }
+static int leaf_solid(void *ctx, int x, int y, int z) { (void)ctx; (void)x; (void)y; (void)z; return 0; }
+
+/* the falling leaves of a leaf block: 1% of the animate ticks, tinted with the colour provider of the leaf */
+static void test_leaf_particles(void)
+{
+    PkEngine e;
+    PkWorld w;
+    ShapeCtx sc;
+    int i, spawned = 0;
+
+    setup(&e, &w, PKP_TINTED_LEAVES);
+    sc.nbox = 0;
+    e.cam[0] = 3.0; e.cam[1] = 70.0; e.cam[2] = 3.0;
+    w.ctx = &sc; w.block_info = shape_info; w.name = leaf_name; w.solid = leaf_solid;
+    CHECK(pk_anim_class_of(&w, 7) == PKA_LEAVES);
+    CHECK(pk_anim_class_of(&w, 8) == PKA_NONE);
+    for (i = 0; i < 5000; i++) pk_animate_block(&e, &w, PKA_LEAVES, 7, 3, 70, 3);
+    spawned = e.q.pending_n;
+    CHECK(spawned > 20 && spawned < 90);                           /* 0.01 of 5000 */
+    CHECK(fabsf(e.q.pending[0].r - 0.5f) < 0.005f && fabsf(e.q.pending[0].g - 0.8f) < 0.005f && fabsf(e.q.pending[0].b - 0.2f) < 0.005f);   /* the colour is 8 bit */
+    CHECK(e.q.pending[0].type == PKP_TINTED_LEAVES);
+    pk_engine_free(&e);
+}
+
 static void test_limit(void)
 {
     PkEngine e;
@@ -328,6 +493,9 @@ int main(void)
 {
     test_registry();
     test_opts();
+    test_opts_wire();
+    test_block_particles();
+    test_leaf_particles();
     test_tick_and_mesh();
     test_limit();
     test_oracle();

@@ -19020,6 +19020,8 @@ typedef struct { float u0, v0, u1, v1; uint8_t translucent; } PkSpr;
 
 typedef struct { int n; int spr[PK_MAX_SET]; } PkSet;
 
+#define PK_SHAPE_BOXES 32
+
 /* what the world gives the engine for a block state (TerrainParticle: the particle material and the tint;
  * ClientLevel.addDestroyBlockEffect: the shape) */
 typedef struct {
@@ -19030,6 +19032,8 @@ typedef struct {
     int invisible;             /* RenderShape.INVISIBLE */
     float top;                 /* the highest point of the collision shape (WaterDropParticle) */
     uint8_t dust_rgb[3];       /* FallingBlock.getDustColor / MapColor of the state */
+    int nbox;                  /* the boxes of the shape (VoxelShape.forAllBoxes); 0: use bmin/bmax as one box */
+    float box[PK_SHAPE_BOXES][6];
 } PkBlockInfo;
 
 struct PkEngine;
@@ -21591,31 +21595,36 @@ static void pk_destroy_block(PkEngine *e, const PkWorld *w, int bx, int by, int 
 {
     PkBlockInfo bi;
     PkOpts o;
-    float lo[3], hi[3];
-    int xx, yy, zz, cx, cy, cz;
-    double wx, wy, wz;
+    int b, nbox;
 
     if (w == NULL || w->block_info == NULL || !w->block_info(w->ctx, state, &bi) || !bi.ok) return;
     pko_init(&o);
     o.state = state;
-    memcpy(lo, bi.bmin, sizeof lo);
-    memcpy(hi, bi.bmax, sizeof hi);
-    wx = (double)hi[0] - (double)lo[0]; if (wx > 1.0) wx = 1.0;
-    wy = (double)hi[1] - (double)lo[1]; if (wy > 1.0) wy = 1.0;
-    wz = (double)hi[2] - (double)lo[2]; if (wz > 1.0) wz = 1.0;
-    cx = (int)ceil(wx / 0.25); if (cx < 2) cx = 2;
-    cy = (int)ceil(wy / 0.25); if (cy < 2) cy = 2;
-    cz = (int)ceil(wz / 0.25); if (cz < 2) cz = 2;
-    for (xx = 0; xx < cx; xx++) {
-        for (yy = 0; yy < cy; yy++) {
-            for (zz = 0; zz < cz; zz++) {
-                double rx = ((double)xx + 0.5) / cx, ry = ((double)yy + 0.5) / cy, rz = ((double)zz + 0.5) / cz;
-                double px = rx * wx + (double)lo[0], py = ry * wy + (double)lo[1], pz = rz * wz + (double)lo[2];
-                Pk p;
+    nbox = bi.nbox > 0 ? bi.nbox : 1;
+    for (b = 0; b < nbox; b++) {      /* shape.forAllBoxes */
+        float lo[3], hi[3];
+        int xx, yy, zz, cx, cy, cz;
+        double wx, wy, wz;
 
-                if (!pk_make(&p, e, w, PKP_BLOCK, &o, (double)bx + px, (double)by + py, (double)bz + pz, rx - 0.5, ry - 0.5, rz - 0.5)) return;
-                p.bx = bx; p.by = by; p.bz = bz;
-                pk_add(e, &p);
+        if (bi.nbox > 0) { memcpy(lo, bi.box[b], sizeof lo); memcpy(hi, bi.box[b] + 3, sizeof hi); }
+        else { memcpy(lo, bi.bmin, sizeof lo); memcpy(hi, bi.bmax, sizeof hi); }
+        wx = (double)hi[0] - (double)lo[0]; if (wx > 1.0) wx = 1.0;
+        wy = (double)hi[1] - (double)lo[1]; if (wy > 1.0) wy = 1.0;
+        wz = (double)hi[2] - (double)lo[2]; if (wz > 1.0) wz = 1.0;
+        cx = (int)ceil(wx / 0.25); if (cx < 2) cx = 2;
+        cy = (int)ceil(wy / 0.25); if (cy < 2) cy = 2;
+        cz = (int)ceil(wz / 0.25); if (cz < 2) cz = 2;
+        for (xx = 0; xx < cx; xx++) {
+            for (yy = 0; yy < cy; yy++) {
+                for (zz = 0; zz < cz; zz++) {
+                    double rx = ((double)xx + 0.5) / cx, ry = ((double)yy + 0.5) / cy, rz = ((double)zz + 0.5) / cz;
+                    double px = rx * wx + (double)lo[0], py = ry * wy + (double)lo[1], pz = rz * wz + (double)lo[2];
+                    Pk p;
+
+                    if (!pk_make(&p, e, w, PKP_BLOCK, &o, (double)bx + px, (double)by + py, (double)bz + pz, rx - 0.5, ry - 0.5, rz - 0.5)) return;
+                    p.bx = bx; p.by = by; p.bz = bz;
+                    pk_add(e, &p);
+                }
             }
         }
     }
@@ -22011,7 +22020,7 @@ static void pk_explosion_tick(PkEngine *e, const PkWorld *w)
 /* ---- Block.animateTick ---- */
 
 enum { PKA_UNKNOWN = 0xFF, PKA_NONE = 0, PKA_TORCH, PKA_WALL_TORCH, PKA_REDSTONE_TORCH, PKA_REDSTONE_WALL_TORCH, PKA_FIRE, PKA_CAMPFIRE,
-    PKA_PORTAL, PKA_REDSTONE_ORE, PKA_FURNACE, PKA_END_ROD, PKA_CANDLE, PKA_ENCHANTING, PKA_CRYING, PKA_REDSTONE_WIRE, PKA_MAGMA_LAVA };
+    PKA_PORTAL, PKA_REDSTONE_ORE, PKA_FURNACE, PKA_END_ROD, PKA_CANDLE, PKA_ENCHANTING, PKA_CRYING, PKA_REDSTONE_WIRE, PKA_MAGMA_LAVA, PKA_LEAVES };
 
 static int pk_name_ends(const char *s, const char *suffix)
 {
@@ -22040,6 +22049,7 @@ static int pk_anim_class_of(const PkWorld *w, int state)
     if (strcmp(n, "enchanting_table") == 0) return PKA_ENCHANTING;
     if (strcmp(n, "crying_obsidian") == 0) return PKA_CRYING;
     if (strcmp(n, "redstone_wire") == 0) return PKA_REDSTONE_WIRE;
+    if (pk_name_ends(n, "_leaves") && strcmp(n, "spruce_leaves") != 0) return PKA_LEAVES;
     return PKA_NONE;
 }
 
@@ -22084,6 +22094,42 @@ static void pk_animate_block(PkEngine *e, const PkWorld *w, int cls, int state, 
     int d;
 
     switch (cls) {
+    case PKA_LEAVES: {          /* FallingParticlesLeavesBlock.makeFallingLeavesParticles */
+        const char *n = w->name != NULL ? w->name(w->ctx, state) : NULL;
+        float chance = 0.01f;
+        int ptype = PKP_TINTED_LEAVES;
+        PkOpts lo;
+        PkBlockInfo bi;
+
+        if (n == NULL) break;
+        if (strncmp(n, "minecraft:", 10) == 0) n += 10;
+        if (strcmp(n, "cherry_leaves") == 0) { chance = 0.1f; ptype = PKP_CHERRY_LEAVES; }
+        else if (strcmp(n, "pale_oak_leaves") == 0) { chance = 0.02f; ptype = PKP_PALE_OAK_LEAVES; }
+        else if (strcmp(n, "red_poplar_leaves") == 0) ptype = PKP_RED_POPLAR_LEAVES;
+        else if (strcmp(n, "orange_poplar_leaves") == 0) ptype = PKP_ORANGE_POPLAR_LEAVES;
+        else if (strcmp(n, "yellow_poplar_leaves") == 0) ptype = PKP_YELLOW_POPLAR_LEAVES;
+        pko_init(&lo);
+        if (ptype == PKP_TINTED_LEAVES) {
+            if (strcmp(n, "azalea_leaves") == 0 || strcmp(n, "flowering_azalea_leaves") == 0) {
+                lo.argb = (uint32_t)(int32_t)-9399763;               /* UntintedParticleLeavesBlock: the colour is fixed */
+            } else if (w->block_info != NULL && w->block_info(w->ctx, state, &bi)) {
+                /* TintedParticleLeavesBlock: ClientLevel.getClientLeafTintColor, the colour provider of the leaf */
+                lo.argb = 0xFF000000U | ((uint32_t)(bi.tint[0] * 255.0f + 0.5f) << 16) | ((uint32_t)(bi.tint[1] * 255.0f + 0.5f) << 8) |
+                    (uint32_t)(bi.tint[2] * 255.0f + 0.5f);
+            } else {
+                break;
+            }
+        }
+        if (pkr_next_float(r) >= chance) break;
+        if (w->solid != NULL && w->solid(w->ctx, x, y - 1, z)) break;        /* isFaceFull(belowState.getCollisionShape, UP) */
+        {
+            double xx = (double)x + pkr_next_double(r), zz;
+
+            zz = (double)z + pkr_next_double(r);
+            pk_emit_ex(e, w, ptype, &lo, xx, (double)y - 0.05, zz, 0.0, 0.0, 0.0);
+        }
+        break;
+    }
     case PKA_TORCH: case PKA_WALL_TORCH: {
         const char *n = w->name(w->ctx, state);
         int soul, copper;
@@ -22896,7 +22942,7 @@ typedef struct {
     int hurt;                /* dev: --hurt N pins the local hurtTime (with --tick/--partial), -1 = off */
     float hurt_dir;          /* dev: --hurt-dir DEG */
     int death;               /* dev: --death N pins the local deathTime (dying), -1 = off */
-    const char *pkspec[16];  /* dev: --pk "TYPE DX DY DZ OX OY OZ SPEED COUNT" (repeatable): level_particles relative to the player, spawned pkage ticks before the shot */
+    const char *pkspec[16];  /* dev: --pk "TYPE DX DY DZ OX OY OZ SPEED COUNT [BLOCK]" (repeatable; BLOCK is the block of a block particle): level_particles relative to the player, spawned pkage ticks before the shot */
     int npkspec, pkage;
 } Options;
 static double recordOffset[2];   /* --record-walk: accumulated camera offset (x, z) */
@@ -23159,15 +23205,39 @@ static int pkg_block_info(void *ctx, int state, PkBlockInfo *out)
     memcpy(out->bmin, mn, sizeof(mn));
     memcpy(out->bmax, mx, sizeof(mx));
     out->top = mx[1];
+    {
+        double bx[PK_SHAPE_BOXES][6];
+        size_t nb = mc_block_state_outline_boxes(state, bx, PK_SHAPE_BOXES), bi;
+
+        for (bi = 0; bi < nb; bi++) {
+            int d;
+
+            for (d = 0; d < 6; d++) out->box[bi][d] = (float)bx[bi][d];
+        }
+        out->nbox = (int)nb;
+        if (nb > 0) {         /* the bounds are those of the real shape */
+            for (bi = 0; bi < nb; bi++) {
+                int d;
+
+                for (d = 0; d < 3; d++) {
+                    if (bi == 0 || out->box[bi][d] < out->bmin[d]) out->bmin[d] = out->box[bi][d];
+                    if (bi == 0 || out->box[bi][d + 3] > out->bmax[d]) out->bmax[d] = out->box[bi][d + 3];
+                }
+            }
+        }
+    }
     name = hb_name(c->blocks, state);
     if (name != NULL) {
         if (strncmp(name, "minecraft:", 10) == 0) name += 10;
-        /* BlockColors at the default biome: grass 0x91BD59, foliage 0x77AB2F, water 0x3F76E4 */
-        if (strcmp(name, "grass_block") == 0 || strstr(name, "grass") != NULL || strcmp(name, "fern") == 0 || strcmp(name, "large_fern") == 0) {
-            if (strcmp(name, "grass_block") != 0) { out->tint[0] = 0.569f; out->tint[1] = 0.741f; out->tint[2] = 0.349f; }
-        } else if (strstr(name, "leaves") != NULL && strstr(name, "cherry") == NULL && strstr(name, "pale") == NULL &&
-                strstr(name, "azalea") == NULL) {
-            out->tint[0] = 0.467f; out->tint[1] = 0.671f; out->tint[2] = 0.184f;
+        /* TerrainParticle: BlockColors.getColor(state, level, pos, 0) except for the grass block; the same colour
+         * providers as the mesh (tint_rgb), so a broken leaf has the colour of the leaf in the world */
+        if (strcmp(name, "grass_block") != 0) {
+            float t[3];
+
+            pthread_mutex_lock(&c->mesher->lock);
+            tint_rgb(c->mesher, name, 0, state, t);
+            pthread_mutex_unlock(&c->mesher->lock);
+            out->tint[0] = t[0]; out->tint[1] = t[1]; out->tint[2] = t[2];
         }
     }
     return 1;
@@ -24680,21 +24750,23 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
             pk_tracking_move(&pk, pk.track[k].entity, x, y, z, bw, bh);
         }
     }
-    if (opt.npkspec > 0 && ticks == 41 - (opt.pkage > 0 ? opt.pkage : 6)) {
-        /* dev: the packet path with the player's position as origin (the screenshot is taken at tick 41) */
+    if (opt.npkspec > 0 && ticks == 41 - (opt.pkage != 0 ? opt.pkage : 6)) {
+        /* dev: the packet path with the player's position as origin (the screenshot is taken about 10 ticks after tick 41: --pk-age may be negative to spawn later) */
         int q;
 
         for (q = 0; q < opt.npkspec; q++) {
-            char name[64];
+            char name[64], blk[64] = "";
             double dx, dy, dz, ox, oy, oz, sp;
-            int cnt, type;
+            int cnt, type, nsc;
             PkOpts o;
 
-            if (sscanf(opt.pkspec[q], "%63s %lf %lf %lf %lf %lf %lf %lf %d", name, &dx, &dy, &dz, &ox, &oy, &oz, &sp, &cnt) != 9) continue;
+            nsc = sscanf(opt.pkspec[q], "%63s %lf %lf %lf %lf %lf %lf %lf %d %63s", name, &dx, &dy, &dz, &ox, &oy, &oz, &sp, &cnt, blk);
+            if (nsc < 9) continue;
             for (type = 0; type < PKP_COUNT && strcmp(PK_TYPES[type].name, name) != 0; type++) {}
             if (type == PKP_COUNT) continue;
             pko_init(&o);
-            o.state = 1; o.item = pk_item_by_name("diamond"); o.from[0] = 1.0f; o.to[0] = 0.0f; o.to[2] = 1.0f; o.argb = 0xFFFF8040U;
+            o.state = 1; if (blk[0] != '\0' && pkc.blocks != NULL) { int bs2 = hb_find(pkc.blocks, blk, NULL); if (bs2 > 0) o.state = bs2; }
+            o.item = pk_item_by_name("diamond"); o.from[0] = 1.0f; o.to[0] = 0.0f; o.to[2] = 1.0f; o.argb = 0xFFFF8040U;
             pk_level_particles(&pk, &w, type, &o, 1, 0, curState.x + dx, curState.y + dy, curState.z + dz, (float)ox, (float)oy, (float)oz,
                 (float)sp, (float)sp, (float)sp, cnt, 0);
         }
