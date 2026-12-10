@@ -598,7 +598,7 @@ tests/high_anim_test: tests/high_anim_test.c render.m api.h build/api_high.o
 		tests/high_anim_test.c build/api_high.o -lz -lm -o $@
 
 tests/high_particle_test: tests/high_particle_test.c render.m api.h build/api_high.o
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -ffp-contract=off -DRENDER_NO_METAL -I. \
 		tests/high_particle_test.c build/api_high.o -lz -lm -o $@
 
 tests/high_sky_test: tests/high_sky_test.c render.m api.h build/api_high.o
