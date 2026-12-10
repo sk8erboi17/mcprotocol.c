@@ -16419,6 +16419,43 @@ static int wx_build_bolts(const WxWorld *w, double camX, double camY, double cam
     return n;
 }
 
+/* Biome.hasPrecipitation of the biome at the camera block (the rain fog multiplier) */
+static int wx_rains_in_biome(const WxWorld *w, int x, int y, int z)
+{
+    return wx_climate(w, wx_biome_at(w, x, y, z))->hasPrecip;
+}
+
+/* the quads as the triangles of the sky pipelines: the vertex colour times the lightmap colour of its light
+ * levels (the particle shader multiplies the lightmap in), the alpha kept; lightBytes is the 16 x 16 RGBA lightmap */
+static size_t wx_emit_tris(const WxVert *v, int nverts, const uint8_t *lightBytes, SkVert *out)
+{
+    static const int order[6] = {0, 1, 2, 0, 2, 3};
+    size_t n = 0;
+    int q, k;
+
+    for (q = 0; q + 4 <= nverts; q += 4) {
+        for (k = 0; k < 6; k++) {
+            const WxVert *s = &v[q + order[k]];
+            SkVert *d = &out[n++];
+            float rgb[3] = {1.0f, 1.0f, 1.0f};
+
+            if (lightBytes != NULL) {
+                int sky = (int)s->l[0], blk = (int)s->l[1];
+                const uint8_t *p;
+
+                sky = sky < 0 ? 0 : (sky > 15 ? 15 : sky);
+                blk = blk < 0 ? 0 : (blk > 15 ? 15 : blk);
+                p = lightBytes + ((size_t)sky * 16U + (size_t)blk) * 4U;
+                rgb[0] = (float)p[0] / 255.0f; rgb[1] = (float)p[1] / 255.0f; rgb[2] = (float)p[2] / 255.0f;
+            }
+            memcpy(d->p, s->p, sizeof(d->p));
+            memcpy(d->uv, s->uv, sizeof(d->uv));
+            d->c[0] = s->c[0] * rgb[0]; d->c[1] = s->c[1] * rgb[1]; d->c[2] = s->c[2] * rgb[2]; d->c[3] = s->c[3];
+        }
+    }
+    return n;
+}
+
 /* ===== WEATHER END ===== */
 
 /* END PURE C */
@@ -17061,6 +17098,10 @@ static const char *assets_find(const char *arg)
     id<MTLTexture> skLightTex[FRAMES_IN_FLIGHT];
     id<MTLBuffer> skRing[FRAMES_IN_FLIGHT];
     id<MTLTexture> skSunTex, skEndTex, skMoonTex[8];
+    /* the weather region: rain and snow columns, lightning bolts (WEATHER BEGIN) */
+    WxWorld *wx;
+    id<MTLTexture> wxRainTex, wxSnowTex;
+    id<MTLBuffer> wxRing[FRAMES_IN_FLIGHT];
     id<MTLBuffer> skSunBuf, skMoonBuf, skSunriseBuf, skStarBuf, skEndBuf, skCloudBuf;
     int skSunriseVerts, skStarVerts;
     SkCloudTex skCloudTex;
@@ -17100,6 +17141,9 @@ static const char *assets_find(const char *arg)
 - (BOOL)skSetup:(id<MTLLibrary>)lib;
 - (void)skTick;
 - (void)skFrame;
+- (void)wxSetup;
+- (void)wxTick;
+- (void)wxDraw:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp ex:(double)ex ey:(double)ey ez:(double)ez slot:(NSUInteger)slot;
 - (void)skLightRgb:(int)sky block:(int)blk out:(float *)rgb;
 @end
 
@@ -17318,6 +17362,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
         return NO;
     }
     if (![self skSetup:lib]) return NO;
+    [self wxSetup];
     dd = [[MTLDepthStencilDescriptor alloc] init];
     /* reversed Z: the projection maps the near plane to 1 and the far plane to 0 and the depth buffer
      * is cleared to 0, so a float depth keeps its precision far from the camera (a fire plane 0.01/16
@@ -17501,11 +17546,13 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     int sy;
 
     if (state == MC_STATE_CONFIGURATION && id == 7) em_on_registry(&em_ctx, payload, size);   /* registry_data */
+    if (state == MC_STATE_CONFIGURATION && id == 7 && wx != NULL) wx_on_registry(wx, payload, size);
     if (state != MC_STATE_PLAY) return;
     [self hcPacket:id payload:payload size:size];
     pm_on_packet(&pm, id, payload, size);
     em_on_packet(&em_ctx, id, payload, size);
     sk_on_packet(&skw, id, payload, size);
+    if (wx != NULL) wx_on_packet(wx, id, payload, size);
     switch (id) {
     case PKT_LOGIN: {
         joined = 1; lastHealth = 20.0f; deadTicks = 0; pickupCount = 0;
@@ -17859,8 +17906,10 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     int eyeWater = (flags & MC_PLAYER_FLAG_UNDER_WATER) != 0U;
 
     if (joined) sk_world_tick(&skw);
+    [self wxTick];
     skPrev = skCur;
     sk_env_compute(skw.dim, skw.clock[clk].total, sk_rain_level(&skw), sk_thunder_level(&skw), sk_can_have_weather(&skw), &skCur);
+    if (wx != NULL && skw.dim == 0) wx_apply_flash(&skCur, wx->skyFlash);
     if (!skInit) { skPrev = skCur; skInit = 1; }
     sk_flicker_tick(&skFlick);
     if (eyeWater) {
@@ -17881,7 +17930,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
                 (int32_t)floor(curState.z), &sky, &blk);
         }
         lvl = sk_clampf(((float)sky - 8.0f) / 7.0f, 0.0f, 1.0f);
-        target = sk_rain_level(&skw) * lvl;
+        target = sk_rain_level(&skw) * lvl * (wx != NULL && gotPosition && !wx_rains_in_biome(wx, (int)floor(curState.x), (int)floor(curState.y + 1.62), (int)floor(curState.z)) ? 0.5f : 1.0f);
         skRainFog += (target - skRainFog) * 1.0f * 0.2f;
     }
 }
@@ -18027,6 +18076,77 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)n];
     }
 }
+
+/* ===== WEATHER METAL BEGIN ===== */
+
+- (void)wxSetup
+{
+    int i;
+
+    wx = calloc(1, sizeof(*wx));
+    if (wx == NULL) return;
+    wx_world_init(wx);
+    wxRainTex = [self skTexture:@"environment/rain.png"];
+    wxSnowTex = [self skTexture:@"environment/snow.png"];
+    for (i = 0; i < FRAMES_IN_FLIGHT; i++) {
+        wxRing[i] = [device newBufferWithLength:25000U * sizeof(SkVert) options:MTLResourceStorageModeShared];
+    }
+}
+
+/* ClientLevel.tick: the sky flash counts down, then the lightning bolts tick */
+- (void)wxTick
+{
+    if (wx != NULL && joined) wx_tick(wx);
+}
+
+/* WeatherEffectRenderer and LightningBoltRenderer: the rain and snow columns around the camera (alpha blended,
+ * the lightmap in the colour, the scrolling texture) and the bolts (additive), after the clouds */
+- (void)wxDraw:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp ex:(double)ex ey:(double)ey ez:(double)ez
+    slot:(NSUInteger)slot
+{
+    static WxVert vbuf[WX_DIAM * WX_DIAM * 4 + WX_MAX_BOLTS * WX_BOLT_VERTS];
+    McWorld *world = mc_session_world(session);
+    SkVert *dv;
+    float mod1[4] = {1, 1, 1, 1}, rain = sk_rain_level(&skw);
+    double partial = opt.has_tick ? (double)opt.partial : fmin(1.0, fmax(0.0, accumulator / 0.05));
+    int n = 0, nRain = 0, nb;
+    size_t tRain = 0, tSnow = 0, tBolt = 0;
+
+    if (wx == NULL || !joined || skw.dim != 0 || wxRing[slot] == nil) return;
+    if (rain > 0.0f && world != NULL && gotPosition) {
+        wx_scan(wx, world, (int)floor(ex), (int)floor(ey), (int)floor(ez));
+        n = wx_build_columns(wx, skw.gameTime, (float)partial, ex, ey, ez, rain, vbuf, WX_DIAM * WX_DIAM * 4, &nRain);
+    }
+    nb = wx_build_bolts(wx, ex, ey, ez, vbuf + n, WX_MAX_BOLTS * WX_BOLT_VERTS);
+    if (n == 0 && nb == 0) return;
+    dv = (SkVert *)wxRing[slot].contents;
+    tRain = wx_emit_tris(vbuf, nRain, skLightBytes, dv);
+    tSnow = wx_emit_tris(vbuf + nRain, n - nRain, skLightBytes, dv + tRain);
+    tBolt = wx_emit_tris(vbuf + n, nb, NULL, dv + tRain + tSnow);
+    [enc setDepthStencilState:dsGreaterEqual];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setVertexBytes:vp length:64 atIndex:1];
+    [enc setVertexBytes:mod1 length:sizeof(mod1) atIndex:2];
+    [enc setRenderPipelineState:psSkyT];
+    [enc setFragmentSamplerState:samplerRepeat atIndex:0];
+    if (tRain > 0U && wxRainTex != nil) {
+        [enc setVertexBuffer:wxRing[slot] offset:0 atIndex:0];
+        [enc setFragmentTexture:wxRainTex atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:tRain];
+    }
+    if (tSnow > 0U && wxSnowTex != nil) {
+        [enc setVertexBuffer:wxRing[slot] offset:tRain * sizeof(SkVert) atIndex:0];
+        [enc setFragmentTexture:wxSnowTex atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:tSnow];
+    }
+    if (tBolt > 0U) {
+        [enc setRenderPipelineState:psSkyCAdd];
+        [enc setVertexBuffer:wxRing[slot] offset:(tRain + tSnow) * sizeof(SkVert) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:tBolt];
+    }
+}
+
+/* ===== WEATHER METAL END ===== */
 
 /* CloudRenderer.prepare/render: the mesh follows the cell the camera is in, the offset the rest */
 - (void)skDrawClouds:(id<MTLRenderCommandEncoder>)enc vp:(const float *)vp fog:(const SkFog *)fog
@@ -19163,6 +19283,7 @@ static int cmp_far_first(const void *a, const void *b)
     if (!skLavaNow) {
         [self skDrawClouds:enc vp:vp fog:&skFog ex:ex ey:ey ez:ez];
     }
+    [self wxDraw:enc vp:vp ex:ex ey:ey ez:ez slot:slot];
     /* HUD: the 2D draw list over everything, then the crosshair with its inverting blend */
     {
         float m2d[16] = {2.0f / (float)w, 0, 0, 0, 0, -2.0f / (float)h, 0, 0, 0, 0, 0, 0, -1.0f, 1.0f, 0.5f, 1.0f};
