@@ -2361,6 +2361,30 @@ typedef struct {
 } McRing;
 #endif
 
+#define MC_TRANSFER_HOST_SIZE 256U
+#define MC_COOKIE_MAX_ENTRIES 128U
+#define MC_COOKIE_MAX_PAYLOAD 5120U
+
+typedef struct {
+    char *key;
+    size_t key_size;            /* strlen(key): the lookup compares lengths */
+    unsigned char *data;
+    size_t size;                /* payload length */
+} McCookie;
+
+typedef struct {
+    int32_t play_ping, play_pong, play_start_configuration, play_ack;
+    int32_t play_transfer, play_cookie_request, play_cookie_response;
+    int32_t play_store_cookie;
+    int32_t cfg_ping, cfg_pong, cfg_transfer, cfg_cookie_request;
+    int32_t cfg_cookie_response, cfg_store_cookie;
+    int32_t cfg_finish_clientbound, cfg_finish_serverbound;
+    int32_t cfg_known_packs_clientbound, cfg_known_packs_serverbound;
+    int32_t cfg_keep_alive, cfg_keep_alive_response;
+    int32_t login_cookie_request, login_cookie_response;
+    int32_t login_plugin_request, login_plugin_response;
+} McCommonIds;
+
 struct McClient {
     atomic_int socket_fd;
     atomic_bool stop;
@@ -2387,6 +2411,19 @@ struct McClient {
     bool tracked_position_valid;
     bool player_loaded_sent;
     bool server_side;
+    /* Packet IDs of the session-management packets, resolved by name once. */
+    McCommonIds common;
+    /* In-memory cookie jar (store_cookie / cookie_request). It survives a
+     * reconnect made with the TRANSFER intent and is dropped by any other
+     * connection, as the vanilla TransferState does. */
+    McCookie *cookies;
+    size_t cookie_count;
+    bool transfer_intent;        /* the next handshake carries intent 3 */
+    bool transfer_pending;       /* a transfer packet was received */
+    char transfer_host[MC_TRANSFER_HOST_SIZE];
+    uint16_t transfer_port;
+    bool common_resolved;        /* the McCommonIds cache is filled */
+    bool reconfiguring;          /* a PLAY start_configuration swap is running */
 #if defined(__linux__)
     McRing ring;
 #endif
@@ -29722,11 +29759,96 @@ static bool stream_decoder_frame_ready(const McStreamDecoder *decoder)
 /* State and packet callbacks are synchronous. This keeps the body lifetime
  * obvious and prevents hidden worker threads from serializing application
  * callbacks behind the caller's back. */
+/* MC_TRACE_PACKETS=1: one stderr line per state change and per received
+ * packet that is not a high-frequency one. Off by default; the environment
+ * is read once. */
+static bool trace_enabled(void)
+{
+    static atomic_int cached = -1;
+    int value = atomic_load(&cached);
+    if (value < 0) {
+        const char *text = getenv("MC_TRACE_PACKETS");
+        value = text != NULL && text[0] != '\0' && strcmp(text, "0") != 0;
+        atomic_store(&cached, value);
+    }
+    return value == 1;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+static void trace_line(const char *format, ...)
+    __attribute__((format(printf, 1, 2)));
+#endif
+static void trace_line(const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    (void)fputs("mc-trace: ", stderr);
+    (void)vfprintf(stderr, format, arguments);
+    (void)fputc('\n', stderr);
+    va_end(arguments);
+}
+
+static const char *trace_state_text(McState state)
+{
+    switch (state) {
+    case MC_STATE_STATUS: return "STATUS";
+    case MC_STATE_LOGIN: return "LOGIN";
+    case MC_STATE_CONFIGURATION: return "CONFIGURATION";
+    case MC_STATE_PLAY: return "PLAY";
+    case MC_STATE_DISCONNECTED: return "DISCONNECTED";
+    default: return "UNKNOWN";
+    }
+}
+
+static bool trace_is_frequent(const char *name)
+{
+    static const char *const frequent[] = {
+        "rel_entity_move", "entity_move_look", "entity_look",
+        "entity_head_rotation", "entity_velocity", "entity_teleport",
+        "sync_entity_position", "entity_metadata", "entity_update_attributes",
+        "entity_equipment", "entity_status", "entity_destroy",
+        "entity_effect", "remove_entity_effect", "spawn_entity",
+        "animation", "swing_animation", "hurt_animation", "damage_event",
+        "map_chunk", "update_light", "unload_chunk", "chunk_biomes",
+        "chunk_batch_start", "chunk_batch_finished", "update_view_position",
+        "keep_alive", "update_time", "block_change", "multi_block_change",
+        "tile_entity_data", "block_action", "block_break_animation",
+        "world_event", "world_particles", "sound_effect",
+        "entity_sound_effect", "acknowledge_player_digging", "set_slot",
+        "window_items", "collect", "set_passengers", "attach_entity",
+        "move_minecart", "tracked_waypoint", "set_cooldown"
+    };
+    for (size_t index = 0U; index < sizeof(frequent) / sizeof(frequent[0]);
+            ++index) {
+        if (strcmp(name, frequent[index]) == 0) return true;
+    }
+    return false;
+}
+
+static void trace_packet(const McClient *client, McState state,
+    int32_t packet_id, size_t size)
+{
+    if (client->server_side || !trace_enabled()) return;
+    if (state != MC_STATE_LOGIN && state != MC_STATE_CONFIGURATION
+        && state != MC_STATE_PLAY) return;
+    const char *name = mc_packet_name(client->profile->protocol, state,
+        MC_PACKET_CLIENTBOUND, packet_id);
+    if (state == MC_STATE_PLAY && name != NULL && trace_is_frequent(name)) {
+        return;
+    }
+    trace_line("recv %s %s (id %d, %zu bytes)", trace_state_text(state),
+        name != NULL ? name : "unknown", (int)packet_id, size);
+}
+
 static void change_state(McClient *client, McState state)
 {
     if (client->state == state) return;
     McState previous = client->state;
     client->state = state;
+    if (!client->server_side && trace_enabled()) {
+        trace_line("state %s -> %s", trace_state_text(previous),
+            trace_state_text(state));
+    }
     if (client->callbacks.on_state != NULL) {
         client->callbacks.on_state(client->userdata, previous, state);
     }
@@ -30823,6 +30945,7 @@ int mc_server_accept(McServer *server, unsigned int timeout_ms,
     int32_t packet_id = -1;
     int32_t protocol = -1;
     int32_t next_state = -1;
+    int32_t intention = 2;
     McBytes host;
     uint16_t requested_port = 0U;
     mc_reader_init(&reader, frame, (size_t)frame_size);
@@ -30833,6 +30956,7 @@ int mc_server_accept(McServer *server, unsigned int timeout_ms,
         || !mc_reader_u16(&reader, &requested_port)
         || !mc_reader_varint(&reader, &next_state)
         || (next_state != 1 && next_state != 2)
+        || (mc_reader_varint(&reader, &intention) && intention < 0)
         || mc_reader_remaining(&reader) != 0U) {
         set_error(error, error_size, "Handshake Minecraft non valido");
         (void)close(socket_fd);
@@ -30861,6 +30985,7 @@ int mc_server_accept(McServer *server, unsigned int timeout_ms,
     handshake->port = requested_port;
     handshake->next_state = next_state == 1
         ? MC_STATE_STATUS : MC_STATE_LOGIN;
+    handshake->intention = intention;
     change_state(client, handshake->next_state);
     *accepted = client;
     return 1;
@@ -30968,10 +31093,40 @@ void mc_client_disconnect(McClient *client)
     change_state(client, MC_STATE_DISCONNECTED);
 }
 
+bool mc_client_transfer_pending(const McClient *client)
+{
+    return client != NULL && client->transfer_pending;
+}
+
+int mc_client_transfer_target(const McClient *client, char *host,
+    size_t host_size, uint16_t *port)
+{
+    if (client == NULL || !client->transfer_pending || host == NULL
+        || host_size == 0U || port == NULL) return -1;
+    {
+        const size_t len = strlen(client->transfer_host);
+        if (len + 1U > host_size) return -1;
+        memcpy(host, client->transfer_host, len + 1U);
+    }
+    *port = client->transfer_port;
+    return 0;
+}
+
+void mc_client_transfer_clear(McClient *client)
+{
+    if (client == NULL) return;
+    client->transfer_pending = false;
+}
+
 void mc_client_destroy(McClient *client)
 {
     if (client == NULL) return;
     mc_client_disconnect(client);
+    for (size_t index = 0U; index < client->cookie_count; ++index) {
+        free(client->cookies[index].key);
+        free(client->cookies[index].data);
+    }
+    free(client->cookies);
     mc_stream_decoder_destroy(client->stream_decoder);
     free(client);
 }
@@ -31606,6 +31761,7 @@ static int read_protocol_packet(McClient *client, McState state,
         return -1;
     }
     *body = cursor;
+    trace_packet(client, state, *packet_id, mc_reader_remaining(&cursor));
     emit_packet(client, state, *packet_id, body);
     return 0;
 }
@@ -31621,6 +31777,12 @@ static int read_protocol_packet(McClient *client, McState state,
  * the concrete registry list; older releases accept an empty selection. The
  * clientbound known-packs ID is looked up by name: 26.3 inserts POST_EFFECTS
  * before it (0x0e -> 0x0f), while the serverbound IDs used here are stable. */
+static int session_auto(McClient *client, McState state, int32_t packet_id,
+    McCursor body, char *error, size_t error_size);
+static void mc_common_resolve(McClient *client);
+static int cookie_respond(McClient *client, McCursor *body, int32_t response_id,
+    char *error, size_t error_size);
+
 static int configuration(McClient *client,
     const McClientInformation *requested_information,
     char *error, size_t error_size)
@@ -31656,6 +31818,25 @@ static int configuration(McClient *client,
             free(frame.data);
             if (replied != 0) return -1;
             continue;
+        }
+        /* ping/pong, cookies and transfer behave the same in the initial
+         * exchange as in a reconfiguration (session_auto). */
+        {
+            int handled = session_auto(client, MC_STATE_CONFIGURATION,
+                packet_id, body, error, error_size);
+            if (handled < 0) {
+                free(frame.data);
+                return -1;
+            }
+            if (handled == 2) {
+                /* transfer: disconnected, the application reconnects. */
+                free(frame.data);
+                return 0;
+            }
+            if (handled == 1) {
+                free(frame.data);
+                continue;
+            }
         }
 
         if (client->profile->protocol >= 776 && !information_sent) {
@@ -31740,6 +31921,7 @@ int mc_client_open(McClient *client, const char *host, uint16_t port,
     client->player_loaded_sent = false;
     client->transforms = (McStreamTransforms){0};
     client->server_side = false;
+    client->reconfiguring = false;
     uint16_t effective_port = port == 0U ? MC_DEFAULT_PORT : port;
     int socket_fd = connect_tcp(host,
         effective_port,
@@ -31761,7 +31943,18 @@ int mc_client_open(McClient *client, const char *host, uint16_t port,
     mc_packet_varint(&handshake, client->profile->protocol);
     mc_packet_string(&handshake, host);
     mc_packet_u16(&handshake, effective_port);
+    /* Handshake next state (1 STATUS, 2 LOGIN) followed by the intention
+     * (ClientIntention: 1 STATUS, 2 LOGIN, 3 TRANSFER) on the protocols that
+     * carry it (1.20.2+, where the transfer packets were added); older
+     * handshakes end at the next state. The TRANSFER intent is consumed by
+     * the connection that follows a transfer packet; the cookie jar stays in
+     * the McClient. */
     mc_packet_varint(&handshake, next_state == MC_STATE_STATUS ? 1 : 2);
+    if (client->profile->protocol >= 764) {
+        mc_packet_varint(&handshake, next_state == MC_STATE_STATUS ? 1
+            : (client->transfer_intent ? 3 : 2));
+    }
+    client->transfer_intent = false;
     if (send_builder(client, 0x00, &handshake, error, error_size) != 0) {
         goto fail;
     }
@@ -31841,6 +32034,47 @@ static int client_connect_profile(McClient *client, const char *host,
                 change_state(client, MC_STATE_PLAY);
             }
             return 0;
+        }
+        /* ClientHandshakePacketListener: a cookie_request is answered from
+         * the jar, a plugin_request with an empty unsuccessful response so a
+         * proxy that waits for it does not stall the handshake. */
+        mc_common_resolve(client);
+        if (client->common.login_cookie_request >= 0
+            && packet_id == client->common.login_cookie_request) {
+            if (cookie_respond(client, &body,
+                    client->common.login_cookie_response,
+                    error, error_size) != 0) goto fail;
+            free(frame.data);
+            continue;
+        }
+        if (client->common.login_plugin_request >= 0
+            && packet_id == client->common.login_plugin_request) {
+            /* 26.3 renamed the login plugin message to ClientboundCustomQuery
+             * (VarInt transaction id, Identifier, discarded payload) and the
+             * client answers every unknown query with a null payload
+             * (ClientHandshakePacketListenerImpl.handleCustomQuery). Older
+             * releases get the plain empty answer. */
+            unsigned char plugin_storage[8];
+            McPacket plugin_response;
+            int32_t transaction_id = -1;
+            if (client->profile->protocol >= 777) {
+                if (!mc_reader_varint(&body, &transaction_id)
+                    || transaction_id < 0) {
+                    free(frame.data);
+                    set_error(error, error_size, "Custom Query non valido");
+                    goto fail;
+                }
+            }
+            mc_packet_init(&plugin_response, plugin_storage,
+                sizeof(plugin_storage));
+            if (transaction_id >= 0) {
+                mc_packet_varint(&plugin_response, transaction_id);
+            }
+            mc_packet_u8(&plugin_response, 0U);
+            if (send_builder(client, client->common.login_plugin_response,
+                    &plugin_response, error, error_size) != 0) goto fail;
+            free(frame.data);
+            continue;
         }
         free(frame.data);
     }
@@ -32067,13 +32301,334 @@ static int batch_response_packet(int protocol)
     return -1;
 }
 
+/* ---- session management: ping/pong, transfer, cookies, reconfiguration ----
+ * ClientPacketListener.handlePing, ClientPacketListener.handleTransfer,
+ * ClientCookiePacketListener and the PLAY -> CONFIGURATION -> PLAY swap of
+ * 1.20.2+ proxies. The IDs are resolved once by name: the catalog positions
+ * of these packets moved between releases (26.3 inserts packets above them). */
+static void mc_common_resolve(McClient *client)
+{
+    const int protocol = client->profile->protocol;
+
+    if (client->common_resolved) return;
+    client->common_resolved = true;
+    client->common.play_ping = mc_packet_id(protocol, MC_STATE_PLAY,
+        MC_PACKET_CLIENTBOUND, "ping");
+    client->common.play_pong = mc_packet_id(protocol, MC_STATE_PLAY,
+        MC_PACKET_SERVERBOUND, "pong");
+    client->common.play_start_configuration = mc_packet_id(protocol,
+        MC_STATE_PLAY, MC_PACKET_CLIENTBOUND, "start_configuration");
+    client->common.play_ack = mc_packet_id(protocol, MC_STATE_PLAY,
+        MC_PACKET_SERVERBOUND, "configuration_acknowledged");
+    client->common.play_transfer = mc_packet_id(protocol, MC_STATE_PLAY,
+        MC_PACKET_CLIENTBOUND, "transfer");
+    client->common.play_cookie_request = mc_packet_id(protocol,
+        MC_STATE_PLAY, MC_PACKET_CLIENTBOUND, "cookie_request");
+    client->common.play_cookie_response = mc_packet_id(protocol,
+        MC_STATE_PLAY, MC_PACKET_SERVERBOUND, "cookie_response");
+    client->common.play_store_cookie = mc_packet_id(protocol, MC_STATE_PLAY,
+        MC_PACKET_CLIENTBOUND, "store_cookie");
+    client->common.cfg_ping = mc_packet_id(protocol, MC_STATE_CONFIGURATION,
+        MC_PACKET_CLIENTBOUND, "ping");
+    client->common.cfg_pong = mc_packet_id(protocol, MC_STATE_CONFIGURATION,
+        MC_PACKET_SERVERBOUND, "pong");
+    client->common.cfg_transfer = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "transfer");
+    client->common.cfg_cookie_request = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "cookie_request");
+    client->common.cfg_cookie_response = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_SERVERBOUND, "cookie_response");
+    client->common.cfg_store_cookie = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "store_cookie");
+    client->common.cfg_keep_alive = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "keep_alive");
+    client->common.cfg_keep_alive_response = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_SERVERBOUND, "keep_alive");
+    client->common.cfg_finish_clientbound = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_CLIENTBOUND, "finish_configuration");
+    client->common.cfg_finish_serverbound = mc_packet_id(protocol,
+        MC_STATE_CONFIGURATION, MC_PACKET_SERVERBOUND, "finish_configuration");
+    client->common.login_cookie_request = mc_packet_id(protocol,
+        MC_STATE_LOGIN, MC_PACKET_CLIENTBOUND, "cookie_request");
+    client->common.login_cookie_response = mc_packet_id(protocol,
+        MC_STATE_LOGIN, MC_PACKET_SERVERBOUND, "cookie_response");
+    client->common.login_plugin_request = mc_packet_id(protocol,
+        MC_STATE_LOGIN, MC_PACKET_CLIENTBOUND, "login_plugin_request");
+    client->common.login_plugin_response = mc_packet_id(protocol,
+        MC_STATE_LOGIN, MC_PACKET_SERVERBOUND, "login_plugin_response");
+}
+
+/* ClientboundStoreCookiePacket: Identifier + byteArray (VarInt length, max
+ * 5120). The jar is bounded like the vanilla one and replaced per key. */
+static void cookie_store(McClient *client, const McBytes *key,
+    const unsigned char *data, size_t size)
+{
+    size_t index;
+
+    if (size > MC_COOKIE_MAX_PAYLOAD) return;
+    for (index = 0U; index < client->cookie_count; ++index) {
+        McCookie *cookie = &client->cookies[index];
+        if (cookie->key_size == key->size
+            && memcmp(cookie->key, key->data, key->size) == 0) {
+            unsigned char *copy = NULL;
+            if (size != 0U) {
+                copy = malloc(size);
+                if (copy == NULL) return;
+                memcpy(copy, data, size);
+            }
+            free(cookie->data);
+            cookie->data = copy;
+            cookie->size = size;
+            return;
+        }
+    }
+    if (client->cookie_count >= MC_COOKIE_MAX_ENTRIES) return;
+    {
+        McCookie *grown = realloc(client->cookies,
+            (client->cookie_count + 1U) * sizeof(*client->cookies));
+        if (grown == NULL) return;
+        client->cookies = grown;
+    }
+    {
+        McCookie *slot = &client->cookies[client->cookie_count];
+        char *key_copy = NULL;
+        unsigned char *data_copy = NULL;
+        if (key->size != 0U) {
+            key_copy = malloc(key->size);
+            if (key_copy == NULL) return;
+            memcpy(key_copy, key->data, key->size);
+        }
+        if (size != 0U) {
+            data_copy = malloc(size);
+            if (data_copy == NULL) {
+                free(key_copy);
+                return;
+            }
+            memcpy(data_copy, data, size);
+        }
+        slot->key = key_copy;
+        slot->key_size = key->size;
+        slot->data = data_copy;
+        slot->size = size;
+        client->cookie_count += 1U;
+    }
+}
+
+/* ServerboundCookieResponsePacket: Identifier + boolean + optional
+ * byteArray. Absent unless this process stored the key (ClientCookieJar). */
+static int cookie_respond(McClient *client, McCursor *body, int32_t response_id,
+    char *error, size_t error_size)
+{
+    McBytes key;
+    size_t index;
+    const McCookie *found = NULL;
+    unsigned char *storage;
+    size_t capacity;
+    McPacket response;
+    int result;
+
+    if (!mc_reader_string(body, &key) || mc_reader_remaining(body) != 0U) {
+        set_error(error, error_size, "Cookie Request non valido");
+        return -1;
+    }
+    for (index = 0U; index < client->cookie_count; ++index) {
+        const McCookie *cookie = &client->cookies[index];
+        if (cookie->key_size == key.size
+            && memcmp(cookie->key, key.data, key.size) == 0) {
+            found = cookie;
+            break;
+        }
+    }
+    capacity = key.size + MC_COOKIE_MAX_PAYLOAD + 16U;
+    storage = malloc(capacity);
+    if (storage == NULL) {
+        set_error(error, error_size, "Cookie Response: memoria");
+        return -1;
+    }
+    mc_packet_init(&response, storage, capacity);
+    mc_packet_varint(&response, (int32_t)key.size);
+    mc_packet_bytes(&response, key.data, key.size);
+    if (found != NULL && found->size > 0U) {
+        mc_packet_u8(&response, 1U);
+        mc_packet_varint(&response, (int32_t)found->size);
+        mc_packet_bytes(&response, found->data, found->size);
+    } else {
+        mc_packet_u8(&response, 0U);
+    }
+    result = send_builder(client, response_id, &response, error, error_size);
+    free(storage);
+    return result;
+}
+
+/* ClientboundStoreCookiePacket decode into the jar. */
+static int cookie_store_read(McClient *client, McCursor *body)
+{
+    McBytes key;
+    McBytes payload;
+    int32_t size = -1;
+
+    if (!mc_reader_string(body, &key)) return -1;
+    if (!mc_reader_varint(body, &size) || size < 0
+        || (size_t)size > MC_COOKIE_MAX_PAYLOAD
+        || !mc_reader_bytes(body, (size_t)size, &payload)
+        || mc_reader_remaining(body) != 0U) {
+        return -1;
+    }
+    cookie_store(client, &key, payload.data, payload.size);
+    return 0;
+}
+
+/* ClientPacketListener.handleTransfer: remember the target, mark the
+ * handshake with the TRANSFER intent (3) and disconnect; the server closes
+ * the connection right after the packet anyway. The cookie jar lives in the
+ * McClient and survives the reconnect. */
+static int handle_transfer(McClient *client, McCursor *body,
+    char *error, size_t error_size)
+{
+    McBytes host;
+    int32_t port = 0;
+
+    if (!mc_reader_string(body, &host) || !mc_reader_varint(body, &port)
+        || mc_reader_remaining(body) != 0U
+        || host.size == 0U || host.size >= MC_TRANSFER_HOST_SIZE
+        || port < 0 || port > 65535) {
+        set_error(error, error_size, "Transfer non valido");
+        return -1;
+    }
+    memcpy(client->transfer_host, host.data, host.size);
+    client->transfer_host[host.size] = '\0';
+    client->transfer_port = (uint16_t)port;
+    client->transfer_pending = true;
+    client->transfer_intent = true;
+    mc_client_disconnect(client);
+    return 0;
+}
+
+/* The automatic replies shared by PLAY and CONFIGURATION: ping answered at
+ * once (ClientPacketListener.handlePing sends ServerboundPongPacket with the
+ * same id), cookies answered from the jar, transfer followed. Returns 1 when
+ * the packet was handled, 0 when it is not one of these, -1 on a malformed
+ * body and 2 after a transfer disconnect. */
+static int session_auto(McClient *client, McState state, int32_t packet_id,
+    McCursor body, char *error, size_t error_size)
+{
+    const McCommonIds *ids = &client->common;
+    int32_t ping_id;
+    int32_t pong_id;
+    int32_t request_id;
+    int32_t response_id;
+    int32_t store_id;
+    int32_t transfer_id;
+
+    if (state == MC_STATE_PLAY) {
+        ping_id = ids->play_ping;
+        pong_id = ids->play_pong;
+        request_id = ids->play_cookie_request;
+        response_id = ids->play_cookie_response;
+        store_id = ids->play_store_cookie;
+        transfer_id = ids->play_transfer;
+    } else {
+        ping_id = ids->cfg_ping;
+        pong_id = ids->cfg_pong;
+        request_id = ids->cfg_cookie_request;
+        response_id = ids->cfg_cookie_response;
+        store_id = ids->cfg_store_cookie;
+        transfer_id = ids->cfg_transfer;
+    }
+    if (ping_id >= 0 && packet_id == ping_id) {
+        /* ClientboundPingPacket is a single int32; the pong echoes it. */
+        return send_frame(client, pong_id, body.data + body.offset,
+            body.size - body.offset, error, error_size) == 0 ? 1 : -1;
+    }
+    if (request_id >= 0 && packet_id == request_id) {
+        return cookie_respond(client, &body, response_id, error, error_size);
+    }
+    if (store_id >= 0 && packet_id == store_id) {
+        return cookie_store_read(client, &body) == 0 ? 1 : -1;
+    }
+    if (transfer_id >= 0 && packet_id == transfer_id) {
+        int result = handle_transfer(client, &body, error, error_size);
+        return result != 0 ? -1 : 2;
+    }
+    return 0;
+}
+
+/* ClientPacketListener.handleConfigurationStart: acknowledge with the empty
+ * ServerboundConfigurationAcknowledgedPacket, then swap the connection to
+ * CONFIGURATION. The exchange itself runs from mc_client_poll
+ * (handle_reconfiguration), never blocking here. */
+static int handle_start_configuration(McClient *client,
+    char *error, size_t error_size)
+{
+    if (send_frame(client, client->common.play_ack, NULL, 0U,
+            error, error_size) != 0) {
+        return -1;
+    }
+    client->reconfiguring = true;
+    client->player_loaded_sent = false;
+    client->tracked_position_valid = false;
+    change_state(client, MC_STATE_CONFIGURATION);
+    return 0;
+}
+
+/* The automatic replies of the CONFIGURATION phase reached from PLAY: the
+ * same set as the initial blocking exchange plus the finish that closes the
+ * swap and returns the connection to PLAY. */
+static int handle_reconfiguration(McClient *client, int32_t packet_id,
+    McCursor body, char *error, size_t error_size)
+{
+    const McCommonIds *ids = &client->common;
+
+    if (ids->cfg_keep_alive >= 0 && ids->cfg_keep_alive_response >= 0
+        && packet_id == ids->cfg_keep_alive
+        && (client->automatic_replies & MC_AUTOMATIC_KEEP_ALIVE) != 0U) {
+        return send_frame(client, ids->cfg_keep_alive_response,
+            body.data + body.offset, body.size - body.offset,
+            error, error_size);
+    }
+    {
+        int handled = session_auto(client, MC_STATE_CONFIGURATION, packet_id,
+            body, error, error_size);
+        if (handled != 0) return handled == 2 ? 0 : (handled < 0 ? -1 : 0);
+    }
+    if (ids->cfg_finish_clientbound >= 0
+        && packet_id == ids->cfg_finish_clientbound) {
+        /* ServerboundFinishConfigurationPacket: empty body. */
+        int result = send_frame(client, ids->cfg_finish_serverbound,
+            NULL, 0U, error, error_size);
+        if (result == 0) {
+            client->reconfiguring = false;
+            change_state(client, MC_STATE_PLAY);
+        }
+        return result;
+    }
+    return 0;
+}
+
 static int handle_play(McClient *client, int32_t packet_id, McCursor body,
     char *error, size_t error_size)
 {
+    mc_common_resolve(client);
     /* Applications receive the packet before this function runs. Automatic
      * replies cover only server liveness and state acknowledgements: keepalive,
      * teleport acceptance, player-loaded and chunk-batch flow control. Game
-     * actions remain under application control. */
+     * actions remain under application control. The session-management
+     * packets that move a player between servers (start_configuration, ping,
+     * transfer, cookies) are answered here as well.
+     *
+     * The session-management block is client-side only: a server-side peer
+     * reads serverbound packets whose ids collide with clientbound ones
+     * (777 cookie_response and cookie_request are both 21) and must never
+     * answer them. */
+    if (!client->server_side) {
+        if (client->common.play_start_configuration >= 0
+            && packet_id == client->common.play_start_configuration) {
+            return handle_start_configuration(client, error, error_size);
+        }
+        int handled = session_auto(client, MC_STATE_PLAY, packet_id, body,
+            error, error_size);
+        if (handled != 0) return handled == 2 ? 0 : (handled < 0 ? -1 : 0);
+    }
     if (packet_id == client->profile->keep_alive
         && (client->automatic_replies & MC_AUTOMATIC_KEEP_ALIVE) != 0U) {
         return send_frame(client, client->profile->keep_alive_response,
@@ -32194,9 +32749,21 @@ int mc_client_poll(McClient *client, unsigned int timeout_ms,
     /* A callback may deliberately transition state or disconnect. Do not emit
      * a PLAY acknowledgement for a packet after the application has moved the
      * connection elsewhere. */
-    int result = state == MC_STATE_PLAY && client->state == MC_STATE_PLAY
-            && atomic_load(&client->socket_fd) >= 0
-        ? handle_play(client, packet_id, body, error, error_size) : 0;
+    int result;
+    if (state == MC_STATE_PLAY && client->state == MC_STATE_PLAY
+            && atomic_load(&client->socket_fd) >= 0) {
+        result = handle_play(client, packet_id, body, error, error_size);
+    } else if (state == MC_STATE_CONFIGURATION && client->reconfiguring
+            && client->state == MC_STATE_CONFIGURATION
+            && atomic_load(&client->socket_fd) >= 0) {
+        /* The CONFIGURATION phase of a PLAY -> CONFIGURATION -> PLAY swap.
+         * The application callback already saw the packet; only the
+         * automatic replies and the finish run here. */
+        result = handle_reconfiguration(client, packet_id, body,
+            error, error_size);
+    } else {
+        result = 0;
+    }
     free(frame.data);
     if (result != 0) {
         mc_client_disconnect(client);

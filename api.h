@@ -193,6 +193,9 @@ typedef struct {
     size_t host_size;
     uint16_t port;
     McState next_state;
+    /* The handshake intention (ClientIntention): 1 STATUS, 2 LOGIN,
+     * 3 TRANSFER. */
+    int32_t intention;
 } McHandshake;
 
 
@@ -2605,6 +2608,17 @@ int mc_client_shutdown_write(McClient *client,
 int mc_client_wait_closed(McClient *client, unsigned int timeout_ms,
     char *error, size_t error_size);
 void mc_client_disconnect(McClient *client);
+
+/* Transfer support (ClientPacketListener.handleTransfer): when the server
+ * sends a transfer packet the library stores the target, answers nothing
+ * (the server closes the connection), marks the next handshake with the
+ * TRANSFER intent (3) and disconnects. The application reconnects to the
+ * target with mc_client_open while the McClient (and its cookie jar) lives
+ * on. mc_client_transfer_clear drops the pending target once handled. */
+bool mc_client_transfer_pending(const McClient *client);
+int mc_client_transfer_target(const McClient *client, char *host,
+    size_t host_size, uint16_t *port);
+void mc_client_transfer_clear(McClient *client);
 
 
 /* ===================================================== * NETWORK BACKENDS / CLIENT INSPECTION
