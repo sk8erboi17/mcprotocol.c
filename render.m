@@ -6845,6 +6845,8 @@ typedef struct {
     float attack_scale;      /* Player.getAttackStrengthScale(0) */
     int attack_full;         /* the full indicator: a living target in reach and the charge complete */
     const HcView *chat;      /* chat log, action bar, player list, chat and pause screens */
+    const int *drag_slots;   /* the slots of a quick craft in progress (AbstractContainerScreen.quickCraftSlots) */
+    int drag_n, drag_type;   /* their number and the quickCraftingType (0 spread, 1 one each) */
     HudPreviewFn preview;    /* the player of the inventory screen, NULL when not drawn */
     void *preview_ctx;
 } HudFrame;
@@ -7075,12 +7077,60 @@ static void hud_draw_container(const HudFrame *f, HudResult *r, McInventory *inv
         }
         if (hovered) hud_blit_sub("gui/sprites/container/slot_highlight_back", (float)(sx - 4),
             (float)(sy - 4), 24.0f, 24.0f, 0, 0, 24.0f, 24.0f, 0xFFFFFFFFU);
-        hud_draw_stack(st, sx, sy, 1);
+        {
+            int di, inDrag = 0;
+
+            for (di = 0; di < f->drag_n && f->drag_slots != NULL; di++) if (f->drag_slots[di] == idx) inDrag = 1;
+            if (inDrag && carried != NULL && !mc_item_stack_is_empty(carried)) {
+                /* AbstractContainerScreen.extractSlot: the preview of the quick craft in the slot */
+                if (f->drag_n == 1) {
+                    /* the only slot: vanilla draws nothing in it */
+                } else {
+                    McItemStack tmp = *carried;
+                    int carry = st != NULL && !mc_item_stack_is_empty(st) ? st->count : 0;
+                    int mx = mc_item_stack_max_stack_size(carried);
+                    int nc = (f->drag_type == 1 ? 1 : (int)floorf((float)carried->count / (float)f->drag_n)) + carry;
+
+                    if (mx < 1) mx = 1;
+                    hud_fill((float)sx, (float)sy, (float)(sx + 16), (float)(sy + 16), 0x80FFFFFFU);
+                    if (nc > mx) {
+                        char s[16];
+
+                        nc = mx;
+                        tmp.count = nc;
+                        hud_draw_stack(&tmp, sx, sy, 0);
+                        snprintf(s, sizeof(s), "%d", nc);
+                        hud_draw_text(sx + 19 - 2 - hud_text_width(s), sy + 6 + 3, s, 0xFFFFFF55U, 1);
+                    } else {
+                        tmp.count = nc;
+                        hud_draw_stack(&tmp, sx, sy, 1);
+                    }
+                }
+            } else {
+                hud_draw_stack(st, sx, sy, 1);
+            }
+        }
         if (hovered) hud_blit_sub("gui/sprites/container/slot_highlight_front", (float)(sx - 4),
             (float)(sy - 4), 24.0f, 24.0f, 0, 0, 24.0f, 24.0f, 0xFFFFFFFFU);
     }
     if (carried != NULL && !mc_item_stack_is_empty(carried)) {
-        hud_draw_stack(carried, (int)gx - 8, (int)gy - 8, 1);
+        McItemStack tmp = *carried;
+
+        if (f->drag_n > 0 && f->drag_slots != NULL) {
+            /* AbstractContainerScreen.recalculateQuickCraftRemaining: what stays on the cursor */
+            int rem = carried->count, di, mx = mc_item_stack_max_stack_size(carried);
+
+            for (di = 0; di < f->drag_n; di++) {
+                const McItemStack *ss = mc_inventory_slot(inv, info.container_id, f->drag_slots[di]);
+                int carry = ss != NULL && !mc_item_stack_is_empty(ss) ? ss->count : 0;
+                int nc = (f->drag_type == 1 ? 1 : (int)floorf((float)carried->count / (float)f->drag_n)) + carry;
+
+                if (nc > mx) nc = mx;
+                rem -= nc - carry;
+            }
+            tmp.count = rem;
+        }
+        hud_draw_stack(&tmp, (int)gx - 8, (int)gy - 8, 1);
     } else if (r->hover_slot >= 0) {
         const McItemStack *st = mc_inventory_slot(inv, info.container_id, r->hover_slot);
 
@@ -15468,8 +15518,9 @@ static const char *assets_find(const char *arg)
     float scrollAcc;
     double lastClickTime;
     int lastClickSlot;
-    int dragButton, dragN, dragSlots[96];   /* AbstractContainerScreen quick craft (drag a carried stack over slots) */
-    BOOL dragOn;
+    int dragButton, dragN, dragType, dragSlots[96];   /* AbstractContainerScreen quick craft (drag a carried stack over slots) */
+    BOOL dragOn, dragDouble, dragSkip, pressActive;
+    int lastClickButton;
     BOOL ctrlLeft;           /* the left button is held as a Ctrl click (macOS reports it as a right click) */
     float crumbleUV[10][4];
     float shadowUV[4];     /* textures/misc/shadow.png in the atlas */
@@ -17840,7 +17891,7 @@ static int item_id_by_name(const char *name)
 - (void)closeScreen
 {
     McError err;
-    dragOn = NO;
+    dragOn = NO; dragN = 0; pressActive = NO;
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
 
     mc_error_clear(&err);
@@ -17888,6 +17939,7 @@ static int item_id_by_name(const char *name)
     f.screen = screenRequested;
     f.show_hud = !opt.no_hud && gotPosition;
     f.chat = &hcView;
+    f.drag_slots = dragSlots; f.drag_n = dragOn ? dragN : 0; f.drag_type = dragType;
     f.tick = ticks;
     f.inv = inv;
     f.flags = curState.flags;
@@ -18325,78 +18377,106 @@ static int item_id_by_name(const char *name)
     [self selectHotbar:cur];
 }
 
-/* A click in a container screen (AbstractContainerScreen.mouseClicked). With a carried stack a left/right
- * press on a slot may become a drag (quick craft): the click is sent on release when no other slot joined. */
+/* AbstractContainerScreen.mouseClicked. With nothing carried the click is sent at once; with a stack carried
+ * a quick craft starts (the slots join in mouseDragged) and the click is decided on release. */
 - (void)guiClick:(int)button shift:(BOOL)shift
 {
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    const McItemStack *carried;
+    double now = now_seconds();
     int hit;
 
     if (inv == NULL || !hudRes.screen_active || !hudRes.layout.valid) return;
     hit = hud_screen_hit(&hudRes.layout, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
     if (hit == -1) return;
-    if (!shift && hit >= 0 && button <= 1 && mc_inventory_carried(inv) != NULL &&
-            !mc_item_stack_is_empty(mc_inventory_carried(inv))) {
-        dragOn = YES; dragButton = button; dragN = 1; dragSlots[0] = hit;
-        return;
+    carried = mc_inventory_carried(inv);
+    dragDouble = lastClickSlot == hit && lastClickButton == button && now - lastClickTime < 0.25;   /* DOUBLE_CLICK_THRESHOLD_MS */
+    dragSkip = NO;
+    pressActive = YES;
+    lastClickTime = now;
+    lastClickButton = button;
+    lastClickSlot = hit;
+    if (button > 1 || dragOn) return;
+    if (carried == NULL || mc_item_stack_is_empty(carried)) {
+        [self guiSend:hit button:button shift:shift];
+        dragSkip = YES;
+    } else {
+        dragOn = YES; dragButton = button; dragN = 0;
+        dragType = button == 0 ? 0 : 1;      /* left spreads evenly, right places one in each */
     }
-    [self guiClickHit:hit button:button shift:shift];
 }
 
-- (void)guiClickHit:(int)hit button:(int)button shift:(BOOL)shift
+- (void)guiSend:(int)hit button:(int)button shift:(BOOL)shift
 {
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
     McError err;
     int input = MC_CONTAINER_INPUT_PICKUP;
-    double now = now_seconds();
 
     if (inv == NULL) return;
     mc_error_clear(&err);
     if (hit >= 0 && shift) input = MC_CONTAINER_INPUT_QUICK_MOVE;
-    else if (hit >= 0 && button == 0 && lastClickSlot == hit && now - lastClickTime < 0.3) {
-        input = MC_CONTAINER_INPUT_PICKUP_ALL;
-    }
-    lastClickSlot = hit;
-    lastClickTime = now;
     if (!mc_inventory_click(inv, hudRes.container_id, hit, button, input, NULL, NULL, &err)) {
         fprintf(stderr, "render: click refused (error %d)\n", (int)err.code);
     }
 }
 
-/* AbstractContainerScreen.mouseDragged: the slot under the cursor joins the quick craft. */
+/* AbstractContainerScreen.mouseDragged + shouldAddSlotToQuickCraft: the slot under the cursor joins the quick
+ * craft when the carried stack can still be split and the slot is empty or holds the same item. */
 - (void)guiDrag
 {
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
+    const McItemStack *carried, *st;
     int hit, i;
 
     if (!dragOn || inv == NULL || !hudRes.layout.valid) return;
+    carried = mc_inventory_carried(inv);
+    if (carried == NULL || mc_item_stack_is_empty(carried)) return;
     hit = hud_screen_hit(&hudRes.layout, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
-    if (hit < 0 || dragN >= 96) return;
+    if (hit < 0 || dragN >= 96 || carried->count <= dragN) return;
     for (i = 0; i < dragN; i++) if (dragSlots[i] == hit) return;
+    /* the slots that take no dragged items: result slots and the armor slots */
+    if (hudRes.layout.menu_type == MC_MENU_INVENTORY && (hit == 0 || (hit >= 5 && hit <= 8))) return;
+    st = mc_inventory_slot(inv, hudRes.container_id, hit);
+    if (st != NULL && !mc_item_stack_is_empty(st) && !mc_item_stack_same_item_same_components(carried, st)) return;
     dragSlots[dragN++] = hit;
 }
 
-/* AbstractContainerScreen.mouseReleased: START, one CONTINUE per slot, END (QUICK_CRAFT clicks). */
-- (void)guiRelease
+/* AbstractContainerScreen.mouseReleased: the double click gathers (PICKUP_ALL); a quick craft sends START, one
+ * CONTINUE per slot and END; otherwise the carried stack is clicked into the slot. */
+- (void)guiRelease:(int)button shift:(BOOL)shift
 {
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
     McError err;
-    int type, i;
+    const McItemStack *carried;
+    int type, i, hit;
 
-    if (!dragOn) return;
-    dragOn = NO;
-    if (inv == NULL) return;
-    if (dragN <= 1) { [self guiClickHit:dragSlots[0] button:dragButton shift:NO]; return; }
-    type = dragButton == 0 ? 0 : 1;       /* charitable: spread evenly, greedy: one each */
+    if (!pressActive) return;
+    pressActive = NO;
+    if (inv == NULL || !hudRes.layout.valid) { dragOn = NO; return; }
+    hit = hud_screen_hit(&hudRes.layout, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
+    carried = mc_inventory_carried(inv);
     mc_error_clear(&err);
-    (void)mc_inventory_click(inv, hudRes.container_id, MC_SLOT_CLICKED_OUTSIDE, 0 | (type << 2),
-        MC_CONTAINER_INPUT_QUICK_CRAFT, NULL, NULL, &err);
-    for (i = 0; i < dragN; i++) {
-        (void)mc_inventory_click(inv, hudRes.container_id, dragSlots[i], 1 | (type << 2),
-            MC_CONTAINER_INPUT_QUICK_CRAFT, NULL, NULL, &err);
+    if (dragDouble && hit >= 0 && button == 0 && !shift) {
+        (void)mc_inventory_click(inv, hudRes.container_id, hit, 0, MC_CONTAINER_INPUT_PICKUP_ALL, NULL, NULL, &err);
+        dragDouble = NO; dragOn = NO; dragN = 0;
+        return;
     }
-    (void)mc_inventory_click(inv, hudRes.container_id, MC_SLOT_CLICKED_OUTSIDE, 2 | (type << 2),
-        MC_CONTAINER_INPUT_QUICK_CRAFT, NULL, NULL, &err);
+    if (dragOn && dragButton != button) { dragOn = NO; dragN = 0; dragSkip = YES; return; }
+    if (dragSkip) { dragSkip = NO; dragOn = NO; return; }
+    if (dragOn && dragN > 0) {
+        type = dragType;
+        (void)mc_inventory_click(inv, hudRes.container_id, MC_SLOT_CLICKED_OUTSIDE, 0 | (type << 2),
+            MC_CONTAINER_INPUT_QUICK_CRAFT, NULL, NULL, &err);
+        for (i = 0; i < dragN; i++) {
+            (void)mc_inventory_click(inv, hudRes.container_id, dragSlots[i], 1 | (type << 2),
+                MC_CONTAINER_INPUT_QUICK_CRAFT, NULL, NULL, &err);
+        }
+        (void)mc_inventory_click(inv, hudRes.container_id, MC_SLOT_CLICKED_OUTSIDE, 2 | (type << 2),
+            MC_CONTAINER_INPUT_QUICK_CRAFT, NULL, NULL, &err);
+    } else if (carried != NULL && !mc_item_stack_is_empty(carried) && hit != -1) {
+        [self guiSend:hit button:button shift:shift];
+    }
+    dragOn = NO; dragN = 0;
 }
 
 - (void)guiKey:(NSEvent *)e
@@ -18994,7 +19074,12 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     en->mouseLeft = YES;
 }
 
-- (void)mouseUp:(NSEvent *)e { (void)e; self.engine->mouseLeft = NO; [self.engine guiRelease]; }
+- (void)mouseUp:(NSEvent *)e
+{
+    self.engine->mouseLeft = NO;
+    [self track:e];
+    if (self.engine->guiOpen) [self.engine guiRelease:0 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0];
+}
 - (void)rightMouseDown:(NSEvent *)e
 {
     [self track:e];
@@ -19014,10 +19099,9 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 }
 - (void)rightMouseUp:(NSEvent *)e
 {
-    (void)e;
     if (self.engine->ctrlLeft) { self.engine->ctrlLeft = NO; self.engine->mouseLeft = NO; return; }
     self.engine->mouseRight = NO;
-    [self.engine guiRelease];
+    if (self.engine->guiOpen) [self.engine guiRelease:1 shift:(e.modifierFlags & NSEventModifierFlagShift) != 0];
 }
 
 @end
