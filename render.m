@@ -2864,6 +2864,11 @@ static void emit_state(HMesher *m, HMesh *out, const Cache *c, BakedState *bs, i
 
                     if (nb != NULL && (nb->occ & (1 << OPP[q->cull])) != 0) continue;
                     if (q->layer == HM_TRANSLUCENT && nst == st) continue;
+                    /* leaves do not occlude, so the faces of two leaf blocks that touch are coplanar and
+                     * z-fight (the texel pattern changes as the camera moves): keep one of the pair */
+                    if ((q->cull == D_UP || q->cull == D_SOUTH || q->cull == D_EAST) && nst > 0 &&
+                            hb_block_of(m->blocks, nst) == hb_block_of(m->blocks, st) &&
+                            strstr(name, "leaves") != NULL) continue;
                 }
             }
             tint_rgb(m, name, q->tint, st, tint);
