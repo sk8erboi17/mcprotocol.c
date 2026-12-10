@@ -2892,7 +2892,11 @@ typedef struct {
     bool baby;
     bool alive;
     bool interpolating;              /* a stepped interpolation is in progress */
-    bool on_ground;                  /* a block collision right under the feet (Entity.onGround) */
+    bool on_ground;                  /* Entity.onGround (the real state of a predicted entity, else a block collision under the feet) */
+    double xo, yo, zo;               /* Entity.xo/yo/zo: the position before the last tick (render interpolation) */
+    float y_rot_o, x_rot_o;          /* Entity.yRotO/xRotO */
+    int32_t tick_count;              /* Entity.tickCount */
+    bool predicted;                  /* the client runs this entity's Entity.tick (items, projectiles, TNT, falling blocks) */
 } McEntityState;
 
 bool mc_world_entity_state(const McWorld *world, int32_t entity_id,
