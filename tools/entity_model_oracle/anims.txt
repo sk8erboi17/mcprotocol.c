@@ -24,3 +24,17 @@ dolphin minecraft:dolphin#main animal.dolphin.DolphinModel DolphinRenderState
 turtle minecraft:turtle#main animal.turtle.AdultTurtleModel TurtleRenderState
 turtle_baby minecraft:turtle_baby#main animal.turtle.BabyTurtleModel TurtleRenderState
 tadpole minecraft:tadpole#main animal.frog.TadpoleModel LivingEntityRenderState
+iron_golem minecraft:iron_golem#main animal.golem.IronGolemModel IronGolemRenderState
+snow_golem minecraft:snow_golem#main animal.golem.SnowGolemModel LivingEntityRenderState
+blaze minecraft:blaze#main monster.blaze.BlazeModel LivingEntityRenderState
+ghast minecraft:ghast#main monster.ghast.GhastModel GhastRenderState
+silverfish minecraft:silverfish#main monster.silverfish.SilverfishModel EntityRenderState
+endermite minecraft:endermite#main monster.endermite.EndermiteModel EntityRenderState
+phantom minecraft:phantom#main monster.phantom.PhantomModel PhantomRenderState
+polar_bear minecraft:polar_bear#main animal.polarbear.PolarBearModel PolarBearRenderState
+polar_bear_baby minecraft:polar_bear_baby#main animal.polarbear.BabyPolarBearModel PolarBearRenderState
+hoglin minecraft:hoglin#main monster.hoglin.HoglinModel HoglinRenderState
+hoglin_baby minecraft:hoglin_baby#main monster.hoglin.BabyHoglinModel HoglinRenderState
+witch minecraft:witch#main monster.witch.WitchModel WitchRenderState
+wolf minecraft:wolf#main animal.wolf.AdultWolfModel WolfRenderState
+wolf_baby minecraft:wolf_baby#main animal.wolf.BabyWolfModel WolfRenderState

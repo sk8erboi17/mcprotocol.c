@@ -93,6 +93,18 @@ static void set_state(EmState *s, const char *name, const char *val)
     else if (strcmp(name, "isLayingEgg") == 0) s->isLayingEgg = i;
     else if (strcmp(name, "hasEgg") == 0) s->hasEgg = i;
     else if (strcmp(name, "tentacleAngle") == 0) s->tentacleAngle = f;
+    else if (strcmp(name, "attackTicksRemaining") == 0) s->attackTicksRemaining = f;
+    else if (strcmp(name, "offerFlowerTick") == 0) s->offerFlowerTick = i;
+    else if (strcmp(name, "flapTime") == 0) s->flapTime = f;
+    else if (strcmp(name, "standScale") == 0) s->standScale = f;
+    else if (strcmp(name, "attackAnimationRemainingTicks") == 0) s->attackAnimationRemainingTicks = i;
+    else if (strcmp(name, "entityId") == 0) s->entityId = i;
+    else if (strcmp(name, "isHoldingItem") == 0) s->isHoldingItem = i;
+    else if (strcmp(name, "isAngry") == 0) s->isAngry = i;
+    else if (strcmp(name, "isSitting") == 0) s->isSitting = i;
+    else if (strcmp(name, "tailAngle") == 0) s->tailAngle = f;
+    else if (strcmp(name, "headRollAngle") == 0) s->headRollAngle = f;
+    else if (strcmp(name, "shakeAnim") == 0) s->shakeAnim = f;
 }
 
 /* the index of the Mojang accessor named like the oracle's meta line */
@@ -107,6 +119,10 @@ static int meta_index(const char *name)
         {"npc.villager.AbstractVillager.DATA_UNHAPPY_COUNTER", EMD_VILLAGER_UNHAPPY},
         {"npc.villager.Villager.DATA_VILLAGER_DATA", EMD_VILLAGER_DATA},
         {"monster.zombie.ZombieVillager.DATA_VILLAGER_DATA", EMD_ZOMBIE_VILLAGER_DATA},
+        {"TamableAnimal.DATA_FLAGS_ID", EMD_TAMABLE_FLAGS}, {"animal.wolf.Wolf.DATA_VARIANT_ID", EMD_WOLF_VARIANT},
+        {"monster.Ghast.DATA_IS_CHARGING", EMD_GHAST_CHARGING}, {"monster.Phantom.ID_SIZE", EMD_PHANTOM_SIZE},
+        {"monster.cubemob.AbstractCubeMob.ID_SIZE", EMD_CUBE_SIZE}, {"monster.Enderman.DATA_CREEPY", EMD_ENDERMAN_CREEPY},
+        {"animal.polarbear.PolarBear.DATA_STANDING_ID", EMD_POLAR_STANDING},
     };
     size_t i;
 
