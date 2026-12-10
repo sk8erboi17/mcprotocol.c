@@ -216,6 +216,7 @@ static void test_oracle(void)
             pk_engine_init(&e, 5);
             e.fixed_seeds = 1;
             pkr_set_seed(&e.static_rnd, 777);
+            pkr_set_seed(&e.level_rnd, 22);
             e.cam[0] = 0.5; e.cam[1] = 66.0; e.cam[2] = 0.25;
             for (i = 0; i < 3; i++) e.spr[i] = (PkSpr){(float)i, 0, (float)i + 1, 1, 0};
             e.nspr = 3;

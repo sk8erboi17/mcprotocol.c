@@ -25403,29 +25403,33 @@ typedef struct {
     int32_t effect;
     int32_t instant_effect;
     int32_t flash;
+    int32_t geyser;          /* 26.3 sulfur caves: GeyserParticleOptions (int), -1 before */
+    int32_t geyser_plume;
+    int32_t geyser_base;     /* GeyserBaseParticleOptions (int, float) */
+    int32_t geyser_poof;
 } McParticleProfile;
 
 static McParticleProfile typed_particle_profile(int protocol)
 {
     if (protocol < 768) return (McParticleProfile){108, 1, 2, 28, 105,
-        -1, 13, 14, 20, 44, 35, 99, 45, -1, -1, 7, 15, 43, 39};
+        -1, 13, 14, 20, 44, 35, 99, 45, -1, -1, 7, 15, 43, 39, -1, -1, -1, -1};
     if (protocol == 768) return (McParticleProfile){110, 1, 2, 28, 106,
-        110, 13, 14, 20, 44, 35, 100, 45, 46, -1, 7, 15, 43, 39};
+        110, 13, 14, 20, 44, 35, 100, 45, 46, -1, 7, 15, 43, 39, -1, -1, -1, -1};
     if (protocol == 769) return (McParticleProfile){111, 1, 2, 28, 107,
-        111, 13, 14, 20, 45, 36, 101, 46, 47, -1, 7, 15, 44, 40};
+        111, 13, 14, 20, 45, 36, 101, 46, 47, -1, 7, 15, 44, 40, -1, -1, -1, -1};
     if (protocol < 773) return (McParticleProfile){113, 1, 2, 28, 108,
-        112, 13, 14, 20, 46, 37, 102, 47, 48, 35, 7, 15, 45, 41};
+        112, 13, 14, 20, 46, 37, 102, 47, 48, 35, 7, 15, 45, 41, -1, -1, -1, -1};
     if (protocol < 775) return (McParticleProfile){114, 1, 2, 29, 109,
-        113, 14, 15, 21, 47, 38, 103, 48, 49, 36, 8, 16, 46, 42};
+        113, 14, 15, 21, 47, 38, 103, 48, 49, 36, 8, 16, 46, 42, -1, -1, -1, -1};
     /* 26.2 (776) inserted seven particles before falling_dust and 26.3
      * (777) three poplar-leaves particles at 43-45; both lists come from the
      * ViaVersion 5.12.0-5.12.3 identifiers, matching PacketEvents 2.14.0-2.15.0. */
     if (protocol == 775) return (McParticleProfile){116, 1, 2, 29, 111, 115,
-        14, 15, 21, 47, 38, 105, 48, 49, 36, 8, 16, 46, 42};
+        14, 15, 21, 47, 38, 105, 48, 49, 36, 8, 16, 46, 42, -1, -1, -1, -1};
     if (protocol == 776) return (McParticleProfile){124, 1, 2, 36, 118, 122,
-        21, 22, 28, 54, 45, 112, 55, 56, 43, 15, 23, 53, 49};
+        21, 22, 28, 54, 45, 112, 55, 56, 43, 15, 23, 53, 49, -1, -1, -1, -1};
     return (McParticleProfile){127, 1, 2, 36, 121, 125, 21, 22, 28,
-        57, 48, 115, 58, 59, 46, 15, 23, 56, 52};
+        57, 48, 115, 58, 59, 46, 15, 23, 56, 52, 7, 10, 8, 9};
 }
 
 static bool typed_skip_modern_particle_value(McReader *reader, int protocol,
@@ -25500,15 +25504,29 @@ static bool typed_skip_modern_particle_value(McReader *reader, int protocol,
             ? true : typed_invalid(reader);
     }
     if (particle == profile.trail) {
+        /* TrailParticleOption.STREAM_CODEC: Vec3 (three doubles), INT colour, VAR_INT duration
+         * (checked against the 26.3 jar and the 777 schema; the duration is taken from 1.21.4 on) */
         double coordinate = 0.0;
-        uint8_t color = 0U;
+        int32_t color = 0;
+        int32_t duration = 0;
         for (uint32_t index = 0U; index < 3U; ++index) {
             if (!mc_reader_double(reader, &coordinate)
                 || !isfinite(coordinate)) {
                 return typed_invalid(reader);
             }
         }
-        return mc_reader_u8(reader, &color);
+        if (!mc_reader_i32(reader, &color)) return false;
+        return protocol < 769 || (mc_reader_varint(reader, &duration)
+            && duration >= 0 ? true : typed_invalid(reader));
+    }
+    if (particle == profile.geyser || particle == profile.geyser_plume) {
+        int32_t water_blocks = 0;     /* GeyserParticleOptions: INT waterBlocks */
+        return mc_reader_i32(reader, &water_blocks);
+    }
+    if (particle == profile.geyser_base || particle == profile.geyser_poof) {
+        int32_t water_blocks = 0;     /* GeyserBaseParticleOptions: INT waterBlocks, FLOAT burstImpulseBase */
+        return mc_reader_i32(reader, &water_blocks)
+            && typed_skip_floats(reader, 1U);
     }
     return true;
 }

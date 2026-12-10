@@ -19070,7 +19070,8 @@ enum {
     PKK_CLOUD, PKK_BUBBLE_POP, PKK_BUBBLE_COLUMN, PKK_CURRENT_DOWN, PKK_VERTICAL, PKK_SCULK_CHARGE,
     PKK_SCULK_POP, PKK_SHRIEK, PKK_DRAGON_BREATH, PKK_LEAVES, PKK_FIREFLY, PKK_FLASH, PKK_SPARK, PKK_GUST,
     PKK_EMISSIVE_RISING, PKK_BLOCK_MARKER, PKK_FLY_STRAIGHT, PKK_TRIAL_DETECT, PKK_SULFUR_BUBBLE,
-    PKK_EMITTER_EXPLOSION, PKK_EMITTER_GUST, PKK_EMITTER_TRACK, PKK_VIBRATION, PKK_TRAIL, PKK_ELDER_GUARDIAN
+    PKK_EMITTER_EXPLOSION, PKK_EMITTER_GUST, PKK_EMITTER_TRACK, PKK_VIBRATION, PKK_TRAIL, PKK_ELDER_GUARDIAN,
+    PKK_NOXIOUS_GAS, PKK_NOXIOUS_CLOUD, PKK_GEYSER_PLUME, PKK_GEYSER_ERUPTION
 };
 
 /* Particle.LifetimeAlpha, SingleQuadParticle.Layer */
@@ -19126,6 +19127,7 @@ typedef struct PkEmitterTrack { double x, y, z, w, h; int entity, type, age, lif
 
 static int pk_item_by_name(const char *name);
 static int pk_block_at(const PkWorld *w, double x, double y, double z);
+static int pk_fluid_at(const PkWorld *w, double x, double y, double z, float *height, int *source);
 
 typedef struct PkEngine {
     Pk *p;                      /* the group, in tick order */
@@ -19168,6 +19170,11 @@ typedef struct {
     int delay;                 /* ShriekParticleOption */
     int override_limiter;
     int always_show;
+    int water_blocks;          /* GeyserParticleOptions, GeyserBaseParticleOptions */
+    float burst;               /* GeyserBaseParticleOptions.burstImpulseBase */
+    int has_target;            /* VibrationParticleOption (a block position source) */
+    double target[3];          /* the vibration destination, the trail target */
+    int duration;              /* arrival in ticks (vibration), duration (trail) */
 } PkOpts;
 
 static void pko_init(PkOpts *o)
@@ -20321,6 +20328,147 @@ static int pk_make(Pk *p, PkEngine *e, const PkWorld *w, int type, const PkOpts 
         else if (type == PKP_GUST_EMITTER_LARGE) { p->f0 = 3.0f; p->lifetime = 7; p->i0 = 0; }
         else { p->f0 = 1.0f; p->lifetime = 3; p->i0 = 2; }
         break;
+    case PKP_SULFUR_BUBBLES: {          /* SulfurBubbleParticle.Provider (the provider passes xAux and yAux) */
+        float f;
+
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_SULFUR_BUBBLE; p->set = type;
+        p->gravity = -0.04f; p->friction = 0.85f;
+        pk_set_size(p, 0.02f, 0.02f);
+        f = pkr_next_float(&p->rnd);
+        p->xd = xa * (double)0.2f + (double)((f * 2.0f - 1.0f) * 0.02f);
+        f = pkr_next_float(&p->rnd);
+        p->zd = ya * (double)0.2f + (double)((f * 2.0f - 1.0f) * 0.02f);
+        p->f0 = 0.02f + 0.02f * pkr_next_float(&p->rnd);       /* sizeStart */
+        p->quad_size = p->f0;
+        p->lifetime = 2147483647;
+        p->ys = p->yo; p->yend = p->yo + 4.0 - 1.0; p->yprev = y;
+        break;
+    }
+    case PKP_NOXIOUS_GAS:               /* NoxiousGasParticle (scale 3) */
+        pk_ash_smoke(p, e, type, x, y, z, 0.1f, 0.1f, 0.1f, xa, ya, za, 3.0f, 0.3f, 5, -0.02f, 1);
+        p->r = p->g = p->b = 1.0f;
+        p->lifetime = (int)(6.0 / ((double)pkr_next_float(&p->rnd) * 0.5 + 0.5) * (double)3.0f);
+        p->f0 = (float)p->lifetime / 2.0f;                     /* fadeOutStartingPoint */
+        p->kind = PKK_NOXIOUS_GAS; p->layer = PKL_TRANSLUCENT;
+        break;
+    case PKP_NOXIOUS_GAS_CLOUD:         /* NoxiousGasCloudParticle (NoRenderParticle) */
+        pk_particle(p, e, x, y, z);
+        p->kind = PKK_NOXIOUS_CLOUD; p->layer = 255; p->lifetime = 20;
+        break;
+    case PKP_GEYSER:                    /* GeyserEruptionParticle (NoRenderParticle) */
+        pk_particle(p, e, x, y, z);
+        p->kind = PKK_GEYSER_ERUPTION; p->layer = 255; p->lifetime = 20;
+        p->xs = xa; p->ys = ya; p->zs = za; p->i0 = o->water_blocks;
+        break;
+    case PKP_GEYSER_BASE: case PKP_GEYSER_POOF: {      /* GeyserBaseParticle.Provider */
+        double rx = x + (double)((pkr_next_float(rnd) - 0.5f) * 0.5f);
+        double ry = y + (double)((pkr_next_float(rnd) - 0.5f) * 0.5f) + (double)0.2f;
+        double rz = z + (double)((pkr_next_float(rnd) - 0.5f) * 0.5f);
+        float burst = o->burst + 0.25f * (float)o->water_blocks, size = 3.0f + 0.125f * (float)o->water_blocks;
+
+        pk_ash_smoke(p, e, type, rx, ry, rz, burst, burst, burst, xa, ya, za, size, 0.0f, 0, 0.0f, 1);
+        p->friction = 0.725f;
+        p->r = p->g = p->b = 1.0f;
+        p->yd = fabs(p->yd);
+        p->lifetime = (int)(25.0f * (0.8f + 0.2f * pkr_next_float(&e->level_rnd)));
+        break;
+    }
+    case PKP_GEYSER_PLUME: {            /* GeyserPlumeParticle.Provider */
+        double rx = x + (double)((pkr_next_float(rnd) - 0.5f) * 0.2f);
+        double ry = y + (double)pkr_next_float(rnd);
+        double rz = z + (double)((pkr_next_float(rnd) - 0.5f) * 0.2f);
+        int height = 5 * (o->water_blocks > 1 ? o->water_blocks : 1);
+        float init, rsize;
+
+        pk_quad_v(p, e, rx, ry, rz, xa, ya, za, pk_set_first(e, type));
+        p->kind = PKK_GEYSER_PLUME; p->set = type;
+        p->has_physics = 1; p->speed_up_blocked = 1;
+        p->lifetime = height * 5;
+        p->yd = 0.0;
+        p->ys = ry; p->yend = ry + (double)height - 1.0;
+        p->f1 = (pkr_next_float(&e->level_rnd) - 0.5f) * 0.2f;
+        p->f2 = (pkr_next_float(&e->level_rnd) - 0.5f) * 0.2f;
+        p->friction = 1.0f;
+        init = (o->water_blocks == 1 ? 1.5f : 1.0f) * (float)height * 1.45f;
+        p->f0 = init;
+        p->gravity = -init;
+        rsize = p->quad_size * 0.75f;
+        p->f3 = rsize * (2.0f + (float)height / 8.0f);
+        p->fade[0] = rsize * (3.0f + (float)height / 8.0f);
+        p->quad_size = p->f3;
+        pk_sprite_from_age(p, e);
+        break;
+    }
+    case PKP_TRIAL_SPAWNER_DETECTION: case PKP_TRIAL_SPAWNER_DETECTION_OMINOUS: {   /* TrialSpawnerDetectionParticle (scale 1.5) */
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, pk_set_first(e, type));
+        p->kind = PKK_ASHSMOKE; p->set = type;
+        p->friction = 0.96f; p->gravity = -0.1f; p->speed_up_blocked = 1;
+        p->xd *= 0.0; p->yd *= 0.9; p->zd *= 0.0;
+        p->xd += xa; p->yd += ya; p->zd += za;
+        p->quad_size *= 0.75f * 1.5f;
+        p->lifetime = (int)(8.0f / (pkr_next_float(&p->rnd) * (1.0f - 0.5f) + 0.5f) * 1.5f);
+        if (p->lifetime < 1) p->lifetime = 1;
+        pk_sprite_from_age(p, e);
+        p->has_physics = 1;
+        p->size_mode = PKS_GROW; p->light_mode = PKLM_WITH_BLOCK15;
+        break;
+    }
+    case PKP_OMINOUS_SPAWNING: {        /* FlyStraightTowardsParticle.OminousSpawnProvider */
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad(p, e, x, y, z, spr);
+        p->kind = PKK_FLY_STRAIGHT; p->set = type;
+        p->xd = xa; p->yd = ya; p->zd = za;
+        p->xs = x; p->ys = y; p->zs = z;
+        p->xo = x + xa; p->yo = y + ya; p->zo = z + za;
+        p->x = p->xo; p->y = p->yo; p->z = p->zo;
+        p->quad_size = 0.1f * (pkr_next_float(&p->rnd) * 0.5f + 0.2f);
+        p->has_physics = 0;
+        p->lifetime = (int)(pkr_next_float(&p->rnd) * 5.0f) + 25;
+        p->i0 = -12210434; p->i1 = -1;                        /* startColor, endColor */
+        pk_scale(p, pkr_next_float(&e->level_rnd) * (5.0f - 3.0f) + 3.0f);
+        p->light_mode = PKLM_WITH_BLOCK15;
+        break;
+    }
+    case PKP_VIBRATION: {               /* VibrationSignalParticle.Provider; only block position sources resolve */
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad_v(p, e, x, y, z, 0.0, 0.0, 0.0, spr);
+        p->kind = PKK_VIBRATION; p->set = type;
+        p->quad_size = 0.3f;
+        p->lifetime = o->duration;
+        p->i0 = o->has_target;
+        p->xs = o->target[0]; p->ys = o->target[1]; p->zs = o->target[2];
+        if (o->has_target) {
+            double dx = x - p->xs, dy = y - p->ys, dz = z - p->zs;
+
+            p->f1 = p->f0 = (float)atan2(dx, dz);              /* rot, rotO */
+            p->f3 = p->f2 = (float)atan2(dy, sqrt(dx * dx + dz * dz));     /* pitch, pitchO */
+        }
+        p->alpha = 1.0f;
+        p->layer = PKL_TRANSLUCENT; p->light_mode = PKLM_WITH_BLOCK15;
+        break;
+    }
+    case PKP_TRAIL: {                   /* TrailParticle.Provider */
+        float fr, fg, fb;
+        uint32_t c = o->argb;
+        int cr, cg, cb;
+
+        spr = pk_set_pick(e, type, rnd);
+        pk_quad_v(p, e, x, y, z, xa, ya, za, spr);
+        p->kind = PKK_TRAIL; p->set = type;
+        fr = 0.875f + pkr_next_float(&p->rnd) * 0.25f;
+        fg = 0.875f + pkr_next_float(&p->rnd) * 0.25f;
+        fb = 0.875f + pkr_next_float(&p->rnd) * 0.25f;
+        cr = (int)((float)((c >> 16) & 255U) * fr); cg = (int)((float)((c >> 8) & 255U) * fg); cb = (int)((float)(c & 255U) * fb);
+        cr = cr > 255 ? 255 : cr; cg = cg > 255 ? 255 : cg; cb = cb > 255 ? 255 : cb;     /* ARGB.scaleRGB */
+        p->r = (float)cr / 255.0f; p->g = (float)cg / 255.0f; p->b = (float)cb / 255.0f;
+        p->quad_size = 0.26f;
+        p->xs = o->target[0]; p->ys = o->target[1]; p->zs = o->target[2];
+        p->lifetime = o->duration;
+        p->light_mode = PKLM_FULL;
+        break;
+    }
     default:
         return 0;     /* no provider: the particle is dropped */
     }
@@ -20441,6 +20589,134 @@ static void pk_tick_more(PkEngine *e, const PkWorld *w, Pk *p)
         if (p->age++ == p->lifetime) p->removed = 1;
         break;
     }
+    case PKK_NOXIOUS_GAS:               /* NoxiousGasParticle.tick */
+        pk_base_tick(w, p);
+        pk_sprite_from_age(p, e);
+        if ((float)p->age > p->f0) {
+            float since = (float)p->age - p->f0;
+
+            p->alpha = ((float)p->lifetime - since) / (float)p->lifetime;
+        }
+        break;
+    case PKK_NOXIOUS_CLOUD:             /* NoxiousGasCloudParticle.tick */
+        pk_base_tick(w, p);
+        if (p->age % 2 == 0) {
+            PkRand *r = &e->level_rnd;
+            double hx = (double)(pkr_next_float(r) - 0.5f), hz = (double)(pkr_next_float(r) - 0.5f), len = sqrt(hx * hx + hz * hz), dist;
+            int sx = (int)floor(p->x), sy = (int)floor(p->y), sz = (int)floor(p->z);
+            double px, py, pz, ddx, ddy, ddz;
+            float wh;
+            int src;
+
+            if (len < 1.0E-5) { hx = 0.0; hz = 0.0; } else { hx /= len; hz /= len; }
+            dist = (double)(pkr_next_float(r) * 3.0f);
+            px = (double)sx + 0.5 + hx * dist; py = (double)sy + 0.5 - 0.25; pz = (double)sz + 0.5 + hz * dist;
+            ddx = px - ((double)sx + 0.5); ddy = py - ((double)sy + 0.5); ddz = pz - ((double)sz + 0.5);
+            /* PotentSulfurBlockEntity.canBeReachedByNoxiousGas, without the line of sight test: an empty block, within 3
+             * blocks of the source, over a water source */
+            if (pk_block_at(w, px, py, pz) == 0 && ddx * ddx + ddy * ddy + ddz * ddz <= 9.0 &&
+                pk_fluid_at(w, px, py - 1.0, pz, &wh, &src) == FL_WATER && src) {
+                pk_emit_simple(e, w, PKP_NOXIOUS_GAS, px, py, pz, 0.0, 0.0, 0.0);
+            }
+        }
+        break;
+    case PKK_GEYSER_ERUPTION: {         /* GeyserEruptionParticle.tick */
+        PkOpts base, poof, plume;
+        int i;
+
+        pk_base_tick(w, p);
+        pko_init(&base); base.water_blocks = p->i0; base.burst = 1.5f;
+        pko_init(&poof); poof.water_blocks = p->i0; poof.burst = 2.0f;
+        pko_init(&plume); plume.water_blocks = p->i0;
+        if (p->age % 2 == 0) for (i = 0; i < 2; i++) pk_emit_ex(e, w, PKP_GEYSER_BASE, &base, p->x, p->y, p->z, p->xs, p->ys, p->zs);
+        for (i = 0; i < p->i0 + 2; i++) pk_emit_ex(e, w, PKP_GEYSER_PLUME, &plume, p->x, p->y, p->z, p->xs, p->ys, p->zs);
+        if (p->age % 10 == 0) for (i = 0; i < 20; i++) pk_emit_ex(e, w, PKP_GEYSER_POOF, &poof, p->x, p->y, p->z, p->xs, p->ys, p->zs);
+        break;
+    }
+    case PKK_GEYSER_PLUME: {            /* GeyserPlumeParticle.tick */
+        double lin, expo;
+
+        pk_base_tick(w, p);
+        if (!p->i1 && (p->yd < 0.0 || p->y > p->yend || p->y == p->yo)) {
+            if (p->age + 5 < p->lifetime) p->lifetime = p->age + 5;
+            p->friction = 0.0f;
+            p->i1 = 1;
+        }
+        lin = (p->y - p->ys) / (p->yend - p->ys);
+        lin = lin < 0.0 ? 0.0 : lin > 1.0 ? 1.0 : lin;
+        expo = pow(lin, 3.0);
+        p->gravity = p->f0 * (float)expo * 0.12f;
+        p->xd = lin * (double)p->f1;
+        p->zd = lin * (double)p->f2;
+        pk_sprite_from_age(p, e);
+        p->quad_size = p->f3 + (float)(lin * (double)(p->fade[0] - p->f3));
+        break;
+    }
+    case PKK_SULFUR_BUBBLE: {           /* SulfurBubbleParticle.tick */
+        float prog, wh, t;
+        int src;
+
+        pk_base_tick(w, p);
+        if (!p->removed && !(pk_fluid_at(w, p->x, p->y, p->z, &wh, &src) == FL_WATER && src)) p->removed = 1;
+        if (!p->removed && p->y >= p->yend) p->removed = 1;
+        if (!p->removed && p->y <= p->yprev) p->removed = 1;
+        t = pkr_next_float(&p->rnd) * 0.003f;
+        t = t * (pkr_next_bool(&p->rnd) ? 1.0f : -1.0f);
+        p->xd = p->xd + (double)t * 0.5;
+        t = pkr_next_float(&p->rnd) * 0.003f;
+        t = t * (pkr_next_bool(&p->rnd) ? 1.0f : -1.0f);
+        p->zd = p->zd + (double)t * 0.5;
+        pk_move(w, p, p->xd, 0.0, p->zd);
+        prog = (float)((p->y - p->ys) / (p->yend - p->ys));
+        p->quad_size = p->f0 + prog * (0.15f - p->f0);
+        p->yprev = p->y;
+        break;
+    }
+    case PKK_FLY_STRAIGHT:              /* FlyStraightTowardsParticle.tick */
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime) {
+            p->removed = 1;
+        } else {
+            float n = (float)p->age / (float)p->lifetime, pa = 1.0f - n;
+            uint32_t c0 = (uint32_t)p->i0, c1 = (uint32_t)p->i1;
+            int ch[4], k;
+
+            p->x = p->xs + p->xd * (double)pa;
+            p->y = p->ys + p->yd * (double)pa;
+            p->z = p->zs + p->zd * (double)pa;
+            for (k = 0; k < 4; k++) {         /* ARGB.srgbLerp: a, r, g, b */
+                int a0 = (int)((c0 >> (24 - 8 * k)) & 255U), a1 = (int)((c1 >> (24 - 8 * k)) & 255U);
+
+                ch[k] = a0 + (int)floorf(n * (float)(a1 - a0));
+            }
+            p->r = (float)ch[1] / 255.0f; p->g = (float)ch[2] / 255.0f; p->b = (float)ch[3] / 255.0f;
+            p->alpha = (float)ch[0] / 255.0f;
+        }
+        break;
+    case PKK_VIBRATION: case PKK_TRAIL:         /* VibrationSignalParticle.tick, TrailParticle.tick */
+        p->xo = p->x; p->yo = p->y; p->zo = p->z;
+        if (p->age++ >= p->lifetime || (p->kind == PKK_VIBRATION && !p->i0)) {
+            p->removed = 1;
+        } else {
+            int remaining = p->lifetime - p->age;
+
+            if (remaining <= 0) {               /* the divisor of the vanilla lerp is zero here: land on the target */
+                p->x = p->xs; p->y = p->ys; p->z = p->zs;
+            } else {
+                double al = 1.0 / (double)remaining;
+
+                p->x = p->x + al * (p->xs - p->x);
+                p->y = p->y + al * (p->ys - p->y);
+                p->z = p->z + al * (p->zs - p->z);
+            }
+            if (p->kind == PKK_VIBRATION) {
+                double dx = p->x - p->xs, dy = p->y - p->ys, dz = p->z - p->zs;
+
+                p->f1 = p->f0; p->f0 = (float)atan2(dx, dz);
+                p->f3 = p->f2; p->f2 = (float)atan2(dy, sqrt(dx * dx + dz * dz));
+            }
+        }
+        break;
     default:
         pk_base_tick(w, p);
         break;
@@ -21230,7 +21506,52 @@ static int pk_parse_opts(int type, const uint8_t *data, size_t len, int protocol
         o->item = item.present ? item.item_id : 0;
         return 1;
     }
-    default: return 1;      /* vibration, trail, geyser: no provider here, the packet is still valid */
+    case PKO_GEYSER:
+        if (!mc_reader_i32(&r, &iv)) return 0;
+        o->water_blocks = iv;
+        return 1;
+    case PKO_GEYSER_BASE:
+        if (!mc_reader_i32(&r, &iv) || !mc_reader_float(&r, &fv)) return 0;
+        o->water_blocks = iv; o->burst = fv;
+        return 1;
+    case PKO_TRAIL: {       /* TrailParticleOption.STREAM_CODEC: Vec3, INT colour, VAR_INT duration */
+        double c[3];
+        int k;
+
+        for (k = 0; k < 3; k++) if (!mc_reader_double(&r, &c[k])) return 0;
+        if (!mc_reader_i32(&r, &iv)) return 0;
+        o->argb = 0xFF000000U | (uint32_t)iv;
+        for (k = 0; k < 3; k++) o->target[k] = c[k];
+        if (protocol >= 769) {
+            int32_t dur;
+
+            if (!mc_reader_varint(&r, &dur)) return 0;
+            o->duration = dur;
+        } else {
+            o->duration = 20;
+        }
+        return 1;
+    }
+    case PKO_VIBRATION: {   /* VibrationParticleOption.STREAM_CODEC: PositionSource (block position or entity), VAR_INT ticks */
+        int32_t kind, ticks;
+
+        if (!mc_reader_varint(&r, &kind)) return 0;
+        if (kind == 0) {
+            McPosition pos;
+
+            if (!mc_reader_position(&r, protocol, &pos)) return 0;
+            o->has_target = 1;
+            o->target[0] = (double)pos.x + 0.5; o->target[1] = (double)pos.y + 0.5; o->target[2] = (double)pos.z + 0.5;
+        } else {            /* an entity source: the id and the y offset; the position is unknown here, the particle ends */
+            int32_t ent;
+
+            if (!mc_reader_varint(&r, &ent) || !mc_reader_float(&r, &fv)) return 0;
+        }
+        if (!mc_reader_varint(&r, &ticks)) return 0;
+        o->duration = ticks;
+        return 1;
+    }
+    default: return 1;
     }
 }
 

@@ -1160,6 +1160,61 @@ static void dust_particle_options_are_versioned(void)
     }
 }
 
+/* 26.3 (and 26.2) world particles whose options used to be skipped as empty: the geyser family (an INT of
+ * water blocks, and for geyser_base / geyser_poof a FLOAT burst impulse), trail (Vec3, INT colour, VAR_INT
+ * duration: TrailParticleOption.STREAM_CODEC) and vibration (block position source). Every one must decode
+ * strictly with the options measured, so the packet that follows them does not desync. */
+static void geyser_trail_and_vibration_options_are_measured(void)
+{
+    static const int protocols[] = {777};
+    for (size_t index = 0U; index < sizeof(protocols) / sizeof(protocols[0]); ++index) {
+        const int protocol = protocols[index];
+        for (int kind = 0; kind < 5; ++kind) {
+            /* ids of the 26.3 registry: geyser 7, geyser_base 8, geyser_poof 9, geyser_plume 10, trail 59 (26.2: 58),
+             * vibration 58 (26.2: 57) */
+            const int32_t id = kind == 0 ? 7 : kind == 1 ? 8 : kind == 2 ? 10 : kind == 3 ? (protocol == 777 ? 59 : 58)
+                : (protocol == 777 ? 58 : 57);
+            unsigned char data_storage[64];
+            McPacket data;
+            mc_packet_init(&data, data_storage, sizeof(data_storage));
+            if (kind == 0 || kind == 2) assert(mc_packet_i32(&data, 12));
+            if (kind == 1) { assert(mc_packet_i32(&data, 12)); assert(mc_packet_float(&data, 0.75F)); }
+            if (kind == 3) {
+                assert(mc_packet_double(&data, 1.5)); assert(mc_packet_double(&data, 70.0)); assert(mc_packet_double(&data, -2.5));
+                assert(mc_packet_i32(&data, 0x00ff8000)); assert(mc_packet_varint(&data, 300));
+            }
+            if (kind == 4) {
+                assert(mc_packet_varint(&data, 0));              /* PositionSource: block */
+                assert(mc_packet_position(&data, protocol, (McPosition){10, 64, -3}));
+                assert(mc_packet_varint(&data, 40));             /* arrival in ticks */
+            }
+            unsigned char storage[160];
+            McPacket packet;
+            mc_packet_init(&packet, storage, sizeof(storage));
+            build_particle_with_data(&packet, protocol, id, &data);
+            assert(!packet.failed && !data.failed);
+            McReader reader;
+            McClientboundWorldParticles decoded = {0};
+            mc_reader_init_mode(&reader, packet.data, packet.length, MC_DECODE_STRICT, NULL);
+            assert(mc_reader_clientbound_world_particles(&reader, protocol, &decoded));
+            assert(mc_reader_finish(&reader));
+            assert(decoded.particle_id == id);
+            assert(decoded.particle_data.size == data.length);
+            assert(decoded.count == 1);
+            /* the same packet with the options cut short must not decode */
+            if (data.length > 1U) {
+                unsigned char cut_storage[160];
+                McPacket cut;
+                mc_packet_init(&cut, cut_storage, sizeof(cut_storage));
+                build_particle_with_data(&cut, protocol, id, &(McPacket){.data = data.data, .length = data.length - 1U});
+                mc_reader_init_mode(&reader, cut.data, cut.length, MC_DECODE_STRICT, NULL);
+                memset(&decoded, 0, sizeof(decoded));
+                assert(!mc_reader_clientbound_world_particles(&reader, protocol, &decoded) || !mc_reader_finish(&reader));
+            }
+        }
+    }
+}
+
 static void clientbound_entity_lifecycle_is_versioned(void)
 {
     size_t protocol_count = 0U;
@@ -2932,6 +2987,7 @@ int main(int argc, char **argv)
     clientbound_respawns_are_versioned();
     clientbound_entity_lifecycle_is_versioned();
     dust_particle_options_are_versioned();
+    geyser_trail_and_vibration_options_are_measured();
     entity_equipment_bodies_are_versioned();
     entity_hand_use_metadata_is_versioned();
     movement_and_hotbar_bodies_match_node();
