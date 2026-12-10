@@ -81,9 +81,51 @@ static void test_overlay(void)
     check(fx_creeper_flash(0.75f) == 0.75f && fx_creeper_flash(0.85f) == 0.0f && fx_creeper_flash(1.0f) == 0.0f, "creeper flash 0.75");
 }
 
+/* FlameFeatureRenderer.prepare: a layer per 0.45 blocks of height / (width * 1.4), narrowing by 0.9, 0.03 deeper */
+static void test_flame(void)
+{
+    EmSprite f0 = {"a", 0.0f, 0.0f, 0.1f, 0.1f}, f1 = {"b", 0.2f, 0.2f, 0.3f, 0.3f};
+    double q[16][4][5], pos[3] = {10.0, 64.0, -5.0};
+    int n = fx_flame_quads(0.6f, 1.95f, 0.0f, pos, &f0, &f1, q, 16);
+    float s = 0.6f * 1.4f;
+
+    check(n == 6, "a zombie sized flame has 6 layers (1.95 / 0.84 = 2.32, minus 0.45 until it is not positive)");
+    check(fx_flame_quads(0.6f, 0.4f, 0.0f, pos, &f0, &f1, q, 16) == 2, "a 0.4 high entity has two layers (0.476 then 0.026)");
+    n = fx_flame_quads(0.6f, 1.95f, 0.0f, pos, &f0, &f1, q, 16);
+    /* camera yaw 0: the quads face +z... Ry(PI) turns local +z to world -z (toward a camera looking along +z), x flips */
+    check_near((float)q[0][0][0], (float)(10.0 + (double)s * 0.5), 1e-5f, "layer 0 corner 0 x", 0);
+    check_near((float)q[0][1][0], (float)(10.0 - (double)s * 0.5), 1e-5f, "layer 0 corner 1 x", 0);
+    check_near((float)q[0][0][1], 64.0f, 1e-5f, "layer 0 bottom", 0);
+    check_near((float)q[0][2][1], (float)(64.0 + (double)s * 1.4), 1e-5f, "layer 0 top", 0);
+    check_near((float)q[0][0][2], (float)(-5.0 - (double)s * (double)(0.3f - 2 * 0.02f)), 1e-5f, "layer 0 z toward the camera", 0);
+    check_near((float)q[1][0][1], (float)(64.0 + (double)s * 0.45), 1e-5f, "layer 1 is 0.45 higher", 0);
+    check_near((float)q[1][1][0], (float)(10.0 - (double)s * 0.45), 1e-5f, "layer 1 half width is 0.45", 0);
+    check_near((float)q[1][0][2], (float)(-5.0 - (double)s * (double)(0.3f - 2 * 0.02f - 0.03f)), 1e-5f, "layer 1 is 0.03 further", 0);
+    check(q[0][0][3] == (double)f0.u1 || q[0][0][3] == (double)f0.u0, "layer 0 uses fire_0");
+    check(q[1][0][3] == (double)f1.u1 || q[1][0][3] == (double)f1.u0, "layer 1 uses fire_1");
+    check(q[0][0][3] == (double)f0.u0 && q[2][0][3] == (double)f0.u1, "the u is swapped on layers 0 and 1, not on 2 and 3");
+}
+
+static void test_fire_flags(void)
+{
+    unsigned char pk[16];
+
+    fx_on_packet(50, pk, 0);
+    check(fx_flags(7) == 0, "unknown entity has no flags");
+    pk[0] = 7; pk[1] = 0; pk[2] = 0; pk[3] = 0x01; pk[4] = 0xFF;   /* entity 7, index 0, type byte, value 1, end */
+    fx_on_packet(101, pk, 5);
+    check(fx_flags(7) == 1 && fx_displays_fire(7, 154), "on fire flag of a zombie");
+    check(!fx_displays_fire(7, 14) && !fx_displays_fire(7, 58) && !fx_displays_fire(7, 150), "blaze, ghast and wither skeleton are fire immune");
+    pk[0] = 1; pk[1] = 7;
+    fx_on_packet(78, pk, 2);
+    check(fx_flags(7) == 0, "removal drops the flags");
+}
+
 int main(void)
 {
     test_bob_fixture();
+    test_flame();
+    test_fire_flags();
     test_overlay();
     if (failures != 0) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     puts("high feedback tests passed");

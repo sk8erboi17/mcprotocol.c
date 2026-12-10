@@ -5738,6 +5738,30 @@ static void hh_draw(const HHandIn *in, const int item_id[2], const HHandsView *v
     }
 }
 
+/* ScreenEffectRenderer.submitFire: two fire_1 quads of 1 x 1 at z = -0.5, moved (+-0.24, -0.3) and turned
+ * +-10 degrees about Y, colour 0xE5FFFFFF, in the hand projection (fov 70). Drawn over the hands, with no bob. */
+static void hh_fire_draw(const HHandsView *v)
+{
+    Sprite *sp = get_sprite(hud_mesher, "block/fire_1");
+    float th = tanf(35.0f * 0.017453292f);
+    int side, k;
+
+    if (sp == NULL) return;
+    for (side = 0; side < 2; side++) {
+        float tx = side == 0 ? 0.24f : -0.24f, ang = (side == 0 ? -1.0f : 1.0f) * (float)(3.14159265358979323846 / 18.0);
+        float c = cosf(ang), s = sinf(ang);
+        static const float cx[4] = {-0.5f, 0.5f, 0.5f, -0.5f}, cy[4] = {-0.5f, -0.5f, 0.5f, 0.5f};
+        const float cu[4] = {sp->u1, sp->u0, sp->u0, sp->u1}, cv[4] = {sp->v1, sp->v1, sp->v0, sp->v0};
+
+        for (k = 0; k < 4; k++) {
+            float x = cx[k] * c + -0.5f * s + tx, y = cy[k] - 0.3f, z = -cx[k] * s + -0.5f * c, zc = -z;
+
+            hud_vert((x / (zc * th * v->aspect) * 0.5f + 0.5f) * (float)v->gw, (0.5f - y / (zc * th) * 0.5f) * (float)v->gh, 0.0f, cu[k], cv[k],
+                0xE5FFFFFFU);
+        }
+    }
+}
+
 /* ===== HUD HANDS END ===== */
 
 /* ===== HUD CHAT BEGIN ===== */
@@ -7215,6 +7239,7 @@ typedef struct {
     McPlayerVitals vit;
     uint32_t flags;          /* McPlayerState.flags */
     int draw_hands;
+    int fire;                    /* ScreenEffectRenderer.submitFire: the local player burns in first person */
     HHandIn hand_in;
     int hand_item[2];
     HHandsView hand_view;
@@ -7562,6 +7587,13 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
     hud_mesher = m;
     hud_batch = main;
     if (inv == NULL || !f->show_hud) {
+        if (f->fire) {
+            HHandsView hv = f->hand_view;
+
+            hv.gw = gw; hv.gh = gh;
+            hv.aspect = (float)f->w / (float)f->h;
+            hh_fire_draw(&hv);
+        }
         if (f->f3_left != NULL && f->f3_right != NULL) {
             int k;
 
@@ -7580,6 +7612,13 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
         hv.gw = gw; hv.gh = gh;
         hv.aspect = (float)f->w / (float)f->h;
         hh_draw(&f->hand_in, f->hand_item, &hv);
+    }
+    if (f->fire) {
+        HHandsView hv = f->hand_view;
+
+        hv.gw = gw; hv.gh = gh;
+        hv.aspect = (float)f->w / (float)f->h;
+        hh_fire_draw(&hv);
     }
     start = main->n;
     (void)start;
@@ -15367,6 +15406,31 @@ static int pj_water(void *ctx, int x, int y, int z)
     return r;
 }
 
+/* EmFluidFn: 1 when the cell holds lava, 0 when not, -1 when the mesher is busy */
+static int fx_lava_cell(void *ctx, int x, int y, int z)
+{
+    const PjWorld *w = (const PjWorld *)ctx;
+    int st = mc_world_get_block(w->world, x, y, z), r;
+    BakedState *bs;
+
+    if (st <= 0) return 0;
+    if (pthread_mutex_trylock(&w->mesher->lock) != 0) return -1;
+    bs = state_get(w->mesher, st);
+    r = bs != NULL && bs->fluid == 2;
+    pthread_mutex_unlock(&w->mesher->lock);
+    return r;
+}
+
+/* Camera.getFluidInCamera == LAVA: lava in the camera's block with the camera below its surface (a source is 8/9
+ * high, lava above makes it full; the height of flowing lava is not read) */
+static int fx_camera_in_lava(EmFluidFn fn, void *ctx, double x, double y, double z)
+{
+    int bx = (int)floor(x), by = (int)floor(y), bz = (int)floor(z), here = fn(ctx, bx, by, bz);
+
+    if (here <= 0) return here;
+    return fn(ctx, bx, by + 1, bz) == 1 || y < (double)by + 8.0 / 9.0;
+}
+
 /* a full opaque cube (the shadow code's test): what stops a projectile */
 static int pj_solid(void *ctx, int x, int y, int z)
 {
@@ -15466,6 +15530,134 @@ static float fx_death_fov_div(int deathTime, float partial)
 
     if (duration > 20.0f) duration = 20.0f;
     return (1.0f - 500.0f / (duration + 500.0f)) * 2.0f + 1.0f;
+}
+
+/* ---- Entity.DATA_SHARED_FLAGS_ID (index 0) of every entity, whatever its renderer ---- */
+
+#define FX_MAX_ENTS 2048
+static struct { int32_t id; uint8_t flags; } fx_ent[FX_MAX_ENTS];
+static int fx_nent;
+
+static int fx_flags(int32_t id)
+{
+    int i;
+
+    for (i = 0; i < fx_nent; i++) if (fx_ent[i].id == id) return fx_ent[i].flags;
+    return 0;
+}
+
+static void fx_set_flags(int32_t id, uint8_t flags)
+{
+    int i;
+
+    for (i = 0; i < fx_nent; i++) if (fx_ent[i].id == id) { fx_ent[i].flags = flags; return; }
+    if (fx_nent < FX_MAX_ENTS) { fx_ent[fx_nent].id = id; fx_ent[fx_nent].flags = flags; fx_nent++; }
+}
+
+/* the play packets: login clears, add_entity resets, remove_entities drops, set_entity_data carries the flags
+ * (entries are sent in index order, so index 0 is the first one when it is there; its type is BYTE = 0) */
+static void fx_on_packet(int32_t id, const unsigned char *payload, size_t size)
+{
+    const uint8_t *p = payload, *end = payload + size;
+    int32_t eid = 0, n = 0, k, i, type = 0;
+
+    switch (id) {
+    case 50:
+        fx_nent = 0;
+        break;
+    case 1:
+        if (pm_read_varint(&p, end, &eid)) fx_set_flags(eid, 0);
+        break;
+    case 78:
+        if (!pm_read_varint(&p, end, &n)) break;
+        for (k = 0; k < n; k++) {
+            if (!pm_read_varint(&p, end, &eid)) break;
+            for (i = 0; i < fx_nent; i++) if (fx_ent[i].id == eid) { fx_ent[i] = fx_ent[--fx_nent]; break; }
+        }
+        break;
+    case 101:
+        if (pm_read_varint(&p, end, &eid) && end - p >= 2 && p[0] == 0 && (p++, pm_read_varint(&p, end, &type)) && type == 0 && p < end) {
+            fx_set_flags(eid, p[0]);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* EntityType.fireImmune (the types built with .fireImmune()); Entity.isOnFire is false for them on the client too */
+static int fx_fire_immune(int32_t type)
+{
+    switch (type) {
+    case 3: case 14: case 44: case 46: case 58: case 81: case 115: case 132: case 136: case 142: case 146: case 149:
+    case 150: case 153: case 158:
+        return 1;   /* area_effect_cloud blaze ender_dragon end_crystal ghast magma_cube shulker strider tnt vex warden wither
+                     * wither_skeleton zoglin zombified_piglin */
+    default:
+        return 0;
+    }
+}
+
+/* Entity.displayFireAnimation: the shared on-fire flag of a type that burns (a spectator never shows it) */
+static int fx_displays_fire(int32_t id, int32_t type)
+{
+    return (fx_flags(id) & 1) != 0 && !fx_fire_immune(type);
+}
+
+/* FlameFeatureRenderer: the flame of a burning entity as camera facing quads, one pair of sprites (fire_0, fire_1
+ * of the block atlas) per 0.45 blocks of height, each narrower (x0.9) and 0.03 further from the camera. pos is the
+ * entity's feet, width and height its bounding box, camYaw the camera's yaw in radians (the twist of the camera
+ * orientation around Y is Ry(PI - yaw)). The quads are lit with block light 15. Returns the quad count. */
+static int fx_flame_quads(float width, float height, float camYaw, const double pos[3], const EmSprite *f0, const EmSprite *f1,
+    double out[][4][5], int max)
+{
+    float s = width * 1.4f, r = 0.5f, h = height / s, yo = 0.0f, zo = 0.0f;
+    float th = 3.14159265358979323846f - camYaw, c = cosf(th), sn = sinf(th), tz = 0.3f - (float)(int)h * 0.02f;
+    int ss, n = 0, k;
+
+    for (ss = 0; h > 0.0f && n < max; ss++) {
+        const EmSprite *tex = ss % 2 == 0 ? f0 : f1;
+        float u0 = tex->u0, v0 = tex->v0, u1 = tex->u1, v1 = tex->v1;
+        float lx[4], ly[4], lu[4], lv[4];
+
+        if (ss / 2 % 2 == 0) { float tmp = u1; u1 = u0; u0 = tmp; }
+        lx[0] = -r; ly[0] = 0.0f - yo; lu[0] = u1; lv[0] = v1;
+        lx[1] = r;  ly[1] = 0.0f - yo; lu[1] = u0; lv[1] = v1;
+        lx[2] = r;  ly[2] = 1.4f - yo; lu[2] = u0; lv[2] = v0;
+        lx[3] = -r; ly[3] = 1.4f - yo; lu[3] = u1; lv[3] = v0;
+        for (k = 0; k < 4; k++) {
+            float z = zo + tz;
+
+            out[n][k][0] = pos[0] + (double)(s * (lx[k] * c + z * sn));
+            out[n][k][1] = pos[1] + (double)(s * ly[k]);
+            out[n][k][2] = pos[2] + (double)(s * (-lx[k] * sn + z * c));
+            out[n][k][3] = (double)lu[k];
+            out[n][k][4] = (double)lv[k];
+        }
+        n++;
+        h -= 0.45f;
+        yo -= 0.45f;
+        r *= 0.9f;
+        zo -= 0.03f;
+    }
+    return n;
+}
+
+static void fx_emit_flame(HVertexBuf *buf, float width, float height, float camYaw, const double pos[3], const EmSprite *f0,
+    const EmSprite *f1, int sky)
+{
+    double q[16][4][5];
+    int n = fx_flame_quads(width, height, camYaw, pos, f0, f1, q, 16), i, k;
+
+    for (i = 0; i < n; i++) {
+        HVertex vt[4];
+
+        for (k = 0; k < 4; k++) {
+            hv_set(buf, &vt[k], q[i][k][0], q[i][k][1], q[i][k][2], (float)q[i][k][3], (float)q[i][k][4], 255.0f, 255.0f, 255.0f, 255,
+                (float)(sky * 17), 255.0f);
+        }
+        vbuf_push(buf, vt);
+    }
 }
 
 /* Particle hook: the particle system (another module) takes these hints; until it is linked in they are dropped.
@@ -16575,6 +16767,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     [self hcPacket:id payload:payload size:size];
     pm_on_packet(&pm, id, payload, size);
     em_on_packet(&em_ctx, id, payload, size);
+    fx_on_packet(id, payload, size);
     sk_on_packet(&skw, id, payload, size);
     switch (id) {
     case PKT_LOGIN: {
@@ -17761,7 +17954,18 @@ static int cmp_far_first(const void *a, const void *b)
      * the environmental and the render distance fog */
     {
         float wv = sk_water_vision(underwater, skWaterTime), darkness, range = skw.flat ? 1.0f : 32.0f;
-        int lava = (b.flags & MC_PLAYER_FLAG_IN_LAVA) != 0U && !underwater;
+        int lava;
+
+        {
+            static int lavaLast;
+            PjWorld lw;
+            int lr;
+
+            lw.world = mc_session_world(session); lw.mesher = mesher;
+            lr = fx_camera_in_lava(fx_lava_cell, &lw, ex, ey, ez);
+            if (lr >= 0) lavaLast = lr;   /* -1: the mesher was busy, keep the last answer */
+            lava = lavaLast && !underwater;
+        }
 
         if (lava) {
             sk_rgb24(-6743808, skFogRgb);
@@ -18050,6 +18254,50 @@ static int cmp_far_first(const void *a, const void *b)
                     &psky, &pblk);
                 em_emit_entity(&tmp, &itm, &em_ctx, &em_sprites, mesher, me, (float)partial, pos, (int)psky, (int)pblk);
                 entsDrawn++;
+            }
+            {
+                /* EntityRenderDispatcher.render: the flame of every entity that displays the fire animation */
+                const EmSprite *fs0 = NULL, *fs1 = NULL;
+                int any = 0, k2;
+
+                for (k2 = 0; k2 < entityCount && !any; k2++) any = (fx_flags(entityIds[k2]) & 1) != 0;
+                any = any || (pm.hasLocal && pm.perspective != 0 && (fx_flags(localEntityId) & 1) != 0);
+                if (any) {
+                    fs0 = em_sprite(&em_sprites, mesher, "block/fire_0");
+                    fs1 = em_sprite(&em_sprites, mesher, "block/fire_1");
+                }
+                for (k2 = 0; fs0 != NULL && fs1 != NULL && k2 < entityCount; k2++) {
+                    McEntityState fes;
+                    double fpos[3];
+                    const EmEnt *fme;
+                    const PmEnt *fpe;
+
+                    if ((fx_flags(entityIds[k2]) & 1) == 0 || tmp.count + 400U > capVerts) continue;
+                    if (!mc_world_entity_state(world, entityIds[k2], &fes) || !fes.alive || fx_fire_immune(fes.type_id)) continue;
+                    fme = em_has_model(fes.type_id) ? em_find(&em_ctx, entityIds[k2]) : NULL;
+                    fpe = fes.type_id == PM_PLAYER_TYPE ? pm_find(&pm, entityIds[k2]) : NULL;
+                    if (fme != NULL && fme->a.init) {
+                        fpos[0] = pm_lerpd(partial, fme->a.xo, fme->a.x); fpos[1] = pm_lerpd(partial, fme->a.yo, fme->a.y);
+                        fpos[2] = pm_lerpd(partial, fme->a.zo, fme->a.z);
+                    } else if (fpe != NULL && fpe->a.init) {
+                        fpos[0] = pm_lerpd(partial, fpe->a.xo, fpe->a.x); fpos[1] = pm_lerpd(partial, fpe->a.yo, fpe->a.y);
+                        fpos[2] = pm_lerpd(partial, fpe->a.zo, fpe->a.z);
+                    } else {
+                        int q3;
+
+                        for (q3 = 0; q3 < 3; q3++) fpos[q3] = entTrack[k2].prev[q3] + (entTrack[k2].cur[q3] - entTrack[k2].prev[q3]) * partial;
+                    }
+                    if (fabs(fpos[0] - ex) > 60.0 || fabs(fpos[1] - ey) > 60.0 || fabs(fpos[2] - ez) > 60.0) continue;
+                    psky = 15; pblk = 0;
+                    mc_world_light(world, (int32_t)floor(fpos[0]), (int32_t)floor(fpos[1] + (double)fes.height * 0.85), (int32_t)floor(fpos[2]), &psky, &pblk);
+                    fx_emit_flame(&tmp, fes.width, fes.height, fyaw, fpos, fs0, fs1, (int)psky);
+                }
+                if (fs0 != NULL && fs1 != NULL && pm.hasLocal && pm.perspective != 0 && gotPosition && (fx_flags(localEntityId) & 1) != 0 &&
+                        tmp.count + 400U <= capVerts) {
+                    psky = 15; pblk = 0;
+                    mc_world_light(world, (int32_t)floor(playerPos[0]), (int32_t)floor(playerPos[1] + 1.5), (int32_t)floor(playerPos[2]), &psky, &pblk);
+                    fx_emit_flame(&tmp, 0.6f, (b.flags & MC_PLAYER_FLAG_CROUCHING) != 0U ? 1.5f : 1.8f, fyaw, playerPos, fs0, fs1, (int)psky);
+                }
             }
             for (k = 0; k < npj; k++) {
                 if (tmp.count + 400U > capVerts) break;
@@ -18524,6 +18772,7 @@ static int item_id_by_name(const char *name)
         mc_error_clear(&ierr);
     }
     f.draw_hands = f.show_hud && f.vit.game_mode != MC_GAME_MODE_SPECTATOR && pm.perspective == 0;
+    f.fire = pm.perspective == 0 && f.vit.game_mode != MC_GAME_MODE_SPECTATOR && fx_displays_fire(localEntityId, PM_PLAYER_TYPE) && gotPosition;
     if (showDebug) {
         McPlayerState pa = gotPosition ? prevState : curState, pb = curState;
         double pp = accumulator / 0.05;
