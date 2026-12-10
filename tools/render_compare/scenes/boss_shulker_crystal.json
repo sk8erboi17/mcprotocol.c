@@ -1,0 +1,23 @@
+{
+  "description": "Shulker (default and a red one) and an end crystal",
+  "setup": [
+    "difficulty easy",
+    "summon shulker {x-3}.5 {y} {z+5}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon shulker {x}.5 {y} {z+5}.5 {NoAI:1b,Color:14b,Rotation:[180f,0f]}",
+    "summon end_crystal {x+3}.5 {y} {z+5}.5"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": 10
+  },
+  "time": 6000,
+  "thresholds": {
+    "max_mae": 70,
+    "min_ssim": 0.1
+  }
+}

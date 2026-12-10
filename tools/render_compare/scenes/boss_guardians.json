@@ -1,0 +1,22 @@
+{
+  "description": "Guardian and elder guardian",
+  "setup": [
+    "difficulty easy",
+    "summon guardian {x-3}.5 {y+1} {z+7}.5 {NoAI:1b,Rotation:[180f,0f]}",
+    "summon elder_guardian {x+4}.5 {y+1} {z+9}.5 {NoAI:1b,Rotation:[180f,0f]}"
+  ],
+  "player": {
+    "pos": [
+      0,
+      0,
+      0
+    ],
+    "yaw": 0,
+    "pitch": 0
+  },
+  "time": 6000,
+  "thresholds": {
+    "max_mae": 70,
+    "min_ssim": 0.1
+  }
+}

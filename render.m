@@ -7205,6 +7205,7 @@ typedef struct {
     int drag_n, drag_type;   /* their number and the quickCraftingType (0 spread, 1 one each) */
     HudPreviewFn preview;    /* the player of the inventory screen, NULL when not drawn */
     void *preview_ctx;
+    const McClientState *cstate;   /* the boss bars */
 } HudFrame;
 
 typedef struct {
@@ -7525,6 +7526,52 @@ static int hud_active_layout(McInventory *inv, int screen_requested, int gw, int
 
 /* Builds the whole HUD: main is drawn with the atlas, cross with the inverting
  * blend of the crosshair. Positions are framebuffer pixels. */
+/* BossHealthOverlay.extractRenderState: the bars (182x5, a background then the progress width, a notched overlay on both) with the name
+ * centred above, stacked 19 apart from y 12 until a third of the screen height */
+static void hud_draw_boss_bars(const McClientState *st, int gw, int gh)
+{
+    static const char *const col[7] = {"pink", "blue", "red", "green", "yellow", "purple", "white"};
+    static const int notch[5] = {0, 6, 10, 12, 20};
+    size_t n, i;
+    int y = 12;
+
+    if (st == NULL) return;
+    n = mc_client_state_boss_bar_count(st);
+    for (i = 0; i < n; i++) {
+        McBossBar bar;
+        char name[96];
+        int x = gw / 2 - 91, width, pass;
+        float prog;
+
+        if (!mc_client_state_boss_bar_at(st, i, &bar)) continue;
+        prog = mc_client_state_boss_bar_progress(st, i);
+        width = (int)floorf(prog * 182.0f);
+        for (pass = 0; pass < 2; pass++) {
+            int w = pass == 0 ? 182 : width;
+            int c = bar.color >= 0 && bar.color < 7 ? (int)bar.color : 0;
+
+            if (w <= 0) continue;
+            snprintf(name, sizeof(name), "gui/sprites/boss_bar/%s_%s", col[c], pass == 0 ? "background" : "progress");
+            hud_blit_sub(name, (float)x, (float)y, (float)w, 5.0f, 0.0f, 0.0f, (float)w, 5.0f, 0xFFFFFFFFU);
+            if (bar.overlay > 0 && bar.overlay < 5) {
+                snprintf(name, sizeof(name), "gui/sprites/boss_bar/notched_%d_%s", notch[bar.overlay], pass == 0 ? "background" : "progress");
+                hud_blit_sub(name, (float)x, (float)y, (float)w, 5.0f, 0.0f, 0.0f, (float)w, 5.0f, 0xFFFFFFFFU);
+            }
+        }
+        if (bar.name != NULL) {
+            /* a translatable name ("entity.minecraft.wither") goes through the language file */
+            const char *shown = bar.name, *tr = strncmp(bar.name, "entity.", 7) == 0 || strncmp(bar.name, "block.", 6) == 0 ? hud_lang_get(bar.name) : NULL;
+            int tw;
+
+            if (tr != NULL) shown = tr;
+            tw = hud_text_width(shown);
+            hud_draw_text(gw / 2 - tw / 2, y - 9, shown, 0xFFFFFFFFU, 1);
+        }
+        y += 19;
+        if (y >= gh / 3) break;
+    }
+}
+
 static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFrame *f, HudResult *r)
 {
     McInventory *inv = f->inv;
@@ -7593,6 +7640,7 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
         r->screen_active = 1;
         hud_draw_container(f, r, inv, gw, gh);
     }
+    hud_draw_boss_bars(f->cstate, gw, gh);
     if (f->chat != NULL) hc_draw_all(f->chat, gw, gh);
     if (f->f3_left != NULL && f->f3_right != NULL) hf3_draw(f->f3_left, f->f3_right, gw, 1);
     for (i = 0; i < (int)main->n; i++) {
@@ -15433,7 +15481,7 @@ static int em_describe(const EmCtx *cx, const EmEnt *e, EmDesc *d)
         em_pass(d, "wither#main", "wither", tx, 1, 1, 1, 0);
         d->pass[0].mode = EMM_NORMAL;
         if (e->health <= 150.0f && e->health > 0.0f) {   /* WitherBoss.isPowered: half of the 300 health */
-            em_pass(d, "wither#armor", "wither", "entity/wither/wither_armor", 0.5f, 0.5f, 0.5f, 1);
+            em_pass(d, "wither#armor", "wither", "entity/wither/wither_armor", 0.35f, 0.35f, 0.35f, 1);
             d->pass[1].mode = EMM_SWIRL;
         }
         d->shadow = 1.0f; d->rot = EMR_WITHER; d->fullBlock = 1;
@@ -19382,7 +19430,31 @@ static int cmp_far_first(const void *a, const void *b)
             sk_fog_setup(&skNow, 0, 0.0f, skRainFog, opt.distance, &skFog);
         }
         darkness = sk_clampf((range + (-64.0f) - (float)ey) / range, 0.0f, 1.0f);
-        sk_fog_finish(skFogRgb, lava, darkness, 0.0f, underwater ? wv : 0.0f);
+        float bossDarkAmount = 0.0f;
+        {
+            /* GameRenderer.tick: bossOverlayWorldDarkening rises 0.05 per tick while a bar darkens the screen, falls 0.0125 */
+            static long bossTick = -1;
+            static float bossDark, bossDarkO;
+            McClientState *bst = session != NULL ? mc_session_state(session) : NULL;
+
+            if (bossTick < 0) bossTick = ticks;
+            while (bossTick < ticks) {
+                size_t bn = bst != NULL ? mc_client_state_boss_bar_count(bst) : 0U, bi;
+                int darken = 0;
+
+                for (bi = 0; bi < bn; bi++) {
+                    McBossBar bb;
+
+                    if (mc_client_state_boss_bar_at(bst, bi, &bb) && bb.darken_screen) darken = 1;
+                }
+                bossDarkO = bossDark;
+                if (darken) { bossDark += 0.05f; if (bossDark > 1.0f) bossDark = 1.0f; }
+                else if (bossDark > 0.0f) bossDark -= 0.0125f;
+                bossTick++;
+            }
+            bossDarkAmount = bossDarkO + (float)partial * (bossDark - bossDarkO);
+        }
+        sk_fog_finish(skFogRgb, lava, darkness, bossDarkAmount, underwater ? wv : 0.0f);
         /* the render distance fog is the same for every environment */
         {
             float rdb = (float)(opt.distance * 16), span = sk_clampf(rdb / 10.0f, 4.0f, 64.0f);
@@ -20153,6 +20225,7 @@ static int item_id_by_name(const char *name)
     f.screen = screenRequested;
     f.show_hud = !opt.no_hud && gotPosition;
     f.chat = &hcView;
+    f.cstate = session != NULL ? mc_session_state(session) : NULL;
     f.drag_slots = dragSlots; f.drag_n = dragOn ? dragN : 0; f.drag_type = dragType;
     f.tick = ticks;
     f.inv = inv;
