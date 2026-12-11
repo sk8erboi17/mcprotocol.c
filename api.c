@@ -105494,7 +105494,7 @@ static bool mc777_wi_send_action(McInventory *inventory, int32_t action,
 /* ServerboundPunchPacket.INSTANCE (no body) */
 static bool mc777_wi_send_punch(McInventory *inventory, McError *error)
 {
-    unsigned char storage[1];
+    unsigned char storage[1] = {0};
     McPacket packet;
     mc_packet_init(&packet, storage, sizeof(storage));
     return mc777_wi_send(inventory, MC777_WI_SB_PUNCH, &packet, error);
@@ -114033,10 +114033,11 @@ bool mc_client_state_tab_style(const McClientState *state, const McUuid *id, McT
         style->display = (McBytes){player->component, player->component_size};
     } else {
         McNameTagStyle tag;
-        mc_client_state_name_tag_style(state, player->name, &tag);
-        style->team_color = tag.color;
-        style->prefix = tag.prefix;
-        style->suffix = tag.suffix;
+        if (mc_client_state_name_tag_style(state, player->name, &tag)) {
+            style->team_color = tag.color;
+            style->prefix = tag.prefix;
+            style->suffix = tag.suffix;
+        }
     }
     return true;
 }
