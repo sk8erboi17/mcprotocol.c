@@ -264,9 +264,10 @@ palette (26.3 has 35723 block states; 26.2 stays at 15 bits), and the
 11 `spear`). Both 776 and 777 fully validate `sulfur_cube_content`, including
 its nested ItemStackTemplate patch; there is no opaque item-component tail.
 
-With `minecraft-data` checked out next to this repository:
+With `minecraft-data` checked out next to this repository at the revision used by CI:
 
 ```sh
+git -C ../minecraft-data checkout b0ea64dbe0a6962e2880392df2cebc685a71cc94
 make generate
 make generate-check
 make test

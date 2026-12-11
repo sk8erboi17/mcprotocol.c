@@ -5,6 +5,7 @@
   "description": "Reproducible mcprotocol.c and node-minecraft-protocol benchmark",
   "license": "MIT",
   "dependencies": {
+    "minecraft-data": "3.117.0",
     "minecraft-protocol": "1.68.0"
   }
 }

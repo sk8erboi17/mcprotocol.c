@@ -41,6 +41,12 @@ function varint (value) {
   return Buffer.from(bytes)
 }
 
+function handId (hand) {
+  if (hand === 'main_hand') return 0
+  if (hand === 'off_hand') return 1
+  return hand ?? 0
+}
+
 function project (entry, params) {
   switch (entry.expected.kind) {
     case 'movement':
@@ -73,7 +79,7 @@ function project (entry, params) {
     case 'arm_animation':
       return {
         kind: 'arm_animation', entity_id: params.entityId ?? 0,
-        hand: params.hand ?? 0
+        hand: handId(params.hand)
       }
     case 'client_command': {
       const actions = { perform_respawn: 0, request_stats: 1,
@@ -126,11 +132,11 @@ function project (entry, params) {
       return {
         kind: 'block_place', x: params.location.x, y: params.location.y,
         z: params.location.z, direction: params.direction,
-        hand: params.hand ?? 0, sequence: params.sequence ?? 0
+        hand: handId(params.hand), sequence: params.sequence ?? 0
       }
     case 'use_item':
       return {
-        kind: 'use_item', hand: params.hand, sequence: params.sequence ?? 0,
+        kind: 'use_item', hand: handId(params.hand), sequence: params.sequence ?? 0,
         yaw: params.rotation?.x ?? 0, pitch: params.rotation?.y ?? 0
       }
     case 'server_position':
@@ -158,6 +164,15 @@ function project (entry, params) {
         on_ground: params.onGround ?? false
       }
     case 'entity_teleport':
+      if (entry.protocol >= 768) {
+        return {
+          kind: 'entity_teleport', entity_id: params.entityId,
+          x: params.x, y: params.y, z: params.z,
+          delta_x: params.dx, delta_y: params.dy, delta_z: params.dz,
+          yaw: params.yaw, pitch: params.pitch,
+          relative_flags: params.flags._value, on_ground: params.onGround
+        }
+      }
       return {
         kind: 'entity_teleport', entity_id: params.entityId,
         x: entry.protocol <= 47 ? params.x / 32 : params.x,

@@ -36,6 +36,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: PrismarineJS/minecraft-data
+          # Matches the source hashes in generated/mc_protocol_776.json.
+          ref: b0ea64dbe0a6962e2880392df2cebc685a71cc94
           path: minecraft-data
       - name: Deterministic embedded generation
         run: make generate-check MINECRAFT_DATA_ROOT=./minecraft-data
