@@ -61,7 +61,7 @@ MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-session test-session-transfer test-session-wire session-oracle-check \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics live-equip render-compare \
-	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check remote-oracle-check live-entity live-remote live-place place-oracle-check live-state state-oracle-check \
+	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check remote-oracle-check live-entity live-remote live-place place-oracle-check live-state state-oracle-check live-join-remote \
 	fuzz-build fuzz-smoke check high high-data test-high
 
 all: libmcprotocol.a
@@ -409,6 +409,20 @@ live-remote: build/remote_live
 		status=$$?; \
 		$(PYTHON) tools/live/local_server.py --port $(REMOTE_LIVE_PORT) --dir $(REMOTE_LIVE_DIR) stop; \
 		exit $$status
+
+# Optional session join and chat smoke test. Override JOIN_HOST for a remote server.
+#   make live-join-remote JOIN_ARGS="--host localhost --user JoinTest --send /list"
+JOIN_HOST ?= localhost
+JOIN_PORT ?= 25565
+JOIN_ARGS ?= --host $(JOIN_HOST) --port $(JOIN_PORT)
+
+build/remote_join_live: tools/live/remote_join_live.c api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. \
+		tools/live/remote_join_live.c api.c -lz -lm -o $@
+
+live-join-remote: build/remote_join_live
+	@./build/remote_join_live $(JOIN_ARGS)
 
 # Regenerates the block placement oracle fixture from Mojang's code and
 # compares it with the committed one (needs Java and the 26.3 classpath; not
