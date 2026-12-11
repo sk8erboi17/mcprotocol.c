@@ -55976,9 +55976,9 @@ static void mc777_ent_push_pair(McWorld *world, size_t pusher_index, McLocalPlay
     if (mc777_ent_is_spectator(world, pusher)) return;  /* noPhysics */
     double xa = pusher->position.x - player->entity.position.x;
     double za = pusher->position.z - player->entity.position.z;
-    double dd = mc777_java_max(fabs(xa), fabs(za));
+    double dd = mc777_mth_abs_max(xa, za);
     if (!(dd >= (double)0.01F)) return;
-    dd = sqrt(dd);
+    dd = mc777_java_sqrt(dd);
     xa /= dd;
     za /= dd;
     double power = 1.0 / dd;
@@ -56075,7 +56075,7 @@ static bool mc777_ent_pick(McLocalPlayer *player, Mc777BlockHitResult *hit, Mc77
     const double block_distance_sq = mc777_vec3_distance_to_sqr(hit->location, from);
     if (!hit->miss) {
         max_distance_sq = block_distance_sq;
-        max_distance = sqrt(block_distance_sq);
+        max_distance = mc777_java_sqrt(block_distance_sq);
     }
     const Mc777Vec3 to = mc777_vec3_add_xyz(from, view.x * max_distance, view.y * max_distance,
         view.z * max_distance);
@@ -56167,7 +56167,7 @@ static void mc777_ent_write_lp_vec3(McPacket *packet, Mc777Vec3 value)
     for (int i = 0; i < 3; i++) {
         c[i] = c[i] != c[i] ? 0.0 : mc777_mth_clamp(c[i], -1.7179869183E10, 1.7179869183E10);
     }
-    const double chess = mc777_java_max(fabs(c[0]), mc777_java_max(fabs(c[1]), fabs(c[2])));
+    const double chess = mc777_java_max(mc777_java_abs(c[0]), mc777_mth_abs_max(c[1], c[2]));
     if (chess < 3.051944088384301E-5) {
         (void)mc_packet_u8(packet, 0U);
         return;
