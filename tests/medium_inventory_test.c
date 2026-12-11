@@ -1322,6 +1322,37 @@ static const InvTagQuery INV_TAGS_AFTER_TRUNCATED[] = {
 };
 /* ---- END GENERATED expected ---- */
 
+static void test_arrow_tag(void)
+{
+    McInventory *inventory = new_inventory(NULL);
+    McItemStack arrow = {.item_id = MC777_ITEM_ID_ARROW, .count = 1};
+    McItemStack spectral = {.item_id = MC777_ITEM_ID_SPECTRAL_ARROW, .count = 1};
+    McItemStack tipped = {.item_id = MC777_ITEM_ID_TIPPED_ARROW, .count = 1};
+    McItemStack stone = {.item_id = ID_STONE, .count = 1};
+    check(mc777_gm_is_arrow(inventory, &arrow) && mc777_gm_is_arrow(inventory, &tipped)
+        && mc777_gm_is_arrow(inventory, &spectral) && !mc777_gm_is_arrow(inventory, &stone),
+        "bow accepts vanilla arrows when the server omits the tag");
+
+    unsigned char data[100];
+    McPacket packet;
+    McError error = {0};
+    mc_packet_init(&packet, data, sizeof(data));
+    mc_packet_varint(&packet, 1);
+    mc_packet_string(&packet, "minecraft:item");
+    mc_packet_varint(&packet, 1);
+    mc_packet_string(&packet, "minecraft:arrows");
+    size_t count_offset = packet.length;
+    mc_packet_varint(&packet, 0);
+    check(mc777_inv_apply_packet(inventory, MC777_INV_CB_UPDATE_TAGS, data, packet.length, &error)
+        && !mc777_gm_is_arrow(inventory, &arrow), "bow respects an explicitly empty arrows tag");
+    data[count_offset] = 1;
+    mc_packet_varint(&packet, ID_STONE);
+    check(mc777_inv_apply_packet(inventory, MC777_INV_CB_UPDATE_TAGS, data, packet.length, &error)
+        && mc777_gm_is_arrow(inventory, &stone) && !mc777_gm_is_arrow(inventory, &spectral),
+        "bow respects replacement contents of the arrows tag");
+    free_inventory(inventory);
+}
+
 static void test_tags_and_recipes(void)
 {
     McInventory *inventory = new_inventory(NULL);
@@ -1754,6 +1785,7 @@ int main(void)
     test_cooldowns();
     test_player_packets();
     test_merchant_offers();
+    test_arrow_tag();
     test_tags_and_recipes();
     test_configuration();
     test_send();

@@ -151,3 +151,5 @@ minecraft:shulker#main
 minecraft:shulker_box#main
 minecraft:end_crystal#main
 minecraft:shulker_bullet#main
+minecraft:armor_stand#main
+minecraft:armor_stand_small#main

@@ -112,8 +112,13 @@ static void test_fire_flags(void)
 
     fx_on_packet(50, pk, 0);
     check(fx_flags(7) == 0, "unknown entity has no flags");
-    pk[0] = 7; pk[1] = 0; pk[2] = 0; pk[3] = 0x01; pk[4] = 0xFF;   /* entity 7, index 0, type byte, value 1, end */
-    fx_on_packet(101, pk, 5);
+    /* A server can send the optional custom name before the shared flags. */
+    const uint8_t data[] = {7, 2,6,1,8,0,1,'X', 0,0,1, 0xff};
+    McEntityMetadataIterator it;
+    McEntityMetadataEntry e;
+    int32_t id;
+    check(high_metadata(data, sizeof(data), &id, &it), "mixed metadata packet decodes");
+    while (mc_entity_metadata_iterator_next(&it, &e)) fx_metadata(id, &e);
     check(fx_flags(7) == 1 && fx_displays_fire(7, 154), "on fire flag of a zombie");
     check(!fx_displays_fire(7, 14) && !fx_displays_fire(7, 58) && !fx_displays_fire(7, 150), "blaze, ghast and wither skeleton are fire immune");
     pk[0] = 1; pk[1] = 7;

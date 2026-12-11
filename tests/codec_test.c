@@ -217,6 +217,33 @@ static void nbt_limits_are_explicit_and_structured(void)
     assert(error.code == MC_ERROR_INVALID_ARGUMENT);
 }
 
+static void vanilla_nbt_container_depth(void)
+{
+    unsigned char data[4U * (MC_VANILLA_MAX_NBT_DEPTH + 1U) + 32U];
+    for (size_t containers = MC_VANILLA_MAX_NBT_DEPTH;
+            containers <= MC_VANILLA_MAX_NBT_DEPTH + 1U; containers++) {
+        McPacket packet;
+        mc_packet_init(&packet, data, sizeof(data));
+        mc_packet_u8(&packet, MC_NBT_COMPOUND);
+        for (size_t i = 1U; i < containers; i++) {
+            mc_packet_u8(&packet, MC_NBT_COMPOUND);
+            mc_packet_u16(&packet, 0);
+        }
+        mc_packet_u8(&packet, MC_NBT_BYTE);
+        mc_packet_u16(&packet, 0);
+        mc_packet_u8(&packet, 1);
+        for (size_t i = 0; i < containers; i++) mc_packet_u8(&packet, MC_NBT_END);
+        McReader reader;
+        McError error;
+        mc_reader_init_mode(&reader, data, packet.length, MC_DECODE_VANILLA_COMPAT, &error);
+        if (containers == MC_VANILLA_MAX_NBT_DEPTH) {
+            assert(mc_reader_nbt(&reader, false, NULL) && mc_reader_finish(&reader));
+        } else {
+            assert(!mc_reader_nbt(&reader, false, NULL) && error.code == MC_ERROR_NBT_DEPTH);
+        }
+    }
+}
+
 static void cross_version_reader_errors_are_structured(void)
 {
     static const unsigned char zeroes[32] = {0U};
@@ -496,6 +523,7 @@ int main(void)
     bounded_strings_and_exact_consumption_fail_early();
     invalid_initialization_is_structured();
     nbt_limits_are_explicit_and_structured();
+    vanilla_nbt_container_depth();
     cross_version_reader_errors_are_structured();
     puts("PASS structured errors, strict reader and exact consumption");
     return 0;

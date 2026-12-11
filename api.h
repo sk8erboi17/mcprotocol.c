@@ -20,7 +20,8 @@ extern "C" {
 #define MC_DEFAULT_MAX_STREAM_BUFFERED_SIZE (64U * 1024U * 1024U)
 #define MC_DEFAULT_MAX_STREAM_OUTPUT_SIZE (32U * 1024U * 1024U)
 #define MC_MAX_PACKET_ARRAY_COUNT (1024U * 1024U)
-#define MC_MAX_NBT_DEPTH 64U
+#define MC_MAX_NBT_DEPTH 64U /* strict reader and component codecs */
+#define MC_VANILLA_MAX_NBT_DEPTH 512U /* open NBT lists and compounds */
 #define MC_MAX_NBT_COLLECTION_COUNT (1024U * 1024U)
 #define MC_MAX_ITEM_COMPONENT_COUNT 256U
 #define MC_MAX_CONTAINER_SLOTS 4096U
@@ -668,6 +669,7 @@ typedef struct {
     McBytes entries;
     bool legacy_name_layout;
     bool field_mask_layout;
+    bool vanilla_compat;
 } McClientboundPlayerInfo;
 
 typedef struct {
@@ -1285,6 +1287,7 @@ typedef struct {
     uint32_t entry_count;
     McBytes entries;
     bool terminated;
+    bool vanilla_compat;
 } McEntityMetadataPacket;
 
 typedef struct {
@@ -2902,6 +2905,9 @@ typedef struct {
 
 bool mc_world_entity_state(const McWorld *world, int32_t entity_id,
     McEntityState *state);
+/* Effective scale and glowing team color (0..15, -1 when not glowing). */
+bool mc_world_entity_appearance(const McWorld *world, int32_t entity_id,
+    float *scale, int32_t *glow_color);
 size_t mc_world_entity_count(const McWorld *world);
 
 /* True while a predicted block change at x/y/z waits for block_changed_ack
@@ -2943,6 +2949,11 @@ void mc_local_player_set_abilities(McLocalPlayer *player, uint8_t flags,
 void mc_local_player_set_game_mode(McLocalPlayer *player, int32_t game_mode);
 bool mc_local_player_set_option(McLocalPlayer *player, const char *name,
     int32_t value);
+/* Record mouse transitions between ticks. Pass the current held state in the
+ * next McPlayerInput as usual. */
+void mc_local_player_set_mouse_buttons(McLocalPlayer *player, bool attack, bool use);
+/* Losing input focus also discards presses waiting for a tick. */
+void mc_local_player_clear_mouse_buttons(McLocalPlayer *player);
 bool mc_local_player_tick(McLocalPlayer *player, const McPlayerInput *input,
     McPacketOutFn out, void *userdata, McError *error);
 bool mc_local_player_tick_move(McLocalPlayer *player,
@@ -2963,6 +2974,8 @@ typedef struct {
     bool hardcore;
 } McPlayerVitals;
 void mc_local_player_vitals(const McLocalPlayer *player, McPlayerVitals *vitals);
+/* Active use (0 main hand, 1 off hand) and the remaining duration in ticks. */
+bool mc_local_player_item_use(const McLocalPlayer *player, int32_t *hand, int32_t *remaining);
 
 /* The registry key of an item id ("minecraft:stone"), or NULL when out of
  * range. The string is static. */
@@ -3039,6 +3052,9 @@ void mc_item_stack_clear(McItemStack *stack);
 bool mc_item_stack_is_empty(const McItemStack *stack);
 bool mc_item_stack_read(McItemStack *stack, McReader *reader, McError *error);
 bool mc_item_stack_write(const McItemStack *stack, McPacket *packet);
+/* Effective 777 stream value from the stack's patch or item prototype.
+ * The borrowed bytes are valid until the stack is modified or released. */
+bool mc_item_stack_component(const McItemStack *stack, int32_t type, McBytes *value);
 int32_t mc_item_stack_max_stack_size(const McItemStack *stack);
 bool mc_item_stack_same_item_same_components(const McItemStack *a,
     const McItemStack *b);
@@ -3440,6 +3456,21 @@ size_t mc_client_state_tab_list(const McClientState *state, McUuid *ids,
  * NUL-terminated into out. */
 bool mc_client_state_tab_name(const McClientState *state, const McUuid *id,
     char *out, size_t size);
+/* Original network text for a player list row, borrowed until the next state update.
+ * An explicit display name replaces all team formatting. */
+typedef struct {
+    McBytes display, prefix, suffix;
+    int32_t team_color;            /* -1 when unset */
+} McTabStyle;
+bool mc_client_state_tab_style(const McClientState *state, const McUuid *id, McTabStyle *style);
+/* World name tags use the profile name and team, even when TAB has its own display name. */
+typedef struct {
+    const char *team;
+    McBytes prefix, suffix;
+    int32_t color, visibility;
+    bool see_friendly_invisibles;
+} McNameTagStyle;
+bool mc_client_state_name_tag_style(const McClientState *state, const char *name, McNameTagStyle *style);
 /* Header and footer; NULL when empty (an empty text clears them). */
 void mc_client_state_tab_header_footer(const McClientState *state,
     const char **header, const char **footer);
@@ -3510,6 +3541,9 @@ typedef struct {
 size_t mc_client_state_boss_bar_count(const McClientState *state);
 bool mc_client_state_boss_bar_at(const McClientState *state, size_t index,
     McBossBar *bar);
+/* Borrowed network NBT, valid until the bar is replaced, renamed or removed. */
+McBytes mc_client_state_boss_bar_name_component(const McClientState *state,
+    size_t index);
 /* LerpingBossEvent.getProgress at the state's clock (100 ms lerp). */
 float mc_client_state_boss_bar_progress(const McClientState *state,
     size_t index);
@@ -3599,6 +3633,9 @@ typedef struct {
 
 bool mc_client_state_map(const McClientState *state, int32_t map_id,
     McMapData *map);
+/* Borrowed map pixels and their revision within this play session. Only changed pixel data increments it. */
+const unsigned char *mc_client_state_map_pixels(const McClientState *state, int32_t map_id,
+    uint64_t *revision);
 bool mc_client_state_map_decoration(const McClientState *state, int32_t map_id,
     size_t index, McMapDecoration *decoration);
 size_t mc_client_state_map_count(const McClientState *state);

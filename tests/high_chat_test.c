@@ -357,6 +357,75 @@ static void test_pause(void)
     check_int(hc_pause_hit(b, n, 200.0f, 170.0f), HC_BTN_DISCONNECT, "hit disconnect");
 }
 
+/* Feed the same team and player packets as a live server and reuse the receive buffer. */
+static void test_tab_name_styles(void)
+{
+    McError error = {0};
+    McWorld *world = mc_world_create(-64, 384, &error);
+    McClientState *state = mc_client_state_create(&error);
+    McUuid id = {{1}};
+    uint8_t bytes[256];
+    McPacket packet;
+    HcTabList tab;
+    const unsigned char empty[] = {8, 0, 0};
+    const unsigned char rank[] = {10, 8, 0,4,'t','e','x','t', 0,4,'V','I','P',' ',
+        8, 0,5,'c','o','l','o','r', 0,7,'#','a','b','1','2','c','d', 1,0,4,'b','o','l','d',1,0};
+    const unsigned char suffix[] = {8, 0,1,'!'};
+    mc_client_state_set_world(state, world);
+    for (int i = 0; i < 145; i++) {
+        char team[20], player[20];
+        snprintf(team, sizeof(team), "group%d", i);
+        snprintf(player, sizeof(player), "Name%d", i);
+        mc_packet_init(&packet, bytes, sizeof(bytes));
+        mc_packet_string(&packet, team);
+        mc_packet_u8(&packet, 0);
+        mc_packet_bytes(&packet, empty, sizeof(empty));
+        mc_packet_bytes(&packet, rank, sizeof(rank));
+        mc_packet_bytes(&packet, suffix, sizeof(suffix));
+        mc_packet_varint(&packet, 0); mc_packet_varint(&packet, 0);
+        mc_packet_bool(&packet, true); mc_packet_varint(&packet, 11); mc_packet_u8(&packet, 0);
+        mc_packet_varint(&packet, 1); mc_packet_string(&packet, player);
+        check(mc_world_apply_packet(world, 111, bytes, packet.length, &error), "apply team");
+    }
+    mc_packet_init(&packet, bytes, sizeof(bytes));
+    mc_packet_u8(&packet, 13); mc_packet_varint(&packet, 1); mc_packet_uuid(&packet, &id);
+    mc_packet_string(&packet, "Name144"); mc_packet_varint(&packet, 0);
+    mc_packet_varint(&packet, MC_GAME_MODE_SPECTATOR); mc_packet_bool(&packet, true);
+    check(mc_client_state_apply_packet(state, MC_STATE_PLAY, 71, bytes, packet.length, &error), "add player");
+    for (int i = 0; i < 3; i++) {
+        if (i) {
+            mc_packet_init(&packet, bytes, sizeof(bytes));
+            mc_packet_u8(&packet, 32); mc_packet_varint(&packet, 1); mc_packet_uuid(&packet, &id);
+            mc_packet_bool(&packet, i == 1);
+            if (i == 1) mc_packet_bytes(&packet, rank, sizeof(rank));
+            check(mc_client_state_apply_packet(state, MC_STATE_PLAY, 71, bytes, packet.length, &error), "change display name");
+        }
+        memset(bytes, 0, sizeof(bytes));
+        hc_tab_collect(state, &tab);
+        check_int(tab.n, 1, "listed player");
+        if (tab.n) {
+            HcText *t = &tab.e[0].name;
+            check_str(t->s, i == 1 ? "VIP " : "VIP Name144!", "explicit name or team decoration");
+            check_int(t->nsp, i == 1 ? 1 : 2, "independent rank and inherited name styles");
+            check(t->nsp && t->sp[0].color == 0xab12cd && t->sp[0].fl == (HC_BOLD | HC_ITALIC), "rank RGB, bold and spectator italic");
+            if (i != 1) check(t->nsp == 2 && t->sp[1].color == HC_COLORS[11] && t->sp[1].fl == HC_ITALIC, "team color on name and suffix");
+        }
+        HWorldLabel label;
+        hl_init(&label, HM_ET_PLAYER);
+        label.profile = id;
+        hl_player_name(&label, state, NULL, 1, false);
+        check_str(label.text.s, "VIP Name144!", "world name uses profile and team even with explicit TAB display");
+        check(label.name_visible && label.text.nsp == 2 && label.text.sp[1].color == HC_COLORS[11], "world team color");
+        label.shared_flags = 0x22;
+        hl_player_name(&label, state, NULL, 1, false);
+        check(!label.name_visible && label.view_range == 0.5f, "invisible and crouching player");
+        hl_free(&label);
+        hc_tab_free(&tab);
+    }
+    mc_client_state_destroy(state);
+    mc_world_destroy(world);
+}
+
 static void test_tab(void)
 {
     HcTabList tl;
@@ -443,6 +512,7 @@ int main(void)
         test_edit();
         test_pause();
         test_tab();
+        test_tab_name_styles();
         test_shot_buttons();
         hm_destroy(m);
     }

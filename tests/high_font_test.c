@@ -524,6 +524,39 @@ static void test_bake(HMesher *m, HFont *f)
     free(b.v);
 }
 
+static void test_large_bitmap(HMesher *m)
+{
+    uint8_t pixels[48 * 24 * 4] = {0};
+    int cp = 0xE100;
+    HFProvider provider = { .kind = HFP_BITMAP, .fu = -1, .fj = -1,
+        .img = {48, 24, pixels}, .cell_w = 48, .cell_h = 24, .ascent = 8, .scale = 0.5f,
+        .grid = &cp, .gcols = 1, .grows = 1 };
+    HFont font = { .prov = &provider, .nprov = 1 };
+    for (int y = 3; y <= 21; y++) {
+        for (int x = 5; x <= 40; x++) {
+            uint8_t *pixel = pixels + (y * 48 + x) * 4;
+            pixel[0] = (uint8_t)x;
+            pixel[1] = (uint8_t)y;
+            pixel[3] = 255;
+        }
+    }
+    HFGlyph *g = hf_get_locked(&font, cp);
+    check(g && g->sw == 36 && g->sh == 19 && g->left == 2.5f && g->advance == 22,
+        "cropping a padded rank badge preserves its placement and advance");
+    int next = hf_pool.next;
+    if (g && hf_bake_locked(&font, g) && g->tile < -1) {
+        int cell = -2 - g->tile, ox = (cell % ATLAS_CELLS) * 16, oy = (cell / ATLAS_CELLS) * 16;
+        const uint8_t *last = m->atlas + ((size_t)(oy + 18) * ATLAS_SIZE + (size_t)(ox + 35)) * 4U;
+        check(last[0] == 40 && last[1] == 21 && last[3] == 255, "the badge includes its last texel");
+        check(hf_bake_locked(&font, g) && hf_pool.next == next, "drawing a badge leaves letter tiles intact");
+        hf_release_large(&font, m);
+        check(!m->cells[cell] && !m->cells[cell + ATLAS_CELLS + 2], "unloading a badge frees its atlas cells");
+    } else {
+        check(false, "large badge gets a dedicated atlas rectangle");
+    }
+    hf_free_glyphs(&font);
+}
+
 static void test_obfuscated(HFont *f)
 {
     int i, ok = 0, w, bitmap = 0, unihex = 0;
@@ -584,6 +617,7 @@ int main(void)
         printf("high font: the unifont zip is loaded and indexed in %.0f ms\n", now_ms() - t0);
         test_widths(mesher, f);
         test_bake(mesher, f);
+        test_large_bitmap(mesher);
         test_obfuscated(f);
     }
     hm_destroy(mesher);

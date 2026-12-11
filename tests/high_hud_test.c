@@ -192,6 +192,18 @@ static void test_items(HMesher *m)
     check(!mesh.part[0].gui_front, "stone is side lit");
     hud_mesh_free(&mesh);
 
+    check(hud_item_mesh(m, "minecraft:iron_sword", HC_FP_RIGHT, &mesh), "iron sword resolves");
+    if (mesh.np && mesh.part[0].nq >= 2) {
+        const Quad *front = &mesh.part[0].q[0], *back = &mesh.part[0].q[1];
+        for (int k = 0; k < 4; k++) {
+            int opposite = 3-k;
+            check(front->p[k][0] == back->p[opposite][0] && front->p[k][1] == back->p[opposite][1]
+                && front->uv[k][0] == back->uv[opposite][0] && front->uv[k][1] == back->uv[opposite][1],
+                "sword front and back put the blade on the same diagonal");
+        }
+    }
+    hud_mesh_free(&mesh);
+
     /* grass block: tint index 0 carries the grass colormap colour */
     check(hud_item_mesh(m, "minecraft:grass_block", HC_GUI, &mesh), "grass block resolves");
     check(mesh.part[0].tint[0] != 0xFFFFFFU, "grass block has a grass tint");
@@ -239,6 +251,299 @@ static void test_items(HMesher *m)
         check_near(o[2], z2, 1e-5f, "display point z");
     }
     hud_mesh_free(&mesh);
+}
+
+/* 26.3 beds are composite items. The foot translates by one block, and
+ * the straw model rotates both parts around its own origin before translating. */
+static void test_beds(HMesher *m)
+{
+    const char *names[] = {"red_bed", "blue_bed", "straw_bed"};
+    const int contexts[] = {HC_GUI, HC_FP_RIGHT, HC_GROUND};
+    for (size_t i = 0; i < 3; i++) for (size_t c = 0; c < 3; c++) {
+        HItemMesh mesh;
+        check(hud_item_mesh(m, names[i], contexts[c], &mesh), "bed model resolves");
+        check_int(mesh.np, 2, "bed has a head and foot");
+        for (int j = 0; j < mesh.np; j++) {
+            float lo = INFINITY, hi = -INFINITY;
+            for (int q = 0; q < mesh.part[j].nq; q++) for (int k = 0; k < 4; k++) {
+                float z = mesh.part[j].q[q].p[k][2];
+                lo = fminf(lo, z);
+                hi = fmaxf(hi, z);
+            }
+            check_near(lo, (float)j, 1e-5f, "near end of bed part");
+            /* The straw foot has a three-pixel fringe beyond its base. */
+            float end = (i == 2 && j == 1) ? 2.1875f : (float)j + 1.0f;
+            check_near(hi, end, 1e-5f, "far end of bed part");
+        }
+        hud_mesh_free(&mesh);
+    }
+}
+
+static void test_tooltips(HMesher *m)
+{
+    unsigned char patch[] = {3,0, HUD_LORE,3,
+        8,0,1,'A', 8,0,0,
+        10,8,0,4,'t','e','x','t',0,1,'B', 1,0,6,'i','t','a','l','i','c',0, 0,
+        HUD_ITEM_NAME,8,0,1,'I', HUD_CUSTOM_NAME,8,0,1,'C',
+        HUD_TOOLTIP_DISPLAY,0,1,HUD_LORE};
+    McItemStack st = {.item_id = 1, .count = 1, .components = patch, .components_size = sizeof(patch)-4U};
+    HcLines lines;
+    hud_mesher = m;
+    hud_tooltip_lines(&st, 300, &lines);
+    check_int(lines.n, 4, "name and three lore lines");
+    if (lines.n == 4) {
+        check(lines.line[0].s && strcmp(lines.line[0].s, "C") == 0, "custom name wins over item name");
+        check(lines.line[1].s && !strcmp(lines.line[1].s,"A") && lines.line[1].sp[0].color == HC_COLORS[5]
+            && (lines.line[1].sp[0].fl & HC_ITALIC), "default lore style");
+        check_int(lines.line[2].len, 0, "blank lore line retained");
+        check(lines.line[3].s && !strcmp(lines.line[3].s,"B") && !(lines.line[3].sp[0].fl & HC_ITALIC),
+            "explicit non-italic lore");
+    }
+    hc_lines_free(&lines);
+    patch[0] = 4;
+    st.components_size = sizeof(patch);
+    hud_tooltip_lines(&st, 300, &lines);
+    check_int(lines.n, 1, "server can hide just the lore");
+    hc_lines_free(&lines);
+    patch[sizeof(patch)-3] = 1;
+    hud_tooltip_lines(&st, 300, &lines);
+    check_int(lines.n, 0, "server can hide the entire tooltip");
+    hc_lines_free(&lines);
+    st.components = NULL; st.components_size = 0;
+    hud_tooltip_lines(&st, 300, &lines);
+    check(lines.n == 1 && lines.line[0].s && strcmp(lines.line[0].s,"Stone") == 0, "default translated name");
+    hc_lines_free(&lines);
+}
+
+static void apply_label_data(HWorldLabel *label, const uint8_t *data, size_t size)
+{
+    int32_t eid;
+    McEntityMetadataIterator it;
+    McEntityMetadataEntry entry;
+    if (!high_metadata(data, size, &eid, &it)) { check(false, "label packet decoded"); return; }
+    while (mc_entity_metadata_iterator_next(&it, &entry)) hl_metadata(label, &entry);
+}
+
+static int batch_has_color(const HudBatch *batch, unsigned r, unsigned g, unsigned b)
+{
+    for (size_t i = 0; i < batch->n; i++) {
+        const HudVert *v = &batch->v[i];
+        if (v->r == r && v->g == g && v->b == b && v->a == 255) return 1;
+    }
+    return 0;
+}
+
+static void test_nested_display_text(void)
+{
+    unsigned char data[2048];
+    McPacket packet;
+    mc_packet_init(&packet, data, sizeof(data));
+    mc_packet_varint(&packet, 7);
+    mc_packet_u8(&packet, 23);
+    mc_packet_varint(&packet, 5);
+    mc_packet_u8(&packet, MC_NBT_COMPOUND);
+    /* Each text component owns one child through its extra list. */
+    const unsigned char extra[] = {MC_NBT_STRING, 0,4,'t','e','x','t', 0,0,
+        MC_NBT_LIST, 0,5,'e','x','t','r','a', MC_NBT_COMPOUND, 0,0,0,1};
+    for (size_t i = 0; i < 80; i++) mc_packet_bytes(&packet, extra, sizeof(extra));
+    const unsigned char text[] = {MC_NBT_STRING, 0,4,'t','e','x','t', 0,2,'O','K'};
+    mc_packet_bytes(&packet, text, sizeof(text));
+    for (size_t i = 0; i <= 80; i++) mc_packet_u8(&packet, MC_NBT_END);
+    mc_packet_u8(&packet, 24);
+    mc_packet_varint(&packet, 1);
+    mc_packet_varint(&packet, 42);
+    mc_packet_u8(&packet, 255);
+    HWorldLabel label;
+    hl_init(&label, HM_ET_TEXT_DISPLAY);
+    apply_label_data(&label, data, packet.length);
+    check(label.text.s && !strcmp(label.text.s, "OK") && label.line_width == 42,
+        "packet 101 renders nested text and consumes the following metadata");
+    hl_free(&label);
+}
+
+static void test_profile_and_bow(HMesher *m)
+{
+    const char *hash = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+    char json[192], decoded[65] = "";
+    snprintf(json, sizeof(json), "{\"textures\":{\"SKIN\":{\"url\":\"http://textures.minecraft.net/texture/%s\"}}}", hash);
+    char *property = hm_b64_encode((const uint8_t *)json, strlen(json));
+    for (int full = 0; property && full <= 1; full++) {
+        uint8_t buffer[512];
+        McPacket p;
+        mc_packet_init(&p, buffer, sizeof(buffer));
+        mc_packet_bool(&p, full != 0);
+        if (full) { McUuid uuid = {{0}}; mc_packet_uuid(&p, &uuid); mc_packet_string(&p, "head"); }
+        else { mc_packet_bool(&p, false); mc_packet_bool(&p, false); }
+        mc_packet_varint(&p, 1); mc_packet_string(&p, "textures"); mc_packet_string(&p, property);
+        mc_packet_bool(&p, false);
+        for (int i = 0; i < 4; i++) mc_packet_bool(&p, false);
+        check(hud_profile_skin((McBytes){p.data, p.length}, decoded) && !strcmp(decoded, hash), "head texture property in full and partial profiles");
+    }
+    free(property);
+    HItemMesh head = {0};
+    Sprite skin = *get_sprite(m, "entity/player/wide/alex");
+    check(hud_item_mesh_variant(m, "minecraft:player_head", HC_GUI, &skin, -1, &head), "custom player head");
+    if (head.np) {
+        const Quad *q = head.part[0].q;
+        check(head.part[0].nq == 12, "head and outer skin layer");
+        check_near(q[3].p[0][1], 0, 1e-5f, "head sits in its GUI slot");
+        check_near(q[3].uv[0][0], skin.u0+(skin.u1-skin.u0)*0.125f, 1e-6f, "front face uses custom skin");
+    }
+    hud_mesh_free(&head);
+    const int ticks[] = {-1, 0, 12, 13, 17, 18, 30};
+    const char *textures[] = {"bow", "bow_pulling_0", "bow_pulling_0", "bow_pulling_1",
+        "bow_pulling_1", "bow_pulling_2", "bow_pulling_2"};
+    for (size_t i = 0; i < sizeof(ticks)/sizeof(*ticks); i++) {
+        HItemRes res;
+        char path[64];
+        snprintf(path, sizeof(path), "item/%s", textures[i]);
+        check(hud_resolve_item(m, "minecraft:bow", HC_FP_RIGHT, ticks[i], &res)
+            && res.n == 1 && res.model[0] == model_get(m, path, 0), "bow selects the matching draw stage");
+    }
+}
+
+static void test_boss_title(HMesher *m)
+{
+    /* A red A followed by a custom RGB B. */
+    const unsigned char title[] = {10, 8,0,4,'t','e','x','t',0,1,'A',
+        8,0,5,'c','o','l','o','r',0,3,'r','e','d',
+        9,0,5,'e','x','t','r','a',10,0,0,0,1,
+        8,0,4,'t','e','x','t',0,1,'B',8,0,5,'c','o','l','o','r',0,7,'#','1','2','3','4','5','6',0,0};
+    unsigned char add[17 + sizeof(title) + 7] = {0};
+    unsigned char rename[] = { [16] = 3, 8,0,4,0xc2,0xa7,'a','C' };
+    McError error = {0};
+    McClientState *state = mc_client_state_create(&error);
+    HudBatch batch = {0};
+    memcpy(add + 17, title, sizeof(title));
+    check(mc_client_state_apply_packet(state, MC_STATE_PLAY, 9, add, sizeof(add), &error), "boss add");
+    memset(add, 0, sizeof(add)); /* the packet buffer is transient */
+    hud_mesher = m;
+    hud_batch = &batch;
+    hud_draw_boss_bars(state, 320, 180, 1);
+    check(batch_has_color(&batch, 255, 85, 85) && batch_has_color(&batch, 18, 52, 86), "both boss title colors are drawn");
+    check(mc_client_state_apply_packet(state, MC_STATE_PLAY, 9, rename, sizeof(rename), &error), "boss rename");
+    check(!mc_client_state_apply_packet(state, MC_STATE_PLAY, 9, rename, sizeof(rename)-1, &error), "reject incomplete rename");
+    batch.n = 0;
+    hud_draw_boss_bars(state, 320, 180, 1);
+    check(batch_has_color(&batch, 85, 255, 85) && !batch_has_color(&batch, 18, 52, 86), "renamed title uses its legacy color");
+    hud_batch = NULL;
+    free(batch.v);
+    mc_client_state_destroy(state);
+}
+
+/* A parent switches font, a child resets it. All span strings must outlive
+ * the packet and survive slicing into individual lines. */
+static void test_named_hud_font(HMesher *m)
+{
+    const unsigned char nbt[] = {
+        10, 8,0,4,'t','e','x','t',0,1,'A',
+        8,0,4,'f','o','n','t',0,13,'m','i','n','e','c','r','a','f','t',':','a','l','t',
+        9,0,5,'e','x','t','r','a',10,0,0,0,2,
+        8,0,4,'t','e','x','t',0,1,'B',0,
+        8,0,4,'t','e','x','t',0,1,'C',
+        8,0,4,'f','o','n','t',0,17,'m','i','n','e','c','r','a','f','t',':','d','e','f','a','u','l','t',0,0
+    };
+    hud_mesher = m;
+    HcText line = {0}, sliced = {0};
+    check(hc_component_decode(nbt, sizeof(nbt), &line, NULL), "decode independent and inherited HUD fonts");
+    hc_text_sub(&line, 1, 3, 0, &sliced);
+    hc_text_free(&line);
+    check(sliced.nsp == 2 && sliced.sp[0].font && !strcmp(sliced.sp[0].font, "minecraft:alt") &&
+        sliced.sp[1].font && !strcmp(sliced.sp[1].font, "minecraft:default"), "copied HUD text owns its font ids");
+    int expected = (int)ceilf(hf_get(hf_font("minecraft:alt"), 'B')->advance + hf_get(hf_cur(), 'C')->advance);
+    check_int(hc_text_width(&sliced), expected, "measure each span in its own font");
+    hc_text_free(&sliced);
+}
+
+static void test_title_overlay(HMesher *m)
+{
+    McTitleState timer = {.title = "A", .ticks_left = 100, .fade_in = 10, .stay = 70, .fade_out = 20};
+    check(hc_title_alpha(&timer, 0) == 0, "title starts transparent");
+    timer.ticks_left = 96;
+    check(hc_title_alpha(&timer, 0.5f) == 114, "title fades in between ticks");
+    timer.ticks_left = 90;
+    check(hc_title_alpha(&timer, 0.5f) == 255, "title stays opaque");
+    timer.ticks_left = 20;
+    check(hc_title_alpha(&timer, 0.5f) == 248, "title fades out between ticks");
+    timer.ticks_left = 0;
+    check(hc_title_alpha(&timer, 0) == 0, "expired title disappears");
+
+    HcText title, subtitle;
+    hc_text_plain_set(&title, "§cA", hc_style_none());
+    hc_text_plain_set(&subtitle, "§aB", hc_style_none());
+    HcView view = {.title = &title, .subtitle = &subtitle, .title_alpha = 255};
+    HudBatch batch = {0};
+    hud_mesher = m;
+    hud_batch = &batch;
+    hc_draw_all(&view, 320, 180);
+    check(batch_has_color(&batch, 255, 85, 85) && batch_has_color(&batch, 85, 255, 85),
+        "both styled title lines are drawn");
+    HudBatch unscaled = {0};
+    hud_batch = &unscaled;
+    hc_draw_text(-hc_text_width(&title) / 2, -10, &title, 255, 1);
+    size_t title_vertices = unscaled.n;
+    hc_draw_text(-hc_text_width(&subtitle) / 2, 5, &subtitle, 255, 1);
+    check(batch.n == unscaled.n && title_vertices > 0, "title and subtitle glyphs at default background");
+    for (size_t i = 0; i < unscaled.n && i < batch.n; i++) {
+        float scale = i < title_vertices ? 4.0f : 2.0f;
+        check_near(batch.v[i].x, 160.0f + scale * unscaled.v[i].x, 0.001f, "centered title glyph x");
+        check_near(batch.v[i].y, 90.0f + scale * unscaled.v[i].y, 0.001f, "scaled title glyph y");
+    }
+    HcText advent;
+    hc_text_plain_set(&advent, "§c§lCALENDARIO DELL’AVVENTO", hc_style_none());
+    hud_batch = &batch;
+    batch.n = 0;
+    int gw = hud_gui_dim(3456, 7);
+    hc_title_line(&advent, 255, 4, -10, gw, hud_gui_dim(1910, 7));
+    check(batch.n > 0, "Prison title produces geometry");
+    for (size_t i = 0; i < batch.n; i++)
+        check(batch.v[i].x >= 0 && batch.v[i].x < (float)gw, "long title fits Retina window");
+    hc_text_free(&advent);
+    free(unscaled.v);
+    hud_batch = &batch;
+    batch.n = 0;
+    view.title_alpha = 0;
+    hc_draw_all(&view, 320, 180);
+    check(batch.n == 0, "cleared title has no remaining geometry");
+    free(batch.v);
+    hud_batch = NULL;
+    hc_text_free(&title);
+    hc_text_free(&subtitle);
+}
+
+static void test_world_labels(HMesher *m)
+{
+    HWorldLabel label;
+    McEntityState es = {.height = 1.975f};
+    const uint8_t display[] = {7, 23,5,8,0,3,'A',' ', 'B', 15,0,3, 24,1,8,
+        11,39,0,0,0,0, 0x3f,0x80,0,0, 0,0,0,0, 27,0,2, 0xff};
+    const uint8_t name[] = {7, 2,6,1,8,0,2,'H','i', 3,8,1, 15,0,16, 0xff};
+    const uint8_t clear_name[] = {7, 2,6,0, 0xff};
+    const float pos[3] = {0,0,4};
+    HudVert verts[128];
+    hud_mesher = m;
+    hl_init(&label, HM_ET_TEXT_DISPLAY);
+    apply_label_data(&label, display, sizeof(display));
+    check(label.text.s && !strcmp(label.text.s, "A B") && label.flags == 2, "text and see-through update together");
+    check_near(label.transform.translation[1], 1, 1e-6f, "display translation");
+    hl_bake(&label);
+    size_t n = hl_vertices(&label, &es, pos, 0, 0, verts, 128);
+    check(n == 12, "display background and two wrapped glyphs");
+    if (n == 12) {
+        check_near(verts[4].y - verts[8].y, 0.25f, 1e-5f, "display wrapped lines ten font pixels apart");
+        check(verts[6].x < verts[4].x, "center billboard faces the viewer");
+    }
+    hl_free(&label);
+    hl_init(&label, HM_ET_ARMOR_STAND);
+    apply_label_data(&label, name, sizeof(name));
+    hl_bake(&label);
+    n = hl_vertices(&label, &es, pos, 0, 0, verts, 128);
+    check(n != 0 && verts[0].y < 0.6f, "marker name at marker height");
+    label.name_visible = 0;
+    check(hl_vertices(&label, &es, pos, 0, 0, verts, 128) == 0, "hidden name");
+    apply_label_data(&label, clear_name, sizeof(clear_name));
+    check(label.mesh.n == 0 && label.text.len == 0, "cleared custom name removes old glyphs");
+    hl_free(&label);
 }
 
 static void test_draw(HMesher *m)
@@ -456,6 +761,14 @@ int main(void)
         if (m != NULL) {
             test_items(m);
             test_draw(m);
+            test_beds(m);
+            test_tooltips(m);
+            test_boss_title(m);
+            test_named_hud_font(m);
+            test_title_overlay(m);
+            test_profile_and_bow(m);
+            test_world_labels(m);
+            test_nested_display_text();
             hm_destroy(m);
         }
         if (blocks != NULL) hb_free(blocks);

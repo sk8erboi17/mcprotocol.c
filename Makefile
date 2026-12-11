@@ -576,7 +576,7 @@ build/high: render.m api.h build/api_high.o
 		echo "make high needs macOS (Metal)" >&2; exit 1; fi
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -fobjc-arc -x objective-c \
 		-Wall -Wextra -Wshadow -I. render.m -x none build/api_high.o \
-		$(HIGH_FRAMEWORKS) -lz -o $@
+		$(HIGH_FRAMEWORKS) -lcurl -lz -o $@
 
 # The Unifont data is not in client.jar: copy it from the local launcher asset store.
 high-fonts:

@@ -59,6 +59,7 @@ mc_client_state_advancement_count
 mc_client_state_apply_packet
 mc_client_state_boss_bar_at
 mc_client_state_boss_bar_count
+mc_client_state_boss_bar_name_component
 mc_client_state_boss_bar_progress
 mc_client_state_chat_completion_at
 mc_client_state_chat_completion_count
@@ -78,6 +79,7 @@ mc_client_state_map
 mc_client_state_map_count
 mc_client_state_map_decoration
 mc_client_state_map_id_at
+mc_client_state_map_pixels
 mc_client_state_objective_at
 mc_client_state_objective_count
 mc_client_state_open_advancement_tab
@@ -119,6 +121,8 @@ mc_client_state_suggestions
 mc_client_state_tab_header_footer
 mc_client_state_tab_list
 mc_client_state_tab_name
+mc_client_state_tab_style
+mc_client_state_name_tag_style
 mc_client_state_team_at
 mc_client_state_team_count
 mc_client_state_team_member
@@ -176,6 +180,7 @@ mc_item_component_iterator_next
 mc_item_components_iterator
 mc_item_iterator_next
 mc_item_stack_clear
+mc_item_stack_component
 mc_item_stack_copy
 mc_item_stack_init
 mc_item_stack_is_empty
@@ -189,6 +194,7 @@ mc_item_key
 mc_local_player_add_effect
 mc_local_player_attack_strength
 mc_local_player_item_swap_scale
+mc_local_player_item_use
 mc_local_player_attack_delay
 mc_local_player_clip_visual
 mc_local_player_apply_packet
@@ -202,6 +208,8 @@ mc_local_player_set_attribute_base
 mc_local_player_set_game_mode
 mc_local_player_set_option
 mc_local_player_set_name
+mc_local_player_set_mouse_buttons
+mc_local_player_clear_mouse_buttons
 mc_local_player_swing_count
 mc_local_player_state
 mc_local_player_vitals
@@ -370,6 +378,7 @@ mc_world_create
 mc_world_destroy
 mc_world_get_block
 mc_world_is_predicting_block
+mc_world_entity_appearance
 mc_world_entity_count
 mc_world_entity_state
 mc_world_light

@@ -5463,13 +5463,8 @@ static bool nbt_skip_array(McReader *reader, size_t width)
     return mc_reader_skip(reader, (size_t)count * width);
 }
 
-static bool nbt_skip_value(McReader *reader, McNbtType type,
-    unsigned int depth)
+static bool nbt_skip_leaf(McReader *reader, McNbtType type)
 {
-    if (reader == NULL || reader->failed) return false;
-    if (depth > MC_MAX_NBT_DEPTH) {
-        return reader_fail(reader, MC_ERROR_NBT_DEPTH, reader->offset);
-    }
     switch (type) {
     case MC_NBT_BYTE:
         return mc_reader_skip(reader, 1U);
@@ -5487,43 +5482,6 @@ static bool nbt_skip_value(McReader *reader, McNbtType type,
         McBytes ignored;
         return mc_reader_nbt_name(reader, &ignored);
     }
-    case MC_NBT_LIST: {
-        uint8_t element = 0U;
-        int32_t count = -1;
-        if (!mc_reader_u8(reader, &element)) return false;
-        const size_t count_offset = reader->offset;
-        if (!mc_reader_i32(reader, &count)) return false;
-        if (count < 0 || (uint32_t)count > MC_MAX_NBT_COLLECTION_COUNT) {
-            return reader_fail(reader, MC_ERROR_NBT_LENGTH, count_offset);
-        }
-        if (element > (uint8_t)MC_NBT_LONG_ARRAY
-            || (element == (uint8_t)MC_NBT_END && count != 0)) {
-            return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY,
-                count_offset);
-        }
-        for (int32_t index = 0; index < count; ++index) {
-            if (!nbt_skip_value(reader, (McNbtType)element, depth + 1U)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    case MC_NBT_COMPOUND:
-        for (;;) {
-            uint8_t child = 0U;
-            if (!mc_reader_u8(reader, &child)) return false;
-            if (child == (uint8_t)MC_NBT_END) return true;
-            McBytes ignored;
-            if (child > (uint8_t)MC_NBT_LONG_ARRAY
-                || !mc_reader_nbt_name(reader, &ignored)
-                || !nbt_skip_value(reader, (McNbtType)child, depth + 1U)) {
-                if (!reader->failed) {
-                    (void)reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY,
-                        reader->offset - 1U);
-                }
-                return false;
-            }
-        }
     case MC_NBT_INT_ARRAY:
         return nbt_skip_array(reader, 4U);
     case MC_NBT_LONG_ARRAY:
@@ -5534,11 +5492,71 @@ static bool nbt_skip_value(McReader *reader, McNbtType type,
     }
 }
 
+/* Keep the protocol limit on open lists/compounds independent of the C
+ * call stack. A scalar at the bottom of the last container is valid. */
+static bool nbt_skip_value(McReader *reader, McNbtType type)
+{
+    struct NbtContainer {
+        int32_t remaining; /* -1 for a compound, otherwise remaining list elements */
+        McNbtType element;
+    } parents[MC_VANILLA_MAX_NBT_DEPTH];
+    size_t depth = 0U;
+    if (reader == NULL || reader->failed) return false;
+    for (;;) {
+        const bool container = type == MC_NBT_COMPOUND || type == MC_NBT_LIST;
+        if ((reader->mode == MC_DECODE_STRICT && depth > MC_MAX_NBT_DEPTH)
+            || (container && depth == MC_VANILLA_MAX_NBT_DEPTH)) {
+            return reader_fail(reader, MC_ERROR_NBT_DEPTH, reader->offset);
+        }
+        if (type == MC_NBT_LIST) {
+            uint8_t element = 0U;
+            int32_t count = 0;
+            if (!mc_reader_u8(reader, &element)) return false;
+            const size_t count_offset = reader->offset;
+            if (!mc_reader_i32(reader, &count)) return false;
+            if (count < 0 || (uint32_t)count > MC_MAX_NBT_COLLECTION_COUNT) {
+                return reader_fail(reader, MC_ERROR_NBT_LENGTH, count_offset);
+            }
+            if (element > (uint8_t)MC_NBT_LONG_ARRAY
+                || (element == (uint8_t)MC_NBT_END && count != 0)) {
+                return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, count_offset);
+            }
+            parents[depth++] = (struct NbtContainer){count, (McNbtType)element};
+        } else if (type == MC_NBT_COMPOUND) {
+            parents[depth++] = (struct NbtContainer){-1, MC_NBT_END};
+        } else if (!nbt_skip_leaf(reader, type)) {
+            return false;
+        }
+        for (;;) {
+            if (depth == 0U) return true;
+            struct NbtContainer *parent = &parents[depth - 1U];
+            if (parent->remaining < 0) {
+                uint8_t child = 0U;
+                if (!mc_reader_u8(reader, &child)) return false;
+                if (child > (uint8_t)MC_NBT_LONG_ARRAY) {
+                    return reader_fail(reader, MC_ERROR_INVALID_PACKET_BODY, reader->offset - 1U);
+                }
+                if (child != (uint8_t)MC_NBT_END) {
+                    McBytes name;
+                    if (!mc_reader_nbt_name(reader, &name)) return false;
+                    type = (McNbtType)child;
+                    break;
+                }
+            } else if (parent->remaining > 0) {
+                parent->remaining--;
+                type = parent->element;
+                break;
+            }
+            depth--;
+        }
+    }
+}
+
 bool mc_reader_nbt_value(McReader *reader, McNbtType type, McBytes *encoded)
 {
     if (reader == NULL || reader->failed) return false;
     size_t start = reader->offset;
-    if (!nbt_skip_value(reader, type, 0U)) return false;
+    if (!nbt_skip_value(reader, type)) return false;
     if (encoded != NULL) {
         encoded->data = reader->data + start;
         encoded->size = reader->offset - start;
@@ -5559,7 +5577,7 @@ bool mc_reader_nbt(McReader *reader, bool named_root, McBytes *encoded)
     if (root != (uint8_t)MC_NBT_END) {
         McBytes ignored;
         if ((named_root && !mc_reader_nbt_name(reader, &ignored))
-            || !nbt_skip_value(reader, (McNbtType)root, 0U)) {
+            || !nbt_skip_value(reader, (McNbtType)root)) {
             return false;
         }
     }
@@ -25902,6 +25920,7 @@ static bool typed_decode_metadata(McReader *reader, int protocol,
         return typed_invalid(reader);
     }
     decoded.terminated = true;
+    decoded.vanilla_compat = reader->mode == MC_DECODE_VANILLA_COMPAT;
     *value = decoded;
     return true;
 }
@@ -25920,7 +25939,7 @@ bool mc_entity_metadata_iterator(const McEntityMetadataPacket *packet,
         .remaining = packet->entry_count,
     };
     mc_reader_init_mode(&iterator->reader, packet->entries.data,
-        packet->entries.size, MC_DECODE_STRICT, NULL);
+        packet->entries.size, packet->vanilla_compat ? MC_DECODE_VANILLA_COMPAT : MC_DECODE_STRICT, NULL);
     if (iterator->remaining == 0U) {
         uint8_t terminator = 0U;
         const uint8_t expected = protocol <= 47 ? UINT8_C(0x7f) : UINT8_MAX;
@@ -26676,7 +26695,9 @@ static bool player_info_fields_from_mask(int protocol, uint8_t mask,
         : protocol == 768 ? UINT8_C(0x7f) : UINT8_MAX;
     if (fields == NULL || (mask & (uint8_t)~allowed) != 0U) return false;
     uint32_t decoded = (uint32_t)(mask & UINT8_C(0x3f));
-    if (protocol == 768 && (mask & UINT8_C(0x40)) != 0U) {
+    if (protocol == 777) {
+        decoded = mask; /* Action order matches McPlayerInfoField in 26.3. */
+    } else if (protocol == 768 && (mask & UINT8_C(0x40)) != 0U) {
         decoded |= MC_PLAYER_INFO_UPDATE_LIST_ORDER;
     } else if (protocol >= 769) {
         if ((mask & UINT8_C(0x40)) != 0U) {
@@ -26688,6 +26709,40 @@ static bool player_info_fields_from_mask(int protocol, uint8_t mask,
     }
     *fields = decoded;
     return true;
+}
+
+static bool reader_player_info_name(McReader *reader, int protocol, McBytes *name)
+{
+    if (protocol != 777) return mc_reader_string_bounded(reader, 16U, name);
+    /* MEDIUM accepts longer proxy profiles in the tab list. The entity
+     * projection of that same packet must use the same wire bound. */
+    if (reader->mode == MC_DECODE_VANILLA_COMPAT) {
+        return mc_reader_string_bounded(reader, 32767U, name);
+    }
+    /* ByteBufCodecs.PLAYER_NAME limits the decoded Java string to 16
+     * UTF-16 units. Each unit can occupy up to three bytes on the wire. */
+    const size_t start = reader->offset;
+    if (!mc_reader_string_bounded(reader, 48U, name)) return false;
+    size_t units = 0U;
+    for (size_t i = 0U; i < name->size;) {
+        const unsigned lead = name->data[i++];
+        size_t tail = 0U;
+        if (lead >= 0x80U) {
+            if (lead < 0xc2U || lead > 0xf4U) return typed_invalid(reader);
+            tail = lead < 0xe0U ? 1U : lead < 0xf0U ? 2U : 3U;
+            if (tail > name->size - i) return typed_invalid(reader);
+            const unsigned next = name->data[i];
+            if ((lead == 0xe0U && next < 0xa0U) || (lead == 0xedU && next >= 0xa0U)
+                || (lead == 0xf0U && next < 0x90U) || (lead == 0xf4U && next >= 0x90U)) {
+                return typed_invalid(reader);
+            }
+            for (size_t j = 0U; j < tail; j++) {
+                if ((name->data[i++] & 0xc0U) != 0x80U) return typed_invalid(reader);
+            }
+        }
+        units += tail == 3U ? 2U : 1U;
+    }
+    return units <= 16U || reader_fail(reader, MC_ERROR_STRING_TOO_LARGE, start);
 }
 
 static bool reader_player_info_entry(McReader *reader, int protocol,
@@ -26758,7 +26813,7 @@ static bool reader_player_info_entry(McReader *reader, int protocol,
     }
 
     if ((fields & MC_PLAYER_INFO_ADD_PLAYER) != 0U) {
-        if (!mc_reader_string_bounded(reader, 16U, &decoded.player_name)
+        if (!reader_player_info_name(reader, protocol, &decoded.player_name)
             || decoded.player_name.size == 0U
             || !reader_player_info_properties(reader, &decoded)) {
             return typed_invalid(reader);
@@ -26775,7 +26830,9 @@ static bool reader_player_info_entry(McReader *reader, int protocol,
             || decoded.game_mode < 0 || decoded.game_mode > 3)) {
         return typed_invalid(reader);
     }
-    if ((fields & MC_PLAYER_INFO_UPDATE_LISTED) != 0U) {
+    if ((fields & MC_PLAYER_INFO_UPDATE_LISTED) != 0U && protocol == 777) {
+        if (!mc_reader_bool(reader, &decoded.listed)) return false;
+    } else if ((fields & MC_PLAYER_INFO_UPDATE_LISTED) != 0U) {
         int32_t listed = -1;
         if (!mc_reader_varint(reader, &listed) || listed < 0 || listed > 1) {
             return typed_invalid(reader);
@@ -26784,18 +26841,17 @@ static bool reader_player_info_entry(McReader *reader, int protocol,
     }
     if ((fields & MC_PLAYER_INFO_UPDATE_LATENCY) != 0U
         && (!mc_reader_varint(reader, &decoded.latency)
-            || decoded.latency < 0)) {
+            || (protocol != 777 && decoded.latency < 0))) {
         return typed_invalid(reader);
     }
     if ((fields & MC_PLAYER_INFO_UPDATE_DISPLAY_NAME) != 0U
         && !reader_player_info_optional_display(reader, protocol, &decoded)) {
         return false;
     }
-    /* The wire writes list order before show-hat even though 1.21.4+ assigns
-     * the show-hat flag the lower bit. */
+    /* List order precedes show-hat on the wire. */
     if ((fields & MC_PLAYER_INFO_UPDATE_LIST_ORDER) != 0U
         && (!mc_reader_varint(reader, &decoded.list_order)
-            || decoded.list_order < 0)) {
+            || (protocol != 777 && decoded.list_order < 0))) {
         return typed_invalid(reader);
     }
     if ((fields & MC_PLAYER_INFO_UPDATE_HAT) != 0U
@@ -26841,6 +26897,7 @@ bool mc_reader_clientbound_player_info(McReader *reader, int protocol,
         decoded.field_mask_layout = true;
     }
 
+    decoded.vanilla_compat = reader->mode == MC_DECODE_VANILLA_COMPAT;
     const size_t start = reader->offset;
     for (uint32_t index = 0U; index < decoded.entry_count; ++index) {
         McPlayerInfoEntry entry = {0};
@@ -26874,7 +26931,7 @@ bool mc_player_info_iterator(const McClientboundPlayerInfo *packet,
         .field_mask_layout = packet->field_mask_layout,
     };
     mc_reader_init_mode(&iterator->reader, packet->entries.data,
-        packet->entries.size, MC_DECODE_STRICT, NULL);
+        packet->entries.size, packet->vanilla_compat ? MC_DECODE_VANILLA_COMPAT : MC_DECODE_STRICT, NULL);
     return true;
 }
 
@@ -32818,15 +32875,18 @@ int mc_client_poll(McClient *client, unsigned int timeout_ms,
     McCursor body;
     int32_t packet_id = -1;
     McState state = client->state;
-    unsigned int saved_timeout = client->read_timeout_ms;
-    client->read_timeout_ms = timeout_ms;
+    /* The poll timeout bounds only the wait for data to become available.
+     * Once the frame read starts it is bounded by the client's own read
+     * timeout (mc_client_set_read_timeout): a packet split across TCP
+     * segments -- every remote server sends them, the chunk bursts in
+     * particular -- must not be abandoned because the caller polls with a
+     * short or non-blocking timeout, the way "Timeout durante la ricezione
+     * del frame" on a real server would. */
     if (read_protocol_packet(client, state, &frame,
             &packet_id, &body, error, error_size) != 0) {
-        client->read_timeout_ms = saved_timeout;
         mc_client_disconnect(client);
         return -1;
     }
-    client->read_timeout_ms = saved_timeout;
     /* A callback may deliberately transition state or disconnect. Do not emit
      * a PLAY acknowledgement for a packet after the application has moved the
      * connection elsewhere. */
@@ -33351,6 +33411,7 @@ typedef struct {                   /* BlockHitResult */
     Mc777Direction direction;
     Mc777BlockPos pos;
     bool inside;
+    bool world_border_hit;
 } Mc777BlockHitResult;
 
 typedef struct {                   /* WorldBorder and its extent */
@@ -33366,9 +33427,7 @@ typedef struct {                   /* WorldBorder and its extent */
 } Mc777WorldBorder;
 
 #define MC777_ENT_MAX_STEPS 32
-#define MC777_ENT_NAME_SIZE 48
-#define MC777_ENT_MAX_TEAMS 32
-#define MC777_ENT_MAX_MEMBERS 128
+#define MC777_ENT_NAME_SIZE 49 /* up to 16 three-byte UTF-16 units and a terminator */
 #define MC777_ENT_MAX_PROFILES 128
 
 typedef struct {                   /* PositionPath of the packet being applied (count 0: Linear) */
@@ -33383,6 +33442,8 @@ typedef struct {                   /* PlayerTeam */
     uint8_t collision_rule;          /* Team.CollisionRule id: 0 always, 1 never, 2 push other, 3 push own */
     /* PlayerTeam parameters kept for MEDIUM STATE (mc_client_state_team_*) */
     char display[64], prefix[64], suffix[64];
+    unsigned char *decoration;      /* consecutive prefix and suffix network NBT */
+    size_t prefix_size, suffix_size;
     int32_t color;                   /* -1 none */
     uint8_t nametag, options;
 } Mc777EntTeam;
@@ -33391,7 +33452,7 @@ static char *mc777_st_component(const unsigned char *data, size_t size);
 
 typedef struct {                   /* Scoreboard.teamsByPlayer entry */
     char player[MC777_ENT_NAME_SIZE];
-    int8_t team;
+    int team;
 } Mc777EntMember;
 
 typedef struct {                   /* ClientPacketListener.playerInfoMap entry */
@@ -33402,9 +33463,10 @@ typedef struct {                   /* ClientPacketListener.playerInfoMap entry *
 } Mc777EntProfile;
 
 typedef struct {                   /* per-level state of MEDIUM ENTITY */
-    Mc777EntTeam teams[MC777_ENT_MAX_TEAMS];
-    Mc777EntMember members[MC777_ENT_MAX_MEMBERS];
-    size_t member_count;
+    Mc777EntTeam *teams;
+    size_t team_slots, team_cap;
+    Mc777EntMember *members;
+    size_t member_count, member_cap;
     Mc777EntProfile profiles[MC777_ENT_MAX_PROFILES];
 } Mc777EntWorld;
 
@@ -33418,6 +33480,8 @@ typedef struct {                   /* per-player state of MEDIUM ENTITY */
     Mc777Vec3 hit_location;
     int32_t swings;                  /* LocalPlayer.swing calls (observable) */
 } Mc777EntLocal;
+
+enum { MC777_TYPE_ARMOR_STAND = 5, MC777_TYPE_ITEM = 72 };
 
 typedef struct {                   /* client copy of a non-player entity the physics needs */
     int32_t entity_id;
@@ -33442,6 +33506,7 @@ typedef struct {                   /* client copy of a non-player entity the phy
     uint8_t shared_flags;            /* Entity.DATA_SHARED_FLAGS_ID */
     uint8_t pose;                    /* Pose ordinal (Entity.DATA_POSE) */
     uint8_t living_flags;            /* LivingEntity.DATA_LIVING_ENTITY_FLAGS */
+    bool armor_stand_marker;
     double scale;                    /* Attributes.SCALE value (1.0 default) */
     int32_t vehicle_id;              /* Entity.vehicle id, -1 if none */
     int32_t equipment_item[8];       /* set_equipment item ids per McEquipmentSlot, 0 empty */
@@ -49443,6 +49508,11 @@ static void mc777_world_free(McWorld *world)
     world->pred_capacity = 0U;
     mc777_rent_destroy(world);
     free(world->entities);
+    if (world->ent != NULL) {
+        for (size_t i = 0; i < world->ent->team_slots; i++) free(world->ent->teams[i].decoration);
+        free(world->ent->teams);
+        free(world->ent->members);
+    }
     free(world->ent);
     world->ent = NULL;
     world->chunks = NULL;
@@ -50559,8 +50629,8 @@ static int mc777_world_clip_at(const McWorld *world, const Mc777ClipContext *con
     const Mc777BlockPhys *phys = mc777_block_phys(state);
     Mc777Shape block_shape;
     Mc777Shape fluid_shape;
-    Mc777BlockHitResult block_result;
-    Mc777BlockHitResult liquid_result;
+    Mc777BlockHitResult block_result = {0};
+    Mc777BlockHitResult liquid_result = {0};
     if (!mc777_world_clip_block_shape(world, context, state, pos, &block_shape)) return -1;
     int block_hit = mc777_world_shape_clip(&block_shape, context->from, context->to, pos,
         &block_result);
@@ -50609,6 +50679,7 @@ static bool mc777_world_clip(const McWorld *world,
     const Mc777ClipContext *context, Mc777BlockHitResult *out)
 {
     if (world == NULL || context == NULL || out == NULL) return false;
+    out->world_border_hit = false;
     Mc777Vec3 from = context->from;
     Mc777Vec3 to = context->to;
     if (!mc777_world_vec3_equals(from, to)) {
@@ -50705,6 +50776,10 @@ static void mc777_world_entity_remove_at(McWorld *world, size_t index)
 {
     struct Mc777ChunkStore *store = world->chunks;
     size_t last = world->entity_count - 1U;
+    const int32_t removed_id = world->entities[index].entity_id;
+    for (size_t i = 0; i <= last; i++) {
+        if (world->entities[i].vehicle_id == removed_id) world->entities[i].vehicle_id = -1;
+    }
     if (index != last) {
         world->entities[index] = world->entities[last];
         store->extras[index] = store->extras[last];
@@ -51160,7 +51235,25 @@ static void mc777_world_tick(McWorld *world)
         }
         if (best == SIZE_MAX) break;
         store->extras[best].tick_pending = false;
+        Mc777TrackedEntity *entity = &world->entities[best];
+        if (entity->type_id == MC777_TYPE_ITEM && entity->vehicle_id != -1) {
+            size_t parent = mc777_world_entity_find(world, entity->vehicle_id);
+            if (parent != SIZE_MAX && world->entities[parent].type_id == MC777_TYPE_ARMOR_STAND)
+                entity->delta_movement = mc777_vec3(0, 0, 0);
+        }
         mc777_world_tick_entity(world, best);
+    }
+    /* An armor stand carries an item at its PASSENGER attachment (its current
+     * height). The item's VEHICLE attachment is at its feet. Position it after
+     * its stand has moved, regardless of spawn order. */
+    for (size_t i = 0; i < world->entity_count; i++) {
+        const Mc777TrackedEntity *item = &world->entities[i];
+        if (item->type_id != MC777_TYPE_ITEM || item->vehicle_id == -1) continue;
+        size_t parent = mc777_world_entity_find(world, item->vehicle_id);
+        if (parent == SIZE_MAX || world->entities[parent].type_id != MC777_TYPE_ARMOR_STAND) continue;
+        const Mc777TrackedEntity *stand = &world->entities[parent];
+        mc777_world_entity_set_pos(world, i, stand->position.x,
+            stand->position.y + (double)stand->dimensions.height, stand->position.z);
     }
     mc777_border_tick(world);
     world->game_time = (int64_t)((uint64_t)world->game_time + 1U);
@@ -55064,6 +55157,7 @@ static Mc777EntityDimensions mc777_ent_dimensions(const Mc777TrackedEntity *enti
     Mc777EntityDimensions result = entity->dimensions;
     const Mc777EntityTypeInfo *info = mc777_entity_type_info(entity->type_id);
     if (info != NULL) result = info->dimensions;
+    if (entity->armor_stand_marker) return (Mc777EntityDimensions){.fixed = true};
     const int baby = (entity->ent_flags & MC777_ENT_F_LIVING) != 0U && entity->is_baby ? 1 : 0;
     const Mc777GenEntDim *row = NULL;
     const Mc777GenEntDim *fallback = NULL;
@@ -55082,6 +55176,11 @@ static Mc777EntityDimensions mc777_ent_dimensions(const Mc777TrackedEntity *enti
         result.height = row->height;
         result.eye_height = row->eye_height;
         result.fixed = row->fixed;
+    }
+    if (entity->type_id == MC777_TYPE_ARMOR_STAND && entity->is_baby) {
+        result.width *= 0.5F;
+        result.height *= 0.5F;
+        result.eye_height = 0.9875F;
     }
     /* EntityDimensions.scale(float) */
     const float scale = (float)entity->scale;
@@ -55346,6 +55445,8 @@ static void mc777_ent_interpolate(McWorld *world, size_t index)
 
 /* ---- teams, player info, equipment ---- */
 
+static bool mc777_st_reserve(void **array, size_t *capacity, size_t element, size_t needed);
+
 static Mc777EntWorld *mc777_ent_world(McWorld *world)
 {
     if (world->ent == NULL) world->ent = calloc(1U, sizeof(*world->ent));
@@ -55361,8 +55462,8 @@ static void mc777_ent_copy_name(char *out, const unsigned char *data, size_t siz
 
 static int mc777_ent_find_team(const Mc777EntWorld *state, const char *name)
 {
-    for (int i = 0; i < MC777_ENT_MAX_TEAMS; i++) {
-        if (state->teams[i].used && strcmp(state->teams[i].name, name) == 0) return i;
+    for (size_t i = 0; i < state->team_slots; i++) {
+        if (state->teams[i].used && strcmp(state->teams[i].name, name) == 0) return (int)i;
     }
     return -1;
 }
@@ -55390,10 +55491,9 @@ static void mc777_ent_remove_member(Mc777EntWorld *state, const char *name)
 static void mc777_ent_add_member(Mc777EntWorld *state, const char *name, int team)
 {
     mc777_ent_remove_member(state, name);
-    if (state->member_count >= (size_t)MC777_ENT_MAX_MEMBERS) return;
     Mc777EntMember *member = &state->members[state->member_count++];
     snprintf(member->player, sizeof(member->player), "%s", name);
-    member->team = (int8_t)team;
+    member->team = team;
 }
 
 /* UUID.toString */
@@ -55445,13 +55545,13 @@ static bool mc777_ent_handle_team(McWorld *world, McReader *reader)
     char texts[3][64] = {{0}, {0}, {0}};
     int32_t color_id = -1;
     uint8_t team_options = 0U, team_nametag = 0U;
+    McBytes encoded[3] = {0};
     if (method == 0U || method == 2U) {
         int32_t ignored = 0;
         uint8_t color_present = 0U;
         uint8_t options = 0U;
         int32_t visibility = 0;
         int32_t rule = 0;
-        McBytes encoded[3];
         if (!mc_reader_nbt(reader, false, &encoded[0]) || !mc_reader_nbt(reader, false, &encoded[1])
             || !mc_reader_nbt(reader, false, &encoded[2]) || !mc_reader_varint(reader, &visibility)
             || !mc_reader_varint(reader, &rule) || !mc_reader_u8(reader, &color_present)) {
@@ -55473,38 +55573,48 @@ static bool mc777_ent_handle_team(McWorld *world, McReader *reader)
             }
         }
     }
-    char players[MC777_ENT_MAX_MEMBERS][MC777_ENT_NAME_SIZE];
+    McReader players = *reader;
     int32_t player_count = 0;
     if (method == 0U || method == 3U || method == 4U) {
         if (!mc_reader_varint(reader, &player_count) || player_count < 0
             || (size_t)player_count > mc_reader_remaining(reader)) {
             return false;
         }
+        players = *reader;
         for (int32_t i = 0; i < player_count; i++) {
             McBytes text;
             if (!mc_reader_string(reader, &text)) return false;
-            if (i < MC777_ENT_MAX_MEMBERS) mc777_ent_copy_name(players[i], text.data, text.size);
         }
     }
     if (!mc_reader_finish(reader)) return false;
     Mc777EntWorld *state = mc777_ent_world(world);
     if (state == NULL) return true;
     int team = mc777_ent_find_team(state, name);
-    if (method == 0U) {
-        /* Scoreboard.addPlayerTeam returns the existing team of that name when present */
-        if (team < 0) {
-            for (int i = 0; i < MC777_ENT_MAX_TEAMS; i++) {
-                if (!state->teams[i].used) {
-                    state->teams[i].used = true;
-                    snprintf(state->teams[i].name, sizeof(state->teams[i].name), "%s", name);
-                    team = i;
-                    break;
-                }
-            }
-        }
-    }
-    if (team < 0) return true;  /* "Received packet for unknown team" */
+    if (team < 0 && method != 0U) return true;
+    if ((method == 0U || method == 3U) && !mc777_st_reserve((void **)&state->members,
+            &state->member_cap, sizeof(*state->members), state->member_count + (size_t)player_count)) return false;
     if (method == 0U || method == 2U) {
+        if (team < 0) {
+            size_t i = 0;
+            while (i < state->team_slots && state->teams[i].used) i++;
+            if (i >= INT_MAX || !mc777_st_reserve((void **)&state->teams, &state->team_cap,
+                    sizeof(*state->teams), i + 1U)) return false;
+            if (i == state->team_slots) {
+                memset(&state->teams[i], 0, sizeof(state->teams[i]));
+                state->team_slots++;
+            }
+            team = (int)i;
+        }
+        unsigned char *decoration = malloc(encoded[1].size + encoded[2].size);
+        if (decoration == NULL) return false;
+        memcpy(decoration, encoded[1].data, encoded[1].size);
+        memcpy(decoration + encoded[1].size, encoded[2].data, encoded[2].size);
+        free(state->teams[team].decoration);
+        state->teams[team].decoration = decoration;
+        state->teams[team].prefix_size = encoded[1].size;
+        state->teams[team].suffix_size = encoded[2].size;
+        state->teams[team].used = true;
+        snprintf(state->teams[team].name, sizeof(state->teams[team].name), "%s", name);
         state->teams[team].collision_rule = collision;
         memcpy(state->teams[team].display, texts[0], sizeof(texts[0]));
         memcpy(state->teams[team].prefix, texts[1], sizeof(texts[1]));
@@ -55513,25 +55623,24 @@ static bool mc777_ent_handle_team(McWorld *world, McReader *reader)
         state->teams[team].nametag = team_nametag;
         state->teams[team].options = team_options;
     }
-    if (method == 0U || method == 3U) {
-        for (int32_t i = 0; i < player_count && i < MC777_ENT_MAX_MEMBERS; i++) {
-            mc777_ent_add_member(state, players[i], team);
-        }
-    } else if (method == 4U) {
-        for (int32_t i = 0; i < player_count && i < MC777_ENT_MAX_MEMBERS; i++) {
-            const int current = mc777_ent_team_of_name(world, players[i]);
-            if (current == team) mc777_ent_remove_member(state, players[i]);
-        }
+    for (int32_t i = 0; i < player_count; i++) {
+        char player[MC777_ENT_NAME_SIZE];
+        McBytes text;
+        if (!mc_reader_string(&players, &text)) return false;
+        mc777_ent_copy_name(player, text.data, text.size);
+        if (method != 4U) mc777_ent_add_member(state, player, team);
+        else if (mc777_ent_team_of_name(world, player) == team) mc777_ent_remove_member(state, player);
     }
     if (method == 1U) {
         /* Scoreboard.removePlayerTeam removes every member */
         for (size_t i = 0U; i < state->member_count;) {
-            if (state->members[i].team == (int8_t)team) {
+            if (state->members[i].team == team) {
                 state->members[i] = state->members[--state->member_count];
             } else {
                 i++;
             }
         }
+        free(state->teams[team].decoration);
         memset(&state->teams[team], 0, sizeof(state->teams[team]));
     }
     return true;
@@ -55663,7 +55772,6 @@ static bool mc777_ent_handle_attributes(McWorld *world, McReader *reader)
     const size_t index = mc777_world_entity_find(world, id);
     double scale_base = 0.0;
     bool has_scale = false;
-    bool scale_modifiers = false;
     for (int32_t i = 0; i < count; i++) {
         int32_t registry = 0;
         int32_t modifiers = 0;
@@ -55672,25 +55780,26 @@ static bool mc777_ent_handle_attributes(McWorld *world, McReader *reader)
             || !mc_reader_varint(reader, &modifiers) || modifiers < 0) {
             return false;
         }
+        double add = 0.0, multiply_base = 0.0, multiply_total = 1.0;
         for (int32_t k = 0; k < modifiers; k++) {
             McBytes text;
             double amount = 0.0;
             int32_t operation = 0;
             if (!mc_reader_string(reader, &text) || !mc_reader_double(reader, &amount)
-                || !mc_reader_varint(reader, &operation)) {
+                || !mc_reader_varint(reader, &operation) || operation < 0 || operation > 2) {
                 return false;
             }
+            if (operation == 0) add += amount;
+            else if (operation == 1) multiply_base += amount;
+            else multiply_total *= 1.0 + amount;
         }
         if (scale_def != NULL && registry == scale_def->registry_id) {
             has_scale = true;
-            scale_base = base;
-            scale_modifiers = modifiers != 0;
+            scale_base = (base + add) * (1.0 + multiply_base) * multiply_total;
         }
     }
     if (!mc_reader_finish(reader)) return false;
     if (index == SIZE_MAX || !has_scale || scale_def == NULL) return true;
-    /* a modifier on SCALE (potions, commands) is not modelled: the base value is used */
-    (void)scale_modifiers;
     world->entities[index].scale = (scale_base != scale_base ? scale_def->min_value
         : mc777_mth_clamp(scale_base, scale_def->min_value, scale_def->max_value));
     mc777_ent_refresh_dimensions(world, index);
@@ -55742,6 +55851,11 @@ static void mc777_ent_apply_data(McWorld *world, size_t index, uint32_t data_ind
     } else if (data_index == MC777_ENT_DATA_LIVING_FLAGS && serializer == MC777_ENT_SER_BYTE
         && (entity->ent_flags & MC777_ENT_F_LIVING) != 0U) {
         if (mc_reader_u8(value, &byte)) entity->living_flags = byte;
+    } else if (entity->type_id == MC777_TYPE_ARMOR_STAND && data_index == 15U
+        && serializer == MC777_ENT_SER_BYTE && mc_reader_u8(value, &byte)) {
+        entity->is_baby = (byte & 1U) != 0;
+        entity->armor_stand_marker = (byte & 16U) != 0;
+        mc777_ent_refresh_dimensions(world, index);
     } else if (serializer == MC777_ENT_SER_BOOLEAN
         && (int32_t)data_index == (int32_t)mc777_gen_ent_baby_index[entity->type_id]) {
         if (mc_reader_u8(value, &byte)) {
@@ -55808,7 +55922,7 @@ static bool mc777_ent_is_alive(const McWorld *world, size_t index)
 static bool mc777_ent_is_pickable(const McWorld *world, size_t index)
 {
     const Mc777TrackedEntity *entity = &world->entities[index];
-    if ((entity->ent_flags & MC777_ENT_F_PICKABLE) == 0U) return false;
+    if ((entity->ent_flags & MC777_ENT_F_PICKABLE) == 0U || entity->armor_stand_marker) return false;
     return !mc777_ent_is_spectator(world, entity);
 }
 
@@ -56332,6 +56446,22 @@ bool mc_local_player_set_name(McLocalPlayer *player, const char *name)
 {
     if (player == NULL || name == NULL || strlen(name) >= (size_t)MC777_ENT_NAME_SIZE) return false;
     snprintf(player->local.ent.name, sizeof(player->local.ent.name), "%s", name);
+    return true;
+}
+
+bool mc_world_entity_appearance(const McWorld *world, int32_t entity_id, float *scale, int32_t *glow_color)
+{
+    if (world == NULL || world->chunks == NULL || scale == NULL || glow_color == NULL) return false;
+    const size_t index = mc777_world_entity_find(world, entity_id);
+    if (index == SIZE_MAX) return false;
+    const Mc777TrackedEntity *entity = &world->entities[index];
+    *scale = (float)entity->scale;
+    *glow_color = -1;
+    if ((entity->shared_flags & 0x40U) != 0U) {
+        const int team = mc777_ent_team_of_entity(world, entity);
+        const int color = team >= 0 ? world->ent->teams[team].color : -1;
+        *glow_color = color >= 0 && color < 16 ? color : 15;
+    }
     return true;
 }
 
@@ -61969,6 +62099,28 @@ static bool mc777_lp_handle_use_keybinds(McLocalPlayer *player, McError *error)
 
 /* ---- Minecraft.tick ---- */
 
+void mc_local_player_set_mouse_buttons(McLocalPlayer *player, bool attack, bool use)
+{
+    if (player == NULL) return;
+    Mc777LocalFields *local = &player->local;
+    /* MouseHandler.onButton: KeyMapping.set, and KeyMapping.click on a press */
+    if (use && !local->use_key_down && local->use_clicks < INT32_MAX) {
+        local->use_clicks++;
+    }
+    local->use_key_down = use;
+    if (attack && !local->attack_key_down && local->attack_clicks < INT32_MAX) {
+        local->attack_clicks++;
+    }
+    local->attack_key_down = attack;
+}
+
+void mc_local_player_clear_mouse_buttons(McLocalPlayer *player)
+{
+    if (!player) return;
+    mc_local_player_set_mouse_buttons(player, false, false);
+    player->local.use_clicks = player->local.attack_clicks = 0;
+}
+
 /* KeyMapping/ToggleKeyMapping state after the key events of the frame
  * before the tick (KeyboardHandler.keyPress -> ToggleKeyMapping.setDown) */
 static void mc777_lp_update_keyboard(McLocalPlayer *player,
@@ -61991,15 +62143,7 @@ static void mc777_lp_update_keyboard(McLocalPlayer *player,
     }
     local->shift_key_was_down = input->shift;
     local->sprint_key_was_down = input->sprint;
-    /* MouseHandler.onButton: KeyMapping.set, and KeyMapping.click on a press */
-    if (input->use && !local->use_key_down && local->use_clicks < INT32_MAX) {
-        local->use_clicks++;
-    }
-    local->use_key_down = input->use;
-    if (input->attack && !local->attack_key_down && local->attack_clicks < INT32_MAX) {
-        local->attack_clicks++;
-    }
-    local->attack_key_down = input->attack;
+    mc_local_player_set_mouse_buttons(player, input->attack, input->use);
     Mc777Input *keyboard = &player->client.keyboard;
     keyboard->forward = input->forward;
     keyboard->backward = input->backward;
@@ -63461,11 +63605,16 @@ static void mc777_session_on_packet(void *userdata, McState state,
     }
 }
 
+static void mc777_st_clear_server_hud(McClientState *state);
+
 /* McCallbacks.on_state of the session client: forwarded to the application */
 static void mc777_session_on_state(void *userdata, McState previous,
     McState current)
 {
     McSession *session = userdata;
+    if (current == MC_STATE_LOGIN && session->state != NULL) {
+        mc777_st_clear_server_hud(session->state);
+    }
     if (session->app_callbacks.on_state != NULL) {
         session->app_callbacks.on_state(session->app_userdata, previous,
             current);
@@ -63969,6 +64118,14 @@ void mc_local_player_state(const McLocalPlayer *player, McPlayerState *state)
     memset(state, 0, sizeof(*state));
     if (player == NULL) return;
     mc777_player_snapshot(player, state);
+}
+
+bool mc_local_player_item_use(const McLocalPlayer *player, int32_t *hand, int32_t *remaining)
+{
+    if (player == NULL || !player->local.started_using_item || hand == NULL || remaining == NULL) return false;
+    *hand = player->local.using_item_hand;
+    *remaining = player->living.use_item_remaining;
+    return true;
 }
 
 void mc_local_player_vitals(const McLocalPlayer *player, McPlayerVitals *vitals)
@@ -78273,7 +78430,7 @@ static bool mc777_h_account(Mc777HCtx *c, Mc777HAccounter *accounter,
 /* NbtAccounter.pushDepth */
 static bool mc777_h_push_depth(Mc777HCtx *c, Mc777HAccounter *accounter)
 {
-    if (accounter->depth >= 512) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
+    if (accounter->depth >= (int)MC_VANILLA_MAX_NBT_DEPTH) return mc777_h_fail(c, MC_ERROR_NBT_DEPTH);
     accounter->depth++;
     return true;
 }
@@ -94833,8 +94990,17 @@ static bool mc777_gm_next_damage_will_break(const McItemStack *stack)
 static bool mc777_gm_is_arrow(const McInventory *inventory,
     const McItemStack *stack)
 {
-    return !mc777_stack_is_empty(stack) && mc777_inv_tag_contains(inventory,
-        "minecraft:item", "minecraft:arrows", stack->item_id);
+    if (mc777_stack_is_empty(stack)) return false;
+    Mc777InvId name;
+    (void)mc777_inv_id_from_cstr("minecraft:arrows", &name);
+    const Mc777Tag *tag = mc777_inv_tag_find(inventory, "minecraft:item", &name);
+    if (tag == NULL) {
+        /* Proxies can omit the vanilla item tags. An explicit (even empty)
+         * server tag takes precedence over these built-in arrow types. */
+        return mc777_item_instance_of(stack->item_id, MC777_ITEM_CLASS_ARROW_ITEM);
+    }
+    for (size_t i = 0; i < tag->count; i++) if (tag->ids[i] == stack->item_id) return true;
+    return false;
 }
 
 /* !Player.getProjectile(weapon).isEmpty() for a bow (ARROW_ONLY held) or crossbow (ARROW_OR_FIREWORK held) */
@@ -98571,6 +98737,11 @@ bool mc_item_stack_write(const McItemStack *stack, McPacket *packet)
 {
     if (stack == NULL || packet == NULL) return false;
     return mc777_stack_write(stack, packet);
+}
+
+bool mc_item_stack_component(const McItemStack *stack, int32_t type, McBytes *value)
+{
+    return mc777_mb_get(stack, type, value);
 }
 
 int32_t mc_item_stack_max_stack_size(const McItemStack *stack)
@@ -105552,20 +105723,94 @@ static bool mc777_wi_block_changed_ack(McLocalPlayer *player, McReader *reader)
 
 /* ---- Minecraft.pick ---- */
 
-/* LocalPlayer.raycastHitResult(1.0F) for blocks: false when the item or the
- * aim needs something this slot does not model (MC_ERROR_INVALID_STATE) */
+/* CollisionGetter.clipIncludingBorder, used for both legs of a weapon pick. */
+static bool mc777_wi_range_clip(const McWorld *world, const Mc777ClipContext *context,
+    Mc777BlockHitResult *hit)
+{
+    if (!mc777_world_clip(world, context, hit)) return false;
+    Mc777Vec3 pos = hit->location;
+    if (mc777_border_is_within_bounds_xz(world, context->from.x, context->from.z)
+        && !mc777_border_is_within_bounds_xz(world, pos.x, pos.z)) {
+        const Mc777Vec3 dir = mc777_vec3_subtract(pos, context->from);
+        pos.x = mc777_mth_clamp(pos.x, mc777_border_min_x(world), mc777_border_max_x(world) - (double)1.0E-5F);
+        pos.z = mc777_mth_clamp(pos.z, mc777_border_min_z(world), mc777_border_max_z(world) - (double)1.0E-5F);
+        *hit = (Mc777BlockHitResult){.location = pos, .pos = mc777_block_pos_containing(pos.x, pos.y, pos.z),
+            .direction = mc777_world_approximate_nearest(dir.x, dir.y, dir.z), .world_border_hit = true};
+    }
+    return true;
+}
+
+/* AttackRange.getClosesetHit / ProjectileUtil.getManyEntityHitResult. A hit on
+ * the inflated box only counts if the ray towards its center reaches the surface. */
+static bool mc777_wi_range_pick(McLocalPlayer *player, McBytes value, Mc777Vec3 view,
+    Mc777ClipContext context, double block_range, Mc777BlockHitResult *hit, McError *error)
+{
+    float range[6];
+    McReader reader;
+    mc_reader_init(&reader, value.data, value.size);
+    for (size_t i = 0; i < 6; i++) {
+        if (!mc_reader_float(&reader, &range[i]) || !isfinite(range[i])) goto invalid;
+    }
+    const int mode = player->player.game_mode == MC_GAME_MODE_CREATIVE ? 2 : 0;
+    const double margin = (double)range[4];
+    if (range[mode] < 0 || range[mode] > 64 || range[mode+1] < 0 || range[mode+1] > 64
+        || margin < 0 || margin > 1) goto invalid;
+    const Mc777Vec3 eye = context.from;
+    const Mc777Vec3 from = mc777_vec3_add(eye, mc777_vec3_scale(view, (double)range[mode]));
+    const double motion = mc777_vec3_dot(player->entity.delta_movement, view);
+    context.to = mc777_vec3_add(eye, mc777_vec3_scale(view, (double)range[mode+1] + mc777_java_max(0, motion)));
+    if (!mc777_wi_range_clip(player->world, &context, hit)) goto invalid;
+    const Mc777Vec3 to = hit->location;
+    Mc777EntLocal *target = &player->local.ent;
+    target->hit_entity = false;
+    target->hit_entity_id = -1;
+    if (hit->miss || mc777_vec3_distance_to_sqr(eye, to) >= mc777_vec3_distance_to_sqr(eye, from)) {
+        Mc777Aabb search = mc777_aabb_of_size(from, margin, margin, margin);
+        search = mc777_aabb_inflate_all(mc777_aabb_expand_towards(search, mc777_vec3_subtract(to, from)), 1.0);
+        const McWorld *world = player->world;
+        size_t *indices = malloc((world->entity_count + 1U) * sizeof(*indices));
+        if (!indices) { mc777_set_error(error, MC_ERROR_OUT_OF_MEMORY); return false; }
+        const size_t count = mc777_ent_query(world, search, indices);
+        double nearest = DBL_MAX;
+        for (size_t i = 0; i < count; i++) {
+            size_t index = indices[i];
+            if (!mc777_ent_is_pickable(world, index)) continue;
+            const Mc777TrackedEntity *entity = &world->entities[index];
+            Mc777Vec3 point;
+            if (mc777_aabb_contains(entity->bb, from)) point = from;
+            else if (!mc777_aabb_clip(entity->bb, from, to, &point)) {
+                if (margin <= 0 || !mc777_aabb_clip(mc777_aabb_inflate_all(entity->bb, margin), from, to, &point)) continue;
+                context.from = point;
+                context.to = mc777_aabb_get_center(entity->bb);
+                Mc777BlockHitResult surface;
+                if (!mc777_wi_range_clip(world, &context, &surface)) { free(indices); goto invalid; }
+                if (!mc777_aabb_clip(entity->bb, point, surface.location, &point)) continue;
+            }
+            double distance = mc777_vec3_distance_to_sqr(eye, point);
+            if (distance < nearest) {
+                nearest = distance;
+                target->hit_entity = true;
+                target->hit_entity_id = entity->entity_id;
+                target->hit_location = point;
+            }
+        }
+        free(indices);
+    }
+    if (target->hit_entity) {
+        const Mc777Vec3 p = target->hit_location;
+        *hit = (Mc777BlockHitResult){.miss = true, .location = p, .pos = mc777_block_pos_containing(p.x,p.y,p.z)};
+    } else if (mc777_vec3_distance_to_sqr(eye, to) >= block_range * block_range) hit->miss = true;
+    return true;
+invalid:
+    mc777_set_error(error, MC_ERROR_INVALID_STATE);
+    return false;
+}
+
+/* LocalPlayer.raycastHitResult(1.0F): a component miss falls back to the usual pick. */
 static bool mc777_wi_pick(McLocalPlayer *player, Mc777BlockHitResult *out,
     McError *error)
 {
     const Mc777EntityFields *entity = &player->entity;
-    if (player->inventory != NULL && player->player.game_mode != MC_GAME_MODE_SPECTATOR) {
-        const McItemStack *held = mc777_inv_item(player->inventory, player->inventory->selected);
-        if (held != NULL && !mc777_stack_is_empty(held)
-            && mc777_gm_has(held, MC777_DC_ATTACK_RANGE)) {
-            mc777_set_error(error, MC_ERROR_INVALID_STATE);
-            return false;
-        }
-    }
     const double block_range = mc777_living_get_attribute_value(player,
         MC777_ATTR_BLOCK_INTERACTION_RANGE);
     const double entity_range = mc777_living_get_attribute_value(player,
@@ -105586,6 +105831,15 @@ static bool mc777_wi_pick(McLocalPlayer *player, Mc777BlockHitResult *out,
     context.entity_is_player = true;
     context.collision = mc777_collision_context_of(player);
     Mc777BlockHitResult hit;
+    if (player->inventory != NULL && !mc777_player_is_spectator(player)) {
+        const int32_t hand = mc777_lp_is_using_item(player) ? player->local.using_item_hand : MC777_HAND_MAIN;
+        const McItemStack *held = mc777_gm_item_in_hand(player->inventory, hand);
+        McBytes range;
+        if (held && !mc777_stack_is_empty(held) && mc777_stack_component(held, MC777_DC_ATTACK_RANGE, &range)) {
+            if (!mc777_wi_range_pick(player, range, view, context, block_range, &hit, error)) return false;
+            if (player->local.ent.hit_entity || !hit.miss) { *out = hit; return true; }
+        }
+    }
     if (!mc777_world_clip(player->world, &context, &hit)) {
         /* a block shape this build does not model: refuse, nothing was sent */
         mc777_set_error(error, MC_ERROR_INVALID_STATE);
@@ -111621,7 +111875,7 @@ static bool mc777_pl_pick_hit(McInventory *inventory, Mc777GmHit *hit)
     hit->y = picked.location.y;
     hit->z = picked.location.z;
     hit->inside = picked.inside;
-    hit->world_border_hit = false;
+    hit->world_border_hit = picked.world_border_hit;
     return true;
 }
 
@@ -111690,6 +111944,7 @@ static bool mc777_pl_pick_hit(McInventory *inventory, Mc777GmHit *hit)
 #define MC777_ST_CB_SUBTITLE 114
 #define MC777_ST_CB_TITLE 116
 #define MC777_ST_CB_TITLE_TIMES 117
+#define MC777_ST_CB_START_CONFIGURATION 120
 #define MC777_ST_CB_SYSTEM_CHAT 124
 #define MC777_ST_CB_TAB_LIST 125
 #define MC777_ST_CB_ADVANCEMENTS 133
@@ -112170,6 +112425,8 @@ typedef struct {
 typedef struct {
     McUuid id;
     char *name, *display;
+    unsigned char *component;
+    size_t component_size;
     int32_t mode, latency, order;
     bool listed, hat, session;
 } Mc777StPlayer;
@@ -112187,6 +112444,8 @@ typedef struct {
 typedef struct {
     McUuid id;
     char *name;
+    unsigned char *name_nbt;
+    size_t name_nbt_size;
     float from, target;
     int64_t set_ms;
     int32_t color, overlay;
@@ -112235,6 +112494,7 @@ typedef struct {
     int32_t scale;
     bool locked;
     unsigned char colors[MC777_ST_MAP_COLORS];
+    uint64_t pixel_revision;
     Mc777StDeco *decorations;
     size_t decoration_count;
 } Mc777StMap;
@@ -113012,6 +113272,18 @@ bool mc_client_state_send_chat_input(McClientState *state, const char *input,
 
 /* ---- hud: action bar and titles ---- */
 
+static void mc777_st_clear_titles(McClientState *state, bool reset_times)
+{
+    mc777_st_set(&state->title, NULL);
+    mc777_st_set(&state->subtitle, NULL);
+    state->title_time = 0;
+    if (reset_times) {
+        state->fade_in = 10;
+        state->stay = 70;
+        state->fade_out = 20;
+    }
+}
+
 void mc_client_state_tick(McClientState *state)
 {
     if (state == NULL) return;
@@ -113019,8 +113291,7 @@ void mc_client_state_tick(McClientState *state)
     if (state->title_time > 0) {
         state->title_time--;
         if (state->title_time <= 0) {
-            mc777_st_set(&state->title, NULL);
-            mc777_st_set(&state->subtitle, NULL);
+            mc777_st_clear_titles(state, false);
         }
     }
 }
@@ -113070,10 +113341,7 @@ static bool mc777_st_handle_hud(McClientState *state, int32_t packet_id,
     default: {                                 /* clear_titles */
         uint8_t reset = 0U;
         if (!mc_reader_u8(reader, &reset) || reset > 1U || !mc_reader_finish(reader)) return false;
-        mc777_st_set(&state->title, NULL);
-        mc777_st_set(&state->subtitle, NULL);
-        state->title_time = 0;
-        if (reset == 1U) { state->fade_in = 10; state->stay = 70; state->fade_out = 20; }
+        mc777_st_clear_titles(state, reset != 0U);
         return true;
     }
     }
@@ -113116,11 +113384,10 @@ static void mc777_st_player_free(Mc777StPlayer *player)
 {
     free(player->name);
     free(player->display);
+    free(player->component);
 }
 
-/* ClientboundPlayerInfoUpdatePacket, read with the codec's own rules: the
- * list order and the latency are plain VarInts (negative values included),
- * which the LOW typed decoder rejects */
+/* ClientboundPlayerInfoUpdatePacket, applied to the tab list. */
 static bool mc777_st_handle_player_info(McClientState *state, McReader *reader)
 {
     uint8_t mask = 0U;
@@ -113133,6 +113400,8 @@ static bool mc777_st_handle_player_info(McClientState *state, McReader *reader)
     typedef struct {
         McUuid id;
         char *name, *display;
+        unsigned char *component;
+        size_t component_size;
         bool has_name, has_display, has_session;
         int32_t mode, latency, order;
         bool listed, hat;
@@ -113146,7 +113415,7 @@ static bool mc777_st_handle_player_info(McClientState *state, McReader *reader)
         if (ok && (mask & 1U) != 0U) {
             McBytes name;
             int32_t properties = 0;
-            ok = mc_reader_string_bounded(reader, 16U, &name) && name.size != 0U
+            ok = reader_player_info_name(reader, MC777_PROTOCOL, &name) && name.size != 0U
                 && mc_reader_varint(reader, &properties) && properties >= 0
                 && (size_t)properties <= mc_reader_remaining(reader);
             for (int32_t k = 0; ok && k < properties; k++) {
@@ -113167,28 +113436,41 @@ static bool mc777_st_handle_player_info(McClientState *state, McReader *reader)
                 int32_t key_size = 0, signature_size = 0;
                 McBytes bytes;
                 ok = mc_reader_uuid(reader, &session) && mc_reader_i64(reader, &expires)
-                    && mc_reader_varint(reader, &key_size) && key_size >= 0 && key_size <= 512
+                    && mc_reader_varint(reader, &key_size) && key_size >= 0
                     && mc_reader_bytes(reader, (size_t)key_size, &bytes)
                     && mc_reader_varint(reader, &signature_size) && signature_size >= 0
-                    && signature_size <= 4096 && mc_reader_bytes(reader, (size_t)signature_size, &bytes);
+                    && mc_reader_bytes(reader, (size_t)signature_size, &bytes);
                 row->has_session = ok;
             }
         }
         if (ok && (mask & 4U) != 0U) ok = mc_reader_varint(reader, &row->mode);
         if (ok && (mask & 8U) != 0U) {
-            uint8_t listed = 0U;
-            ok = mc_reader_u8(reader, &listed) && listed <= 1U;
-            row->listed = listed == 1U;
+            ok = mc_reader_bool(reader, &row->listed);
         }
         if (ok && (mask & 16U) != 0U) ok = mc_reader_varint(reader, &row->latency);
         if (ok && (mask & 32U) != 0U) {
             uint8_t present = 0U;
             ok = mc_reader_u8(reader, &present) && present <= 1U;
             if (ok && present == 1U) {
-                ok = mc777_st_read_component(reader, &row->display);
-                row->has_display = ok;
+                McBytes encoded;
+                ok = mc_reader_nbt(reader, false, &encoded);
+                if (ok) {
+                    /* a component the flattener cannot read shows as empty
+                     * text: the real client keeps it in the list instead of
+                     * dropping the connection over a display name */
+                    char *flat = mc777_st_component(encoded.data, encoded.size);
+                    row->display = flat != NULL ? flat : mc777_st_dupz("");
+                    row->has_display = row->display != NULL;
+                    row->component = malloc(encoded.size);
+                    row->component_size = encoded.size;
+                    ok = row->has_display && row->component != NULL;
+                    if (ok) memcpy(row->component, encoded.data, encoded.size);
+                }
             }
         }
+        /* The 26.3 flags give the list-order bit 0x40 and the show-hat bit
+         * 0x80, and the wire still writes the list priority before the hat
+         * (the oracle trace of a full add: order varint, then hat bool). */
         if (ok && (mask & 64U) != 0U) ok = mc_reader_varint(reader, &row->order);
         if (ok && (mask & 128U) != 0U) ok = mc_reader_bool(reader, &row->hat);
     }
@@ -113218,11 +113500,15 @@ static bool mc777_st_handle_player_info(McClientState *state, McReader *reader)
         if ((mask & 32U) != 0U) {
             mc777_st_set(&player->display, row->has_display ? row->display : NULL);
             row->display = NULL;
+            free(player->component);
+            player->component = row->component;
+            player->component_size = row->component_size;
+            row->component = NULL;
         }
         if ((mask & 64U) != 0U) player->order = row->order;
         if ((mask & 128U) != 0U) player->hat = row->hat;
     }
-    for (int32_t i = 0; i < count; i++) { free(rows[i].name); free(rows[i].display); }
+    for (int32_t i = 0; i < count; i++) { free(rows[i].name); free(rows[i].display); free(rows[i].component); }
     free(rows);
     return ok;
 }
@@ -113562,10 +113848,10 @@ static const Mc777EntTeam *mc777_st_team_at(const Mc777EntWorld *ent, size_t ind
     int *slot)
 {
     size_t seen = 0U;
-    for (int i = 0; i < MC777_ENT_MAX_TEAMS; i++) {
+    for (size_t i = 0; i < ent->team_slots; i++) {
         if (!ent->teams[i].used) continue;
         if (seen++ == index) {
-            if (slot != NULL) *slot = i;
+            if (slot != NULL) *slot = (int)i;
             return &ent->teams[i];
         }
     }
@@ -113577,7 +113863,7 @@ size_t mc_client_state_team_count(const McClientState *state)
     const Mc777EntWorld *ent = mc777_st_teams(state);
     size_t count = 0U;
     if (ent == NULL) return 0U;
-    for (int i = 0; i < MC777_ENT_MAX_TEAMS; i++) {
+    for (size_t i = 0; i < ent->team_slots; i++) {
         if (ent->teams[i].used) count++;
     }
     return count;
@@ -113587,7 +113873,7 @@ static size_t mc777_st_team_members(const Mc777EntWorld *ent, int slot)
 {
     size_t count = 0U;
     for (size_t i = 0U; i < ent->member_count; i++) {
-        if (ent->members[i].team == (int8_t)slot) count++;
+        if (ent->members[i].team == slot) count++;
     }
     return count;
 }
@@ -113620,7 +113906,7 @@ const char *mc_client_state_team_member(const McClientState *state,
     if (ent == NULL || mc777_st_team_at(ent, team_index, &slot) == NULL) return NULL;
     size_t seen = 0U;
     for (size_t i = 0U; i < ent->member_count; i++) {
-        if (ent->members[i].team == (int8_t)slot && seen++ == member_index) {
+        if (ent->members[i].team == slot && seen++ == member_index) {
             return ent->members[i].player;
         }
     }
@@ -113721,6 +114007,40 @@ bool mc_client_state_tab_name(const McClientState *state, const McUuid *id,
     return true;
 }
 
+bool mc_client_state_name_tag_style(const McClientState *state, const char *name, McNameTagStyle *style)
+{
+    if (!state || !name || !style) return false;
+    *style = (McNameTagStyle){.color = -1};
+    const int slot = state->world ? mc777_ent_team_of_name(state->world, name) : -1;
+    if (slot < 0) return true;
+    const Mc777EntTeam *team = &state->world->ent->teams[slot];
+    style->team = team->name;
+    style->visibility = team->nametag;
+    style->see_friendly_invisibles = (team->options & 2U) != 0;
+    style->color = team->color;
+    style->prefix = (McBytes){team->decoration, team->prefix_size};
+    if (team->suffix_size) style->suffix = (McBytes){team->decoration + team->prefix_size, team->suffix_size};
+    return true;
+}
+
+bool mc_client_state_tab_style(const McClientState *state, const McUuid *id, McTabStyle *style)
+{
+    if (state == NULL || id == NULL || style == NULL) return false;
+    const Mc777StPlayer *player = mc777_st_find_player(state, id);
+    if (player == NULL) return false;
+    *style = (McTabStyle){.team_color = -1};
+    if (player->component != NULL) {
+        style->display = (McBytes){player->component, player->component_size};
+    } else {
+        McNameTagStyle tag;
+        mc_client_state_name_tag_style(state, player->name, &tag);
+        style->team_color = tag.color;
+        style->prefix = tag.prefix;
+        style->suffix = tag.suffix;
+    }
+    return true;
+}
+
 void mc_client_state_tab_header_footer(const McClientState *state,
     const char **header, const char **footer)
 {
@@ -113784,6 +114104,26 @@ static float mc777_st_boss_progress(const McClientState *state,
     return boss->from + delta * (boss->target - boss->from);
 }
 
+static void mc777_st_boss_clear_name(Mc777StBoss *boss)
+{
+    free(boss->name);
+    free(boss->name_nbt);
+}
+
+static bool mc777_st_boss_set_name(Mc777StBoss *boss, McBytes encoded)
+{
+    char *plain = mc777_st_component(encoded.data, encoded.size);
+    if (plain == NULL) return false;
+    unsigned char *nbt = malloc(encoded.size);
+    if (nbt == NULL) { free(plain); return false; }
+    memcpy(nbt, encoded.data, encoded.size);
+    mc777_st_boss_clear_name(boss);
+    boss->name = plain;
+    boss->name_nbt = nbt;
+    boss->name_nbt_size = encoded.size;
+    return true;
+}
+
 static bool mc777_st_handle_boss(McClientState *state, McReader *reader)
 {
     McUuid id;
@@ -113792,29 +114132,28 @@ static bool mc777_st_handle_boss(McClientState *state, McReader *reader)
     Mc777StBoss *boss = mc777_st_find_boss(state, &id);
     switch (operation) {
     case 0: {                                    /* add */
-        char *name = NULL;
+        McBytes name;
         float progress = 0.0F;
         int32_t color = 0, overlay = 0;
         uint8_t flags = 0U;
-        if (!mc777_st_read_component(reader, &name) || !mc_reader_float(reader, &progress)
+        if (!mc_reader_nbt(reader, false, &name) || !mc_reader_float(reader, &progress)
             || !mc_reader_varint(reader, &color) || !mc_reader_varint(reader, &overlay)
             || !mc_reader_u8(reader, &flags) || !mc_reader_finish(reader)) {
-            free(name);
             return false;
         }
         if (boss == NULL) {
             if (!mc777_st_reserve((void **)&state->bosses, &state->boss_cap,
                     sizeof(*state->bosses), state->boss_count + 1U)) {
-                free(name);
                 return false;
             }
-            boss = &state->bosses[state->boss_count++];
-        } else {
-            free(boss->name);                    /* events.put replaces, keeping the slot */
+            boss = &state->bosses[state->boss_count];
+            *boss = (Mc777StBoss){0};
+            if (!mc777_st_boss_set_name(boss, name)) return false;
+            state->boss_count++;
+        } else if (!mc777_st_boss_set_name(boss, name)) {
+            return false;
         }
-        memset(boss, 0, sizeof(*boss));
         boss->id = id;
-        boss->name = name;
         boss->from = boss->target = progress;
         boss->set_ms = state->now_ms;
         boss->color = color;
@@ -113827,7 +114166,7 @@ static bool mc777_st_handle_boss(McClientState *state, McReader *reader)
     case 1:                                      /* remove */
         if (!mc_reader_finish(reader)) return false;
         if (boss != NULL) {
-            free(boss->name);
+            mc777_st_boss_clear_name(boss);
             const size_t index = (size_t)(boss - state->bosses);
             memmove(boss, boss + 1, (state->boss_count - index - 1U) * sizeof(*boss));
             state->boss_count--;
@@ -113844,10 +114183,9 @@ static bool mc777_st_handle_boss(McClientState *state, McReader *reader)
         return true;
     }
     case 3: {                                    /* update name */
-        char *name = NULL;
-        if (!mc777_st_handle_text(reader, &name)) return false;
-        if (boss != NULL) mc777_st_set(&boss->name, name); else free(name);
-        return true;
+        McBytes name;
+        return mc_reader_nbt(reader, false, &name) && mc_reader_finish(reader)
+            && (boss == NULL || mc777_st_boss_set_name(boss, name));
     }
     case 4: {                                    /* update style */
         int32_t color = 0, overlay = 0;
@@ -113892,6 +114230,13 @@ bool mc_client_state_boss_bar_at(const McClientState *state, size_t index,
     bar->play_music = boss->music;
     bar->create_world_fog = boss->fog;
     return true;
+}
+
+McBytes mc_client_state_boss_bar_name_component(const McClientState *state, size_t index)
+{
+    if (state == NULL || index >= state->boss_count) return (McBytes){0};
+    const Mc777StBoss *boss = &state->bosses[index];
+    return (McBytes){boss->name_nbt, boss->name_nbt_size};
 }
 
 float mc_client_state_boss_bar_progress(const McClientState *state, size_t index)
@@ -114883,12 +115228,16 @@ static bool mc777_st_handle_map(McClientState *state, McReader *reader)
                 map->decoration_count = (size_t)deco_count;
                 decorations = NULL;
             }
-            for (unsigned x = 0U; width > 0U && x < width; x++) {
-                for (unsigned y = 0U; y < height; y++) {
-                    map->colors[(start_x + x) + (start_y + y) * 128U] =
-                        colors.data[x + y * width];
+            bool changed = false;
+            for (unsigned y = 0; width && y < height; y++) {
+                unsigned char *row = map->colors + start_x + (start_y + y) * 128U;
+                const unsigned char *incoming = colors.data + y * width;
+                if (memcmp(row, incoming, width) != 0) {
+                    memcpy(row, incoming, width);
+                    changed = true;
                 }
             }
+            if (changed) map->pixel_revision++;
         }
     }
     if (decorations != NULL) {
@@ -114908,6 +115257,15 @@ bool mc_client_state_map(const McClientState *state, int32_t map_id, McMapData *
     map->scale = found->scale;
     map->locked = found->locked;
     return true;
+}
+
+const unsigned char *mc_client_state_map_pixels(const McClientState *state, int32_t map_id,
+    uint64_t *revision)
+{
+    const Mc777StMap *map = state ? mc777_st_find_map(state, map_id) : NULL;
+    if (!map) return NULL;
+    if (revision) *revision = map->pixel_revision;
+    return map->colors;
 }
 
 bool mc_client_state_map_decoration(const McClientState *state, int32_t map_id,
@@ -115729,10 +116087,37 @@ McClientState *mc_client_state_create(McError *error)
     state->connection_state = MC_STATE_PLAY;
     state->root_index = -1;
     state->next_suggestion_id = -1;
-    state->fade_in = 10;                    /* Hud defaults */
-    state->stay = 70;
-    state->fade_out = 20;
+    mc777_st_clear_titles(state, true);
     return state;
+}
+
+/* The outgoing play listener owns these displays. The next listener can receive
+ * its first HUD packets before login, even on the same connection. */
+static void mc777_st_clear_server_hud(McClientState *state)
+{
+    mc777_st_clear_titles(state, true);
+    mc777_st_set(&state->overlay, NULL);
+    state->overlay_time = 0;
+    for (size_t i = 0U; i < state->player_count; i++) mc777_st_player_free(&state->players[i]);
+    state->player_count = 0U;
+    mc777_st_set(&state->header, NULL);
+    mc777_st_set(&state->footer, NULL);
+    for (size_t i = 0U; i < state->objective_count; i++) {
+        free(state->objectives[i].name);
+        free(state->objectives[i].display);
+        free(state->objectives[i].format_text);
+    }
+    state->objective_count = 0U;
+    for (size_t i = 0U; i < state->score_count; i++) mc777_st_score_free(&state->scores[i]);
+    state->score_count = 0U;
+    for (size_t i = 0U; i < MC777_ST_SLOTS; i++) mc777_st_set(&state->slots[i], NULL);
+    for (size_t i = 0U; i < state->boss_count; i++) mc777_st_boss_clear_name(&state->bosses[i]);
+    for (size_t i = 0U; i < state->map_count; i++) {
+        mc777_st_map_clear_decorations(state->maps[i]);
+        free(state->maps[i]);
+    }
+    state->map_count = 0U;
+    state->boss_count = 0U;
 }
 
 void mc_client_state_destroy(McClientState *state)
@@ -115745,20 +116130,10 @@ void mc_client_state_destroy(McClientState *state)
         free(state->chat_types[i].key);
     }
     free(state->chat_types);
-    free(state->overlay); free(state->title); free(state->subtitle);
-    for (size_t i = 0U; i < state->player_count; i++) mc777_st_player_free(&state->players[i]);
+    mc777_st_clear_server_hud(state);
     free(state->players);
-    free(state->header); free(state->footer);
-    for (size_t i = 0U; i < state->objective_count; i++) {
-        free(state->objectives[i].name);
-        free(state->objectives[i].display);
-        free(state->objectives[i].format_text);
-    }
     free(state->objectives);
-    for (size_t i = 0U; i < state->score_count; i++) mc777_st_score_free(&state->scores[i]);
     free(state->scores);
-    for (size_t i = 0U; i < MC777_ST_SLOTS; i++) free(state->slots[i]);
-    for (size_t i = 0U; i < state->boss_count; i++) free(state->bosses[i].name);
     free(state->bosses);
     mc777_st_advs_clear(state);
     free(state->advs);
@@ -115771,10 +116146,6 @@ void mc_client_state_destroy(McClientState *state)
     }
     free(state->prop_sets);
     free(state->stats);
-    for (size_t i = 0U; i < state->map_count; i++) {
-        mc777_st_map_clear_decorations(state->maps[i]);
-        free(state->maps[i]);
-    }
     free(state->maps);
     mc777_st_nodes_free(state);
     mc777_st_strings_free(&state->suggestions, &state->suggestion_count);
@@ -115831,6 +116202,10 @@ bool mc_client_state_apply_packet(McClientState *state, McState connection_state
         }
     } else if (connection_state == MC_STATE_PLAY) {
         switch (packet_id) {
+        case MC777_ST_CB_START_CONFIGURATION:
+            ok = mc_reader_finish(&reader);
+            if (ok) mc777_st_clear_server_hud(state);
+            break;
         case MC777_ST_CB_STATISTICS: ok = mc777_st_handle_stats(state, &reader); break;
         case MC777_ST_CB_BOSS_BAR: ok = mc777_st_handle_boss(state, &reader); break;
         case MC777_ST_CB_CLEAR_TITLES: case MC777_ST_CB_ACTION_BAR: case MC777_ST_CB_SUBTITLE:
@@ -116111,7 +116486,7 @@ static void mc777_st_dump_teams(const McClientState *state, Mc777StBuf *out)
     size_t *order = malloc((count + 1U) * sizeof(*order));
     if (teams == NULL || order == NULL) { free(teams); free(order); out->failed = true; return; }
     for (size_t i = 0U; i < count; i++) { (void)mc_client_state_team_at(state, i, &teams[i]); order[i] = i; }
-    /* by name: insertion sort (at most MC777_ENT_MAX_TEAMS) */
+    /* sort by team name */
     for (size_t i = 1U; i < count; i++) {
         const size_t value = order[i];
         size_t j = i;

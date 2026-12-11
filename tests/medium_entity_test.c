@@ -301,6 +301,23 @@ static void replay_push(char *line)
     fixture_close(&f);
 }
 
+static bool apply_test_team(McWorld *world, const char *name, int rule, const char *first, const char *second)
+{
+    unsigned char storage[192];
+    const unsigned char empty[] = {MC_NBT_STRING, 0, 0};
+    McPacket packet;
+    McError error = {0};
+    mc_packet_init(&packet, storage, sizeof(storage));
+    mc_packet_string(&packet, name); mc_packet_u8(&packet, 0);
+    for (int i = 0; i < 3; i++) mc_packet_bytes(&packet, empty, sizeof(empty));
+    mc_packet_varint(&packet, 0); mc_packet_varint(&packet, rule);
+    mc_packet_bool(&packet, false); mc_packet_u8(&packet, 0);
+    mc_packet_varint(&packet, second ? 2 : 1);
+    mc_packet_string(&packet, first);
+    if (second) mc_packet_string(&packet, second);
+    return !packet.failed && mc_world_apply_packet(world, 111, storage, packet.length, &error);
+}
+
 static void replay_team(char *line)
 {
     char own[8], theirs[8];
@@ -313,31 +330,15 @@ static void replay_team(char *line)
     check(fixture_open(&f, false), "fixture");
     check(mc_local_player_set_name(f.player, "PhysBot1"), "team: name");
     check(add_entity(f.world, 7, type_id("minecraft:pig"), 0.5, 65.0, 0.5), "team: pig");
-    Mc777EntWorld *state = mc777_ent_world(f.world);
-    check(state != NULL, "team: state");
-    if (state != NULL) {
-        char entity_name[40];
-        mc777_ent_uuid_string(f.world->entities[0].uuid, entity_name);
-        const bool has_own = own[0] != '-', has_theirs = theirs[0] != '-';
-        if (has_own) {
-            snprintf(state->teams[0].name, sizeof(state->teams[0].name), "oracleA");
-            state->teams[0].used = true;
-            state->teams[0].collision_rule = (uint8_t)atoi(own);
-            mc777_ent_add_member(state, entity_name, 0);
-        }
-        if (has_theirs) {
-            int team = 0;
-            if (same == 0) {
-                team = 1;
-                snprintf(state->teams[1].name, sizeof(state->teams[1].name), "oracleB");
-                state->teams[1].used = true;
-                state->teams[1].collision_rule = (uint8_t)atoi(theirs);
-            }
-            mc777_ent_add_member(state, "PhysBot1", team);
-        }
-        check(mc777_ent_pushable_by(f.world, 0U, f.player) == (expected != 0),
-            "team: pushableBy matches the oracle");
-    }
+    char entity_name[40];
+    mc777_ent_uuid_string(f.world->entities[0].uuid, entity_name);
+    bool has_own = own[0] != '-', has_theirs = theirs[0] != '-';
+    if (has_own) check(apply_test_team(f.world, "oracleA", atoi(own), entity_name,
+        has_theirs && same ? "PhysBot1" : NULL), "team: apply entity team");
+    if (has_theirs && !(has_own && same))
+        check(apply_test_team(f.world, "oracleB", atoi(theirs), "PhysBot1", NULL), "team: apply player team");
+    check(mc777_ent_pushable_by(f.world, 0U, f.player) == (expected != 0),
+        "team: pushableBy matches the oracle");
     replayed++;
     fixture_close(&f);
 }
@@ -631,9 +632,97 @@ static void test_equipment_with_components(void)
     mc_world_destroy(world);
 }
 
+static void test_kit_input(void)
+{
+    Fixture f;
+    McError error = {0};
+    check(fixture_open(&f, false), "kit input fixture");
+    unsigned char patch[32];
+    McPacket packet;
+    mc_packet_init(&packet, patch, sizeof(patch));
+    mc_packet_varint(&packet, 1); mc_packet_varint(&packet, 0);
+    mc_packet_varint(&packet, MC777_DC_ATTACK_RANGE);
+    const float range[] = {0, 3, 0, 4, 0.1F, 1};
+    for (size_t i = 0; i < 6; i++) mc_packet_float(&packet, range[i]);
+    McItemStack held = {.item_id = MC777_ITEM_ID_IRON_SWORD, .count = 1,
+        .components = patch, .components_size = packet.length};
+    check(mc777_inv_set_item(f.inventory, 0, &held, &error), "kit sword");
+    check(add_entity(f.world, 21, type_id("minecraft:villager"), 0.5, 65.0, 3.0), "sword target");
+    mc_local_player_set_mouse_buttons(f.player, true, false);
+    mc_local_player_set_mouse_buttons(f.player, false, false);
+    check(tick(&f, false, false) && count_sent(MC777_ENT_SB_ATTACK) == 1, "short sword click reaches target");
+    check(tick(&f, false, false) && count_sent(MC777_ENT_SB_ATTACK) == 1, "released mouse does not repeat");
+    mc_local_player_set_mouse_buttons(f.player, true, false);
+    mc_local_player_clear_mouse_buttons(f.player);
+    check(tick(&f, false, false) && count_sent(MC777_ENT_SB_ATTACK) == 1, "focus loss clears a pending attack");
+    mc777_world_entity_remove_at(f.world, 0);
+    held.item_id = MC777_ITEM_ID_GOLDEN_APPLE;
+    check(mc777_inv_set_item(f.inventory, 0, &held, &error), "kit apple");
+    check(tick(&f, false, true) && count_sent(MC777_INV_SB_USE_ITEM) == 1, "apple use reaches server at full food");
+    int32_t hand = -1, remaining = -1;
+    check(mc_local_player_item_use(f.player, &hand, &remaining) && hand == 0 && remaining > 0, "kit apple use starts");
+    fixture_close(&f);
+}
+
+static void test_mounted_item(void)
+{
+    McWorld *world = bare_world();
+    McError error = {0};
+    check(add_entity(world, 11, MC777_TYPE_ITEM, 8.5, 185, 0.5), "item spawned before stand");
+    check(add_entity(world, 12, MC777_TYPE_ARMOR_STAND, 8.5, 184.4375, 0.5), "hologram stand");
+    unsigned char riders[] = {12, 1, 11};
+    check(mc_world_apply_packet(world, 109, riders, sizeof(riders), &error), "mount item");
+    const unsigned char flags[] = {0, 1, 16};
+    const double heights[] = {(double)1.975F, (double)0.9875F, 0};
+    McEntityState item;
+    for (size_t i = 0; i < 3; i++) {
+        unsigned char data[] = {12, 15, 0, flags[i], 255};
+        check(mc_world_apply_packet(world, 101, data, sizeof(data), &error), "stand dimensions");
+        for (int j = 0; j < 20; j++) mc777_world_tick(world);
+        check(mc_world_entity_state(world, 11, &item) && item.y == 184.4375 + heights[i], "item stays at stand attachment");
+    }
+    riders[1] = 0;
+    check(mc_world_apply_packet(world, 109, riders, 2, &error), "dismount item");
+    mc777_world_tick(world);
+    check(mc_world_entity_state(world, 11, &item) && item.y < 184.4375, "detached item falls");
+    mc_world_destroy(world);
+}
+
+static void test_glowing_scale(void)
+{
+    McWorld *world = bare_world();
+    McError error = {0};
+    float scale = 0;
+    int32_t color = -2;
+    check(add_entity(world, 7, type_id("minecraft:villager"), 0, 64, 0), "appearance: spawn");
+    check(mc_world_entity_appearance(world, 7, &scale, &color) && scale == 1 && color == -1, "appearance: defaults");
+    unsigned char flags[] = {7, 0, 0, 0x40, 0xff};
+    check(mc_world_apply_packet(world, 101, flags, sizeof(flags), &error), "appearance: glowing flag");
+    unsigned char data[80];
+    McPacket p;
+    mc_packet_init(&p, data, sizeof(data));
+    mc_packet_varint(&p, 7); mc_packet_varint(&p, 1); mc_packet_varint(&p, 30);
+    mc_packet_double(&p, 1.0); mc_packet_varint(&p, 1); mc_packet_string(&p, "test:focus");
+    mc_packet_double(&p, 0.5); mc_packet_u8(&p, 2);
+    check(mc_world_apply_packet(world, 134, data, p.length, &error), "appearance: scale modifier");
+    check(mc_world_entity_appearance(world, 7, &scale, &color) && scale == 1.5F && color == 15, "appearance: enlarged with white outline");
+    flags[3] = 0;
+    check(mc_world_apply_packet(world, 101, flags, sizeof(flags), &error), "appearance: disable glow");
+    check(mc_world_entity_appearance(world, 7, &scale, &color) && scale == 1.5F && color == -1, "appearance: scale persists");
+    mc_packet_init(&p, data, sizeof(data));
+    mc_packet_varint(&p, 7); mc_packet_varint(&p, 1); mc_packet_varint(&p, 30);
+    mc_packet_double(&p, 1.0); mc_packet_varint(&p, 0);
+    check(mc_world_apply_packet(world, 134, data, p.length, &error), "appearance: remove scale modifier");
+    check(mc_world_entity_appearance(world, 7, &scale, &color) && scale == 1 && color == -1, "appearance: original size restored");
+    mc_world_destroy(world);
+}
+
 int main(void)
 {
     test_oracle_trace();
+    test_glowing_scale();
+    test_mounted_item();
+    test_kit_input();
     test_equipment_with_components();
     test_aim_and_attack();
     test_interact();

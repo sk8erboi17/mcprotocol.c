@@ -388,7 +388,7 @@ static int run_traces(void)
 /* ---- hand-derived checks ---- */
 
 typedef struct {
-    unsigned char data[512];
+    unsigned char data[4096];
     size_t size;
 } Pkt;
 
@@ -536,6 +536,195 @@ static void test_boss_lerp(void)
     mc_client_state_destroy(state);
 }
 
+/* CoralMC switches backends with start_configuration on the live socket.
+ * Its next TAB header and action bar can arrive before the PLAY login. */
+static void test_hud_mode_switch(void)
+{
+    McError error = {0};
+    McClientState *state = mc_client_state_create(&error);
+    McTitleState title;
+    const char *header, *footer, *overlay;
+    Pkt p = {0}, login = {0};
+    put_i32(&login, 7);                 /* entity id */
+    put_byte(&login, 0); put_varint(&login, 0);  /* hardcore, level keys */
+    put_varint(&login, 20); put_varint(&login, 8); put_varint(&login, 8);
+    put_byte(&login, 0); put_byte(&login, 1); put_byte(&login, 0);
+    Pkt spawn = {0};
+    put_varint(&spawn, 0); put_varint(&spawn, 19); put(&spawn, "minecraft:overworld", 19);
+    put_i32(&spawn, 0); put_i32(&spawn, 0);       /* seed */
+    put_varint(&spawn, 0); put_varint(&spawn, 0); /* current/previous game mode */
+    put_byte(&spawn, 0); put_byte(&spawn, 0); put_byte(&spawn, 0);
+    put_varint(&spawn, 0); put_varint(&spawn, 63);
+    put(&login, spawn.data, spawn.size); put_byte(&login, 0); put_byte(&login, 0);
+    CHECK(apply(state, 50, &login));
+
+    boss_add(&p, 1U, "old A", 0.3F); CHECK(apply(state, 9, &p));
+    boss_add(&p, 2U, "old B", 0.6F); CHECK(apply(state, 9, &p));
+    p.size = 0; put_text(&p, "old"); CHECK(apply(state, 89, &p));
+    CHECK(apply(state, 114, &p)); CHECK(apply(state, 116, &p));
+    put_text(&p, "footer"); CHECK(apply(state, 125, &p));
+    p.size = 0; put_i32(&p, 0); put_i32(&p, 600); put_i32(&p, 0);
+    CHECK(apply(state, 117, &p));
+    p.size = 0; put_byte(&p, 1); put_varint(&p, 1);
+    put(&p, (unsigned char[16]){1}, 16); put_varint(&p, 4); put(&p, "Alex", 4); put_varint(&p, 0);
+    CHECK(apply(state, 71, &p));
+    p.size = 0; put_varint(&p, 1); put(&p, "o", 1); put_byte(&p, 0);
+    put_text(&p, "Objective"); put_varint(&p, 0); put_byte(&p, 0);
+    CHECK(apply(state, 108, &p));
+    p.size = 0; put_varint(&p, 1); put_varint(&p, 1); put(&p, "o", 1);
+    CHECK(apply(state, 100, &p));
+
+    put_byte(&spawn, 3); CHECK(apply(state, 84, &spawn)); /* an ordinary respawn */
+    CHECK(!apply(state, 120, &p));                       /* malformed switch */
+    CHECK(mc_client_state_boss_bar_count(state) == 2);
+    mc_client_state_title(state, &title);
+    CHECK(title.ticks_left == 600 && title.subtitle != NULL);
+
+    p.size = 0; CHECK(apply(state, 120, &p));
+    CHECK(mc_client_state_boss_bar_count(state) == 0);
+    CHECK(!mc_client_state_overlay(state, NULL, NULL));
+    mc_client_state_title(state, &title);
+    CHECK(!title.title && !title.subtitle && title.ticks_left == 0);
+    CHECK(title.fade_in == 10 && title.stay == 70 && title.fade_out == 20);
+    mc_client_state_tab_header_footer(state, &header, &footer);
+    CHECK(!header && !footer && mc_client_state_player_count(state) == 0);
+    CHECK(!mc_client_state_display_slot(state, 1) && mc_client_state_objective_count(state) == 0);
+    CHECK(mc_client_state_apply_packet(state, MC_STATE_CONFIGURATION, 3, NULL, 0, &error));
+
+    put_text(&p, "new"); put_byte(&p, 1); CHECK(apply(state, 124, &p)); /* overlay system_chat */
+    p.size = 0; put_text(&p, "new header"); put_text(&p, "new footer"); CHECK(apply(state, 125, &p));
+    boss_add(&p, 1U, "new A", 1.0F); CHECK(apply(state, 9, &p));
+    CHECK(apply(state, 50, &login));
+    mc_client_state_tab_header_footer(state, &header, &footer);
+    CHECK(header && strcmp(header, "new header") == 0 && footer && strcmp(footer, "new footer") == 0);
+    CHECK(mc_client_state_overlay(state, &overlay, NULL) && strcmp(overlay, "new") == 0);
+    McBossBar bar;
+    CHECK(mc_client_state_boss_bar_count(state) == 1 && mc_client_state_boss_bar_at(state, 0, &bar)
+        && strcmp(bar.name, "new A") == 0);
+    p.size = 0; put_text(&p, "new title"); CHECK(apply(state, 116, &p));
+    mc_client_state_title(state, &title);
+    CHECK(title.ticks_left == 100 && !title.subtitle);
+    mc_client_state_destroy(state);
+}
+
+/* the player_info (71) wire layout of the 26.3 protocol, as the state oracle
+ * encodes it with the Mojang codecs: uuid, then the flagged fields in the
+ * order add player, chat session, game mode, listed, latency, display name,
+ * list order (a varint, it may be negative) and show hat (a boolean). */
+static void test_player_info(void)
+{
+    McError error = {0};
+    McClientState *state = mc_client_state_create(&error);
+    Pkt p = {0};
+    unsigned char uuid_bytes[16];
+    McUuid id;
+    McPlayerEntry entry;
+
+    CHECK(state != NULL);
+    for (int i = 0; i < 16; i++) uuid_bytes[i] = (unsigned char)(0x30 + i);
+    memcpy(&id, uuid_bytes, sizeof(id));
+
+    /* a full add: every flag set, like the oracle's four-player scenario */
+    p.size = 0U;
+    put_byte(&p, 0xFFU);
+    put_varint(&p, 1U);
+    put(&p, uuid_bytes, 16U);
+    put_varint(&p, 5U); put(&p, "Steve", 5U);
+    put_varint(&p, 0U);                      /* no properties */
+    put_byte(&p, 0U);                        /* no chat session */
+    put_varint(&p, 1U);                      /* creative */
+    put_varint(&p, 1U);                      /* listed */
+    put_varint(&p, 42U);                     /* latency */
+    put_byte(&p, 0U);                        /* no display name */
+    put_varint(&p, 5U);                      /* list order */
+    put_byte(&p, 0U);                        /* show hat off */
+    CHECK(apply(state, 71, &p));
+    CHECK(mc_client_state_player_by_id(state, &id, &entry));
+    CHECK(entry.name != NULL && strcmp(entry.name, "Steve") == 0);
+    CHECK(entry.game_mode == 1 && entry.latency == 42 && entry.listed);
+    CHECK(entry.list_order == 5 && !entry.show_hat);
+    CHECK(!entry.has_chat_session);
+
+    /* the show-hat flag alone: bit 0x80 is the hat, not the list order */
+    p.size = 0U;
+    put_byte(&p, 0x80U);
+    put_varint(&p, 1U);
+    put(&p, uuid_bytes, 16U);
+    put_byte(&p, 1U);
+    CHECK(apply(state, 71, &p));
+    CHECK(mc_client_state_player_by_id(state, &id, &entry));
+    CHECK(entry.show_hat);
+    CHECK(entry.list_order == 5);            /* untouched */
+
+    /* the list order alone: bit 0x40, a varint that may be negative */
+    p.size = 0U;
+    put_byte(&p, 0x40U);
+    put_varint(&p, 1U);
+    put(&p, uuid_bytes, 16U);
+    put_varint(&p, 0xFFFFFFFDU);             /* -3, five varint bytes */
+    CHECK(apply(state, 71, &p));
+    CHECK(mc_client_state_player_by_id(state, &id, &entry));
+    CHECK(entry.list_order == -3);
+    CHECK(entry.show_hat);                   /* untouched */
+
+    /* both bits: the priority comes first on the wire, then the hat */
+    p.size = 0U;
+    put_byte(&p, 0xC0U);
+    put_varint(&p, 1U);
+    put(&p, uuid_bytes, 16U);
+    put_varint(&p, 7U);
+    put_byte(&p, 0U);
+    CHECK(apply(state, 71, &p));
+    CHECK(mc_client_state_player_by_id(state, &id, &entry));
+    CHECK(entry.list_order == 7 && !entry.show_hat);
+
+    /* a list order varint that never ends is refused and changes nothing */
+    p.size = 0U;
+    put_byte(&p, 0x40U);
+    put_varint(&p, 1U);
+    put(&p, uuid_bytes, 16U);
+    put_byte(&p, 0xFFU);
+    CHECK(!apply(state, 71, &p));
+    CHECK(mc_client_state_player_by_id(state, &id, &entry));
+    CHECK(entry.list_order == 7);
+
+    /* more than the vanilla limits: a 20-letter name, a 600-byte session key
+     * and a listed value above 1 still apply, like the real client does */
+    unsigned char other_uuid[16];
+    McUuid other;
+    for (int i = 0; i < 16; i++) other_uuid[i] = (unsigned char)(0x60 + i);
+    memcpy(&other, other_uuid, sizeof(other));
+    p.size = 0U;
+    put_byte(&p, 0x03U | 0x08U);
+    put_varint(&p, 1U);
+    put(&p, other_uuid, 16U);
+    put_varint(&p, 20U);
+    for (int k = 0; k < 20; k++) put_byte(&p, (unsigned)('a' + k));
+    put_varint(&p, 0U);                      /* no properties */
+    put_byte(&p, 1U);                        /* chat session present */
+    for (int k = 0; k < 16; k++) put_byte(&p, (unsigned)k);   /* session uuid */
+    for (int k = 0; k < 8; k++) put_byte(&p, 0U);             /* expires */
+    put_varint(&p, 600U);
+    for (int k = 0; k < 600; k++) put_byte(&p, (unsigned)((unsigned)k & 0xFFU));
+    put_varint(&p, 700U);
+    for (int k = 0; k < 700; k++) put_byte(&p, (unsigned)((unsigned)k & 0xFFU));
+    put_varint(&p, 2U);                      /* listed above 1 */
+    CHECK(apply(state, 71, &p));
+    CHECK(mc_client_state_player_by_id(state, &other, &entry));
+    CHECK(entry.name != NULL && strcmp(entry.name, "abcdefghijklmnopqrst") == 0);
+    CHECK(entry.listed);
+    CHECK(entry.has_chat_session);
+
+    /* A live session also applies 71 to the entity projection. Exercise the
+     * second decoder and its iterator with the very same proxy profile. */
+    McWorld *world = mc_world_create(-64, 384, &error);
+    CHECK(world != NULL && mc_world_apply_packet(world, 71, p.data, p.size, &error));
+    CHECK(!mc_world_apply_packet(world, 71, p.data, p.size - 1U, &error));
+    mc_world_destroy(world);
+
+    mc_client_state_destroy(state);
+}
+
 static void test_refusals(void)
 {
     McError error = {0};
@@ -561,11 +750,33 @@ static void test_refusals(void)
     mc_client_state_destroy(state);
 }
 
+static void test_map_pixel_revision(void)
+{
+    McClientState *state = mc_client_state_create(NULL);
+    McError error = {0};
+    uint8_t patch[] = {7, 0, 0, 0, 2, 1, 4, 3, 2, 9, 8};
+    uint64_t revision = 0, next = 0;
+    CHECK(mc_client_state_apply_packet(state, MC_STATE_PLAY, 52, patch, sizeof(patch), &error));
+    const unsigned char *pixels = mc_client_state_map_pixels(state, 7, &revision);
+    CHECK(pixels && pixels[3*128 + 4] == 9 && pixels[3*128 + 5] == 8);
+    CHECK(mc_client_state_apply_packet(state, MC_STATE_PLAY, 52, patch, sizeof(patch), &error));
+    CHECK(mc_client_state_map_pixels(state, 7, &next) == pixels && next == revision);
+    patch[10] = 11;
+    CHECK(mc_client_state_apply_packet(state, MC_STATE_PLAY, 52, patch, sizeof(patch), &error));
+    CHECK(mc_client_state_map_pixels(state, 7, &next) == pixels && next != revision && pixels[3*128 + 5] == 11);
+    CHECK(mc_client_state_apply_packet(state, MC_STATE_PLAY, 120, NULL, 0, &error));
+    CHECK(!mc_client_state_map_pixels(state, 7, NULL));
+    mc_client_state_destroy(state);
+}
+
 int main(void)
 {
     int bad = run_traces();
     test_hud();
     test_boss_lerp();
+    test_map_pixel_revision();
+    test_hud_mode_switch();
+    test_player_info();
     test_refusals();
     if (failures != 0 || bad != 0) {
         fprintf(stderr, "%d failure(s)\n", failures + bad);

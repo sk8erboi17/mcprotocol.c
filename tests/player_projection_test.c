@@ -367,6 +367,45 @@ static void living_spawn_is_normalized_for_every_applicable_protocol(void)
     assert(applicable == 33U);
 }
 
+static void player_info_777_profile_limits_and_flags(void)
+{
+    unsigned char storage[256];
+    McPacket body;
+    const McUuid uuid = sample_uuid();
+    McClientboundPlayerInfo packet;
+    McPlayerInfoIterator iterator;
+    McPlayerInfoEntry entry;
+    McReader reader;
+    McError error;
+    const char *names[] = {"日本日本日本日本日本日本日本日本", "abcdefghijklmnopq", "123456789012345🌊"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
+        mc_packet_init(&body, storage, sizeof(storage));
+        assert(mc_packet_u8(&body, 0x59) && mc_packet_varint(&body, 1));
+        assert(mc_packet_uuid(&body, &uuid) && mc_packet_string(&body, names[i]));
+        assert(mc_packet_varint(&body, 0) && mc_packet_bool(&body, true));
+        assert(mc_packet_varint(&body, -1) && mc_packet_varint(&body, -300));
+        mc_reader_init_mode(&reader, storage, body.length, MC_DECODE_STRICT, &error);
+        if (i == 0U) {
+            assert(mc_reader_clientbound_player_info(&reader, 777, &packet) && mc_reader_finish(&reader));
+        } else {
+            assert(!mc_reader_clientbound_player_info(&reader, 777, &packet));
+            assert(error.code == MC_ERROR_STRING_TOO_LARGE);
+        }
+        mc_reader_init(&reader, storage, body.length);
+        assert(mc_reader_clientbound_player_info(&reader, 777, &packet) && mc_reader_finish(&reader));
+        assert(mc_player_info_iterator(&packet, 777, &iterator) && mc_player_info_iterator_next(&iterator, &entry));
+        assert(bytes_equal(entry.player_name, names[i]) && entry.listed && entry.latency == -1 && entry.list_order == -300);
+        assert(!(entry.fields & MC_PLAYER_INFO_UPDATE_HAT));
+    }
+    mc_packet_init(&body, storage, sizeof(storage));
+    assert(mc_packet_u8(&body, 0x80) && mc_packet_varint(&body, 1));
+    assert(mc_packet_uuid(&body, &uuid) && mc_packet_bool(&body, true));
+    mc_reader_init(&reader, storage, body.length);
+    assert(mc_reader_clientbound_player_info(&reader, 777, &packet) && mc_reader_finish(&reader));
+    assert(mc_player_info_iterator(&packet, 777, &iterator) && mc_player_info_iterator_next(&iterator, &entry));
+    assert(entry.show_hat && entry.fields == MC_PLAYER_INFO_UPDATE_HAT);
+}
+
 static void malformed_player_projection_is_rejected(void)
 {
     const unsigned char invalid_mask[] = {UINT8_C(0x40), 0U};
@@ -401,6 +440,7 @@ static void malformed_player_projection_is_rejected(void)
 int main(void)
 {
     player_info_is_normalized_for_every_protocol();
+    player_info_777_profile_limits_and_flags();
     system_chat_is_normalized_for_every_protocol();
     relative_movement_is_normalized_for_every_protocol();
     living_spawn_is_normalized_for_every_applicable_protocol();
