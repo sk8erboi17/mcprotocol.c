@@ -17,7 +17,7 @@ jobs:
             cc: gcc
           - os: ubuntu-latest
             cc: clang
-          - os: macos-14
+          - os: macos-latest
             cc: clang
     runs-on: ${{ matrix.os }}
     env:
