@@ -12,8 +12,9 @@
  * - the server agrees: after block_changed_ack the client still has the
  *   predicted state, no prediction is pending, the server reports the same
  *   block state (execute if block) and the bot was not kicked;
- * - a use the client does not model (bone meal, a neighbour that reacts to
- *   the block) is refused before anything is sent and the server sees nothing;
+ * - a use the client does not model (bone meal) is refused before anything
+ *   is sent and the server sees nothing;
+ * - a fence beside the placed block connects to it in the same prediction;
  * - the server console.log has no "moved wrongly", exception or kick line.
  *
  *     place_live [--host H] [--port P] [--user NAME] [--server-dir DIR]
@@ -390,9 +391,11 @@ static const Case CASES[] = {
         {0.5, 1.0, 0.5}, {0, 0, 0}, 1, false, false, {0, 1, 0}, "minecraft:air", 5},
     {"bone_meal_is_refused", "survival", "minecraft:bone_meal 3", {{0,0,0,NULL}, {0,0,0,NULL}, {0,0,0,NULL}},
         {2.5, 1.0, 0.5}, {2, 0, 0}, 1, false, true, {2, 1, 0}, "minecraft:air", 3},
-    {"a_fence_neighbour_is_refused", "survival", "minecraft:stone 5",
+    /* the block placed beside a fence: the fence connects to it in the same prediction (the position
+     * checked is the fence's; it connects west only because the stone stands there) */
+    {"a_fence_neighbour_connects", "survival", "minecraft:stone 5",
         {{3,1,0,"minecraft:oak_fence"}, {0,0,0,NULL}, {0,0,0,NULL}},
-        {2.5, 1.0, 0.5}, {2, 0, 0}, 1, false, true, {2, 1, 0}, "minecraft:air", 5},
+        {2.5, 1.0, 0.5}, {2, 0, 0}, 1, false, false, {3, 1, 0}, "minecraft:oak_fence[west=true]", 4},
 };
 
 static void aim_at(Bot *bot, const double point[3], double eye_height)
