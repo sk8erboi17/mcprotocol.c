@@ -49,6 +49,10 @@ import net.minecraft.world.phys.Vec3;
  * rotations, game modes and surroundings, and writes
  * tests/fixtures/world/place.trace ("mcworld 1", kind place).
  *
+ * It also writes break.trace beside it ("mcworld 1", kind break): the client's
+ * MultiPlayerGameMode.destroyBlock on the same kind of scenes, with the block
+ * changes of Level.setBlock in the order the level makes them.
+ *
  * Usage: PlaceOracle <output.trace> [cases per item] [item,item,...]
  */
 public final class PlaceOracle {
@@ -66,6 +70,21 @@ public final class PlaceOracle {
         "lever", "stone_button", "oak_button", "grindstone", "polished_blackstone_button",
         "furnace", "blast_furnace", "smoker", "loom", "stonecutter", "carved_pumpkin", "white_glazed_terracotta",
         "torch", "soul_torch", "copper_torch", "redstone_torch",
+        "dispenser", "dropper", "piston", "sticky_piston", "barrel", "observer",
+        "oak_fence", "nether_brick_fence", "iron_bars", "glass_pane", "cobblestone_wall", "mossy_stone_brick_wall",
+        "oak_sapling", "poppy", "dead_bush", "white_carpet", "stone_pressure_plate", "oak_pressure_plate",
+    };
+    /* these get as many cases again in a scene crowded with fences, bars, walls, stairs, fence gates and
+     * what they connect to or not: the placed block and the neighbours that change with it */
+    static final String[] CONNECT_ITEMS = {
+        "stone", "oak_slab", "glass", "oak_fence", "nether_brick_fence", "iron_bars", "glass_pane", "cobblestone_wall",
+        "mossy_stone_brick_wall", "oak_stairs", "stone_stairs",
+    };
+    static final String[] CONNECT_BLOCKS = {
+        "stone", "stone", "glass", "oak_fence", "oak_fence", "spruce_fence", "nether_brick_fence", "cobblestone_wall",
+        "cobblestone_wall", "brick_wall", "iron_bars", "glass_pane", "red_stained_glass_pane", "oak_fence_gate", "oak_slab",
+        "oak_stairs", "oak_leaves", "pumpkin", "barrier", "white_shulker_box", "water", "snow",
+        "stone_stairs", "oak_stairs", "spruce_fence_gate",
     };
     /* items that are not block items: the useOn of the item must PASS or be refused */
     static final String[] EXTRA_ITEMS = {
@@ -76,6 +95,8 @@ public final class PlaceOracle {
     private final OracleLevel level;
     private final StringBuilder out = new StringBuilder(1 << 22);
     private final List<BlockState> pool = new ArrayList<>();
+    private final List<Block> connectBlocks = new ArrayList<>();
+    private boolean connectScene;
     private int cases;
     private int errors;
     private final Field entityListField;
@@ -101,6 +122,16 @@ public final class PlaceOracle {
                 this.pool.add(s);
             }
         }
+        for (String name : CONNECT_BLOCKS) {
+            this.connectBlocks.add(BuiltInRegistries.BLOCK.getValue(Identifier.withDefaultNamespace(name)));
+        }
+    }
+
+    /** a state for a scene: any state of the pool, or in a connect scene any state of one of its blocks */
+    private BlockState sceneState(final Random random) {
+        if (!this.connectScene) return this.pool.get(random.nextInt(this.pool.size()));
+        List<BlockState> states = this.connectBlocks.get(random.nextInt(this.connectBlocks.size())).getStateDefinition().getPossibleStates();
+        return states.get(random.nextInt(states.size()));
     }
 
     @SuppressWarnings("unchecked")
@@ -192,12 +223,12 @@ public final class PlaceOracle {
             }
         }
         this.clearEntities();
-        int density = variant % 3 == 0 ? 0 : (variant % 3 == 1 ? 8 : 20);
+        int density = this.connectScene ? 40 : variant % 3 == 0 ? 0 : (variant % 3 == 1 ? 8 : 20);
         for (int y = -R; y <= R; y++) {
             for (int z = -R; z <= R; z++) {
                 for (int x = -R; x <= R; x++) {
                     if (random.nextInt(100) < density) {
-                        BlockState s = this.pool.get(random.nextInt(this.pool.size()));
+                        BlockState s = this.sceneState(random);
                         this.level.putBlock(around.offset(x, y, z), s);
                     }
                 }
@@ -208,7 +239,7 @@ public final class PlaceOracle {
         if (pick < 6) {
             clickedState = Blocks.STONE.defaultBlockState();
         } else if (pick < 8) {
-            clickedState = this.pool.get(random.nextInt(this.pool.size()));
+            clickedState = this.sceneState(random);
         } else {
             clickedState = item instanceof BlockItem bi ? bi.getBlock().defaultBlockState() : Blocks.STONE.defaultBlockState();
         }
@@ -263,6 +294,8 @@ public final class PlaceOracle {
         player.getAbilities().mayBuild = mode != GameType.ADVENTURE;
         player.setPos(px, py, pz);
         player.setYRot(yaw);
+        // LocalPlayer.getViewYRot is the body yaw; LivingEntity's is yHeadRot, which its constructor draws at random
+        player.setYHeadRot(yaw);
         player.setXRot(pitch);
         player.setShiftKeyDown(sneak);
         ItemStack stack = new ItemStack(item, count);
@@ -278,6 +311,10 @@ public final class PlaceOracle {
         int[] before = this.snapshot(placePos);
         InteractionResult result;
         String failure = null;
+        /* every block change of the click, in the order the level makes them */
+        StringBuilder changes = new StringBuilder("changes");
+        this.level.blockUpdateHook = (pos, state) -> changes.append(' ').append(pos.getX()).append(',').append(pos.getY())
+            .append(',').append(pos.getZ()).append(',').append(Block.getId(state));
         try {
             /* Minecraft.startUseItem: the main hand first, then the off hand, until a result is Success or Fail
              * (a PASS goes on to MultiPlayerGameMode.useItem, which is not part of this oracle) */
@@ -291,6 +328,7 @@ public final class PlaceOracle {
             result = InteractionResult.FAIL;
             failure = t.toString();
         }
+        this.level.blockUpdateHook = null;
         int[] after = this.snapshot(placePos);
         ItemStack held = player.getItemInHand(hand);
 
@@ -315,8 +353,11 @@ public final class PlaceOracle {
             }
         }
         out.append('\n');
+        /* the swing of Minecraft.startUseItem: LocalPlayer.swing for a Success whose source is PREDICTED */
+        boolean swings = result instanceof InteractionResult.Success success && success.swingSource() == InteractionResult.SwingSource.PREDICTED;
         out.append("result ").append(kind(result)).append(' ').append(held.isEmpty() ? 0 : held.getCount()).append(' ')
-            .append(failure == null ? "-" : "exception").append('\n');
+            .append(failure == null ? "-" : "exception").append(' ').append(swings ? 1 : 0).append('\n');
+        out.append(changes).append('\n');
         out.append("after");
         n = 0;
         for (int y = -R; y <= R; y++) {
@@ -334,10 +375,298 @@ public final class PlaceOracle {
         this.cases++;
     }
 
+    /* what the player holds when it breaks a block: nothing, a tool, a sword (Item.canDestroyBlock is
+     * false for it in creative), a block */
+    static final int BREAK_CASES = 1500;
+    static final String[] BREAK_ITEMS = { "-", "-", "iron_pickaxe", "iron_sword", "stone", "stick", "shears", "trident" };
+
+    /** MultiPlayerGameMode.destroyBlock on the oracle's level, localPlayerMode = mode */
+    private boolean destroyBlock(final OraclePlayer player, final GameType mode, final BlockPos pos) {
+        if (player.blockActionRestricted(this.level, pos, mode)) {
+            return false;
+        } else {
+            net.minecraft.world.level.Level level = this.level;
+            BlockState oldState = level.getBlockState(pos);
+            if (!player.getMainHandItem().canDestroyBlock(oldState, level, pos, player)) {
+                return false;
+            } else {
+                Block oldBlock = oldState.getBlock();
+                if (oldBlock instanceof net.minecraft.world.level.block.GameMasterBlock && !player.canUseGameMasterBlocks()) {
+                    return false;
+                } else if (oldState.isAir()) {
+                    return false;
+                } else {
+                    oldBlock.playerWillDestroy(level, pos, oldState, player);
+                    net.minecraft.world.level.material.FluidState fluidState = level.getFluidState(pos);
+                    boolean changed = level.setBlock(pos, fluidState.createLegacyBlock(), 11);
+                    if (changed) {
+                        oldBlock.destroy(level, pos, oldState);
+                    }
+                    return changed;
+                }
+            }
+        }
+    }
+
+    private final StringBuilder breaks = new StringBuilder(1 << 20);
+    private int breakCases;
+
+    private void runBreakCase(final Random random, final int variant) throws Exception {
+        BlockPos target = new BlockPos(CX, CY, CZ);
+        for (int y = -R - 3; y <= R + 3; y++) {
+            for (int z = -R - 3; z <= R + 3; z++) {
+                for (int x = -R - 3; x <= R + 3; x++) {
+                    this.level.putBlock(target.offset(x, y, z), Blocks.AIR.defaultBlockState());
+                }
+            }
+        }
+        this.clearEntities();
+        this.connectScene = variant % 2 == 0;
+        int density = this.connectScene ? 40 : 20;
+        for (int y = -R; y <= R; y++) {
+            for (int z = -R; z <= R; z++) {
+                for (int x = -R; x <= R; x++) {
+                    if (random.nextInt(100) < density) {
+                        this.level.putBlock(target.offset(x, y, z), this.sceneState(random));
+                    }
+                }
+            }
+        }
+        /* the block that is broken: stone, a block of the scene's kind, or air (nothing to break) */
+        int pick = random.nextInt(10);
+        BlockState targetState = pick < 3 ? Blocks.STONE.defaultBlockState()
+            : pick < 9 ? this.sceneState(random) : Blocks.AIR.defaultBlockState();
+        this.level.putBlock(target, targetState);
+        this.connectScene = false;
+        int modeRoll = random.nextInt(10);
+        GameType mode = modeRoll < 5 ? GameType.CREATIVE : (modeRoll < 9 ? GameType.SURVIVAL : GameType.ADVENTURE);
+        String held = BREAK_ITEMS[random.nextInt(BREAK_ITEMS.length)];
+        this.recordBreak(target, mode, held, false);
+    }
+
+    static final int STRUCTURE_CASES = 1400;
+    static final String[] STRUCTURES = {
+        "door", "plant", "bed", "fire", "tnt", "tripwire", "hive", "pot", "shulker", "ore", "heart", "egg", "note", "stone"
+    };
+
+    private static Block named(final String name) {
+        Block block = BuiltInRegistries.BLOCK.getValue(Identifier.withDefaultNamespace(name));
+        if (block == Blocks.AIR) throw new IllegalStateException("no block " + name);
+        return block;
+    }
+
+    private BlockState anyState(final Random random, final Block... blocks) {
+        List<BlockState> states = blocks[random.nextInt(blocks.length)].getStateDefinition().getPossibleStates();
+        return states.get(random.nextInt(states.size()));
+    }
+
+    /** the blocks whose playerWillDestroy, destroy or attack is overridden, each as it stands in a world:
+     *  both halves of a door, a double plant or a bed, fire on its fuel, and neighbours that connect */
+    private void runStructureCase(final Random random, final int variant) throws Exception {
+        BlockPos target = new BlockPos(CX, CY, CZ);
+        for (int y = -R - 3; y <= R + 3; y++) {
+            for (int z = -R - 3; z <= R + 3; z++) {
+                for (int x = -R - 3; x <= R + 3; x++) {
+                    this.level.putBlock(target.offset(x, y, z), Blocks.AIR.defaultBlockState());
+                }
+            }
+        }
+        this.clearEntities();
+        String kind = STRUCTURES[variant % STRUCTURES.length];
+        List<BlockPos> taken = new ArrayList<>();
+        taken.add(target);
+        boolean second = random.nextBoolean();          /* the broken block is the upper half, or the head */
+        Direction facing = Direction.from2DDataValue(random.nextInt(4));
+        BlockState floor = Blocks.STONE.defaultBlockState();
+        BlockPos base = target;
+        switch (kind) {
+            case "door": {
+                Block block = random.nextBoolean() ? Blocks.OAK_DOOR : Blocks.IRON_DOOR;
+                BlockState lower = block.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.DoorBlock.FACING, facing)
+                    .setValue(net.minecraft.world.level.block.DoorBlock.OPEN, random.nextBoolean())
+                    .setValue(net.minecraft.world.level.block.DoorBlock.HALF, net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER);
+                base = second ? target.below() : target;
+                this.level.putBlock(base, lower);
+                this.level.putBlock(base.above(), lower.setValue(net.minecraft.world.level.block.DoorBlock.HALF,
+                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER));
+                taken.add(base);
+                taken.add(base.above());
+                break;
+            }
+            case "plant": {
+                Block[] plants = { Blocks.TALL_GRASS, Blocks.SUNFLOWER, Blocks.ROSE_BUSH, Blocks.LARGE_FERN };
+                BlockState lower = plants[random.nextInt(plants.length)].defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.DoublePlantBlock.HALF, net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER);
+                base = second ? target.below() : target;
+                floor = Blocks.GRASS_BLOCK.defaultBlockState();
+                this.level.putBlock(base, lower);
+                this.level.putBlock(base.above(), lower.setValue(net.minecraft.world.level.block.DoublePlantBlock.HALF,
+                    net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER));
+                taken.add(base);
+                taken.add(base.above());
+                break;
+            }
+            case "bed": {
+                Block block = named(random.nextBoolean() ? "white_bed" : "red_bed");
+                BlockState foot = block.defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.BedBlock.FACING, facing)
+                    .setValue(net.minecraft.world.level.block.BedBlock.PART, net.minecraft.world.level.block.state.properties.BedPart.FOOT);
+                BlockPos footPos = second ? target.relative(facing.getOpposite()) : target;
+                this.level.putBlock(footPos, foot);
+                this.level.putBlock(footPos.relative(facing), foot.setValue(net.minecraft.world.level.block.BedBlock.PART,
+                    net.minecraft.world.level.block.state.properties.BedPart.HEAD));
+                this.level.putBlock(footPos.below(), floor);
+                this.level.putBlock(footPos.relative(facing).below(), floor);
+                taken.add(footPos);
+                taken.add(footPos.relative(facing));
+                break;
+            }
+            case "fire": {
+                floor = second ? Blocks.SOUL_SOIL.defaultBlockState() : Blocks.NETHERRACK.defaultBlockState();
+                this.level.putBlock(target.below(), floor);
+                this.level.putBlock(target, net.minecraft.world.level.block.BaseFireBlock.getState(this.level, target));
+                break;
+            }
+            case "tnt": this.level.putBlock(target, this.anyState(random, Blocks.TNT)); break;
+            case "tripwire": {
+                this.level.putBlock(target, this.anyState(random, Blocks.TRIPWIRE));
+                this.level.putBlock(target.relative(facing), this.anyState(random, Blocks.TRIPWIRE));
+                this.level.putBlock(target.relative(facing.getOpposite()), this.anyState(random, Blocks.TRIPWIRE_HOOK));
+                taken.add(target.relative(facing));
+                taken.add(target.relative(facing.getOpposite()));
+                break;
+            }
+            case "hive": this.level.putBlock(target, this.anyState(random, Blocks.BEEHIVE, Blocks.BEE_NEST)); break;
+            case "pot": this.level.putBlock(target, this.anyState(random, Blocks.DECORATED_POT)); break;
+            case "shulker": this.level.putBlock(target, this.anyState(random, Blocks.SHULKER_BOX, named("white_shulker_box"))); break;
+            case "ore":
+                this.level.putBlock(target, (second ? Blocks.REDSTONE_ORE : Blocks.DEEPSLATE_REDSTONE_ORE).defaultBlockState()
+                    .setValue(net.minecraft.world.level.block.RedStoneOreBlock.LIT, random.nextInt(4) == 0));
+                break;
+            case "heart": this.level.putBlock(target, this.anyState(random, Blocks.CREAKING_HEART)); break;
+            case "egg": this.level.putBlock(target, Blocks.DRAGON_EGG.defaultBlockState()); break;
+            case "note": this.level.putBlock(target, this.anyState(random, Blocks.NOTE_BLOCK)); break;
+            default: this.level.putBlock(target, Blocks.STONE.defaultBlockState()); break;
+        }
+        this.level.putBlock(base.below(), floor);
+        taken.add(base.below());
+        /* what stands around it: the connecting blocks on even variants, anything on the others */
+        this.connectScene = (variant / STRUCTURES.length) % 2 == 0;
+        for (int y = -1; y <= 2; y++) {
+            for (int z = -2; z <= 2; z++) {
+                for (int x = -2; x <= 2; x++) {
+                    BlockPos pos = target.offset(x, y, z);
+                    if (!taken.contains(pos) && this.level.getBlockState(pos).isAir() && random.nextInt(100) < 22) {
+                        this.level.putBlock(pos, this.sceneState(random));
+                    }
+                }
+            }
+        }
+        this.connectScene = false;
+        int modeRoll = random.nextInt(20);
+        GameType mode = modeRoll < 9 ? GameType.CREATIVE : (modeRoll < 18 ? GameType.SURVIVAL : GameType.ADVENTURE);
+        String held = BREAK_ITEMS[random.nextInt(BREAK_ITEMS.length)];
+        boolean attackKind = kind.equals("ore") || kind.equals("egg") || kind.equals("note");
+        this.recordBreak(target, mode, held, random.nextInt(100) < (attackKind ? 50 : 12));
+    }
+
+    /** one record: MultiPlayerGameMode.destroyBlock, or BlockState.attack alone (startDestroyBlock's first step) */
+    private void recordBreak(final BlockPos target, final GameType mode, final String held, final boolean attackOnly) throws Exception {
+        OraclePlayer player = new OraclePlayer(this.level);
+        player.setGameType(mode);
+        player.getAbilities().instabuild = mode == GameType.CREATIVE;
+        player.getAbilities().mayBuild = mode != GameType.ADVENTURE;
+        player.setPos(target.getX() + 0.5, target.getY() + 3.0, target.getZ() + 3.5);
+        player.setYRot(180.0F);
+        player.setYHeadRot(180.0F);
+        player.setXRot(45.0F);
+        if (!held.equals("-")) {
+            player.getInventory().setItem(0, new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.withDefaultNamespace(held))));
+        }
+        player.getInventory().setSelectedSlot(0);
+        this.level.addEntity(player);
+
+        int[] before = this.snapshot(target);
+        boolean changed = false;
+        String failure = null;
+        StringBuilder changes = new StringBuilder("changes");
+        this.level.blockUpdateHook = (pos, state) -> changes.append(' ').append(pos.getX()).append(',').append(pos.getY())
+            .append(',').append(pos.getZ()).append(',').append(Block.getId(state));
+        try {
+            if (attackOnly) {
+                this.level.getBlockState(target).attack(this.level, target, player);
+            } else {
+                changed = this.destroyBlock(player, mode, target);
+            }
+        } catch (Throwable t) {
+            this.errors++;
+            failure = t.toString();
+        }
+        this.level.blockUpdateHook = null;
+        int[] after = this.snapshot(target);
+
+        StringBuilder out = this.breaks;
+        out.append(attackOnly ? "attack " : "break ").append(this.breakCases).append(' ').append(mode.getId()).append(' ')
+            .append(held.equals("-") ? "-" : "minecraft:" + held).append('\n');
+        out.append("target ").append(target.getX()).append(' ').append(target.getY()).append(' ').append(target.getZ()).append('\n');
+        out.append("before");
+        int n = 0;
+        for (int y = -R; y <= R; y++) {
+            for (int z = -R; z <= R; z++) {
+                for (int x = -R; x <= R; x++) {
+                    if (before[n] != 0) {
+                        out.append(' ').append(target.getX() + x).append(',').append(target.getY() + y).append(',')
+                            .append(target.getZ() + z).append(',').append(before[n]);
+                    }
+                    n++;
+                }
+            }
+        }
+        out.append('\n');
+        out.append("result ").append(changed ? 1 : 0).append(' ').append(failure == null ? "-" : "exception").append('\n');
+        out.append(changes).append('\n');
+        out.append("after");
+        n = 0;
+        for (int y = -R; y <= R; y++) {
+            for (int z = -R; z <= R; z++) {
+                for (int x = -R; x <= R; x++) {
+                    if (after[n] != before[n]) {
+                        out.append(' ').append(target.getX() + x).append(',').append(target.getY() + y).append(',')
+                            .append(target.getZ() + z).append(',').append(after[n]);
+                    }
+                    n++;
+                }
+            }
+        }
+        out.append('\n');
+        this.breakCases++;
+    }
+
+    private void runBreaks(final Path output, final int count) throws Exception {
+        this.breaks.append("mcworld 1\nkind break\nprotocol 777\n");
+        this.breaks.append("# break <n> <game mode> <item in the main hand or ->: MultiPlayerGameMode.destroyBlock\n");
+        this.breaks.append("# attack <n> <game mode> <item>: BlockState.attack alone, the first step of startDestroyBlock\n");
+        this.breaks.append("# target <x> <y> <z>\n");
+        this.breaks.append("# before/after: x,y,z,state of the cube around the target\n");
+        this.breaks.append("# result <MultiPlayerGameMode.destroyBlock> <exception or ->\n");
+        this.breaks.append("# changes: x,y,z,state of every block change, in the order the level makes them\n");
+        Random random = new Random(0x627265616bL);
+        for (int variant = 0; variant < count; variant++) {
+            this.runBreakCase(random, variant);
+        }
+        for (int variant = 0; variant < STRUCTURE_CASES; variant++) {
+            this.runStructureCase(random, variant);
+        }
+        Files.writeString(output, this.breaks.toString(), StandardCharsets.US_ASCII);
+        System.err.println("wrote " + this.breakCases + " break cases");
+    }
+
     private void run(final Path output, final int perItem, final String only) throws Exception {
         out.append("mcworld 1\nkind place\nprotocol 777\n");
         out.append("# case <n> <item> <count> <game mode> <sneak> <offhand>\n# player <x> <y> <z> <yaw bits> <pitch bits>\n");
         out.append("# click <x> <y> <z> <face> <hit x> <hit y> <hit z> <inside>\n# before/after: x,y,z,state of the cube around the placement position\n");
+        out.append("# changes: x,y,z,state of every block change of the click, in the order the level makes them\n");
         out.append("# result <success|consume|fail|pass|try> <count left in hand> <exception or ->\n");
         List<String> deep = Arrays.asList(DEEP_ITEMS);
         List<String> extras = Arrays.asList(EXTRA_ITEMS);
@@ -351,9 +680,21 @@ public final class PlaceOracle {
             for (int variant = 0; variant < count; variant++) {
                 this.runCase(item, random, variant);
             }
+            if (Arrays.asList(CONNECT_ITEMS).contains(key) && only == null) {
+                this.connectScene = true;
+                for (int variant = 0; variant < perItem; variant++) {
+                    this.runCase(item, random, variant);
+                }
+                this.connectScene = false;
+            }
         }
         Files.writeString(output, out.toString(), StandardCharsets.US_ASCII);
         System.err.println("wrote " + this.cases + " place cases, " + this.errors + " exceptions");
+        if (only == null) {
+            this.errors = 0;
+            this.runBreaks(output.resolveSibling("break.trace"), BREAK_CASES);
+            System.err.println(this.errors + " exceptions in the break cases");
+        }
     }
 
     public static void main(final String[] args) throws Exception {

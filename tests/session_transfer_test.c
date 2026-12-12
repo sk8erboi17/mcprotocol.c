@@ -25,6 +25,8 @@
  * syncs a dimension_type entry without data (the nether built-in bounds),
  * sends the login packet and asks for the stored cookie. */
 
+#define BOAT_ENTITY_ID 1737547241   /* entity ids are any int, as a proxy's are */
+
 static const McUuid PROFILE_ID = {{
     0x77U, 0x6fU, 0x72U, 0x6bU, 0xa1U, 0xcbU, 0xedU, 0x0fU,
     0x10U, 0x32U, 0x54U, 0x76U, 0x98U, 0xbaU, 0xdcU, 0xfeU,
@@ -298,6 +300,46 @@ static int run_lobby_two(McServer *server)
         mc_client_destroy(peer);
         return EXIT_FAILURE;
     }
+    /* A boat and the player in it (ClientboundAddEntityPacket, then
+     * ClientboundSetPassengersPacket): the level this login built must still
+     * know its local player, or the passenger id means nothing. */
+    int32_t boat_type = -1;
+    for (int32_t type = 0; type < 161; type++) {
+        if (strcmp(mc777_gen_inv_reg_entity_type[type], "minecraft:oak_boat") == 0) {
+            boat_type = type;
+        }
+    }
+    static const McUuid boat_uuid = {{ 0xb0U, 0xa7U, 1U, 2U, 3U, 4U, 5U, 6U,
+        7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U }};
+    mc_packet_init(&packet, storage, sizeof(storage));
+    if (boat_type < 0
+        || !mc_packet_varint(&packet, BOAT_ENTITY_ID)
+        || !mc_packet_uuid(&packet, &boat_uuid)
+        || !mc_packet_varint(&packet, boat_type)
+        || !mc_packet_double(&packet, 8.5)
+        || !mc_packet_double(&packet, 100.0)
+        || !mc_packet_double(&packet, 8.5)
+        || !mc_packet_u8(&packet, 0U)                    /* LpVec3: no motion */
+        || !mc_packet_u8(&packet, 0U)                    /* pitch */
+        || !mc_packet_u8(&packet, 0U)                    /* yaw */
+        || !mc_packet_u8(&packet, 0U)                    /* head yaw */
+        || !mc_packet_varint(&packet, 0)                 /* data */
+        || !send_named(peer, "spawn_entity", packet.data, packet.length,
+            error, sizeof(error))) {
+        fprintf(stderr, "lobby two spawn_entity failed: %s\n", error);
+        mc_client_destroy(peer);
+        return EXIT_FAILURE;
+    }
+    mc_packet_init(&packet, storage, sizeof(storage));
+    if (!mc_packet_varint(&packet, BOAT_ENTITY_ID)
+        || !mc_packet_varint(&packet, 1)
+        || !mc_packet_varint(&packet, 1)                 /* the login's entity id */
+        || !send_named(peer, "set_passengers", packet.data, packet.length,
+            error, sizeof(error))) {
+        fprintf(stderr, "lobby two set_passengers failed: %s\n", error);
+        mc_client_destroy(peer);
+        return EXIT_FAILURE;
+    }
     mc_packet_init(&packet, storage, sizeof(storage));
     if (!mc_packet_string(&packet, "mc:session")
         || !send_named(peer, "cookie_request", packet.data, packet.length,
@@ -384,6 +426,8 @@ int main(void)
     bool post_transfer_play = false;   /* PLAY on the target, no transfer left */
     bool world_rebuilt = false;        /* nether bounds from the new login */
     bool ticked_after_transfer = false;
+    bool level_knows_player = false;   /* the rebuilt level kept minecraft.player */
+    bool rides_boat = false;           /* set_passengers reached the local player */
     for (int attempt = 0; attempt < 400
             && !(one == CHILD_SUCCESS && two == CHILD_SUCCESS); ++attempt) {
         char poll_error[256] = {0};
@@ -402,6 +446,12 @@ int main(void)
             if (world != NULL && world->min_y == 0 && world->height == 256) {
                 post_transfer_play = true;
                 world_rebuilt = true;
+                level_knows_player = world->local_player == mc_session_player(session);
+                int32_t vehicle = 0;
+                if (mc_local_player_vehicle(mc_session_player(session), &vehicle)
+                        && vehicle == BOAT_ENTITY_ID) {
+                    rides_boat = true;
+                }
                 if (!ticked_after_transfer) {
                     /* the session still ticks on the new server */
                     const McPlayerInput input = {0};
@@ -443,12 +493,16 @@ int main(void)
     assert(post_transfer_play);
     assert(world_rebuilt);
     assert(ticked_after_transfer);
+    /* the level the new login built still belongs to the session's player,
+     * so the boat the lobby put the player in carries it */
+    assert(level_knows_player);
+    assert(rides_boat);
 
     mc_session_destroy(session);
     mc_server_destroy(lobby_one);
     mc_server_destroy(lobby_two);
 
     puts("PASS session transfer: automatic reconnect with intention 3, "
-         "cookie jar intact, world rebuilt by the new login");
+         "cookie jar intact, world rebuilt by the new login, passenger of a boat");
     return EXIT_SUCCESS;
 }

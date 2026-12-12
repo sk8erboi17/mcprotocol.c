@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Compare api.o global definitions with the reviewed public API allowlist."""
+"""Compare api.o global definitions with the reviewed public API allowlist.
+
+Also refuse an api.o that imports a math-library function: the library is
+linked with zlib only, so a call such as fmodf() links on macOS (libSystem
+carries libm) and fails on Linux.
+"""
 
 from __future__ import annotations
 
@@ -40,6 +45,43 @@ def defined_symbols(object_path: Path) -> set[str]:
     return symbols
 
 
+# Every C11 <math.h> function, with its f and l variants where they exist.
+MATH_LIBRARY = {
+    base + suffix
+    for base in (
+        "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil",
+        "copysign", "cos", "cosh", "erf", "erfc", "exp", "exp2", "expm1", "fabs",
+        "fdim", "floor", "fma", "fmax", "fmin", "fmod", "frexp", "hypot", "ilogb",
+        "ldexp", "lgamma", "llrint", "llround", "log", "log10", "log1p", "log2",
+        "logb", "lrint", "lround", "modf", "nan", "nearbyint", "nextafter",
+        "nexttoward", "pow", "remainder", "remquo", "rint", "round", "scalbln",
+        "scalbn", "sin", "sinh", "sqrt", "tan", "tanh", "tgamma", "trunc",
+    )
+    for suffix in ("", "f", "l")
+}
+
+
+def imported_symbols(object_path: Path) -> set[str]:
+    nm = shlex.split(os.environ.get("NM", "nm"))
+    output = subprocess.run(
+        [*nm, "-u", str(object_path)],
+        check=True,
+        text=True,
+        stdout=subprocess.PIPE,
+    ).stdout
+    symbols: set[str] = set()
+    for line in output.splitlines():
+        columns = line.split()
+        if not columns:
+            continue
+        name = columns[-1]
+        symbols.add(name)
+        # Mach-O prefixes C names with one underscore.
+        if name.startswith("_"):
+            symbols.add(name[1:])
+    return symbols
+
+
 def main() -> None:
     expected = {
         line.strip()
@@ -72,6 +114,7 @@ def main() -> None:
             check=True,
         )
         actual = defined_symbols(object_path)
+        math_imports = sorted(imported_symbols(object_path) & MATH_LIBRARY)
 
     unexpected = sorted(actual - expected)
     missing = sorted(expected - actual)
@@ -81,7 +124,15 @@ def main() -> None:
         if missing:
             print("allowlisted symbols not defined:", *missing, sep="\n  ", file=sys.stderr)
         raise SystemExit(1)
-    print(f"PASS public export allowlist ({len(expected)} symbols)")
+    if math_imports:
+        print(
+            "api.o imports math-library functions (the library links zlib only):",
+            *math_imports,
+            sep="\n  ",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    print(f"PASS public export allowlist ({len(expected)} symbols, no math-library imports)")
 
 
 if __name__ == "__main__":

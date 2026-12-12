@@ -172,6 +172,40 @@ typedef struct {
     void *userdata;
 } McStreamTransforms;
 
+/* Online-mode login. A server in online mode answers Login Start with an
+ * Encryption Request (ClientboundHelloPacket). The handler receives it and
+ * fills the response the way ClientHandshakePacketListenerImpl.handleHello
+ * does: a fresh 16-byte secret and the verify token, each encrypted with the
+ * server's RSA key (PKCS#1 v1.5), and the AES-128/CFB8 transforms keyed by
+ * that secret (the IV is the secret). When should_authenticate is set it
+ * also tells the session server that this profile joins, with the signed
+ * hex SHA-1 of server_id, the secret and the public key. The login then
+ * sends the Encryption Response, installs the transforms and goes on. The
+ * handler returns zero on success and writes the reason to error otherwise.
+ * Crypto, HTTP and credentials stay in the application: auth/mc_auth.c is
+ * one implementation on OpenSSL and libcurl. */
+#define MC_ENCRYPTION_MAX 512U      /* an RSA key of up to 4096 bits */
+typedef struct {
+    const char *server_id;             /* NUL-terminated, at most 20 characters */
+    const unsigned char *public_key;   /* X.509 SubjectPublicKeyInfo, DER */
+    size_t public_key_size;
+    const unsigned char *verify_token;
+    size_t verify_token_size;
+    bool should_authenticate;          /* false only when a 1.20.5+ server says so */
+} McEncryptionRequest;
+
+typedef struct {
+    unsigned char encrypted_secret[MC_ENCRYPTION_MAX];
+    size_t encrypted_secret_size;
+    unsigned char encrypted_token[MC_ENCRYPTION_MAX];
+    size_t encrypted_token_size;
+    McStreamTransforms transforms;     /* both directions required */
+} McEncryptionResponse;
+
+typedef int (*McEncryptionHandler)(void *userdata,
+    const McEncryptionRequest *request, McEncryptionResponse *response,
+    char *error, size_t error_size);
+
 typedef struct {
     uint64_t sent_bytes;
     uint64_t received_bytes;
@@ -523,6 +557,11 @@ typedef struct {
     bool has_held_item;
     bool has_velocity;
     bool low_precision_velocity;
+    /* The head yaw byte of the generic spawn (1.19 and newer): where a
+     * living entity's head points, as yaw_raw. */
+    uint8_t head_yaw_raw;
+    float head_yaw;
+    bool has_head_yaw;
 } McClientboundEntitySpawn;
 
 /* Normalized Spawn Living Entity projection used through 1.18.2. The two
@@ -2533,9 +2572,23 @@ int mc_client_send_named(McClient *client, const char *packet_name,
  * modern unsigned command packet. The command may include one leading slash. */
 int mc_client_send_command(McClient *client, const char *command,
     char *error, size_t error_size);
+/* The brand the client announces to the server (BrandPayload on
+ * minecraft:brand, MC|Brand before 1.13). Mojang's client sends "vanilla"
+ * right after login_acknowledged, followed by its Client Information, and
+ * mc_client_connect() sends both in that order on every protocol with a
+ * CONFIGURATION state. On older protocols Mojang's client sends them when it
+ * joins: call mc_client_send_client_information() and mc_client_send_brand()
+ * after the login. mc_client_set_brand() takes 1..MC_CLIENT_BRAND_MAX bytes
+ * and must run before the connect; NULL restores MC_CLIENT_DEFAULT_BRAND.
+ * Both return 0, or -1 on a brand out of range or a client not in PLAY or
+ * CONFIGURATION. */
+#define MC_CLIENT_DEFAULT_BRAND "mcprotocol.c"
+#define MC_CLIENT_BRAND_MAX 64
+int mc_client_set_brand(McClient *client, const char *brand);
+int mc_client_send_brand(McClient *client, char *error, size_t error_size);
 /* Sends Client Information in the client's current PLAY or CONFIGURATION
- * state. mc_client_connect() already sends a conservative default while
- * completing modern CONFIGURATION. */
+ * state. mc_client_connect() already sends a conservative default right
+ * after login_acknowledged while completing modern CONFIGURATION. */
 int mc_client_send_client_information(McClient *client,
     const McClientInformation *information, char *error, size_t error_size);
 /* Sends one release-aware player command while in PLAY. */
@@ -2595,12 +2648,19 @@ int mc_client_send_batch(McClient *client, const McOutboundPacket *packets,
     size_t count, char *error, size_t error_size);
 
 /* Poll processes at most one inbound packet: 1 means a packet was processed,
- * 0 is a timeout or requested stop, and -1 is an error. Run repeats that work
- * until disconnect is requested. */
+ * 0 is a timeout or requested stop, and -1 is an error. timeout_ms bounds the
+ * whole call. The bytes that have arrived are taken into the client's buffer;
+ * a packet that is not whole yet (a frame split across TCP segments, as the
+ * chunk bursts of a remote server are) is neither waited for past the timeout
+ * nor lost: a later poll processes it. A poll with timeout 0 therefore never
+ * waits for the network, whatever is in flight. Run repeats that work until
+ * disconnect is requested. */
 int mc_client_poll(McClient *client, unsigned int timeout_ms,
     char *error, size_t error_size);
 int mc_client_run(McClient *client, char *error, size_t error_size);
-/* Wait checks socket readability without consuming a packet. */
+/* Wait checks socket readability without consuming a packet: 1 says that
+ * bytes are waiting or a whole packet is buffered, not that the next poll
+ * returns a packet (the bytes may be a part of one). */
 int mc_client_wait(McClient *client, unsigned int timeout_ms,
     char *error, size_t error_size);
 /* Half-closes outbound traffic, then observes peer EOF without consuming
@@ -2643,12 +2703,26 @@ int mc_client_set_state(McClient *client, McState state,
     char *error, size_t error_size);
 int mc_client_set_compression(McClient *client, int threshold,
     char *error, size_t error_size);
-/* Sets the maximum idle wait while completing one partially received frame.
- * Poll temporarily uses its own timeout for the packet it processes. */
+/* Sets the longest time a partially received frame may go without a new byte
+ * (30000 ms by default): past it the connection is closed with "Timeout
+ * durante la ricezione del frame". The reads of connect, login and
+ * configuration wait that long; mc_client_poll keeps its own timeout and
+ * notices this one across calls, and in the middle of a long one. An idle
+ * connection, with no frame held in part, is not affected. */
 int mc_client_set_read_timeout(McClient *client, unsigned int timeout_ms,
     char *error, size_t error_size);
 int mc_client_set_stream_transforms(McClient *client,
     const McStreamTransforms *transforms, char *error, size_t error_size);
+/* Online-mode login for mc_client_connect, mc_client_connect_profile and a
+ * session's connect and transfers: the handler answers the server's
+ * Encryption Request (see McEncryptionHandler), and profile_id, when not
+ * NULL, replaces the offline UUID mc_client_connect derives from the
+ * username (the account's profile). Set before connecting; the setting
+ * stays for later connections of this client. A NULL handler removes both:
+ * an Encryption Request then fails the login, as before. */
+int mc_client_set_encryption_handler(McClient *client,
+    McEncryptionHandler handler, void *userdata, const McUuid *profile_id,
+    char *error, size_t error_size);
 const char *mc_backend_name(McBackend backend);
 
 /* Inspection functions do not transfer ownership. Traffic counters include
@@ -2872,8 +2946,13 @@ float mc_local_player_item_swap_scale(McLocalPlayer *player, float partial);
 /* Player.getCurrentItemAttackStrengthDelay: 1 / ATTACK_SPEED * 20 ticks. */
 float mc_local_player_attack_delay(McLocalPlayer *player);
 
-/* Number of times the client swung its arm because of an attack or a
- * predicted interaction (LocalPlayer.swing calls). */
+/* Number of times the client swung its arm (LocalPlayer.swing calls): an
+ * attack or mining, a predicted entity interaction, a dropped item, an item
+ * use that succeeds with a predicted swing (thrown items, equipment swaps,
+ * fishing rod, map, written book, firework while gliding, buckets and
+ * bottles, plus one more when the filled result does not fit and is
+ * dropped), a placed block and a block's own use where Mojang's result
+ * swings on the client (chest, door, lever). */
 int32_t mc_local_player_swing_count(const McLocalPlayer *player);
 
 /* The Scoreboard name (GameProfile name) of the local player; the team
@@ -2959,6 +3038,27 @@ bool mc_local_player_tick(McLocalPlayer *player, const McPlayerInput *input,
 bool mc_local_player_tick_move(McLocalPlayer *player,
     const McPlayerMoveInput *input, McError *error);
 void mc_local_player_state(const McLocalPlayer *player, McPlayerState *state);
+/* Riding (Entity.getVehicle): true and the vehicle's entity id while the
+ * server has the player ride an entity (set_passengers). A rider does not
+ * walk: its tick runs from the vehicle (Entity.rideTick) and puts it on the
+ * vehicle's seat. A boat or raft whose first passenger is the local player
+ * is simulated by the client as in AbstractBoat: the movement keys of
+ * McPlayerInput paddle it, and each tick reports paddle_boat, the rotation
+ * and vehicle_move. While the player rides a boat the yaw of McPlayerInput is
+ * still the camera's wish, but the boat limits it to 105 degrees either side
+ * of its bow and turns the rider with it: read the yaw back with
+ * mc_local_player_state before the next tick. Other vehicles (minecart,
+ * horse, pig, strider, camel, happy ghast) are followed, not steered: the
+ * rider sits on the seat where the server puts the vehicle. Passengers
+ * other than the local player are not moved to their seats. */
+bool mc_local_player_vehicle(const McLocalPlayer *player, int32_t *entity_id);
+/* The permission level the server granted this player (LocalPlayer.permissions,
+ * set by entity events 24 to 28): 0 none, 1 moderator, 2 game master, 3
+ * admin, 4 owner; 0 after every login. A creative player with level 2 or
+ * more may break command, structure and jigsaw blocks
+ * (Player.canUseGameMasterBlocks); without it the break is sent and nothing
+ * is predicted, as in vanilla. */
+int mc_local_player_permission_level(const McLocalPlayer *player);
 
 /* HUD read-outs of the local player (presentation state the physics does not
  * read): health and absorption in half-heart units as the server sent them,
@@ -2985,7 +3085,9 @@ const char *mc_item_key(int32_t item_id);
  * world, local player and inventory (mc_session_inventory) and sends what
  * they produce. Return values follow the LOW client: connect returns 0 or
  * -1, poll returns 1 after one packet, 0 on timeout and -1 on error, tick
- * returns 0 or -1. The client, world, player and inventory stay owned by
+ * returns 0 or -1. As mc_client_poll, a poll with timeout 0 never waits for
+ * the network: a loop of ticks or frames can drain the packets that are
+ * whole and go on. The client, world, player and inventory stay owned by
  * the session. */
 McSession *mc_session_create(char *error, size_t error_size);
 int mc_session_connect(McSession *session, const char *host, uint16_t port,

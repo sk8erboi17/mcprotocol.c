@@ -896,33 +896,33 @@ static void test_packet_encoders(void)
 /* ---- BEGIN GENERATED use_classes: tools/unit_oracle/gamemode/run.sh ---- */
 /* Item.use declaring class of 26.3 items (tools/unit_oracle/gamemode/run.sh): every override and a sample of plain Item.use */
 static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] = {
-    {"minecraft:lily_pad", MC777_GM_USE_UNMODELLED},
-    {"minecraft:carrot_on_a_stick", MC777_GM_USE_UNMODELLED},
-    {"minecraft:warped_fungus_on_a_stick", MC777_GM_USE_UNMODELLED},
-    {"minecraft:oak_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:oak_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:spruce_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:spruce_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:birch_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:birch_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:jungle_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:jungle_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:acacia_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:acacia_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:cherry_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:cherry_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:dark_oak_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:dark_oak_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:pale_oak_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:pale_oak_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:mangrove_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:mangrove_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:poplar_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:poplar_chest_boat", MC777_GM_USE_UNMODELLED},
-    {"minecraft:bamboo_raft", MC777_GM_USE_UNMODELLED},
-    {"minecraft:bamboo_chest_raft", MC777_GM_USE_UNMODELLED},
+    {"minecraft:lily_pad", MC777_GM_USE_PLACE_ON_WATER},
+    {"minecraft:carrot_on_a_stick", MC777_GM_USE_FOOD_ON_A_STICK},
+    {"minecraft:warped_fungus_on_a_stick", MC777_GM_USE_FOOD_ON_A_STICK},
+    {"minecraft:oak_boat", MC777_GM_USE_BOAT},
+    {"minecraft:oak_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:spruce_boat", MC777_GM_USE_BOAT},
+    {"minecraft:spruce_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:birch_boat", MC777_GM_USE_BOAT},
+    {"minecraft:birch_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:jungle_boat", MC777_GM_USE_BOAT},
+    {"minecraft:jungle_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:acacia_boat", MC777_GM_USE_BOAT},
+    {"minecraft:acacia_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:cherry_boat", MC777_GM_USE_BOAT},
+    {"minecraft:cherry_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:dark_oak_boat", MC777_GM_USE_BOAT},
+    {"minecraft:dark_oak_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:pale_oak_boat", MC777_GM_USE_BOAT},
+    {"minecraft:pale_oak_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:mangrove_boat", MC777_GM_USE_BOAT},
+    {"minecraft:mangrove_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:poplar_boat", MC777_GM_USE_BOAT},
+    {"minecraft:poplar_chest_boat", MC777_GM_USE_BOAT},
+    {"minecraft:bamboo_raft", MC777_GM_USE_BOAT},
+    {"minecraft:bamboo_chest_raft", MC777_GM_USE_BOAT},
     {"minecraft:bow", MC777_GM_USE_BOW},
-    {"minecraft:bucket", MC777_GM_USE_UNMODELLED},
+    {"minecraft:bucket", MC777_GM_USE_EMPTY_BUCKET},
     {"minecraft:water_bucket", MC777_GM_USE_FILLED_BUCKET},
     {"minecraft:lava_bucket", MC777_GM_USE_FILLED_BUCKET},
     {"minecraft:snowball", MC777_GM_USE_THROWABLE},
@@ -953,112 +953,112 @@ static const struct { const char *key; Mc777GmUseClass use; } use_classes[226] =
     {"minecraft:green_bundle", MC777_GM_USE_UNMODELLED},
     {"minecraft:red_bundle", MC777_GM_USE_UNMODELLED},
     {"minecraft:black_bundle", MC777_GM_USE_UNMODELLED},
-    {"minecraft:fishing_rod", MC777_GM_USE_UNMODELLED},
+    {"minecraft:fishing_rod", MC777_GM_USE_FISHING_ROD},
     {"minecraft:spyglass", MC777_GM_USE_SPYGLASS},
     {"minecraft:ender_pearl", MC777_GM_USE_THROWABLE},
-    {"minecraft:glass_bottle", MC777_GM_USE_UNMODELLED},
-    {"minecraft:ender_eye", MC777_GM_USE_UNMODELLED},
-    {"minecraft:chicken_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:cow_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:pig_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:sheep_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:camel_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:donkey_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:horse_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:mule_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:cat_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:parrot_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:wolf_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:armadillo_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:bat_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:bee_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:fox_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:goat_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:llama_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:ocelot_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:panda_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:polar_bear_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:rabbit_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:axolotl_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:cod_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:dolphin_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:frog_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:glow_squid_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:nautilus_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:pufferfish_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:salmon_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:squid_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:tadpole_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:tropical_fish_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:turtle_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:allay_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:mooshroom_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:sniffer_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:sulfur_cube_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:copper_golem_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:iron_golem_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:snow_golem_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:trader_llama_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:villager_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:wandering_trader_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:bogged_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:camel_husk_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:drowned_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:husk_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:parched_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:skeleton_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:skeleton_horse_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:stray_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:wither_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:wither_skeleton_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:zombie_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:zombie_horse_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:zombie_nautilus_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:zombie_villager_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:cave_spider_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:spider_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:breeze_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:creaking_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:creeper_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:elder_guardian_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:guardian_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:phantom_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:silverfish_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:slime_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:warden_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:witch_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:evoker_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:pillager_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:ravager_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:vindicator_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:vex_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:blaze_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:ghast_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:happy_ghast_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:hoglin_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:magma_cube_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:piglin_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:piglin_brute_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:strider_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:zoglin_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:zombified_piglin_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:ender_dragon_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:enderman_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:endermite_spawn_egg", MC777_GM_USE_UNMODELLED},
-    {"minecraft:shulker_spawn_egg", MC777_GM_USE_UNMODELLED},
+    {"minecraft:glass_bottle", MC777_GM_USE_BOTTLE},
+    {"minecraft:ender_eye", MC777_GM_USE_ENDER_EYE},
+    {"minecraft:chicken_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:cow_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:pig_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:sheep_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:camel_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:donkey_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:horse_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:mule_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:cat_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:parrot_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:wolf_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:armadillo_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:bat_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:bee_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:fox_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:goat_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:llama_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:ocelot_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:panda_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:polar_bear_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:rabbit_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:axolotl_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:cod_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:dolphin_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:frog_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:glow_squid_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:nautilus_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:pufferfish_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:salmon_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:squid_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:tadpole_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:tropical_fish_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:turtle_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:allay_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:mooshroom_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:sniffer_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:sulfur_cube_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:copper_golem_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:iron_golem_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:snow_golem_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:trader_llama_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:villager_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:wandering_trader_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:bogged_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:camel_husk_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:drowned_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:husk_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:parched_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:skeleton_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:skeleton_horse_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:stray_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:wither_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:wither_skeleton_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:zombie_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:zombie_horse_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:zombie_nautilus_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:zombie_villager_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:cave_spider_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:spider_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:breeze_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:creaking_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:creeper_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:elder_guardian_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:guardian_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:phantom_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:silverfish_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:slime_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:warden_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:witch_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:evoker_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:pillager_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:ravager_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:vindicator_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:vex_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:blaze_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:ghast_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:happy_ghast_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:hoglin_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:magma_cube_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:piglin_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:piglin_brute_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:strider_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:zoglin_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:zombified_piglin_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:ender_dragon_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:enderman_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:endermite_spawn_egg", MC777_GM_USE_SPAWN_EGG},
+    {"minecraft:shulker_spawn_egg", MC777_GM_USE_SPAWN_EGG},
     {"minecraft:experience_bottle", MC777_GM_USE_THROWABLE},
     {"minecraft:wind_charge", MC777_GM_USE_THROWABLE},
-    {"minecraft:writable_book", MC777_GM_USE_UNMODELLED},
-    {"minecraft:written_book", MC777_GM_USE_UNMODELLED},
-    {"minecraft:map", MC777_GM_USE_UNMODELLED},
+    {"minecraft:writable_book", MC777_GM_USE_WRITTEN_BOOK},
+    {"minecraft:written_book", MC777_GM_USE_WRITTEN_BOOK},
+    {"minecraft:map", MC777_GM_USE_EMPTY_MAP},
     {"minecraft:firework_rocket", MC777_GM_USE_FIREWORK},
     {"minecraft:splash_potion", MC777_GM_USE_THROWABLE},
     {"minecraft:lingering_potion", MC777_GM_USE_THROWABLE},
-    {"minecraft:knowledge_book", MC777_GM_USE_UNMODELLED},
+    {"minecraft:knowledge_book", MC777_GM_USE_KNOWLEDGE_BOOK},
     {"minecraft:trident", MC777_GM_USE_TRIDENT},
     {"minecraft:crossbow", MC777_GM_USE_CROSSBOW},
-    {"minecraft:goat_horn", MC777_GM_USE_UNMODELLED},
-    {"minecraft:frogspawn", MC777_GM_USE_UNMODELLED},
+    {"minecraft:goat_horn", MC777_GM_USE_INSTRUMENT},
+    {"minecraft:frogspawn", MC777_GM_USE_PLACE_ON_WATER},
     {"minecraft:oak_sapling", MC777_GM_USE_ITEM},
     {"minecraft:snow_block", MC777_GM_USE_ITEM},
     {"minecraft:carved_pumpkin", MC777_GM_USE_ITEM},
@@ -1372,16 +1372,29 @@ static void test_use_hands(Fixture *f)
     check(mc_inventory_release_use_item(inventory, capture, NULL, &error)
         && sent_count == 0U, "release without an item in use sends nothing");
 
-    /* an unmodelled Item.use refuses before any packet */
-    const int32_t fishing_rod = mc777_item_by_key("minecraft:fishing_rod");
-    put(inventory, 0, fishing_rod, 1);
+    /* WritableBookItem.use is WrittenBookItem.use: the book screen is the
+     * application's, the use is a SUCCESS that sends use_item and swings */
+    const int32_t book = mc777_item_by_key("minecraft:writable_book");
+    put(inventory, 0, book, 1);
     mc_error_clear(&error);
-    check(!mc_inventory_use_item(inventory, capture, NULL, &error)
-        && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U,
-        "FishingRodItem.use is refused before sending");
+    const int32_t book_swings = mc_local_player_swing_count(player);
+    check(book > 0 && mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && sent[0].id == MC777_INV_SB_USE_ITEM
+        && item_must(inventory, 0)->count == 1 && !player->local.started_using_item
+        && mc_local_player_swing_count(player) - book_swings == 1,
+        "WritableBookItem.use: use_item, a swing, the book kept");
+    /* an unmodelled Item.use refuses before any packet */
+    const int32_t bundle = mc777_item_by_key("minecraft:bundle");
+    sent_count = 0U;
+    put(inventory, 0, bundle, 1);
+    mc_error_clear(&error);
+    check(bundle > 0 && !mc_inventory_use_item(inventory, capture, NULL, &error)
+        && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
+        && item_must(inventory, 0)->count == 1,
+        "BundleItem.use is refused before sending");
     /* ... unless the main hand already succeeded */
     put(inventory, 0, ITEM_SHIELD, 1);
-    put(inventory, MC777_INV_SLOT_OFFHAND, fishing_rod, 1);
+    put(inventory, MC777_INV_SLOT_OFFHAND, bundle, 1);
     mc_error_clear(&error);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
         && sent_count == 1U && player->local.using_item_hand == MC777_HAND_MAIN,
@@ -1417,7 +1430,7 @@ static void put_patch(McInventory *inventory, int32_t slot, int32_t item_id,
 static int32_t cooldown_ticks(McInventory *inventory, const McItemStack *stack)
 {
     int32_t ticks = 0;
-    while (mc777_inv_on_cooldown(inventory, stack) && ticks < 100) {
+    while (mc777_inv_on_cooldown(inventory, stack) && ticks < 1000) {
         mc777_inv_player_tick(inventory);
         ticks++;
     }
@@ -1570,15 +1583,18 @@ static void test_use_throwables(Fixture *f)
             == THROW_ENDER_PEARL_CONSUMABLE_COOLDOWN,
         "ender pearl with a consumable: not used instantly, no cooldown");
 
-    /* snowball x2 with use_remainder stone: Inventory.add is not modelled ... */
+    /* snowball x2 with use_remainder stone: the remainder beside a stack that is
+     * left goes to LivingEntity.handleExtraItemsCreatedOnUse, which does
+     * nothing on a client (consume_cases has Mojang's rows) ... */
     sent_count = 0U;
     put_patch(inventory, 0, snowball, 2, THROW_SNOWBALL_REMAINDER_PATCH);
     mc_error_clear(&error);
-    check(!mc_inventory_use_item(inventory, capture, NULL, &error)
-        && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
-        && item_must(inventory, 0)->count == 2,
-        "snowball with use_remainder: refused before sending");
-    /* ... but with infinite materials convertIntoRemainder keeps the stack */
+    check(mc_inventory_use_item(inventory, capture, NULL, &error)
+        && sent_count == 1U && item_must(inventory, 0)->count == 1,
+        "snowball with use_remainder: x2 -> x1, no remainder on the client");
+    /* ... and with infinite materials convertIntoRemainder keeps the stack */
+    sent_count = 0U;
+    put_patch(inventory, 0, snowball, 2, THROW_SNOWBALL_REMAINDER_PATCH);
     player->player.abilities.instabuild = true;
     mc_error_clear(&error);
     check(mc_inventory_use_item(inventory, capture, NULL, &error)
@@ -1586,6 +1602,7460 @@ static void test_use_throwables(Fixture *f)
         && item_must(inventory, 0)->count == THROW_SNOWBALL_REMAINDER_COUNT,
         "snowball with use_remainder and infinite materials: x2 kept");
     player->player.abilities.instabuild = false;
+}
+
+typedef enum {                     /* InteractionResult of a use_cases row */
+    USE_RESULT_PASS = 0,
+    USE_RESULT_FAIL,
+    USE_RESULT_SUCCESS_PREDICTED,    /* InteractionResult.SUCCESS */
+    USE_RESULT_SUCCESS_NONE,         /* InteractionResult.CONSUME */
+    USE_RESULT_SUCCESS_SERVER_ONLY   /* InteractionResult.SUCCESS_SERVER */
+} UseResult;
+
+typedef struct {
+    const char *key;                 /* the item used */
+    int32_t count;
+    const char *patch;               /* its DataComponentPatch.STREAM_CODEC bytes (hex), "" without a patch */
+    bool infinite;                   /* Player.hasInfiniteMaterials */
+    bool fall_flying;                /* LivingEntity.isFallFlying */
+    float yaw, pitch;                /* the player's rotation, standing at (0.5, 64, 0.5) */
+    int32_t block_x, block_y, block_z, block_state; /* the one block set, state -1 for none */
+    UseResult result;
+    int32_t left_item, left_count;   /* the hand after the use (0, 0 when empty) */
+    bool using_item;                 /* LivingEntity.isUsingItem after the use */
+    int32_t cooldown;                /* ItemCooldowns.tick calls until the used stack is off cooldown */
+} UseCase;
+
+typedef struct {
+    float yaw, pitch;                /* the player's rotation, standing at (0.5, 64, 0.5) */
+    int32_t block_x, block_y, block_z, block_state; /* the one block set, state -1 for none */
+    Mc777ClipFluid fluid;            /* ClipContext.Fluid */
+    bool miss;                       /* HitResult.Type.MISS */
+    int32_t pos_x, pos_y, pos_z;     /* BlockHitResult.getBlockPos */
+    int32_t direction;               /* Direction.get3DDataValue */
+    double x, y, z;                  /* HitResult.getLocation */
+} RayCase;
+
+typedef struct {
+    int32_t state;                   /* the block state */
+    int32_t x, y, z;                 /* the block position */
+    double min_x, min_y, min_z, max_x, max_y, max_z; /* VoxelShape.bounds of its outline there */
+} OutlineCase;
+
+/* ---- BEGIN GENERATED uses: tools/unit_oracle/gamemode/run.sh ---- */
+/* ClientboundRegistryDataPacket(instrument, the 8 instruments of the vanilla pack in registry order, no data) */
+#define USE_PK_INSTRUMENT_REGISTRY \
+    "146d696e6563726166743a696e737472756d656e74081a6d696e656372616674" \
+    "3a61646d6972655f676f61745f686f726e00186d696e6563726166743a63616c" \
+    "6c5f676f61745f686f726e00196d696e6563726166743a647265616d5f676f61" \
+    "745f686f726e00186d696e6563726166743a6665656c5f676f61745f686f726e" \
+    "001a6d696e6563726166743a706f6e6465725f676f61745f686f726e00186d69" \
+    "6e6563726166743a7365656b5f676f61745f686f726e00186d696e6563726166" \
+    "743a73696e675f676f61745f686f726e00196d696e6563726166743a79656172" \
+    "6e5f676f61745f686f726e00"
+/* Entity.getEyeY of the cases' player, whose feet are at (0.5, 64, 0.5) */
+#define USE_EYE_Y 65.62000000476837
+/* ItemStack.use of Item.use overrides in a client-side player's main hand
+ * (MultiPlayerGameMode.useItem's setItemInHand): the stack used (item key,
+ * count, DataComponentPatch.STREAM_CODEC bytes, infinite materials, fall
+ * flying), the scene (yaw, pitch, the block set and its state id, -1
+ * without one), then the InteractionResult, the registry id and count of
+ * the item left in the hand (0, 0 when empty), LivingEntity.isUsingItem and
+ * the ItemCooldowns.tick calls until isOnCooldown(stackBeforeUse) is false */
+static const UseCase use_cases[65] = {
+    /* firework_rocket x3 */
+    {"minecraft:firework_rocket", 3, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 1393, 3, false, 0},
+    /* firework_rocket x3, fall flying */
+    {"minecraft:firework_rocket", 3, "", false, true, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1393, 3, false, 0},
+    /* firework_rocket x3, use_remainder stone, use_cooldown 0.5 s, fall flying */
+    {"minecraft:firework_rocket", 3, "02001a3f000000001901010000", false, true, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1393, 3, false, 10},
+    /* firework_rocket x3, use_cooldown 0.5 s, a consumable of 1 s, fall flying */
+    {"minecraft:firework_rocket", 3, "02001a3f00000000183f80000001bf050100", false, true, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1393, 3, false, 0},
+    /* firework_rocket x3, use_cooldown 0.5 s */
+    {"minecraft:firework_rocket", 3, "01001a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 1393, 3, false, 0},
+    /* fishing_rod x1 */
+    {"minecraft:fishing_rod", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1186, 1, false, 0},
+    /* fishing_rod x1, use_cooldown 0.5 s */
+    {"minecraft:fishing_rod", 1, "01001a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1186, 1, false, 10},
+    /* fishing_rod x1, use_cooldown 0.5 s, a consumable of 1 s */
+    {"minecraft:fishing_rod", 1, "02001a3f00000000183f80000001bf050100", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1186, 1, false, 0},
+    /* fishing_rod x1, use_remainder stone, use_cooldown 0.5 s */
+    {"minecraft:fishing_rod", 1, "02001a3f000000001901010000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1186, 1, false, 10},
+    /* map x3 */
+    {"minecraft:map", 3, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1382, 3, false, 0},
+    /* map x1 */
+    {"minecraft:map", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1382, 1, false, 0},
+    /* map x2, use_remainder stone, use_cooldown 0.25 s */
+    {"minecraft:map", 2, "02001a3e800000001901010000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1382, 2, false, 5},
+    /* map x2, use_cooldown 0.25 s, infinite materials */
+    {"minecraft:map", 2, "01001a3e80000000", true, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1382, 2, false, 5},
+    /* carrot_on_a_stick x1 */
+    {"minecraft:carrot_on_a_stick", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 971, 1, false, 0},
+    /* carrot_on_a_stick x1, use_cooldown 0.5 s */
+    {"minecraft:carrot_on_a_stick", 1, "01001a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 971, 1, false, 0},
+    /* warped_fungus_on_a_stick x1, use_remainder stone */
+    {"minecraft:warped_fungus_on_a_stick", 1, "01001901010000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 972, 1, false, 0},
+    /* knowledge_book x1 */
+    {"minecraft:knowledge_book", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_FAIL, 0, 0, false, 0},
+    /* knowledge_book x1, infinite materials */
+    {"minecraft:knowledge_book", 1, "", true, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_FAIL, 1458, 1, false, 0},
+    /* knowledge_book x2, use_cooldown 0.5 s */
+    {"minecraft:knowledge_book", 2, "01001a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_FAIL, 1458, 1, false, 0},
+    /* knowledge_book x1, no recipes in the list, use_remainder stone */
+    {"minecraft:knowledge_book", 1, "01001901010000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_FAIL, 0, 0, false, 0},
+    /* knowledge_book x1, recipe minecraft:stick */
+    {"minecraft:knowledge_book", 1, "010044090800000001000f6d696e6563726166743a737469636b", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 0, 0, false, 0},
+    /* knowledge_book x2, recipes minecraft:stick and test:a, use_cooldown 0.5 s */
+    {"minecraft:knowledge_book", 2, "020044090800000002000f6d696e6563726166743a737469636b0006746573743a611a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1458, 1, false, 10},
+    /* knowledge_book x2, recipe minecraft:stick, use_cooldown 0.5 s, a consumable of 1 s */
+    {"minecraft:knowledge_book", 2, "030044090800000001000f6d696e6563726166743a737469636b1a3f00000000183f80000001bf050100", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1458, 1, false, 0},
+    /* knowledge_book x2, recipe minecraft:stick, use_remainder stone, infinite materials */
+    {"minecraft:knowledge_book", 2, "020044090800000001000f6d696e6563726166743a737469636b1901010000", true, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1458, 2, false, 0},
+    /* written_book x1 */
+    {"minecraft:written_book", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1372, 1, false, 0},
+    /* written_book x1, use_cooldown 0.5 s */
+    {"minecraft:written_book", 1, "01001a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1372, 1, false, 10},
+    /* ender_eye x1 */
+    {"minecraft:ender_eye", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_SERVER_ONLY, 1278, 1, true, 0},
+    /* ender_eye x2, use_cooldown 0.5 s */
+    {"minecraft:ender_eye", 2, "01001a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_SERVER_ONLY, 1278, 2, true, 10},
+    /* ender_eye x2, use_remainder stone, use_cooldown 0.5 s */
+    {"minecraft:ender_eye", 2, "02001a3f000000001901010000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_SERVER_ONLY, 1278, 2, true, 10},
+    /* ender_eye x1, looking at end_portal_frame (state 11207) at 0 63 0 */
+    {"minecraft:ender_eye", 1, "", false, false, 0.0F, 90.0F, 0, 63, 0, 11207,
+        USE_RESULT_PASS, 1278, 1, false, 0},
+    /* ender_eye x1, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:ender_eye", 1, "", false, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_SERVER_ONLY, 1278, 1, true, 0},
+    /* ender_eye x1, out of reach, looking at end_portal_frame (state 11207) at 0 60 0 */
+    {"minecraft:ender_eye", 1, "", false, false, 0.0F, 90.0F, 0, 60, 0, 11207,
+        USE_RESULT_SUCCESS_SERVER_ONLY, 1278, 1, true, 0},
+    /* goat_horn x1 (the default instrument, a registry entry) */
+    {"minecraft:goat_horn", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1504, 1, true, 140},
+    /* goat_horn x1, instrument dream_goat_horn (a registry entry), use_cooldown 0.5 s */
+    {"minecraft:goat_horn", 1, "02003f031a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1504, 1, true, 140},
+    /* goat_horn x1, a direct instrument of 2.5 s */
+    {"minecraft:goat_horn", 1, "01003f00ce0640200000418000000008000178", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1504, 1, true, 50},
+    /* goat_horn x1, a direct instrument of 2.5 s, use_cooldown 0.5 s */
+    {"minecraft:goat_horn", 1, "02003f00ce06402000004180000000080001781a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1504, 1, true, 50},
+    /* goat_horn x1, a direct instrument of 0 s */
+    {"minecraft:goat_horn", 1, "01003f00ce0600000000418000000008000178", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1504, 1, true, 0},
+    /* goat_horn x1, a direct instrument of 0 s, use_cooldown 0.5 s */
+    {"minecraft:goat_horn", 1, "02003f00ce06000000004180000000080001781a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1504, 1, true, 10},
+    /* goat_horn x1, a direct instrument of 0.01 s */
+    {"minecraft:goat_horn", 1, "01003f00ce063c23d70a418000000008000178", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1504, 1, true, 0},
+    /* goat_horn x1, a direct instrument of 0.01 s, use_cooldown 0.5 s */
+    {"minecraft:goat_horn", 1, "02003f00ce063c23d70a4180000000080001781a3f00000000", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1504, 1, true, 10},
+    /* goat_horn x1 without an instrument */
+    {"minecraft:goat_horn", 1, "00013f", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_FAIL, 1504, 1, false, 0},
+    /* bucket x1 */
+    {"minecraft:bucket", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 1128, 1, false, 0},
+    /* bucket x1, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:bucket", 1, "", false, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1128, 1, false, 0},
+    /* bucket x1, a slab that holds no water, looking at oak_slab (state 15180) at 0 63 0 */
+    {"minecraft:bucket", 1, "", false, false, 0.0F, 90.0F, 0, 63, 0, 15180,
+        USE_RESULT_FAIL, 1128, 1, false, 0},
+    /* bucket x1, looking at end_portal_frame (state 11207) at 0 63 0 */
+    {"minecraft:bucket", 1, "", false, false, 0.0F, 90.0F, 0, 63, 0, 11207,
+        USE_RESULT_FAIL, 1128, 1, false, 0},
+    /* bucket x1, grass has an outline and no collision, looking at short_grass (state 2363) at 0 63 0 */
+    {"minecraft:bucket", 1, "", false, false, 0.0F, 90.0F, 0, 63, 0, 2363,
+        USE_RESULT_FAIL, 1128, 1, false, 0},
+    /* bucket x1, out of reach, looking at water (state 89) at 0 60 0 */
+    {"minecraft:bucket", 1, "", false, false, 0.0F, 90.0F, 0, 60, 0, 89,
+        USE_RESULT_PASS, 1128, 1, false, 0},
+    /* bucket x1, flowing water is not picked by the ray, looking at water (state 92) at 0 63 0 */
+    {"minecraft:bucket", 1, "", false, false, 0.0F, 90.0F, 0, 63, 0, 92,
+        USE_RESULT_PASS, 1128, 1, false, 0},
+    /* glass_bottle x3 */
+    {"minecraft:glass_bottle", 3, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 1270, 3, false, 0},
+    /* glass_bottle x3, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:glass_bottle", 3, "", false, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_PASS, 1270, 3, false, 0},
+    /* glass_bottle x3, looking at lava (state 105) at 0 63 0 */
+    {"minecraft:glass_bottle", 3, "", false, false, 0.0F, 90.0F, 0, 63, 0, 105,
+        USE_RESULT_PASS, 1270, 3, false, 0},
+    /* glass_bottle x3, looking at water (state 92) at 0 63 0 */
+    {"minecraft:glass_bottle", 3, "", false, false, 0.0F, 90.0F, 0, 63, 0, 92,
+        USE_RESULT_PASS, 1270, 3, false, 0},
+    /* oak_boat x1 */
+    {"minecraft:oak_boat", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 975, 1, false, 0},
+    /* bamboo_raft x1 */
+    {"minecraft:bamboo_raft", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 995, 1, false, 0},
+    /* pig_spawn_egg x2 */
+    {"minecraft:pig_spawn_egg", 2, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 1282, 2, false, 0},
+    /* pig_spawn_egg x2, flowing water is not picked by the ray, looking at water (state 92) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 2, "", false, false, 0.0F, 90.0F, 0, 63, 0, 92,
+        USE_RESULT_PASS, 1282, 2, false, 0},
+    /* snowball x2 */
+    {"minecraft:snowball", 2, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1132, 1, false, 0},
+    /* egg x2 */
+    {"minecraft:egg", 2, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1148, 1, false, 0},
+    /* ender_pearl x2 */
+    {"minecraft:ender_pearl", 2, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1265, 1, false, 20},
+    /* experience_bottle x2 */
+    {"minecraft:experience_bottle", 2, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1368, 1, false, 0},
+    /* wind_charge x2 */
+    {"minecraft:wind_charge", 2, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1370, 1, false, 10},
+    /* splash_potion x1 */
+    {"minecraft:splash_potion", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 0, 0, false, 0},
+    /* iron_helmet x1 */
+    {"minecraft:iron_helmet", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 0, 0, false, 0},
+    /* shield x1 */
+    {"minecraft:shield", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1446, 1, true, 0},
+    /* spyglass x1 */
+    {"minecraft:spyglass", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_NONE, 1188, 1, true, 0},
+};
+/* Uses the library refuses before sending anything, with Mojang's outcome
+ * in the columns of use_cases */
+static const UseCase use_refused_cases[3] = {
+    /* bundle x1: the use that drops the contents */
+    {"minecraft:bundle", 1, "", false, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_SUCCESS_PREDICTED, 1153, 1, true, 0},
+    /* lily_pad x3, use_remainder stone: the remainder handed out after the placement, looking at water (state 89) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "01001901010000", false, false, -90.0F, 41.0F, 2, 63, 0, 89,
+        USE_RESULT_SUCCESS_PREDICTED, 497, 2, false, 0},
+    /* lily_pad x3 on a kelp plant: the plant under it turns into a kelp of a random age, looking at kelp_plant (state 18445) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", false, false, -90.0F, 41.0F, 2, 63, 0, 18445,
+        USE_RESULT_SUCCESS_PREDICTED, 497, 2, false, 0},
+};
+/* Item.getPlayerPOVHitResult in the scenes (yaw, pitch, the block set and
+ * its state id) per ClipContext.Fluid: whether the ray misses, the
+ * BlockHitResult's block position, Direction.get3DDataValue and location */
+static const RayCase ray_cases[36] = {
+    /* Fluid.NONE */
+    {90.5F, -12.25F, 0, 0, 0, -1, MC777_CLIP_FLUID_NONE,
+        true, -4, 66, 0, 5, -3.89728507399559, 66.57478078454733, 0.4616348431445658},
+    /* Fluid.NONE, looking at stone (state 1) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 1, MC777_CLIP_FLUID_NONE,
+        false, 0, 63, 0, 1, 0.5, 64.0, 0.5000000000000002},
+    /* Fluid.NONE, looking at water (state 89) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 89, MC777_CLIP_FLUID_NONE,
+        true, 0, 61, 0, 1, 0.5, 61.12000000476837, 0.5000000000000006},
+    /* Fluid.NONE, looking at water (state 92) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 92, MC777_CLIP_FLUID_NONE,
+        true, 0, 61, 0, 1, 0.5, 61.12000000476837, 0.5000000000000006},
+    /* Fluid.NONE, looking at lava (state 105) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 105, MC777_CLIP_FLUID_NONE,
+        true, 0, 61, 0, 1, 0.5, 61.12000000476837, 0.5000000000000006},
+    /* Fluid.NONE, looking at end_portal_frame (state 11207) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 11207, MC777_CLIP_FLUID_NONE,
+        false, 0, 63, 0, 1, 0.5, 63.8125, 0.5000000000000002},
+    /* Fluid.NONE, looking at short_grass (state 2363) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 2363, MC777_CLIP_FLUID_NONE,
+        false, 0, 63, 0, 1, 0.5, 63.8125, 0.5000000000000002},
+    /* Fluid.NONE, looking at oak_slab (state 15180) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 15180, MC777_CLIP_FLUID_NONE,
+        false, -1, 63, 2, 1, -0.7633801428145632, 63.5, 2.688278958125941},
+    /* Fluid.NONE, looking at water (state 89) at 0 61 0 */
+    {0.0F, 90.0F, 0, 61, 0, 89, MC777_CLIP_FLUID_NONE,
+        true, 0, 61, 0, 1, 0.5, 61.12000000476837, 0.5000000000000006},
+    /* Fluid.NONE, looking at water (state 89) at 0 60 0 */
+    {0.0F, 90.0F, 0, 60, 0, 89, MC777_CLIP_FLUID_NONE,
+        true, 0, 61, 0, 1, 0.5, 61.12000000476837, 0.5000000000000006},
+    /* Fluid.NONE, looking at stone (state 1) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 1, MC777_CLIP_FLUID_NONE,
+        false, -1, 63, 2, 1, -0.4654131286700046, 64.0, 2.1721754314268855},
+    /* Fluid.NONE, looking at water (state 89) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 89, MC777_CLIP_FLUID_NONE,
+        true, -2, 62, 3, 2, -1.2236123234033585, 62.727712869644165, 3.48543918132782},
+    /* Fluid.SOURCE_ONLY */
+    {90.5F, -12.25F, 0, 0, 0, -1, MC777_CLIP_FLUID_SOURCE_ONLY,
+        true, -4, 66, 0, 5, -3.89728507399559, 66.57478078454733, 0.4616348431445658},
+    /* Fluid.SOURCE_ONLY, looking at stone (state 1) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 1, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, 0, 63, 0, 1, 0.5, 64.0, 0.5000000000000002},
+    /* Fluid.SOURCE_ONLY, looking at water (state 89) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 89, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, 0, 63, 0, 1, 0.5, 63.88888889551163, 0.5000000000000002},
+    /* Fluid.SOURCE_ONLY, looking at water (state 92) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 92, MC777_CLIP_FLUID_SOURCE_ONLY,
+        true, 0, 61, 0, 1, 0.5, 61.12000000476837, 0.5000000000000006},
+    /* Fluid.SOURCE_ONLY, looking at lava (state 105) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 105, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, 0, 63, 0, 1, 0.5, 63.88888889551163, 0.5000000000000002},
+    /* Fluid.SOURCE_ONLY, looking at end_portal_frame (state 11207) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 11207, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, 0, 63, 0, 1, 0.5, 63.8125, 0.5000000000000002},
+    /* Fluid.SOURCE_ONLY, looking at short_grass (state 2363) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 2363, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, 0, 63, 0, 1, 0.5, 63.8125, 0.5000000000000002},
+    /* Fluid.SOURCE_ONLY, looking at oak_slab (state 15180) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 15180, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, -1, 63, 2, 1, -0.7633801428145632, 63.5, 2.688278958125941},
+    /* Fluid.SOURCE_ONLY, looking at water (state 89) at 0 61 0 */
+    {0.0F, 90.0F, 0, 61, 0, 89, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, 0, 61, 0, 1, 0.5, 61.88888889551163, 0.5000000000000004},
+    /* Fluid.SOURCE_ONLY, looking at water (state 89) at 0 60 0 */
+    {0.0F, 90.0F, 0, 60, 0, 89, MC777_CLIP_FLUID_SOURCE_ONLY,
+        true, 0, 61, 0, 1, 0.5, 61.12000000476837, 0.5000000000000006},
+    /* Fluid.SOURCE_ONLY, looking at stone (state 1) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 1, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, -1, 63, 2, 1, -0.4654131286700046, 64.0, 2.1721754314268855},
+    /* Fluid.SOURCE_ONLY, looking at water (state 89) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 89, MC777_CLIP_FLUID_SOURCE_ONLY,
+        false, -1, 63, 2, 1, -0.5316280167554137, 63.88888889551163, 2.286865097190639},
+    /* Fluid.ANY */
+    {90.5F, -12.25F, 0, 0, 0, -1, MC777_CLIP_FLUID_ANY,
+        true, -4, 66, 0, 5, -3.89728507399559, 66.57478078454733, 0.4616348431445658},
+    /* Fluid.ANY, looking at stone (state 1) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 1, MC777_CLIP_FLUID_ANY,
+        false, 0, 63, 0, 1, 0.5, 64.0, 0.5000000000000002},
+    /* Fluid.ANY, looking at water (state 89) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 89, MC777_CLIP_FLUID_ANY,
+        false, 0, 63, 0, 1, 0.5, 63.88888889551163, 0.5000000000000002},
+    /* Fluid.ANY, looking at water (state 92) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 92, MC777_CLIP_FLUID_ANY,
+        false, 0, 63, 0, 1, 0.5, 63.55555558204651, 0.5000000000000002},
+    /* Fluid.ANY, looking at lava (state 105) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 105, MC777_CLIP_FLUID_ANY,
+        false, 0, 63, 0, 1, 0.5, 63.88888889551163, 0.5000000000000002},
+    /* Fluid.ANY, looking at end_portal_frame (state 11207) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 11207, MC777_CLIP_FLUID_ANY,
+        false, 0, 63, 0, 1, 0.5, 63.8125, 0.5000000000000002},
+    /* Fluid.ANY, looking at short_grass (state 2363) at 0 63 0 */
+    {0.0F, 90.0F, 0, 63, 0, 2363, MC777_CLIP_FLUID_ANY,
+        false, 0, 63, 0, 1, 0.5, 63.8125, 0.5000000000000002},
+    /* Fluid.ANY, looking at oak_slab (state 15180) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 15180, MC777_CLIP_FLUID_ANY,
+        false, -1, 63, 2, 1, -0.7633801428145632, 63.5, 2.688278958125941},
+    /* Fluid.ANY, looking at water (state 89) at 0 61 0 */
+    {0.0F, 90.0F, 0, 61, 0, 89, MC777_CLIP_FLUID_ANY,
+        false, 0, 61, 0, 1, 0.5, 61.88888889551163, 0.5000000000000004},
+    /* Fluid.ANY, looking at water (state 89) at 0 60 0 */
+    {0.0F, 90.0F, 0, 60, 0, 89, MC777_CLIP_FLUID_ANY,
+        true, 0, 61, 0, 1, 0.5, 61.12000000476837, 0.5000000000000006},
+    /* Fluid.ANY, looking at stone (state 1) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 1, MC777_CLIP_FLUID_ANY,
+        false, -1, 63, 2, 1, -0.4654131286700046, 64.0, 2.1721754314268855},
+    /* Fluid.ANY, looking at water (state 89) at -1 63 2 */
+    {30.0F, 40.0F, -1, 63, 2, 89, MC777_CLIP_FLUID_ANY,
+        false, -1, 63, 2, 1, -0.5316280167554137, 63.88888889551163, 2.286865097190639},
+};
+/* ItemStack.useOn of the main hand on the block the scene's player looks at
+ * (the item half of MultiPlayerGameMode.performUseItemOn), in the columns
+ * of use_cases */
+static const UseCase use_on_cases[9] = {
+    /* ender_eye x2, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:ender_eye", 2, "", false, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_PASS, 1278, 2, false, 0},
+    /* ender_eye x2, looking at end_portal_frame (state 11207) at 0 63 0 */
+    {"minecraft:ender_eye", 2, "", false, false, 0.0F, 90.0F, 0, 63, 0, 11207,
+        USE_RESULT_SUCCESS_PREDICTED, 1278, 2, false, 0},
+    /* ender_eye x2, use_cooldown 0.5 s, looking at end_portal_frame (state 11207) at 0 63 0 */
+    {"minecraft:ender_eye", 2, "01001a3f00000000", false, false, 0.0F, 90.0F, 0, 63, 0, 11207,
+        USE_RESULT_SUCCESS_PREDICTED, 1278, 2, false, 10},
+    /* ender_eye x2, use_remainder stone, use_cooldown 0.5 s, looking at end_portal_frame (state 11207) at 0 63 0 */
+    {"minecraft:ender_eye", 2, "02001a3f000000001901010000", false, false, 0.0F, 90.0F, 0, 63, 0, 11207,
+        USE_RESULT_SUCCESS_PREDICTED, 1278, 2, false, 10},
+    /* ender_eye x2, the frame has its eye, looking at end_portal_frame (state 11203) at 0 63 0 */
+    {"minecraft:ender_eye", 2, "", false, false, 0.0F, 90.0F, 0, 63, 0, 11203,
+        USE_RESULT_PASS, 1278, 2, false, 0},
+    /* stone x3, looking at stone (state 1) at -1 63 2 */
+    {"minecraft:stone", 3, "", false, false, 30.0F, 40.0F, -1, 63, 2, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1, 2, false, 0},
+    /* stone x3, use_cooldown 0.5 s, looking at stone (state 1) at -1 63 2 */
+    {"minecraft:stone", 3, "01001a3f00000000", false, false, 30.0F, 40.0F, -1, 63, 2, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1, 2, false, 10},
+    /* stone x3, use_cooldown 0.5 s, infinite materials, looking at stone (state 1) at -1 63 2 */
+    {"minecraft:stone", 3, "01001a3f00000000", true, false, 30.0F, 40.0F, -1, 63, 2, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1, 3, false, 10},
+    /* stone x3, use_remainder stone, use_cooldown 0.5 s, infinite materials, looking at stone (state 1) at -1 63 2 */
+    {"minecraft:stone", 3, "02001a3f000000001901010000", true, false, 30.0F, 40.0F, -1, 63, 2, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1, 3, false, 10},
+};
+/* BlockState.getShape(level, pos).bounds() of the default state of every
+ * block with an offset function (BlockBehaviour.Properties.offsetType), at
+ * two positions: the state id, the position, then min and max */
+static const OutlineCase outline_cases[78] = {
+    /* mangrove_propagule */
+    {51, 3, 70, 5,
+        0.5208333432674408, 0.0, 0.2541666701436043, 0.6458333432674408, 1.0, 0.3791666701436043},
+    /* mangrove_propagule */
+    {51, -7, 12, 9,
+        0.5208333432674408, 0.0, 0.5541666746139526, 0.6458333432674408, 1.0, 0.6791666746139526},
+    /* short_grass */
+    {2363, 3, 70, 5,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* short_grass */
+    {2363, -7, 12, 9,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* fern */
+    {2364, 3, 70, 5,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* fern */
+    {2364, -7, 12, 9,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* short_dry_grass */
+    {2368, 3, 70, 5,
+        0.125, 0.0, 0.125, 0.875, 0.625, 0.875},
+    /* short_dry_grass */
+    {2368, -7, 12, 9,
+        0.125, 0.0, 0.125, 0.875, 0.625, 0.875},
+    /* tall_dry_grass */
+    {2369, 3, 70, 5,
+        0.0625, 0.0, 0.0625, 0.9375, 1.0, 0.9375},
+    /* tall_dry_grass */
+    {2369, -7, 12, 9,
+        0.0625, 0.0, 0.0625, 0.9375, 1.0, 0.9375},
+    /* tall_seagrass */
+    {2372, 3, 70, 5,
+        0.125, 0.0, 0.125, 0.875, 1.0, 0.875},
+    /* tall_seagrass */
+    {2372, -7, 12, 9,
+        0.125, 0.0, 0.125, 0.875, 1.0, 0.875},
+    /* dandelion */
+    {3813, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* dandelion */
+    {3813, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* golden_dandelion */
+    {3814, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* golden_dandelion */
+    {3814, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* torchflower */
+    {3815, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* torchflower */
+    {3815, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* poppy */
+    {3816, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* poppy */
+    {3816, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* blue_orchid */
+    {3817, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* blue_orchid */
+    {3817, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* allium */
+    {3818, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* allium */
+    {3818, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* azure_bluet */
+    {3819, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* azure_bluet */
+    {3819, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* red_tulip */
+    {3820, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* red_tulip */
+    {3820, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* orange_tulip */
+    {3821, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* orange_tulip */
+    {3821, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* white_tulip */
+    {3822, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* white_tulip */
+    {3822, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* pink_tulip */
+    {3823, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* pink_tulip */
+    {3823, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* oxeye_daisy */
+    {3824, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* oxeye_daisy */
+    {3824, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* cornflower */
+    {3825, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* cornflower */
+    {3825, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* wither_rose */
+    {3826, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* wither_rose */
+    {3826, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* lily_of_the_valley */
+    {3827, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* lily_of_the_valley */
+    {3827, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* sunflower */
+    {14763, 3, 70, 5,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* sunflower */
+    {14763, -7, 12, 9,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* lilac */
+    {14765, 3, 70, 5,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* lilac */
+    {14765, -7, 12, 9,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* rose_bush */
+    {14767, 3, 70, 5,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* rose_bush */
+    {14767, -7, 12, 9,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* peony */
+    {14769, 3, 70, 5,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* peony */
+    {14769, -7, 12, 9,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* tall_grass */
+    {14771, 3, 70, 5,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* tall_grass */
+    {14771, -7, 12, 9,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* large_fern */
+    {14773, 3, 70, 5,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* large_fern */
+    {14773, -7, 12, 9,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* pitcher_plant */
+    {16791, 3, 70, 5,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* pitcher_plant */
+    {16791, -7, 12, 9,
+        0.0, 0.0, 0.0, 1.0, 1.0, 1.0},
+    /* bamboo_sapling */
+    {18635, 3, 70, 5,
+        0.3333333432674408, 0.0, 0.06666667014360428, 0.8333333432674408, 0.75, 0.5666666701436043},
+    /* bamboo_sapling */
+    {18635, -7, 12, 9,
+        0.3333333432674408, 0.0, 0.36666667461395264, 0.8333333432674408, 0.75, 0.8666666746139526},
+    /* bamboo */
+    {18636, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 1.0, 0.5041666701436043},
+    /* bamboo */
+    {18636, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 1.0, 0.8041666746139526},
+    /* warped_roots */
+    {24317, 3, 70, 5,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* warped_roots */
+    {24317, -7, 12, 9,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* nether_sprouts */
+    {24318, 3, 70, 5,
+        0.125, 0.0, 0.125, 0.875, 0.1875, 0.875},
+    /* nether_sprouts */
+    {24318, -7, 12, 9,
+        0.125, 0.0, 0.125, 0.875, 0.1875, 0.875},
+    /* crimson_roots */
+    {24388, 3, 70, 5,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* crimson_roots */
+    {24388, -7, 12, 9,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* pointed_dripstone */
+    {33571, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.1875, 0.7708333432674408, 0.6875, 0.5625},
+    /* pointed_dripstone */
+    {33571, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.6875, 0.8041666746139526},
+    /* sulfur_spike */
+    {33591, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.1875, 0.7708333432674408, 0.6875, 0.5625},
+    /* sulfur_spike */
+    {33591, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.6875, 0.8041666746139526},
+    /* small_dripleaf */
+    {33756, 3, 70, 5,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* small_dripleaf */
+    {33756, -7, 12, 9,
+        0.125, 0.0, 0.125, 0.875, 0.8125, 0.875},
+    /* hanging_roots */
+    {33770, 3, 70, 5,
+        0.125, 0.625, 0.125, 0.875, 1.0, 0.875},
+    /* hanging_roots */
+    {33770, -7, 12, 9,
+        0.125, 0.625, 0.125, 0.875, 1.0, 0.875},
+    /* open_eyeblossom */
+    {35718, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* open_eyeblossom */
+    {35718, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+    /* closed_eyeblossom */
+    {35719, 3, 70, 5,
+        0.3958333432674408, 0.0, 0.12916667014360428, 0.7708333432674408, 0.625, 0.5041666701436043},
+    /* closed_eyeblossom */
+    {35719, -7, 12, 9,
+        0.3958333432674408, 0.0, 0.42916667461395264, 0.7708333432674408, 0.625, 0.8041666746139526},
+};
+/* ---- END GENERATED uses ---- */
+
+typedef struct {
+    const char *key;                 /* the item used, in slot 0 */
+    int32_t count;
+    const char *patch;               /* its DataComponentPatch.STREAM_CODEC bytes (hex), "" without a patch */
+    bool infinite;                   /* Player.hasInfiniteMaterials */
+    bool shift;                      /* the shift key */
+    bool nether;                     /* a level of the nether's dimension type (gameplay/water_evaporates) */
+    bool side;                       /* looking east at the west face of the floor at (3, 64, 0), over the block at (2, 64, 0) */
+    int32_t block_state, floor_state; /* the states of the block and the floor ((0, 63, 0) over (0, 62, 0) without side), -1 for none */
+    int32_t other_slot, other_item, other_count; /* another stack, slot -1 for none */
+    const char *other_patch;
+    bool full;                       /* every other main slot holds 64 sticks */
+    UseResult result;
+    int32_t after[3];                /* the states of the floor, the block and the position above the block after the use */
+    const char *inventory;           /* every stack after the use: slot:item:count:patch, */
+    bool dropped;                    /* Player.drop of what did not fit: one more swing */
+    int32_t cooldown;                /* ItemCooldowns.tick calls until the used stack is off cooldown */
+} FluidCase;
+
+typedef struct {
+    UseResult result;
+    int32_t hand_item;               /* the item in the hand after the use */
+    int32_t after62, after63, after64; /* the states at y 62, 63 and 64 where they changed, else -1 */
+} FluidOutcome;
+
+typedef struct {
+    int32_t state;                   /* the state at (0, 63, 0), over stone */
+    uint16_t outcome[3];             /* fluid_outcomes index for a water bucket, a lava bucket, an empty bucket */
+} FluidSweepCase;
+
+typedef struct {
+    int32_t floor;                   /* the state at (0, 62, 0), under a water source */
+    UseResult result;
+    int32_t hand_item;               /* the item in the hand after the use */
+    int32_t after62, after63, after64; /* the states at y 62, 63 and 64 after the use */
+} FluidFloorCase;
+
+/* ---- BEGIN GENERATED fluids: tools/unit_oracle/gamemode/run.sh ---- */
+/* DataComponentPatch of PotionContents.createItemStack(Items.POTION, Potions.WATER) */
+#define USE_WATER_POTION_PATCH "0100350100000000"
+/* The item part of MultiPlayerGameMode.useItem for buckets and bottles, in
+ * the main hand (slot 0) of a new client-side player at (0.5, 64, 0.5)
+ * looking straight down: the stack used (item key, count,
+ * DataComponentPatch.STREAM_CODEC bytes), infinite materials, the shift
+ * key, a level of the nether's dimension type, the side scene (looking
+ * east at the west face of the floor at (3, 64, 0), over the block at
+ * (2, 64, 0)) instead of the block at (0, 63, 0) over the floor at
+ * (0, 62, 0), the states of the block and the floor (-1 for none),
+ * another stack (slot, item id, count, patch; slot -1 for none), whether
+ * every other main slot holds 64 sticks; then the InteractionResult, the
+ * states of the floor, the block and the position above the block, every
+ * stack of the inventory (slot:item:count:patch,), LivingEntity.isSwinging
+ * (Player.drop of what did not fit) and the ItemCooldowns.tick calls until
+ * isOnCooldown(stackBeforeUse) is false */
+static const FluidCase fluid_cases[62] = {
+    /* water_bucket x1: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1128:1:,", false, 0},
+    /* water_bucket x1, infinite materials: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 1, "", true, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1129:1:,", false, 0},
+    /* lava_bucket x1: stone (state 1) over nothing */
+    {"minecraft:lava_bucket", 1, "", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 105}, "0:1128:1:,", false, 0},
+    /* cod_bucket x1: stone (state 1) over nothing */
+    {"minecraft:cod_bucket", 1, "", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1128:1:,", false, 0},
+    /* axolotl_bucket x1: stone (state 1) over nothing */
+    {"minecraft:axolotl_bucket", 1, "", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1128:1:,", false, 0},
+    /* water_bucket x1, nothing in reach: nothing over nothing */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, -1, -1, -1, 0, 0, "", false,
+        USE_RESULT_PASS, {0, 0, 0}, "0:1129:1:,", false, 0},
+    /* water_bucket x1, use_cooldown 0.5 s: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 1, "01001a3f00000000", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1128:1:,", false, 10},
+    /* water_bucket x1, use_remainder stone, use_cooldown 0.5 s: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 1, "02001a3f000000001901010000", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1128:1:,", false, 10},
+    /* water_bucket x1, use_cooldown 0.5 s, a consumable of 1 s: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 1, "02001a3f00000000183f80000001bf050100", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1128:1:,", false, 0},
+    /* water_bucket x3 (max_stack_size 16): stone (state 1) over nothing */
+    {"minecraft:water_bucket", 3, "01000110", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1129:2:01000110,1:1128:1:,", false, 0},
+    /* water_bucket x3 (max_stack_size 16), use_remainder stone: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 3, "020001101901010000", false, false, false, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1129:2:020001101901010000,1:1128:1:,", false, 0},
+    /* water_bucket x3 (max_stack_size 16), a full inventory: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 3, "01000110", false, false, false, false, 1, -1, -1, 0, 0, "", true,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1129:2:01000110,1:1060:64:,2:1060:64:,3:1060:64:,4:1060:64:,5:1060:64:,6:1060:64:,7:1060:64:,8:1060:64:,9:1060:64:,10:1060:64:,11:1060:64:,12:1060:64:,13:1060:64:,14:1060:64:,15:1060:64:,16:1060:64:,17:1060:64:,18:1060:64:,19:1060:64:,20:1060:64:,21:1060:64:,22:1060:64:,23:1060:64:,24:1060:64:,25:1060:64:,26:1060:64:,27:1060:64:,28:1060:64:,29:1060:64:,30:1060:64:,31:1060:64:,32:1060:64:,33:1060:64:,34:1060:64:,35:1060:64:,", true, 0},
+    /* water_bucket x3 (max_stack_size 16), buckets x15 in slot 7: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 3, "01000110", false, false, false, false, 1, -1, 7, 1128, 15, "", true,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 89}, "0:1129:2:01000110,1:1060:64:,2:1060:64:,3:1060:64:,4:1060:64:,5:1060:64:,6:1060:64:,7:1128:16:,8:1060:64:,9:1060:64:,10:1060:64:,11:1060:64:,12:1060:64:,13:1060:64:,14:1060:64:,15:1060:64:,16:1060:64:,17:1060:64:,18:1060:64:,19:1060:64:,20:1060:64:,21:1060:64:,22:1060:64:,23:1060:64:,24:1060:64:,25:1060:64:,26:1060:64:,27:1060:64:,28:1060:64:,29:1060:64:,30:1060:64:,31:1060:64:,32:1060:64:,33:1060:64:,34:1060:64:,35:1060:64:,", false, 0},
+    /* water_bucket x1 into a slab: oak_slab (state 15180) over nothing */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 15180, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 15180, 0}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 on a slab, sneaking: oak_slab (state 15180) over nothing */
+    {"minecraft:water_bucket", 1, "", false, true, false, false, 15180, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 15180, 89}, "0:1128:1:,", false, 0},
+    /* lava_bucket x1 on a slab: oak_slab (state 15180) over nothing */
+    {"minecraft:lava_bucket", 1, "", false, false, false, false, 15180, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 15180, 105}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 into a slab that holds water: oak_slab (state 15179) over nothing */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 15179, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 15179, 0}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 on a double slab: oak_slab (state 15182) over nothing */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 15182, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 15182, 89}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 replaces grass: short_grass (state 2363) over stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 2363, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 2363, 89}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 replaces grass, sneaking: short_grass (state 2363) over stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, true, false, false, 2363, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 2363, 89}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 over water: water (state 89) over stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 89, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 89, 0}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 over flowing water: water (state 92) over stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 92, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 89, 0}, "0:1128:1:,", false, 0},
+    /* lava_bucket x1 over water: water (state 89) over stone (state 1) */
+    {"minecraft:lava_bucket", 1, "", false, false, false, false, 89, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 105, 0}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 on kelp: kelp (state 18419) over stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 18419, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 18419, 0}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 on a barrier: barrier (state 14381) over nothing */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 14381, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 14381, 89}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 on an end portal: end_portal (state 11202) over stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, false, false, false, 11202, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 11202, 89}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 on the side of stone: nothing beside stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, false, false, true, -1, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 89, 0}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 on the side of stone, grass in the way: short_grass (state 2363) beside stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, false, false, true, 2363, 1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {1, 89, 0}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 on the side of stone, an end portal in the way: end_portal (state 11202) beside stone (state 1) */
+    {"minecraft:water_bucket", 1, "", false, false, false, true, 11202, 1, -1, 0, 0, "", false,
+        USE_RESULT_FAIL, {1, 11202, 0}, "0:1129:1:,", false, 0},
+    /* lava_bucket x1 on the side of stone, an end portal in the way: end_portal (state 11202) beside stone (state 1) */
+    {"minecraft:lava_bucket", 1, "", false, false, false, true, 11202, 1, -1, 0, 0, "", false,
+        USE_RESULT_FAIL, {1, 11202, 0}, "0:1130:1:,", false, 0},
+    /* lava_bucket x1 on the side of stone, a slab that holds water in the way: oak_slab (state 15179) beside stone (state 1) */
+    {"minecraft:lava_bucket", 1, "", false, false, false, true, 15179, 1, -1, 0, 0, "", false,
+        USE_RESULT_FAIL, {1, 15179, 0}, "0:1130:1:,", false, 0},
+    /* water_bucket x1 on the side of a slab, sneaking: nothing beside oak_slab (state 15180) */
+    {"minecraft:water_bucket", 1, "", false, true, false, true, -1, 15180, -1, 0, 0, "", false,
+        USE_RESULT_PASS, {15180, 0, 0}, "0:1129:1:,", false, 0},
+    /* water_bucket x1 in the nether: stone (state 1) over nothing */
+    {"minecraft:water_bucket", 1, "", false, false, true, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 0}, "0:1128:1:,", false, 0},
+    /* water_bucket x1 in the nether into a slab: oak_slab (state 15180) over nothing */
+    {"minecraft:water_bucket", 1, "", false, false, true, false, 15180, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 15180, 0}, "0:1128:1:,", false, 0},
+    /* cod_bucket x1 in the nether: stone (state 1) over nothing */
+    {"minecraft:cod_bucket", 1, "", false, false, true, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 0}, "0:1128:1:,", false, 0},
+    /* lava_bucket x1 in the nether: stone (state 1) over nothing */
+    {"minecraft:lava_bucket", 1, "", false, false, true, false, 1, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 1, 105}, "0:1128:1:,", false, 0},
+    /* bucket x1: water (state 89) over nothing */
+    {"minecraft:bucket", 1, "", false, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1129:1:,", false, 0},
+    /* bucket x1, infinite materials: water (state 89) over nothing */
+    {"minecraft:bucket", 1, "", true, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1128:1:,1:1129:1:,", false, 0},
+    /* bucket x1, infinite materials, a water bucket in slot 20: water (state 89) over nothing */
+    {"minecraft:bucket", 1, "", true, false, false, false, 89, -1, 20, 1129, 1, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1128:1:,20:1129:1:,", false, 0},
+    /* bucket x1, infinite materials, a water bucket on the head: water (state 89) over nothing */
+    {"minecraft:bucket", 1, "", true, false, false, false, 89, -1, 39, 1129, 1, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1128:1:,39:1129:1:,", false, 0},
+    /* bucket x1, infinite materials, a full inventory: water (state 89) over nothing */
+    {"minecraft:bucket", 1, "", true, false, false, false, 89, -1, -1, 0, 0, "", true,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1128:1:,1:1060:64:,2:1060:64:,3:1060:64:,4:1060:64:,5:1060:64:,6:1060:64:,7:1060:64:,8:1060:64:,9:1060:64:,10:1060:64:,11:1060:64:,12:1060:64:,13:1060:64:,14:1060:64:,15:1060:64:,16:1060:64:,17:1060:64:,18:1060:64:,19:1060:64:,20:1060:64:,21:1060:64:,22:1060:64:,23:1060:64:,24:1060:64:,25:1060:64:,26:1060:64:,27:1060:64:,28:1060:64:,29:1060:64:,30:1060:64:,31:1060:64:,32:1060:64:,33:1060:64:,34:1060:64:,35:1060:64:,", false, 0},
+    /* bucket x16: water (state 89) over nothing */
+    {"minecraft:bucket", 16, "", false, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1128:15:,1:1129:1:,", false, 0},
+    /* bucket x16, a full inventory: water (state 89) over nothing */
+    {"minecraft:bucket", 16, "", false, false, false, false, 89, -1, -1, 0, 0, "", true,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1128:15:,1:1060:64:,2:1060:64:,3:1060:64:,4:1060:64:,5:1060:64:,6:1060:64:,7:1060:64:,8:1060:64:,9:1060:64:,10:1060:64:,11:1060:64:,12:1060:64:,13:1060:64:,14:1060:64:,15:1060:64:,16:1060:64:,17:1060:64:,18:1060:64:,19:1060:64:,20:1060:64:,21:1060:64:,22:1060:64:,23:1060:64:,24:1060:64:,25:1060:64:,26:1060:64:,27:1060:64:,28:1060:64:,29:1060:64:,30:1060:64:,31:1060:64:,32:1060:64:,33:1060:64:,34:1060:64:,35:1060:64:,", true, 0},
+    /* bucket x16, use_remainder stone, use_cooldown 0.5 s: water (state 89) over nothing */
+    {"minecraft:bucket", 16, "02001a3f000000001901010000", false, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1128:15:02001a3f000000001901010000,1:1129:1:,", false, 10},
+    /* bucket x1, use_cooldown 0.5 s: water (state 89) over nothing */
+    {"minecraft:bucket", 1, "01001a3f00000000", false, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1129:1:,", false, 10},
+    /* bucket x1: lava (state 105) over nothing */
+    {"minecraft:bucket", 1, "", false, false, false, false, 105, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1130:1:,", false, 0},
+    /* bucket x1: powder_snow (state 30519) over nothing */
+    {"minecraft:bucket", 1, "", false, false, false, false, 30519, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1131:1:,", false, 0},
+    /* bucket x1: oak_slab (state 15179) over nothing */
+    {"minecraft:bucket", 1, "", false, false, false, false, 15179, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 15180, 0}, "0:1129:1:,", false, 0},
+    /* bucket x1: oak_stairs (state 5473) over nothing */
+    {"minecraft:bucket", 1, "", false, false, false, false, 5473, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 5474, 0}, "0:1129:1:,", false, 0},
+    /* bucket x1: kelp (state 18419) over nothing */
+    {"minecraft:bucket", 1, "", false, false, false, false, 18419, -1, -1, 0, 0, "", false,
+        USE_RESULT_FAIL, {0, 18419, 0}, "0:1128:1:,", false, 0},
+    /* bucket x1, flowing water is not picked by the ray: water (state 92) over stone (state 1) */
+    {"minecraft:bucket", 1, "", false, false, false, false, 92, 1, -1, 0, 0, "", false,
+        USE_RESULT_FAIL, {1, 92, 0}, "0:1128:1:,", false, 0},
+    /* bucket x1 in the nether: water (state 89) over nothing */
+    {"minecraft:bucket", 1, "", false, false, true, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 0, 0}, "0:1129:1:,", false, 0},
+    /* glass_bottle x1: water (state 89) over nothing */
+    {"minecraft:glass_bottle", 1, "", false, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 89, 0}, "0:1271:1:0100350100000000,", false, 0},
+    /* glass_bottle x3: water (state 89) over nothing */
+    {"minecraft:glass_bottle", 3, "", false, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 89, 0}, "0:1270:2:,1:1271:1:0100350100000000,", false, 0},
+    /* glass_bottle x3, a water bottle in slot 5: water (state 89) over nothing */
+    {"minecraft:glass_bottle", 3, "", false, false, false, false, 89, -1, 5, 1271, 1, "0100350100000000", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 89, 0}, "0:1270:2:,1:1271:1:0100350100000000,5:1271:1:0100350100000000,", false, 0},
+    /* glass_bottle x3, a full inventory: water (state 89) over nothing */
+    {"minecraft:glass_bottle", 3, "", false, false, false, false, 89, -1, -1, 0, 0, "", true,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 89, 0}, "0:1270:2:,1:1060:64:,2:1060:64:,3:1060:64:,4:1060:64:,5:1060:64:,6:1060:64:,7:1060:64:,8:1060:64:,9:1060:64:,10:1060:64:,11:1060:64:,12:1060:64:,13:1060:64:,14:1060:64:,15:1060:64:,16:1060:64:,17:1060:64:,18:1060:64:,19:1060:64:,20:1060:64:,21:1060:64:,22:1060:64:,23:1060:64:,24:1060:64:,25:1060:64:,26:1060:64:,27:1060:64:,28:1060:64:,29:1060:64:,30:1060:64:,31:1060:64:,32:1060:64:,33:1060:64:,34:1060:64:,35:1060:64:,", true, 0},
+    /* glass_bottle x3, infinite materials: water (state 89) over nothing */
+    {"minecraft:glass_bottle", 3, "", true, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 89, 0}, "0:1270:3:,1:1271:1:0100350100000000,", false, 0},
+    /* glass_bottle x3, infinite materials, a water bottle in slot 5: water (state 89) over nothing */
+    {"minecraft:glass_bottle", 3, "", true, false, false, false, 89, -1, 5, 1271, 1, "0100350100000000", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 89, 0}, "0:1270:3:,5:1271:1:0100350100000000,", false, 0},
+    /* glass_bottle x3, infinite materials, another potion in slot 5: water (state 89) over nothing */
+    {"minecraft:glass_bottle", 3, "", true, false, false, false, 89, -1, 5, 1271, 1, "0100350103000000", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 89, 0}, "0:1270:3:,1:1271:1:0100350100000000,5:1271:1:0100350103000000,", false, 0},
+    /* glass_bottle x3, use_cooldown 0.5 s: water (state 89) over nothing */
+    {"minecraft:glass_bottle", 3, "01001a3f00000000", false, false, false, false, 89, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 89, 0}, "0:1270:2:01001a3f00000000,1:1271:1:0100350100000000,", false, 10},
+    /* glass_bottle x3 on a slab that holds water: oak_slab (state 15179) over nothing */
+    {"minecraft:glass_bottle", 3, "", false, false, false, false, 15179, -1, -1, 0, 0, "", false,
+        USE_RESULT_SUCCESS_PREDICTED, {0, 15179, 0}, "0:1270:2:,1:1271:1:0100350100000000,", false, 0},
+    /* glass_bottle x3 on lava: lava (state 105) over nothing */
+    {"minecraft:glass_bottle", 3, "", false, false, false, false, 105, -1, -1, 0, 0, "", false,
+        USE_RESULT_PASS, {0, 105, 0}, "0:1270:3:,", false, 0},
+};
+/* The outcomes of the sweep below: the InteractionResult, the item id in
+ * the hand, and the states at y 62, 63 and 64 where they changed (-1 where
+ * they did not) */
+static const FluidOutcome fluid_outcomes[511] = {
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 89, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 105, -1},
+    {USE_RESULT_FAIL, 1128, -1, -1, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, -1, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, -1, 105},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, -1, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 0, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1130, -1, 0, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 170, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 294, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 322, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 350, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 378, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 406, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 434, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 462, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 490, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 518, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 546, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 574, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 602, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 630, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 658, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 731, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 731, 105},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2315, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2339, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2436, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2516, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2596, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2676, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2756, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2836, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2916, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 2996, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3076, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3156, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3236, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3316, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3396, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3476, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3556, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3636, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3708, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3714, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3720, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3726, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3732, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3738, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3744, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3750, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3756, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3762, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3768, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3774, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3780, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3786, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3792, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 3798, -1},
+    {USE_RESULT_FAIL, 1129, -1, -1, -1},
+    {USE_RESULT_FAIL, 1130, -1, -1, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4101, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4165, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4229, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4293, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4357, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4421, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4485, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4549, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4613, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4677, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4741, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4805, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 4869, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 5474, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 5544, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 6908, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 6940, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 6972, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7004, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7036, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7068, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7100, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7132, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7164, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7196, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7228, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7316, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 7346, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8336, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8344, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8352, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8360, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8368, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8376, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8384, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8392, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8400, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8408, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8416, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8424, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8432, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8666, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8799, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8863, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8927, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 8991, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9055, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9119, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9183, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9247, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9311, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9375, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9439, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9723, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9755, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9787, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9819, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9851, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9883, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9915, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9947, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9979, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9983, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9989, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 9995, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10001, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10007, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10013, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10019, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10025, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10031, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10065, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10423, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10503, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10583, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10668, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10740, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 10746, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 11100, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 11112, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 11246, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 11318, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 11481, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 11561, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 11641, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 11726, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 12050, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 12975, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13106, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13188, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13258, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13290, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13322, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13354, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13386, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13418, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13450, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13482, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13514, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13546, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13578, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13610, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13642, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13674, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13706, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13738, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13750, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13830, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13910, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 13990, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14070, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14150, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14230, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14310, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14413, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14429, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14492, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14572, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14652, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14724, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14730, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 14736, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15108, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15180, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15186, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15192, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15198, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15204, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15210, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15216, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15222, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15228, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15234, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15240, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15246, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15252, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15258, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15264, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15270, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15276, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15282, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15288, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15294, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15300, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15306, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15312, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15318, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15325, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15682, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15714, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15746, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15778, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15810, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15842, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15874, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15906, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15938, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 15970, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 16691, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 16708, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17038, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17118, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17198, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17278, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17358, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17438, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17518, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17598, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17678, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17758, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17838, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17918, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 17998, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18078, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18158, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18238, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18310, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18316, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18322, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18328, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18334, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18340, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18346, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18352, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18358, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18364, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18370, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18376, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18382, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18388, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18394, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18400, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17011, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17012, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17013, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17014, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17015, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17016, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17017, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17018, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17019, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17020, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17021, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17022, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17023, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17024, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17025, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 17026, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 18442, 105},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18463, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18505, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18507, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18509, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18511, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18513, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18515, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18517, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18519, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18521, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18523, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18525, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18527, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18529, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18531, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18533, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18535, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18537, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18539, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18541, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18543, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18625, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18634, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18664, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18744, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18824, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18904, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 18984, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19064, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19144, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19224, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19304, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19384, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19464, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19544, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19624, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19704, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19776, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19782, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19788, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19794, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19800, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19806, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19812, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19818, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19824, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19830, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19836, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19842, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19848, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 19854, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 20178, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 20502, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 20826, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 21150, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 21474, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 21798, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 22122, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 22446, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 22770, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 23094, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 23418, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 23742, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24094, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24197, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24201, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24205, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24209, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24213, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24217, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24221, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24225, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24229, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24233, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 24240, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24237, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 24272, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24269, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 24384, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 24384, 105},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24394, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24400, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24438, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24470, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24486, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24550, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24674, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 24754, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 25016, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 25048, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 25200, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 25272, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 25596, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 25606, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 25620, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 25692, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26025, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26097, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26129, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26455, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26456, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26471, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26472, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26487, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26488, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26503, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26504, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26519, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26520, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26535, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26536, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26551, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26552, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26567, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26568, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26583, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26584, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26599, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26600, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26615, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26616, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26631, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26632, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26647, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26648, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26663, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26664, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26679, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26680, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26695, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26696, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 26711, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26712, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26770, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26782, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26794, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26806, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26813, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26827, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 26899, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 27224, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 27238, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 27310, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 27636, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 27650, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 27722, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1128, -1, 28046, 89},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28053, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28067, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28139, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28464, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28478, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28550, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28875, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28889, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 28961, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 29287, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 29301, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 29373, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 29698, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 29712, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 29784, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 30109, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 30123, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 30195, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1131, -1, 0, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 30521, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 30617, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31138, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31176, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31256, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31336, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31416, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31496, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31576, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31656, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31736, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31808, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31814, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31820, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31826, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31832, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31838, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31844, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 31850, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32380, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32444, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32508, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32572, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32636, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32700, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32764, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32828, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32878, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32880, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32882, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32884, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32886, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32888, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32890, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32892, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32926, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32950, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32974, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 32998, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33022, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33046, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33070, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33094, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33118, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33150, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33182, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33214, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33246, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33278, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33310, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33342, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33392, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33416, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33440, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33464, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33488, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33512, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33536, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33560, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33571, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33591, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33788, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33860, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 33866, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 34199, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 34271, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 34277, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 34610, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 34682, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 34688, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 35021, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 35093, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 35099, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 35452, -1},
+    {USE_RESULT_SUCCESS_PREDICTED, 1129, -1, 35552, -1},
+};
+/* A water bucket, a lava bucket and an empty bucket, one of each in the
+ * main hand outside creative, used looking straight down at a state at
+ * (0, 63, 0) over stone: the default state of every block, the same with
+ * WATERLOGGED flipped, a double slab and a flowing fluid; the index of the
+ * outcome per bucket (65535 where the bare level of the oracle threw: 0 uses) */
+static const FluidSweepCase fluid_sweep[1894] = {
+    {0, {0, 1, 2}}, /* air */
+    {1, {3, 4, 2}}, /* stone */
+    {2, {3, 4, 2}}, /* granite */
+    {3, {3, 4, 2}}, /* polished_granite */
+    {4, {3, 4, 2}}, /* diorite */
+    {5, {3, 4, 2}}, /* polished_diorite */
+    {6, {3, 4, 2}}, /* andesite */
+    {7, {3, 4, 2}}, /* polished_andesite */
+    {9, {3, 4, 2}}, /* grass_block */
+    {10, {3, 4, 2}}, /* dirt */
+    {11, {3, 4, 2}}, /* coarse_dirt */
+    {13, {3, 4, 2}}, /* podzol */
+    {14, {3, 4, 2}}, /* cobblestone */
+    {15, {3, 4, 2}}, /* oak_planks */
+    {16, {3, 4, 2}}, /* spruce_planks */
+    {17, {3, 4, 2}}, /* birch_planks */
+    {18, {3, 4, 2}}, /* jungle_planks */
+    {19, {3, 4, 2}}, /* acacia_planks */
+    {20, {3, 4, 2}}, /* cherry_planks */
+    {21, {3, 4, 2}}, /* dark_oak_planks */
+    {23, {3, 4, 2}}, /* pale_oak_wood */
+    {25, {3, 4, 2}}, /* pale_oak_planks */
+    {26, {3, 4, 2}}, /* mangrove_planks */
+    {27, {3, 4, 2}}, /* poplar_planks */
+    {28, {3, 4, 2}}, /* bamboo_planks */
+    {29, {3, 4, 2}}, /* bamboo_mosaic */
+    {30, {3, 4, 2}}, /* oak_sapling */
+    {32, {3, 4, 2}}, /* spruce_sapling */
+    {34, {3, 4, 2}}, /* birch_sapling */
+    {36, {3, 4, 2}}, /* jungle_sapling */
+    {38, {3, 4, 2}}, /* acacia_sapling */
+    {40, {3, 4, 2}}, /* cherry_sapling */
+    {42, {3, 4, 2}}, /* dark_oak_sapling */
+    {44, {3, 4, 2}}, /* pale_oak_sapling */
+    {51, {5, 1, 2}}, /* mangrove_propagule */
+    {50, {5, 1, 6}}, /* mangrove_propagule */
+    {86, {3, 4, 2}}, /* poplar_sapling */
+    {88, {3, 4, 2}}, /* bedrock */
+    {89, {5, 1, 6}}, /* water */
+    {92, {0, 1, 2}}, /* water */
+    {105, {0, 5, 7}}, /* lava */
+    {108, {0, 1, 2}}, /* lava */
+    {121, {3, 4, 2}}, /* sand */
+    {122, {3, 4, 2}}, /* suspicious_sand */
+    {126, {3, 4, 2}}, /* red_sand */
+    {127, {3, 4, 2}}, /* gravel */
+    {128, {3, 4, 2}}, /* suspicious_gravel */
+    {132, {3, 4, 2}}, /* gold_ore */
+    {133, {3, 4, 2}}, /* deepslate_gold_ore */
+    {134, {3, 4, 2}}, /* iron_ore */
+    {135, {3, 4, 2}}, /* deepslate_iron_ore */
+    {136, {3, 4, 2}}, /* coal_ore */
+    {137, {3, 4, 2}}, /* deepslate_coal_ore */
+    {138, {3, 4, 2}}, /* nether_gold_ore */
+    {140, {3, 4, 2}}, /* oak_log */
+    {143, {3, 4, 2}}, /* spruce_log */
+    {146, {3, 4, 2}}, /* birch_log */
+    {149, {3, 4, 2}}, /* jungle_log */
+    {152, {3, 4, 2}}, /* acacia_log */
+    {155, {3, 4, 2}}, /* cherry_log */
+    {158, {3, 4, 2}}, /* dark_oak_log */
+    {161, {3, 4, 2}}, /* pale_oak_log */
+    {164, {3, 4, 2}}, /* mangrove_log */
+    {167, {3, 4, 2}}, /* poplar_log */
+    {170, {5, 4, 2}}, /* mangrove_roots */
+    {169, {5, 4, 8}}, /* mangrove_roots */
+    {172, {3, 4, 2}}, /* muddy_mangrove_roots */
+    {175, {3, 4, 2}}, /* bamboo_block */
+    {178, {3, 4, 2}}, /* stripped_spruce_log */
+    {181, {3, 4, 2}}, /* stripped_birch_log */
+    {184, {3, 4, 2}}, /* stripped_jungle_log */
+    {187, {3, 4, 2}}, /* stripped_acacia_log */
+    {190, {3, 4, 2}}, /* stripped_cherry_log */
+    {193, {3, 4, 2}}, /* stripped_dark_oak_log */
+    {196, {3, 4, 2}}, /* stripped_pale_oak_log */
+    {199, {3, 4, 2}}, /* stripped_oak_log */
+    {202, {3, 4, 2}}, /* stripped_mangrove_log */
+    {205, {3, 4, 2}}, /* stripped_poplar_log */
+    {208, {3, 4, 2}}, /* stripped_bamboo_block */
+    {211, {3, 4, 2}}, /* oak_wood */
+    {214, {3, 4, 2}}, /* spruce_wood */
+    {217, {3, 4, 2}}, /* birch_wood */
+    {220, {3, 4, 2}}, /* jungle_wood */
+    {223, {3, 4, 2}}, /* acacia_wood */
+    {226, {3, 4, 2}}, /* cherry_wood */
+    {229, {3, 4, 2}}, /* dark_oak_wood */
+    {232, {3, 4, 2}}, /* mangrove_wood */
+    {235, {3, 4, 2}}, /* poplar_wood */
+    {238, {3, 4, 2}}, /* stripped_oak_wood */
+    {241, {3, 4, 2}}, /* stripped_spruce_wood */
+    {244, {3, 4, 2}}, /* stripped_birch_wood */
+    {247, {3, 4, 2}}, /* stripped_jungle_wood */
+    {250, {3, 4, 2}}, /* stripped_acacia_wood */
+    {253, {3, 4, 2}}, /* stripped_cherry_wood */
+    {256, {3, 4, 2}}, /* stripped_dark_oak_wood */
+    {259, {3, 4, 2}}, /* stripped_pale_oak_wood */
+    {262, {3, 4, 2}}, /* stripped_mangrove_wood */
+    {265, {3, 4, 2}}, /* stripped_poplar_wood */
+    {294, {5, 4, 2}}, /* oak_leaves */
+    {293, {5, 4, 9}}, /* oak_leaves */
+    {322, {5, 4, 2}}, /* spruce_leaves */
+    {321, {5, 4, 10}}, /* spruce_leaves */
+    {350, {5, 4, 2}}, /* birch_leaves */
+    {349, {5, 4, 11}}, /* birch_leaves */
+    {378, {5, 4, 2}}, /* jungle_leaves */
+    {377, {5, 4, 12}}, /* jungle_leaves */
+    {406, {5, 4, 2}}, /* acacia_leaves */
+    {405, {5, 4, 13}}, /* acacia_leaves */
+    {434, {5, 4, 2}}, /* cherry_leaves */
+    {433, {5, 4, 14}}, /* cherry_leaves */
+    {462, {5, 4, 2}}, /* dark_oak_leaves */
+    {461, {5, 4, 15}}, /* dark_oak_leaves */
+    {490, {5, 4, 2}}, /* pale_oak_leaves */
+    {489, {5, 4, 16}}, /* pale_oak_leaves */
+    {518, {5, 4, 2}}, /* mangrove_leaves */
+    {517, {5, 4, 17}}, /* mangrove_leaves */
+    {546, {5, 4, 2}}, /* red_poplar_leaves */
+    {545, {5, 4, 18}}, /* red_poplar_leaves */
+    {574, {5, 4, 2}}, /* orange_poplar_leaves */
+    {573, {5, 4, 19}}, /* orange_poplar_leaves */
+    {602, {5, 4, 2}}, /* yellow_poplar_leaves */
+    {601, {5, 4, 20}}, /* yellow_poplar_leaves */
+    {630, {5, 4, 2}}, /* azalea_leaves */
+    {629, {5, 4, 21}}, /* azalea_leaves */
+    {658, {5, 4, 2}}, /* flowering_azalea_leaves */
+    {657, {5, 4, 22}}, /* flowering_azalea_leaves */
+    {659, {3, 4, 2}}, /* sponge */
+    {660, {3, 4, 2}}, /* wet_sponge */
+    {661, {3, 4, 2}}, /* glass */
+    {662, {3, 4, 2}}, /* lapis_ore */
+    {663, {3, 4, 2}}, /* deepslate_lapis_ore */
+    {664, {3, 4, 2}}, /* lapis_block */
+    {666, {3, 4, 2}}, /* dispenser */
+    {677, {3, 4, 2}}, /* sandstone */
+    {678, {3, 4, 2}}, /* chiseled_sandstone */
+    {679, {3, 4, 2}}, /* cut_sandstone */
+    {681, {23, 24, 2}}, /* note_block */
+    {2033, {3, 4, 2}}, /* white_bed */
+    {2049, {3, 4, 2}}, /* orange_bed */
+    {2065, {3, 4, 2}}, /* magenta_bed */
+    {2081, {3, 4, 2}}, /* light_blue_bed */
+    {2097, {3, 4, 2}}, /* yellow_bed */
+    {2113, {3, 4, 2}}, /* lime_bed */
+    {2129, {3, 4, 2}}, /* pink_bed */
+    {2145, {3, 4, 2}}, /* gray_bed */
+    {2161, {3, 4, 2}}, /* light_gray_bed */
+    {2177, {3, 4, 2}}, /* cyan_bed */
+    {2193, {3, 4, 2}}, /* purple_bed */
+    {2209, {3, 4, 2}}, /* blue_bed */
+    {2225, {3, 4, 2}}, /* brown_bed */
+    {2241, {3, 4, 2}}, /* green_bed */
+    {2257, {3, 4, 2}}, /* red_bed */
+    {2273, {3, 4, 2}}, /* black_bed */
+    {2289, {3, 4, 2}}, /* straw_bed */
+    {2315, {5, 4, 2}}, /* powered_rail */
+    {2314, {5, 4, 25}}, /* powered_rail */
+    {2339, {5, 4, 2}}, /* detector_rail */
+    {2338, {5, 4, 26}}, /* detector_rail */
+    {2356, {3, 4, 2}}, /* sticky_piston */
+    {2362, {3, 4, 2}}, /* cobweb */
+    {2363, {3, 4, 2}}, /* short_grass */
+    {2364, {3, 4, 2}}, /* fern */
+    {2365, {3, 4, 2}}, /* dead_bush */
+    {2366, {3, 4, 2}}, /* bush */
+    {2367, {3, 4, 2}}, /* red_shrub */
+    {2368, {3, 4, 2}}, /* short_dry_grass */
+    {2369, {3, 4, 2}}, /* tall_dry_grass */
+    {2370, {5, 4, 2}}, /* seagrass */
+    {2372, {5, 4, 2}}, /* tall_seagrass */
+    {2379, {3, 4, 2}}, /* piston */
+    {2387, {3, 4, 2}}, /* piston_head */
+    {2409, {3, 4, 2}}, /* white_wool */
+    {2410, {3, 4, 2}}, /* orange_wool */
+    {2411, {3, 4, 2}}, /* magenta_wool */
+    {2412, {3, 4, 2}}, /* light_blue_wool */
+    {2413, {3, 4, 2}}, /* yellow_wool */
+    {2414, {3, 4, 2}}, /* lime_wool */
+    {2415, {3, 4, 2}}, /* pink_wool */
+    {2416, {3, 4, 2}}, /* gray_wool */
+    {2417, {3, 4, 2}}, /* light_gray_wool */
+    {2418, {3, 4, 2}}, /* cyan_wool */
+    {2419, {3, 4, 2}}, /* purple_wool */
+    {2420, {3, 4, 2}}, /* blue_wool */
+    {2421, {3, 4, 2}}, /* brown_wool */
+    {2422, {3, 4, 2}}, /* green_wool */
+    {2423, {3, 4, 2}}, /* red_wool */
+    {2424, {3, 4, 2}}, /* black_wool */
+    {2436, {5, 4, 2}}, /* white_wool_stairs */
+    {2435, {5, 4, 27}}, /* white_wool_stairs */
+    {2516, {5, 4, 2}}, /* orange_wool_stairs */
+    {2515, {5, 4, 28}}, /* orange_wool_stairs */
+    {2596, {5, 4, 2}}, /* magenta_wool_stairs */
+    {2595, {5, 4, 29}}, /* magenta_wool_stairs */
+    {2676, {5, 4, 2}}, /* light_blue_wool_stairs */
+    {2675, {5, 4, 30}}, /* light_blue_wool_stairs */
+    {2756, {5, 4, 2}}, /* yellow_wool_stairs */
+    {2755, {5, 4, 31}}, /* yellow_wool_stairs */
+    {2836, {5, 4, 2}}, /* lime_wool_stairs */
+    {2835, {5, 4, 32}}, /* lime_wool_stairs */
+    {2916, {5, 4, 2}}, /* pink_wool_stairs */
+    {2915, {5, 4, 33}}, /* pink_wool_stairs */
+    {2996, {5, 4, 2}}, /* gray_wool_stairs */
+    {2995, {5, 4, 34}}, /* gray_wool_stairs */
+    {3076, {5, 4, 2}}, /* light_gray_wool_stairs */
+    {3075, {5, 4, 35}}, /* light_gray_wool_stairs */
+    {3156, {5, 4, 2}}, /* cyan_wool_stairs */
+    {3155, {5, 4, 36}}, /* cyan_wool_stairs */
+    {3236, {5, 4, 2}}, /* purple_wool_stairs */
+    {3235, {5, 4, 37}}, /* purple_wool_stairs */
+    {3316, {5, 4, 2}}, /* blue_wool_stairs */
+    {3315, {5, 4, 38}}, /* blue_wool_stairs */
+    {3396, {5, 4, 2}}, /* brown_wool_stairs */
+    {3395, {5, 4, 39}}, /* brown_wool_stairs */
+    {3476, {5, 4, 2}}, /* green_wool_stairs */
+    {3475, {5, 4, 40}}, /* green_wool_stairs */
+    {3556, {5, 4, 2}}, /* red_wool_stairs */
+    {3555, {5, 4, 41}}, /* red_wool_stairs */
+    {3636, {5, 4, 2}}, /* black_wool_stairs */
+    {3635, {5, 4, 42}}, /* black_wool_stairs */
+    {3708, {5, 4, 2}}, /* white_wool_slab */
+    {3707, {5, 4, 43}}, /* white_wool_slab */
+    {3710, {3, 4, 2}}, /* white_wool_slab */
+    {3714, {5, 4, 2}}, /* orange_wool_slab */
+    {3713, {5, 4, 44}}, /* orange_wool_slab */
+    {3716, {3, 4, 2}}, /* orange_wool_slab */
+    {3720, {5, 4, 2}}, /* magenta_wool_slab */
+    {3719, {5, 4, 45}}, /* magenta_wool_slab */
+    {3722, {3, 4, 2}}, /* magenta_wool_slab */
+    {3726, {5, 4, 2}}, /* light_blue_wool_slab */
+    {3725, {5, 4, 46}}, /* light_blue_wool_slab */
+    {3728, {3, 4, 2}}, /* light_blue_wool_slab */
+    {3732, {5, 4, 2}}, /* yellow_wool_slab */
+    {3731, {5, 4, 47}}, /* yellow_wool_slab */
+    {3734, {3, 4, 2}}, /* yellow_wool_slab */
+    {3738, {5, 4, 2}}, /* lime_wool_slab */
+    {3737, {5, 4, 48}}, /* lime_wool_slab */
+    {3740, {3, 4, 2}}, /* lime_wool_slab */
+    {3744, {5, 4, 2}}, /* pink_wool_slab */
+    {3743, {5, 4, 49}}, /* pink_wool_slab */
+    {3746, {3, 4, 2}}, /* pink_wool_slab */
+    {3750, {5, 4, 2}}, /* gray_wool_slab */
+    {3749, {5, 4, 50}}, /* gray_wool_slab */
+    {3752, {3, 4, 2}}, /* gray_wool_slab */
+    {3756, {5, 4, 2}}, /* light_gray_wool_slab */
+    {3755, {5, 4, 51}}, /* light_gray_wool_slab */
+    {3758, {3, 4, 2}}, /* light_gray_wool_slab */
+    {3762, {5, 4, 2}}, /* cyan_wool_slab */
+    {3761, {5, 4, 52}}, /* cyan_wool_slab */
+    {3764, {3, 4, 2}}, /* cyan_wool_slab */
+    {3768, {5, 4, 2}}, /* purple_wool_slab */
+    {3767, {5, 4, 53}}, /* purple_wool_slab */
+    {3770, {3, 4, 2}}, /* purple_wool_slab */
+    {3774, {5, 4, 2}}, /* blue_wool_slab */
+    {3773, {5, 4, 54}}, /* blue_wool_slab */
+    {3776, {3, 4, 2}}, /* blue_wool_slab */
+    {3780, {5, 4, 2}}, /* brown_wool_slab */
+    {3779, {5, 4, 55}}, /* brown_wool_slab */
+    {3782, {3, 4, 2}}, /* brown_wool_slab */
+    {3786, {5, 4, 2}}, /* green_wool_slab */
+    {3785, {5, 4, 56}}, /* green_wool_slab */
+    {3788, {3, 4, 2}}, /* green_wool_slab */
+    {3792, {5, 4, 2}}, /* red_wool_slab */
+    {3791, {5, 4, 57}}, /* red_wool_slab */
+    {3794, {3, 4, 2}}, /* red_wool_slab */
+    {3798, {5, 4, 2}}, /* black_wool_slab */
+    {3797, {5, 4, 58}}, /* black_wool_slab */
+    {3800, {3, 4, 2}}, /* black_wool_slab */
+    {3801, {59, 60, 2}}, /* moving_piston */
+    {3813, {0, 1, 2}}, /* dandelion */
+    {3814, {0, 1, 2}}, /* golden_dandelion */
+    {3815, {0, 1, 2}}, /* torchflower */
+    {3816, {0, 1, 2}}, /* poppy */
+    {3817, {0, 1, 2}}, /* blue_orchid */
+    {3818, {0, 1, 2}}, /* allium */
+    {3819, {0, 1, 2}}, /* azure_bluet */
+    {3820, {0, 1, 2}}, /* red_tulip */
+    {3821, {0, 1, 2}}, /* orange_tulip */
+    {3822, {0, 1, 2}}, /* white_tulip */
+    {3823, {0, 1, 2}}, /* pink_tulip */
+    {3824, {0, 1, 2}}, /* oxeye_daisy */
+    {3825, {0, 1, 2}}, /* cornflower */
+    {3826, {0, 1, 2}}, /* wither_rose */
+    {3827, {0, 1, 2}}, /* lily_of_the_valley */
+    {3828, {3, 4, 2}}, /* brown_mushroom */
+    {3829, {3, 4, 2}}, /* red_mushroom */
+    {3830, {3, 4, 2}}, /* gold_block */
+    {3831, {3, 4, 2}}, /* iron_block */
+    {3832, {3, 4, 2}}, /* bricks */
+    {3834, {3, 4, 2}}, /* tnt */
+    {3835, {3, 4, 2}}, /* bookshelf */
+    {3899, {3, 4, 2}}, /* chiseled_bookshelf */
+    {4101, {5, 60, 2}}, /* acacia_shelf */
+    {4100, {5, 60, 61}}, /* acacia_shelf */
+    {4165, {5, 60, 2}}, /* bamboo_shelf */
+    {4164, {5, 60, 62}}, /* bamboo_shelf */
+    {4229, {5, 60, 2}}, /* birch_shelf */
+    {4228, {5, 60, 63}}, /* birch_shelf */
+    {4293, {5, 60, 2}}, /* cherry_shelf */
+    {4292, {5, 60, 64}}, /* cherry_shelf */
+    {4357, {5, 60, 2}}, /* crimson_shelf */
+    {4356, {5, 60, 65}}, /* crimson_shelf */
+    {4421, {5, 60, 2}}, /* dark_oak_shelf */
+    {4420, {5, 60, 66}}, /* dark_oak_shelf */
+    {4485, {5, 60, 2}}, /* jungle_shelf */
+    {4484, {5, 60, 67}}, /* jungle_shelf */
+    {4549, {5, 60, 2}}, /* mangrove_shelf */
+    {4548, {5, 60, 68}}, /* mangrove_shelf */
+    {4613, {5, 60, 2}}, /* oak_shelf */
+    {4612, {5, 60, 69}}, /* oak_shelf */
+    {4677, {5, 60, 2}}, /* pale_oak_shelf */
+    {4676, {5, 60, 70}}, /* pale_oak_shelf */
+    {4741, {5, 60, 2}}, /* poplar_shelf */
+    {4740, {5, 60, 71}}, /* poplar_shelf */
+    {4805, {5, 60, 2}}, /* spruce_shelf */
+    {4804, {5, 60, 72}}, /* spruce_shelf */
+    {4869, {5, 60, 2}}, /* warped_shelf */
+    {4868, {5, 60, 73}}, /* warped_shelf */
+    {4924, {3, 4, 2}}, /* mossy_cobblestone */
+    {4925, {3, 4, 2}}, /* obsidian */
+    {4926, {3, 4, 2}}, /* torch */
+    {4927, {0, 1, 2}}, /* wall_torch */
+    {4962, {3, 4, 2}}, /* fire */
+    {5443, {3, 4, 2}}, /* soul_fire */
+    {5444, {3, 4, 2}}, /* spawner */
+    {5452, {3, 4, 2}}, /* creaking_heart */
+    {5474, {5, 4, 2}}, /* oak_stairs */
+    {5473, {5, 4, 74}}, /* oak_stairs */
+    {5544, {5, 4, 2}}, /* chest */
+    {5543, {5, 4, 75}}, /* chest */
+    {6727, {3, 4, 2}}, /* redstone_wire */
+    {6863, {3, 4, 2}}, /* diamond_ore */
+    {6864, {3, 4, 2}}, /* deepslate_diamond_ore */
+    {6865, {3, 4, 2}}, /* diamond_block */
+    {6866, {3, 4, 2}}, /* crafting_table */
+    {6867, {3, 4, 2}}, /* wheat */
+    {6875, {3, 4, 2}}, /* farmland */
+    {6884, {3, 4, 2}}, /* furnace */
+    {6908, {5, 4, 2}}, /* oak_sign */
+    {6907, {5, 4, 76}}, /* oak_sign */
+    {6940, {5, 4, 2}}, /* spruce_sign */
+    {6939, {5, 4, 77}}, /* spruce_sign */
+    {6972, {5, 4, 2}}, /* birch_sign */
+    {6971, {5, 4, 78}}, /* birch_sign */
+    {7004, {5, 4, 2}}, /* acacia_sign */
+    {7003, {5, 4, 79}}, /* acacia_sign */
+    {7036, {5, 4, 2}}, /* cherry_sign */
+    {7035, {5, 4, 80}}, /* cherry_sign */
+    {7068, {5, 4, 2}}, /* jungle_sign */
+    {7067, {5, 4, 81}}, /* jungle_sign */
+    {7100, {5, 4, 2}}, /* dark_oak_sign */
+    {7099, {5, 4, 82}}, /* dark_oak_sign */
+    {7132, {5, 4, 2}}, /* pale_oak_sign */
+    {7131, {5, 4, 83}}, /* pale_oak_sign */
+    {7164, {5, 4, 2}}, /* mangrove_sign */
+    {7163, {5, 4, 84}}, /* mangrove_sign */
+    {7196, {5, 4, 2}}, /* poplar_sign */
+    {7195, {5, 4, 85}}, /* poplar_sign */
+    {7228, {5, 4, 2}}, /* bamboo_sign */
+    {7227, {5, 4, 86}}, /* bamboo_sign */
+    {7254, {59, 60, 2}}, /* oak_door */
+    {7308, {5, 1, 2}}, /* ladder */
+    {7307, {5, 1, 6}}, /* ladder */
+    {7316, {5, 4, 2}}, /* rail */
+    {7315, {5, 4, 87}}, /* rail */
+    {7346, {5, 4, 2}}, /* cobblestone_stairs */
+    {7345, {5, 4, 88}}, /* cobblestone_stairs */
+    {7416, {5, 60, 2}}, /* oak_wall_sign */
+    {7415, {5, 60, 6}}, /* oak_wall_sign */
+    {7424, {5, 60, 2}}, /* spruce_wall_sign */
+    {7423, {5, 60, 6}}, /* spruce_wall_sign */
+    {7432, {5, 60, 2}}, /* birch_wall_sign */
+    {7431, {5, 60, 6}}, /* birch_wall_sign */
+    {7440, {5, 60, 2}}, /* acacia_wall_sign */
+    {7439, {5, 60, 6}}, /* acacia_wall_sign */
+    {7448, {5, 60, 2}}, /* cherry_wall_sign */
+    {7447, {5, 60, 6}}, /* cherry_wall_sign */
+    {7456, {5, 60, 2}}, /* jungle_wall_sign */
+    {7455, {5, 60, 6}}, /* jungle_wall_sign */
+    {7464, {5, 60, 2}}, /* dark_oak_wall_sign */
+    {7463, {5, 60, 6}}, /* dark_oak_wall_sign */
+    {7472, {5, 60, 2}}, /* pale_oak_wall_sign */
+    {7471, {5, 60, 6}}, /* pale_oak_wall_sign */
+    {7480, {5, 60, 2}}, /* mangrove_wall_sign */
+    {7479, {5, 60, 6}}, /* mangrove_wall_sign */
+    {7488, {5, 60, 2}}, /* poplar_wall_sign */
+    {7487, {5, 60, 6}}, /* poplar_wall_sign */
+    {7496, {5, 60, 2}}, /* bamboo_wall_sign */
+    {7495, {5, 60, 6}}, /* bamboo_wall_sign */
+    {7552, {5, 4, 2}}, /* oak_hanging_sign */
+    {7551, {5, 4, 6}}, /* oak_hanging_sign */
+    {7616, {5, 4, 2}}, /* spruce_hanging_sign */
+    {7615, {5, 4, 6}}, /* spruce_hanging_sign */
+    {7680, {5, 4, 2}}, /* birch_hanging_sign */
+    {7679, {5, 4, 6}}, /* birch_hanging_sign */
+    {7744, {5, 4, 2}}, /* acacia_hanging_sign */
+    {7743, {5, 4, 6}}, /* acacia_hanging_sign */
+    {7808, {5, 4, 2}}, /* cherry_hanging_sign */
+    {7807, {5, 4, 6}}, /* cherry_hanging_sign */
+    {7872, {5, 4, 2}}, /* jungle_hanging_sign */
+    {7871, {5, 4, 6}}, /* jungle_hanging_sign */
+    {7936, {5, 4, 2}}, /* dark_oak_hanging_sign */
+    {7935, {5, 4, 6}}, /* dark_oak_hanging_sign */
+    {8000, {5, 4, 2}}, /* pale_oak_hanging_sign */
+    {7999, {5, 4, 6}}, /* pale_oak_hanging_sign */
+    {8064, {5, 4, 2}}, /* crimson_hanging_sign */
+    {8063, {5, 4, 6}}, /* crimson_hanging_sign */
+    {8128, {5, 4, 2}}, /* warped_hanging_sign */
+    {8127, {5, 4, 6}}, /* warped_hanging_sign */
+    {8192, {5, 4, 2}}, /* mangrove_hanging_sign */
+    {8191, {5, 4, 6}}, /* mangrove_hanging_sign */
+    {8256, {5, 4, 2}}, /* poplar_hanging_sign */
+    {8255, {5, 4, 6}}, /* poplar_hanging_sign */
+    {8320, {5, 4, 2}}, /* bamboo_hanging_sign */
+    {8319, {5, 4, 6}}, /* bamboo_hanging_sign */
+    {8336, {5, 4, 2}}, /* oak_wall_hanging_sign */
+    {8335, {5, 4, 89}}, /* oak_wall_hanging_sign */
+    {8344, {5, 4, 2}}, /* spruce_wall_hanging_sign */
+    {8343, {5, 4, 90}}, /* spruce_wall_hanging_sign */
+    {8352, {5, 4, 2}}, /* birch_wall_hanging_sign */
+    {8351, {5, 4, 91}}, /* birch_wall_hanging_sign */
+    {8360, {5, 4, 2}}, /* acacia_wall_hanging_sign */
+    {8359, {5, 4, 92}}, /* acacia_wall_hanging_sign */
+    {8368, {5, 4, 2}}, /* cherry_wall_hanging_sign */
+    {8367, {5, 4, 93}}, /* cherry_wall_hanging_sign */
+    {8376, {5, 4, 2}}, /* jungle_wall_hanging_sign */
+    {8375, {5, 4, 94}}, /* jungle_wall_hanging_sign */
+    {8384, {5, 4, 2}}, /* dark_oak_wall_hanging_sign */
+    {8383, {5, 4, 95}}, /* dark_oak_wall_hanging_sign */
+    {8392, {5, 4, 2}}, /* pale_oak_wall_hanging_sign */
+    {8391, {5, 4, 96}}, /* pale_oak_wall_hanging_sign */
+    {8400, {5, 4, 2}}, /* mangrove_wall_hanging_sign */
+    {8399, {5, 4, 97}}, /* mangrove_wall_hanging_sign */
+    {8408, {5, 4, 2}}, /* poplar_wall_hanging_sign */
+    {8407, {5, 4, 98}}, /* poplar_wall_hanging_sign */
+    {8416, {5, 4, 2}}, /* crimson_wall_hanging_sign */
+    {8415, {5, 4, 99}}, /* crimson_wall_hanging_sign */
+    {8424, {5, 4, 2}}, /* warped_wall_hanging_sign */
+    {8423, {5, 4, 100}}, /* warped_wall_hanging_sign */
+    {8432, {5, 4, 2}}, /* bamboo_wall_hanging_sign */
+    {8431, {5, 4, 101}}, /* bamboo_wall_hanging_sign */
+    {8448, {0, 1, 2}}, /* lever */
+    {8464, {3, 4, 2}}, /* stone_pressure_plate */
+    {8476, {59, 60, 2}}, /* iron_door */
+    {8530, {3, 4, 2}}, /* oak_pressure_plate */
+    {8532, {3, 4, 2}}, /* spruce_pressure_plate */
+    {8534, {3, 4, 2}}, /* birch_pressure_plate */
+    {8536, {3, 4, 2}}, /* jungle_pressure_plate */
+    {8538, {3, 4, 2}}, /* acacia_pressure_plate */
+    {8540, {3, 4, 2}}, /* cherry_pressure_plate */
+    {8542, {3, 4, 2}}, /* dark_oak_pressure_plate */
+    {8544, {3, 4, 2}}, /* pale_oak_pressure_plate */
+    {8546, {3, 4, 2}}, /* mangrove_pressure_plate */
+    {8548, {3, 4, 2}}, /* poplar_pressure_plate */
+    {8550, {3, 4, 2}}, /* bamboo_pressure_plate */
+    {8552, {3, 4, 2}}, /* redstone_ore */
+    {8554, {3, 4, 2}}, /* deepslate_redstone_ore */
+    {8555, {3, 4, 2}}, /* redstone_torch */
+    {8557, {0, 1, 2}}, /* redstone_wall_torch */
+    {8574, {0, 1, 2}}, /* stone_button */
+    {8589, {3, 4, 2}}, /* snow */
+    {8597, {3, 4, 2}}, /* ice */
+    {8598, {3, 4, 2}}, /* snow_block */
+    {8599, {3, 4, 2}}, /* cactus */
+    {8615, {3, 4, 2}}, /* cactus_flower */
+    {8616, {3, 4, 2}}, /* clay */
+    {8617, {3, 4, 2}}, /* sugar_cane */
+    {8634, {3, 4, 2}}, /* jukebox */
+    {8666, {5, 4, 2}}, /* oak_fence */
+    {8664, {5, 4, 102}}, /* oak_fence */
+    {8667, {3, 4, 2}}, /* netherrack */
+    {8668, {3, 4, 2}}, /* soul_sand */
+    {8669, {3, 4, 2}}, /* soul_soil */
+    {8671, {3, 4, 2}}, /* basalt */
+    {8674, {3, 4, 2}}, /* polished_basalt */
+    {8676, {3, 4, 2}}, /* soul_torch */
+    {8677, {0, 1, 2}}, /* soul_wall_torch */
+    {8681, {3, 4, 2}}, /* copper_torch */
+    {8682, {0, 1, 2}}, /* copper_wall_torch */
+    {8686, {3, 4, 2}}, /* glowstone */
+    {8687, {3, 4, 2}}, /* nether_portal */
+    {8689, {3, 4, 2}}, /* carved_pumpkin */
+    {8693, {3, 4, 2}}, /* jack_o_lantern */
+    {8697, {3, 4, 2}}, /* cake */
+    {8707, {3, 4, 2}}, /* repeater */
+    {8768, {3, 4, 2}}, /* white_stained_glass */
+    {8769, {3, 4, 2}}, /* orange_stained_glass */
+    {8770, {3, 4, 2}}, /* magenta_stained_glass */
+    {8771, {3, 4, 2}}, /* light_blue_stained_glass */
+    {8772, {3, 4, 2}}, /* yellow_stained_glass */
+    {8773, {3, 4, 2}}, /* lime_stained_glass */
+    {8774, {3, 4, 2}}, /* pink_stained_glass */
+    {8775, {3, 4, 2}}, /* gray_stained_glass */
+    {8776, {3, 4, 2}}, /* light_gray_stained_glass */
+    {8777, {3, 4, 2}}, /* cyan_stained_glass */
+    {8778, {3, 4, 2}}, /* purple_stained_glass */
+    {8779, {3, 4, 2}}, /* blue_stained_glass */
+    {8780, {3, 4, 2}}, /* brown_stained_glass */
+    {8781, {3, 4, 2}}, /* green_stained_glass */
+    {8782, {3, 4, 2}}, /* red_stained_glass */
+    {8783, {3, 4, 2}}, /* black_stained_glass */
+    {8799, {5, 4, 2}}, /* oak_trapdoor */
+    {8798, {5, 4, 103}}, /* oak_trapdoor */
+    {8863, {5, 4, 2}}, /* spruce_trapdoor */
+    {8862, {5, 4, 104}}, /* spruce_trapdoor */
+    {8927, {5, 4, 2}}, /* birch_trapdoor */
+    {8926, {5, 4, 105}}, /* birch_trapdoor */
+    {8991, {5, 4, 2}}, /* jungle_trapdoor */
+    {8990, {5, 4, 106}}, /* jungle_trapdoor */
+    {9055, {5, 4, 2}}, /* acacia_trapdoor */
+    {9054, {5, 4, 107}}, /* acacia_trapdoor */
+    {9119, {5, 4, 2}}, /* cherry_trapdoor */
+    {9118, {5, 4, 108}}, /* cherry_trapdoor */
+    {9183, {5, 4, 2}}, /* dark_oak_trapdoor */
+    {9182, {5, 4, 109}}, /* dark_oak_trapdoor */
+    {9247, {5, 4, 2}}, /* pale_oak_trapdoor */
+    {9246, {5, 4, 110}}, /* pale_oak_trapdoor */
+    {9311, {5, 4, 2}}, /* mangrove_trapdoor */
+    {9310, {5, 4, 111}}, /* mangrove_trapdoor */
+    {9375, {5, 4, 2}}, /* poplar_trapdoor */
+    {9374, {5, 4, 112}}, /* poplar_trapdoor */
+    {9439, {5, 4, 2}}, /* bamboo_trapdoor */
+    {9438, {5, 4, 113}}, /* bamboo_trapdoor */
+    {9488, {3, 4, 2}}, /* stone_bricks */
+    {9489, {3, 4, 2}}, /* mossy_stone_bricks */
+    {9490, {3, 4, 2}}, /* cracked_stone_bricks */
+    {9491, {3, 4, 2}}, /* chiseled_stone_bricks */
+    {9492, {3, 4, 2}}, /* packed_mud */
+    {9493, {3, 4, 2}}, /* mud_bricks */
+    {9494, {3, 4, 2}}, /* infested_stone */
+    {9495, {3, 4, 2}}, /* infested_cobblestone */
+    {9496, {3, 4, 2}}, /* infested_stone_bricks */
+    {9497, {3, 4, 2}}, /* infested_mossy_stone_bricks */
+    {9498, {3, 4, 2}}, /* infested_cracked_stone_bricks */
+    {9499, {3, 4, 2}}, /* infested_chiseled_stone_bricks */
+    {9500, {3, 4, 2}}, /* brown_mushroom_block */
+    {9564, {3, 4, 2}}, /* red_mushroom_block */
+    {9628, {3, 4, 2}}, /* mushroom_stem */
+    {9723, {5, 4, 2}}, /* iron_bars */
+    {9721, {5, 4, 114}}, /* iron_bars */
+    {9755, {5, 4, 2}}, /* copper_bars */
+    {9753, {5, 4, 115}}, /* copper_bars */
+    {9787, {5, 4, 2}}, /* exposed_copper_bars */
+    {9785, {5, 4, 116}}, /* exposed_copper_bars */
+    {9819, {5, 4, 2}}, /* weathered_copper_bars */
+    {9817, {5, 4, 117}}, /* weathered_copper_bars */
+    {9851, {5, 4, 2}}, /* oxidized_copper_bars */
+    {9849, {5, 4, 118}}, /* oxidized_copper_bars */
+    {9883, {5, 4, 2}}, /* waxed_copper_bars */
+    {9881, {5, 4, 119}}, /* waxed_copper_bars */
+    {9915, {5, 4, 2}}, /* waxed_exposed_copper_bars */
+    {9913, {5, 4, 120}}, /* waxed_exposed_copper_bars */
+    {9947, {5, 4, 2}}, /* waxed_weathered_copper_bars */
+    {9945, {5, 4, 121}}, /* waxed_weathered_copper_bars */
+    {9979, {5, 4, 2}}, /* waxed_oxidized_copper_bars */
+    {9977, {5, 4, 122}}, /* waxed_oxidized_copper_bars */
+    {9983, {5, 4, 2}}, /* iron_chain */
+    {9982, {5, 4, 123}}, /* iron_chain */
+    {9989, {5, 4, 2}}, /* copper_chain */
+    {9988, {5, 4, 124}}, /* copper_chain */
+    {9995, {5, 4, 2}}, /* exposed_copper_chain */
+    {9994, {5, 4, 125}}, /* exposed_copper_chain */
+    {10001, {5, 4, 2}}, /* weathered_copper_chain */
+    {10000, {5, 4, 126}}, /* weathered_copper_chain */
+    {10007, {5, 4, 2}}, /* oxidized_copper_chain */
+    {10006, {5, 4, 127}}, /* oxidized_copper_chain */
+    {10013, {5, 4, 2}}, /* waxed_copper_chain */
+    {10012, {5, 4, 128}}, /* waxed_copper_chain */
+    {10019, {5, 4, 2}}, /* waxed_exposed_copper_chain */
+    {10018, {5, 4, 129}}, /* waxed_exposed_copper_chain */
+    {10025, {5, 4, 2}}, /* waxed_weathered_copper_chain */
+    {10024, {5, 4, 130}}, /* waxed_weathered_copper_chain */
+    {10031, {5, 4, 2}}, /* waxed_oxidized_copper_chain */
+    {10030, {5, 4, 131}}, /* waxed_oxidized_copper_chain */
+    {10065, {5, 4, 2}}, /* glass_pane */
+    {10063, {5, 4, 132}}, /* glass_pane */
+    {10066, {3, 4, 2}}, /* pumpkin */
+    {10067, {3, 4, 2}}, /* melon */
+    {10068, {3, 4, 2}}, /* attached_pumpkin_stem */
+    {10072, {3, 4, 2}}, /* attached_melon_stem */
+    {10076, {3, 4, 2}}, /* pumpkin_stem */
+    {10084, {3, 4, 2}}, /* melon_stem */
+    {10123, {3, 4, 2}}, /* vine */
+    {10251, {5, 4, 2}}, /* glow_lichen */
+    {10249, {5, 4, 6}}, /* glow_lichen */
+    {10379, {5, 4, 2}}, /* resin_clump */
+    {10377, {5, 4, 6}}, /* resin_clump */
+    {10387, {3, 4, 2}}, /* oak_fence_gate */
+    {10423, {5, 4, 2}}, /* brick_stairs */
+    {10422, {5, 4, 133}}, /* brick_stairs */
+    {10503, {5, 4, 2}}, /* stone_brick_stairs */
+    {10502, {5, 4, 134}}, /* stone_brick_stairs */
+    {10583, {5, 4, 2}}, /* mud_brick_stairs */
+    {10582, {5, 4, 135}}, /* mud_brick_stairs */
+    {10653, {3, 4, 2}}, /* mycelium */
+    {10654, {3, 4, 2}}, /* lily_pad */
+    {10655, {3, 4, 2}}, /* resin_block */
+    {10656, {3, 4, 2}}, /* resin_bricks */
+    {10668, {5, 4, 2}}, /* resin_brick_stairs */
+    {10667, {5, 4, 136}}, /* resin_brick_stairs */
+    {10740, {5, 4, 2}}, /* resin_brick_slab */
+    {10739, {5, 4, 137}}, /* resin_brick_slab */
+    {10742, {3, 4, 2}}, /* resin_brick_slab */
+    {10746, {5, 4, 2}}, /* resin_brick_wall */
+    {10743, {5, 4, 138}}, /* resin_brick_wall */
+    {11067, {3, 4, 2}}, /* chiseled_resin_bricks */
+    {11068, {3, 4, 2}}, /* nether_bricks */
+    {11100, {5, 4, 2}}, /* nether_brick_fence */
+    {11098, {5, 4, 139}}, /* nether_brick_fence */
+    {11112, {5, 4, 2}}, /* nether_brick_stairs */
+    {11111, {5, 4, 140}}, /* nether_brick_stairs */
+    {11181, {3, 4, 2}}, /* nether_wart */
+    {11185, {3, 4, 2}}, /* enchanting_table */
+    {11193, {3, 4, 2}}, /* brewing_stand */
+    {11194, {3, 4, 2}}, /* cauldron */
+    {11195, {3, 4, 2}}, /* water_cauldron */
+    {11198, {3, 4, 2}}, /* lava_cauldron */
+    {11199, {3, 4, 2}}, /* powder_snow_cauldron */
+    {11202, {3, 4, 2}}, /* end_portal */
+    {11207, {3, 4, 2}}, /* end_portal_frame */
+    {11211, {3, 4, 2}}, /* end_stone */
+    {11212, {3, 4, 2}}, /* dragon_egg */
+    {11214, {3, 4, 2}}, /* redstone_lamp */
+    {11215, {0, 1, 2}}, /* cocoa */
+    {11227, {0, 1, 2}}, /* shelf_mushroom */
+    {11246, {5, 4, 2}}, /* sandstone_stairs */
+    {11245, {5, 4, 141}}, /* sandstone_stairs */
+    {11315, {3, 4, 2}}, /* emerald_ore */
+    {11316, {3, 4, 2}}, /* deepslate_emerald_ore */
+    {11318, {5, 4, 2}}, /* ender_chest */
+    {11317, {5, 4, 142}}, /* ender_chest */
+    {11334, {0, 1, 2}}, /* tripwire_hook */
+    {11468, {3, 4, 2}}, /* tripwire */
+    {11469, {3, 4, 2}}, /* emerald_block */
+    {11481, {5, 4, 2}}, /* spruce_stairs */
+    {11480, {5, 4, 143}}, /* spruce_stairs */
+    {11561, {5, 4, 2}}, /* birch_stairs */
+    {11560, {5, 4, 144}}, /* birch_stairs */
+    {11641, {5, 4, 2}}, /* jungle_stairs */
+    {11640, {5, 4, 145}}, /* jungle_stairs */
+    {11716, {3, 4, 2}}, /* command_block */
+    {11722, {3, 4, 2}}, /* beacon */
+    {11726, {5, 4, 2}}, /* cobblestone_wall */
+    {11723, {5, 4, 146}}, /* cobblestone_wall */
+    {12050, {5, 4, 2}}, /* mossy_cobblestone_wall */
+    {12047, {5, 4, 147}}, /* mossy_cobblestone_wall */
+    {12371, {3, 4, 2}}, /* flower_pot */
+    {12372, {3, 4, 2}}, /* potted_torchflower */
+    {12373, {3, 4, 2}}, /* potted_oak_sapling */
+    {12374, {3, 4, 2}}, /* potted_spruce_sapling */
+    {12375, {3, 4, 2}}, /* potted_birch_sapling */
+    {12376, {3, 4, 2}}, /* potted_jungle_sapling */
+    {12377, {3, 4, 2}}, /* potted_acacia_sapling */
+    {12378, {3, 4, 2}}, /* potted_cherry_sapling */
+    {12379, {3, 4, 2}}, /* potted_dark_oak_sapling */
+    {12380, {3, 4, 2}}, /* potted_pale_oak_sapling */
+    {12381, {3, 4, 2}}, /* potted_poplar_sapling */
+    {12382, {3, 4, 2}}, /* potted_mangrove_propagule */
+    {12383, {3, 4, 2}}, /* potted_fern */
+    {12384, {3, 4, 2}}, /* potted_dandelion */
+    {12385, {3, 4, 2}}, /* potted_golden_dandelion */
+    {12386, {3, 4, 2}}, /* potted_poppy */
+    {12387, {3, 4, 2}}, /* potted_blue_orchid */
+    {12388, {3, 4, 2}}, /* potted_allium */
+    {12389, {3, 4, 2}}, /* potted_azure_bluet */
+    {12390, {3, 4, 2}}, /* potted_red_tulip */
+    {12391, {3, 4, 2}}, /* potted_orange_tulip */
+    {12392, {3, 4, 2}}, /* potted_white_tulip */
+    {12393, {3, 4, 2}}, /* potted_pink_tulip */
+    {12394, {3, 4, 2}}, /* potted_oxeye_daisy */
+    {12395, {3, 4, 2}}, /* potted_cornflower */
+    {12396, {3, 4, 2}}, /* potted_lily_of_the_valley */
+    {12397, {3, 4, 2}}, /* potted_wither_rose */
+    {12398, {3, 4, 2}}, /* potted_red_mushroom */
+    {12399, {3, 4, 2}}, /* potted_brown_mushroom */
+    {12400, {3, 4, 2}}, /* potted_dead_bush */
+    {12401, {3, 4, 2}}, /* potted_cactus */
+    {12402, {3, 4, 2}}, /* carrots */
+    {12410, {3, 4, 2}}, /* potatoes */
+    {12427, {0, 1, 2}}, /* oak_button */
+    {12451, {0, 1, 2}}, /* spruce_button */
+    {12475, {0, 1, 2}}, /* birch_button */
+    {12499, {0, 1, 2}}, /* jungle_button */
+    {12523, {0, 1, 2}}, /* acacia_button */
+    {12547, {0, 1, 2}}, /* cherry_button */
+    {12571, {0, 1, 2}}, /* dark_oak_button */
+    {12595, {0, 1, 2}}, /* pale_oak_button */
+    {12619, {0, 1, 2}}, /* mangrove_button */
+    {12643, {0, 1, 2}}, /* poplar_button */
+    {12667, {0, 1, 2}}, /* bamboo_button */
+    {12698, {3, 4, 2}}, /* skeleton_skull */
+    {12715, {3, 4, 2}}, /* skeleton_wall_skull */
+    {12738, {3, 4, 2}}, /* wither_skeleton_skull */
+    {12755, {3, 4, 2}}, /* wither_skeleton_wall_skull */
+    {12778, {3, 4, 2}}, /* zombie_head */
+    {12795, {3, 4, 2}}, /* zombie_wall_head */
+    {12818, {3, 4, 2}}, /* player_head */
+    {12835, {3, 4, 2}}, /* player_wall_head */
+    {12858, {3, 4, 2}}, /* creeper_head */
+    {12875, {3, 4, 2}}, /* creeper_wall_head */
+    {12898, {3, 4, 2}}, /* dragon_head */
+    {12915, {3, 4, 2}}, /* dragon_wall_head */
+    {12938, {3, 4, 2}}, /* piglin_head */
+    {12955, {3, 4, 2}}, /* piglin_wall_head */
+    {12962, {3, 4, 2}}, /* anvil */
+    {12966, {3, 4, 2}}, /* chipped_anvil */
+    {12970, {3, 4, 2}}, /* damaged_anvil */
+    {12975, {5, 4, 2}}, /* trapped_chest */
+    {12974, {5, 4, 148}}, /* trapped_chest */
+    {12998, {3, 4, 2}}, /* light_weighted_pressure_plate */
+    {13014, {3, 4, 2}}, /* heavy_weighted_pressure_plate */
+    {13031, {3, 4, 2}}, /* comparator */
+    {13062, {3, 4, 2}}, /* daylight_detector */
+    {13078, {3, 4, 2}}, /* redstone_block */
+    {13079, {3, 4, 2}}, /* nether_quartz_ore */
+    {13080, {3, 4, 2}}, /* hopper */
+    {13090, {3, 4, 2}}, /* quartz_block */
+    {13091, {3, 4, 2}}, /* chiseled_quartz_block */
+    {13093, {3, 4, 2}}, /* quartz_pillar */
+    {13106, {5, 4, 2}}, /* quartz_stairs */
+    {13105, {5, 4, 149}}, /* quartz_stairs */
+    {13188, {5, 4, 2}}, /* activator_rail */
+    {13187, {5, 4, 150}}, /* activator_rail */
+    {13200, {3, 4, 2}}, /* dropper */
+    {13211, {3, 4, 2}}, /* white_terracotta */
+    {13212, {3, 4, 2}}, /* orange_terracotta */
+    {13213, {3, 4, 2}}, /* magenta_terracotta */
+    {13214, {3, 4, 2}}, /* light_blue_terracotta */
+    {13215, {3, 4, 2}}, /* yellow_terracotta */
+    {13216, {3, 4, 2}}, /* lime_terracotta */
+    {13217, {3, 4, 2}}, /* pink_terracotta */
+    {13218, {3, 4, 2}}, /* gray_terracotta */
+    {13219, {3, 4, 2}}, /* light_gray_terracotta */
+    {13220, {3, 4, 2}}, /* cyan_terracotta */
+    {13221, {3, 4, 2}}, /* purple_terracotta */
+    {13222, {3, 4, 2}}, /* blue_terracotta */
+    {13223, {3, 4, 2}}, /* brown_terracotta */
+    {13224, {3, 4, 2}}, /* green_terracotta */
+    {13225, {3, 4, 2}}, /* red_terracotta */
+    {13226, {3, 4, 2}}, /* black_terracotta */
+    {13258, {5, 4, 2}}, /* white_stained_glass_pane */
+    {13256, {5, 4, 151}}, /* white_stained_glass_pane */
+    {13290, {5, 4, 2}}, /* orange_stained_glass_pane */
+    {13288, {5, 4, 152}}, /* orange_stained_glass_pane */
+    {13322, {5, 4, 2}}, /* magenta_stained_glass_pane */
+    {13320, {5, 4, 153}}, /* magenta_stained_glass_pane */
+    {13354, {5, 4, 2}}, /* light_blue_stained_glass_pane */
+    {13352, {5, 4, 154}}, /* light_blue_stained_glass_pane */
+    {13386, {5, 4, 2}}, /* yellow_stained_glass_pane */
+    {13384, {5, 4, 155}}, /* yellow_stained_glass_pane */
+    {13418, {5, 4, 2}}, /* lime_stained_glass_pane */
+    {13416, {5, 4, 156}}, /* lime_stained_glass_pane */
+    {13450, {5, 4, 2}}, /* pink_stained_glass_pane */
+    {13448, {5, 4, 157}}, /* pink_stained_glass_pane */
+    {13482, {5, 4, 2}}, /* gray_stained_glass_pane */
+    {13480, {5, 4, 158}}, /* gray_stained_glass_pane */
+    {13514, {5, 4, 2}}, /* light_gray_stained_glass_pane */
+    {13512, {5, 4, 159}}, /* light_gray_stained_glass_pane */
+    {13546, {5, 4, 2}}, /* cyan_stained_glass_pane */
+    {13544, {5, 4, 160}}, /* cyan_stained_glass_pane */
+    {13578, {5, 4, 2}}, /* purple_stained_glass_pane */
+    {13576, {5, 4, 161}}, /* purple_stained_glass_pane */
+    {13610, {5, 4, 2}}, /* blue_stained_glass_pane */
+    {13608, {5, 4, 162}}, /* blue_stained_glass_pane */
+    {13642, {5, 4, 2}}, /* brown_stained_glass_pane */
+    {13640, {5, 4, 163}}, /* brown_stained_glass_pane */
+    {13674, {5, 4, 2}}, /* green_stained_glass_pane */
+    {13672, {5, 4, 164}}, /* green_stained_glass_pane */
+    {13706, {5, 4, 2}}, /* red_stained_glass_pane */
+    {13704, {5, 4, 165}}, /* red_stained_glass_pane */
+    {13738, {5, 4, 2}}, /* black_stained_glass_pane */
+    {13736, {5, 4, 166}}, /* black_stained_glass_pane */
+    {13750, {5, 4, 2}}, /* acacia_stairs */
+    {13749, {5, 4, 167}}, /* acacia_stairs */
+    {13830, {5, 4, 2}}, /* cherry_stairs */
+    {13829, {5, 4, 168}}, /* cherry_stairs */
+    {13910, {5, 4, 2}}, /* dark_oak_stairs */
+    {13909, {5, 4, 169}}, /* dark_oak_stairs */
+    {13990, {5, 4, 2}}, /* pale_oak_stairs */
+    {13989, {5, 4, 170}}, /* pale_oak_stairs */
+    {14070, {5, 4, 2}}, /* mangrove_stairs */
+    {14069, {5, 4, 171}}, /* mangrove_stairs */
+    {14150, {5, 4, 2}}, /* poplar_stairs */
+    {14149, {5, 4, 172}}, /* poplar_stairs */
+    {14230, {5, 4, 2}}, /* bamboo_stairs */
+    {14229, {5, 4, 173}}, /* bamboo_stairs */
+    {14310, {5, 4, 2}}, /* bamboo_mosaic_stairs */
+    {14309, {5, 4, 174}}, /* bamboo_mosaic_stairs */
+    {14379, {3, 4, 2}}, /* slime_block */
+    {14381, {3, 4, 2}}, /* barrier */
+    {14380, {3, 4, 2}}, /* barrier */
+    {14413, {5, 1, 2}}, /* light */
+    {14412, {5, 1, 175}}, /* light */
+    {14429, {5, 4, 2}}, /* iron_trapdoor */
+    {14428, {5, 4, 176}}, /* iron_trapdoor */
+    {14478, {3, 4, 2}}, /* prismarine */
+    {14479, {3, 4, 2}}, /* prismarine_bricks */
+    {14480, {3, 4, 2}}, /* dark_prismarine */
+    {14492, {5, 4, 2}}, /* prismarine_stairs */
+    {14491, {5, 4, 177}}, /* prismarine_stairs */
+    {14572, {5, 4, 2}}, /* prismarine_brick_stairs */
+    {14571, {5, 4, 178}}, /* prismarine_brick_stairs */
+    {14652, {5, 4, 2}}, /* dark_prismarine_stairs */
+    {14651, {5, 4, 179}}, /* dark_prismarine_stairs */
+    {14724, {5, 4, 2}}, /* prismarine_slab */
+    {14723, {5, 4, 180}}, /* prismarine_slab */
+    {14726, {3, 4, 2}}, /* prismarine_slab */
+    {14730, {5, 4, 2}}, /* prismarine_brick_slab */
+    {14729, {5, 4, 181}}, /* prismarine_brick_slab */
+    {14732, {3, 4, 2}}, /* prismarine_brick_slab */
+    {14736, {5, 4, 2}}, /* dark_prismarine_slab */
+    {14735, {5, 4, 182}}, /* dark_prismarine_slab */
+    {14738, {3, 4, 2}}, /* dark_prismarine_slab */
+    {14739, {3, 4, 2}}, /* sea_lantern */
+    {14741, {3, 4, 2}}, /* hay_block */
+    {14743, {3, 4, 2}}, /* white_carpet */
+    {14744, {3, 4, 2}}, /* orange_carpet */
+    {14745, {3, 4, 2}}, /* magenta_carpet */
+    {14746, {3, 4, 2}}, /* light_blue_carpet */
+    {14747, {3, 4, 2}}, /* yellow_carpet */
+    {14748, {3, 4, 2}}, /* lime_carpet */
+    {14749, {3, 4, 2}}, /* pink_carpet */
+    {14750, {3, 4, 2}}, /* gray_carpet */
+    {14751, {3, 4, 2}}, /* light_gray_carpet */
+    {14752, {3, 4, 2}}, /* cyan_carpet */
+    {14753, {3, 4, 2}}, /* purple_carpet */
+    {14754, {3, 4, 2}}, /* blue_carpet */
+    {14755, {3, 4, 2}}, /* brown_carpet */
+    {14756, {3, 4, 2}}, /* green_carpet */
+    {14757, {3, 4, 2}}, /* red_carpet */
+    {14758, {3, 4, 2}}, /* black_carpet */
+    {14759, {3, 4, 2}}, /* terracotta */
+    {14760, {3, 4, 2}}, /* coal_block */
+    {14761, {3, 4, 2}}, /* packed_ice */
+    {14763, {3, 4, 2}}, /* sunflower */
+    {14765, {3, 4, 2}}, /* lilac */
+    {14767, {3, 4, 2}}, /* rose_bush */
+    {14769, {3, 4, 2}}, /* peony */
+    {14771, {3, 4, 2}}, /* tall_grass */
+    {14773, {3, 4, 2}}, /* large_fern */
+    {14782, {3, 4, 2}}, /* white_banner */
+    {14798, {3, 4, 2}}, /* orange_banner */
+    {14814, {3, 4, 2}}, /* magenta_banner */
+    {14830, {3, 4, 2}}, /* light_blue_banner */
+    {14846, {3, 4, 2}}, /* yellow_banner */
+    {14862, {3, 4, 2}}, /* lime_banner */
+    {14878, {3, 4, 2}}, /* pink_banner */
+    {14894, {3, 4, 2}}, /* gray_banner */
+    {14910, {3, 4, 2}}, /* light_gray_banner */
+    {14926, {3, 4, 2}}, /* cyan_banner */
+    {14942, {3, 4, 2}}, /* purple_banner */
+    {14958, {3, 4, 2}}, /* blue_banner */
+    {14974, {3, 4, 2}}, /* brown_banner */
+    {14990, {3, 4, 2}}, /* green_banner */
+    {15006, {3, 4, 2}}, /* red_banner */
+    {15022, {3, 4, 2}}, /* black_banner */
+    {15030, {59, 60, 2}}, /* white_wall_banner */
+    {15034, {59, 60, 2}}, /* orange_wall_banner */
+    {15038, {59, 60, 2}}, /* magenta_wall_banner */
+    {15042, {59, 60, 2}}, /* light_blue_wall_banner */
+    {15046, {59, 60, 2}}, /* yellow_wall_banner */
+    {15050, {59, 60, 2}}, /* lime_wall_banner */
+    {15054, {59, 60, 2}}, /* pink_wall_banner */
+    {15058, {59, 60, 2}}, /* gray_wall_banner */
+    {15062, {59, 60, 2}}, /* light_gray_wall_banner */
+    {15066, {59, 60, 2}}, /* cyan_wall_banner */
+    {15070, {59, 60, 2}}, /* purple_wall_banner */
+    {15074, {59, 60, 2}}, /* blue_wall_banner */
+    {15078, {59, 60, 2}}, /* brown_wall_banner */
+    {15082, {59, 60, 2}}, /* green_wall_banner */
+    {15086, {59, 60, 2}}, /* red_wall_banner */
+    {15090, {59, 60, 2}}, /* black_wall_banner */
+    {15094, {3, 4, 2}}, /* red_sandstone */
+    {15095, {3, 4, 2}}, /* chiseled_red_sandstone */
+    {15096, {3, 4, 2}}, /* cut_red_sandstone */
+    {15108, {5, 4, 2}}, /* red_sandstone_stairs */
+    {15107, {5, 4, 183}}, /* red_sandstone_stairs */
+    {15180, {5, 4, 2}}, /* oak_slab */
+    {15179, {5, 4, 184}}, /* oak_slab */
+    {15182, {3, 4, 2}}, /* oak_slab */
+    {15186, {5, 4, 2}}, /* spruce_slab */
+    {15185, {5, 4, 185}}, /* spruce_slab */
+    {15188, {3, 4, 2}}, /* spruce_slab */
+    {15192, {5, 4, 2}}, /* birch_slab */
+    {15191, {5, 4, 186}}, /* birch_slab */
+    {15194, {3, 4, 2}}, /* birch_slab */
+    {15198, {5, 4, 2}}, /* jungle_slab */
+    {15197, {5, 4, 187}}, /* jungle_slab */
+    {15200, {3, 4, 2}}, /* jungle_slab */
+    {15204, {5, 4, 2}}, /* acacia_slab */
+    {15203, {5, 4, 188}}, /* acacia_slab */
+    {15206, {3, 4, 2}}, /* acacia_slab */
+    {15210, {5, 4, 2}}, /* cherry_slab */
+    {15209, {5, 4, 189}}, /* cherry_slab */
+    {15212, {3, 4, 2}}, /* cherry_slab */
+    {15216, {5, 4, 2}}, /* dark_oak_slab */
+    {15215, {5, 4, 190}}, /* dark_oak_slab */
+    {15218, {3, 4, 2}}, /* dark_oak_slab */
+    {15222, {5, 4, 2}}, /* pale_oak_slab */
+    {15221, {5, 4, 191}}, /* pale_oak_slab */
+    {15224, {3, 4, 2}}, /* pale_oak_slab */
+    {15228, {5, 4, 2}}, /* mangrove_slab */
+    {15227, {5, 4, 192}}, /* mangrove_slab */
+    {15230, {3, 4, 2}}, /* mangrove_slab */
+    {15234, {5, 4, 2}}, /* poplar_slab */
+    {15233, {5, 4, 193}}, /* poplar_slab */
+    {15236, {3, 4, 2}}, /* poplar_slab */
+    {15240, {5, 4, 2}}, /* bamboo_slab */
+    {15239, {5, 4, 194}}, /* bamboo_slab */
+    {15242, {3, 4, 2}}, /* bamboo_slab */
+    {15246, {5, 4, 2}}, /* bamboo_mosaic_slab */
+    {15245, {5, 4, 195}}, /* bamboo_mosaic_slab */
+    {15248, {3, 4, 2}}, /* bamboo_mosaic_slab */
+    {15252, {5, 4, 2}}, /* stone_slab */
+    {15251, {5, 4, 196}}, /* stone_slab */
+    {15254, {3, 4, 2}}, /* stone_slab */
+    {15258, {5, 4, 2}}, /* sandstone_slab */
+    {15257, {5, 4, 197}}, /* sandstone_slab */
+    {15260, {3, 4, 2}}, /* sandstone_slab */
+    {15264, {5, 4, 2}}, /* cut_sandstone_slab */
+    {15263, {5, 4, 198}}, /* cut_sandstone_slab */
+    {15266, {3, 4, 2}}, /* cut_sandstone_slab */
+    {15270, {5, 4, 2}}, /* petrified_oak_slab */
+    {15269, {5, 4, 199}}, /* petrified_oak_slab */
+    {15272, {3, 4, 2}}, /* petrified_oak_slab */
+    {15276, {5, 4, 2}}, /* cobblestone_slab */
+    {15275, {5, 4, 200}}, /* cobblestone_slab */
+    {15278, {3, 4, 2}}, /* cobblestone_slab */
+    {15282, {5, 4, 2}}, /* brick_slab */
+    {15281, {5, 4, 201}}, /* brick_slab */
+    {15284, {3, 4, 2}}, /* brick_slab */
+    {15288, {5, 4, 2}}, /* stone_brick_slab */
+    {15287, {5, 4, 202}}, /* stone_brick_slab */
+    {15290, {3, 4, 2}}, /* stone_brick_slab */
+    {15294, {5, 4, 2}}, /* mud_brick_slab */
+    {15293, {5, 4, 203}}, /* mud_brick_slab */
+    {15296, {3, 4, 2}}, /* mud_brick_slab */
+    {15300, {5, 4, 2}}, /* nether_brick_slab */
+    {15299, {5, 4, 204}}, /* nether_brick_slab */
+    {15302, {3, 4, 2}}, /* nether_brick_slab */
+    {15306, {5, 4, 2}}, /* quartz_slab */
+    {15305, {5, 4, 205}}, /* quartz_slab */
+    {15308, {3, 4, 2}}, /* quartz_slab */
+    {15312, {5, 4, 2}}, /* red_sandstone_slab */
+    {15311, {5, 4, 206}}, /* red_sandstone_slab */
+    {15314, {3, 4, 2}}, /* red_sandstone_slab */
+    {15318, {5, 4, 2}}, /* cut_red_sandstone_slab */
+    {15317, {5, 4, 207}}, /* cut_red_sandstone_slab */
+    {15320, {3, 4, 2}}, /* cut_red_sandstone_slab */
+    {15321, {3, 4, 2}}, /* smooth_stone */
+    {15325, {5, 4, 2}}, /* smooth_stone_slab */
+    {15324, {5, 4, 208}}, /* smooth_stone_slab */
+    {15327, {3, 4, 2}}, /* smooth_stone_slab */
+    {15328, {3, 4, 2}}, /* smooth_sandstone */
+    {15329, {3, 4, 2}}, /* smooth_quartz */
+    {15330, {3, 4, 2}}, /* smooth_red_sandstone */
+    {15338, {3, 4, 2}}, /* spruce_fence_gate */
+    {15370, {3, 4, 2}}, /* birch_fence_gate */
+    {15402, {3, 4, 2}}, /* jungle_fence_gate */
+    {15434, {3, 4, 2}}, /* acacia_fence_gate */
+    {15466, {3, 4, 2}}, /* cherry_fence_gate */
+    {15498, {3, 4, 2}}, /* dark_oak_fence_gate */
+    {15530, {3, 4, 2}}, /* pale_oak_fence_gate */
+    {15562, {3, 4, 2}}, /* mangrove_fence_gate */
+    {15594, {3, 4, 2}}, /* poplar_fence_gate */
+    {15626, {3, 4, 2}}, /* bamboo_fence_gate */
+    {15682, {5, 4, 2}}, /* spruce_fence */
+    {15680, {5, 4, 209}}, /* spruce_fence */
+    {15714, {5, 4, 2}}, /* birch_fence */
+    {15712, {5, 4, 210}}, /* birch_fence */
+    {15746, {5, 4, 2}}, /* jungle_fence */
+    {15744, {5, 4, 211}}, /* jungle_fence */
+    {15778, {5, 4, 2}}, /* acacia_fence */
+    {15776, {5, 4, 212}}, /* acacia_fence */
+    {15810, {5, 4, 2}}, /* cherry_fence */
+    {15808, {5, 4, 213}}, /* cherry_fence */
+    {15842, {5, 4, 2}}, /* dark_oak_fence */
+    {15840, {5, 4, 214}}, /* dark_oak_fence */
+    {15874, {5, 4, 2}}, /* pale_oak_fence */
+    {15872, {5, 4, 215}}, /* pale_oak_fence */
+    {15906, {5, 4, 2}}, /* mangrove_fence */
+    {15904, {5, 4, 216}}, /* mangrove_fence */
+    {15938, {5, 4, 2}}, /* poplar_fence */
+    {15936, {5, 4, 217}}, /* poplar_fence */
+    {15970, {5, 4, 2}}, /* bamboo_fence */
+    {15968, {5, 4, 218}}, /* bamboo_fence */
+    {15982, {59, 60, 2}}, /* spruce_door */
+    {16046, {59, 60, 2}}, /* birch_door */
+    {16110, {59, 60, 2}}, /* jungle_door */
+    {16174, {59, 60, 2}}, /* acacia_door */
+    {16238, {59, 60, 2}}, /* cherry_door */
+    {16302, {59, 60, 2}}, /* dark_oak_door */
+    {16366, {59, 60, 2}}, /* pale_oak_door */
+    {16430, {59, 60, 2}}, /* mangrove_door */
+    {16494, {59, 60, 2}}, /* poplar_door */
+    {16558, {59, 60, 2}}, /* bamboo_door */
+    {16615, {3, 4, 2}}, /* end_rod */
+    {16680, {3, 4, 2}}, /* chorus_plant */
+    {16681, {3, 4, 2}}, /* chorus_flower */
+    {16687, {3, 4, 2}}, /* purpur_block */
+    {16691, {5, 4, 2}}, /* purpur_slab */
+    {16690, {5, 4, 219}}, /* purpur_slab */
+    {16693, {3, 4, 2}}, /* purpur_slab */
+    {16695, {3, 4, 2}}, /* purpur_pillar */
+    {16708, {5, 4, 2}}, /* purpur_stairs */
+    {16707, {5, 4, 220}}, /* purpur_stairs */
+    {16777, {3, 4, 2}}, /* end_stone_bricks */
+    {16778, {3, 4, 2}}, /* torchflower_crop */
+    {16781, {3, 4, 2}}, /* pitcher_crop */
+    {16791, {3, 4, 2}}, /* pitcher_plant */
+    {16792, {3, 4, 2}}, /* beetroots */
+    {16796, {3, 4, 2}}, /* dirt_path */
+    {16797, {3, 4, 2}}, /* end_gateway */
+    {16804, {3, 4, 2}}, /* repeating_command_block */
+    {16816, {3, 4, 2}}, /* chain_command_block */
+    {16822, {3, 4, 2}}, /* frosted_ice */
+    {16826, {3, 4, 2}}, /* magma_block */
+    {16827, {3, 4, 2}}, /* nether_wart_block */
+    {16828, {3, 4, 2}}, /* red_nether_bricks */
+    {16830, {3, 4, 2}}, /* bone_block */
+    {16832, {3, 4, 2}}, /* structure_void */
+    {16838, {3, 4, 2}}, /* observer */
+    {16849, {3, 4, 2}}, /* shulker_box */
+    {16855, {3, 4, 2}}, /* white_shulker_box */
+    {16861, {3, 4, 2}}, /* orange_shulker_box */
+    {16867, {3, 4, 2}}, /* magenta_shulker_box */
+    {16873, {3, 4, 2}}, /* light_blue_shulker_box */
+    {16879, {3, 4, 2}}, /* yellow_shulker_box */
+    {16885, {3, 4, 2}}, /* lime_shulker_box */
+    {16891, {3, 4, 2}}, /* pink_shulker_box */
+    {16897, {3, 4, 2}}, /* gray_shulker_box */
+    {16903, {3, 4, 2}}, /* light_gray_shulker_box */
+    {16909, {3, 4, 2}}, /* cyan_shulker_box */
+    {16915, {3, 4, 2}}, /* purple_shulker_box */
+    {16921, {3, 4, 2}}, /* blue_shulker_box */
+    {16927, {3, 4, 2}}, /* brown_shulker_box */
+    {16933, {3, 4, 2}}, /* green_shulker_box */
+    {16939, {3, 4, 2}}, /* red_shulker_box */
+    {16945, {3, 4, 2}}, /* black_shulker_box */
+    {16947, {3, 4, 2}}, /* white_glazed_terracotta */
+    {16951, {3, 4, 2}}, /* orange_glazed_terracotta */
+    {16955, {3, 4, 2}}, /* magenta_glazed_terracotta */
+    {16959, {3, 4, 2}}, /* light_blue_glazed_terracotta */
+    {16963, {3, 4, 2}}, /* yellow_glazed_terracotta */
+    {16967, {3, 4, 2}}, /* lime_glazed_terracotta */
+    {16971, {3, 4, 2}}, /* pink_glazed_terracotta */
+    {16975, {3, 4, 2}}, /* gray_glazed_terracotta */
+    {16979, {3, 4, 2}}, /* light_gray_glazed_terracotta */
+    {16983, {3, 4, 2}}, /* cyan_glazed_terracotta */
+    {16987, {3, 4, 2}}, /* purple_glazed_terracotta */
+    {16991, {3, 4, 2}}, /* blue_glazed_terracotta */
+    {16995, {3, 4, 2}}, /* brown_glazed_terracotta */
+    {16999, {3, 4, 2}}, /* green_glazed_terracotta */
+    {17003, {3, 4, 2}}, /* red_glazed_terracotta */
+    {17007, {3, 4, 2}}, /* black_glazed_terracotta */
+    {17011, {3, 4, 2}}, /* white_concrete */
+    {17012, {3, 4, 2}}, /* orange_concrete */
+    {17013, {3, 4, 2}}, /* magenta_concrete */
+    {17014, {3, 4, 2}}, /* light_blue_concrete */
+    {17015, {3, 4, 2}}, /* yellow_concrete */
+    {17016, {3, 4, 2}}, /* lime_concrete */
+    {17017, {3, 4, 2}}, /* pink_concrete */
+    {17018, {3, 4, 2}}, /* gray_concrete */
+    {17019, {3, 4, 2}}, /* light_gray_concrete */
+    {17020, {3, 4, 2}}, /* cyan_concrete */
+    {17021, {3, 4, 2}}, /* purple_concrete */
+    {17022, {3, 4, 2}}, /* blue_concrete */
+    {17023, {3, 4, 2}}, /* brown_concrete */
+    {17024, {3, 4, 2}}, /* green_concrete */
+    {17025, {3, 4, 2}}, /* red_concrete */
+    {17026, {3, 4, 2}}, /* black_concrete */
+    {17038, {5, 4, 2}}, /* white_concrete_stairs */
+    {17037, {5, 4, 221}}, /* white_concrete_stairs */
+    {17118, {5, 4, 2}}, /* orange_concrete_stairs */
+    {17117, {5, 4, 222}}, /* orange_concrete_stairs */
+    {17198, {5, 4, 2}}, /* magenta_concrete_stairs */
+    {17197, {5, 4, 223}}, /* magenta_concrete_stairs */
+    {17278, {5, 4, 2}}, /* light_blue_concrete_stairs */
+    {17277, {5, 4, 224}}, /* light_blue_concrete_stairs */
+    {17358, {5, 4, 2}}, /* yellow_concrete_stairs */
+    {17357, {5, 4, 225}}, /* yellow_concrete_stairs */
+    {17438, {5, 4, 2}}, /* lime_concrete_stairs */
+    {17437, {5, 4, 226}}, /* lime_concrete_stairs */
+    {17518, {5, 4, 2}}, /* pink_concrete_stairs */
+    {17517, {5, 4, 227}}, /* pink_concrete_stairs */
+    {17598, {5, 4, 2}}, /* gray_concrete_stairs */
+    {17597, {5, 4, 228}}, /* gray_concrete_stairs */
+    {17678, {5, 4, 2}}, /* light_gray_concrete_stairs */
+    {17677, {5, 4, 229}}, /* light_gray_concrete_stairs */
+    {17758, {5, 4, 2}}, /* cyan_concrete_stairs */
+    {17757, {5, 4, 230}}, /* cyan_concrete_stairs */
+    {17838, {5, 4, 2}}, /* purple_concrete_stairs */
+    {17837, {5, 4, 231}}, /* purple_concrete_stairs */
+    {17918, {5, 4, 2}}, /* blue_concrete_stairs */
+    {17917, {5, 4, 232}}, /* blue_concrete_stairs */
+    {17998, {5, 4, 2}}, /* brown_concrete_stairs */
+    {17997, {5, 4, 233}}, /* brown_concrete_stairs */
+    {18078, {5, 4, 2}}, /* green_concrete_stairs */
+    {18077, {5, 4, 234}}, /* green_concrete_stairs */
+    {18158, {5, 4, 2}}, /* red_concrete_stairs */
+    {18157, {5, 4, 235}}, /* red_concrete_stairs */
+    {18238, {5, 4, 2}}, /* black_concrete_stairs */
+    {18237, {5, 4, 236}}, /* black_concrete_stairs */
+    {18310, {5, 4, 2}}, /* white_concrete_slab */
+    {18309, {5, 4, 237}}, /* white_concrete_slab */
+    {18312, {3, 4, 2}}, /* white_concrete_slab */
+    {18316, {5, 4, 2}}, /* orange_concrete_slab */
+    {18315, {5, 4, 238}}, /* orange_concrete_slab */
+    {18318, {3, 4, 2}}, /* orange_concrete_slab */
+    {18322, {5, 4, 2}}, /* magenta_concrete_slab */
+    {18321, {5, 4, 239}}, /* magenta_concrete_slab */
+    {18324, {3, 4, 2}}, /* magenta_concrete_slab */
+    {18328, {5, 4, 2}}, /* light_blue_concrete_slab */
+    {18327, {5, 4, 240}}, /* light_blue_concrete_slab */
+    {18330, {3, 4, 2}}, /* light_blue_concrete_slab */
+    {18334, {5, 4, 2}}, /* yellow_concrete_slab */
+    {18333, {5, 4, 241}}, /* yellow_concrete_slab */
+    {18336, {3, 4, 2}}, /* yellow_concrete_slab */
+    {18340, {5, 4, 2}}, /* lime_concrete_slab */
+    {18339, {5, 4, 242}}, /* lime_concrete_slab */
+    {18342, {3, 4, 2}}, /* lime_concrete_slab */
+    {18346, {5, 4, 2}}, /* pink_concrete_slab */
+    {18345, {5, 4, 243}}, /* pink_concrete_slab */
+    {18348, {3, 4, 2}}, /* pink_concrete_slab */
+    {18352, {5, 4, 2}}, /* gray_concrete_slab */
+    {18351, {5, 4, 244}}, /* gray_concrete_slab */
+    {18354, {3, 4, 2}}, /* gray_concrete_slab */
+    {18358, {5, 4, 2}}, /* light_gray_concrete_slab */
+    {18357, {5, 4, 245}}, /* light_gray_concrete_slab */
+    {18360, {3, 4, 2}}, /* light_gray_concrete_slab */
+    {18364, {5, 4, 2}}, /* cyan_concrete_slab */
+    {18363, {5, 4, 246}}, /* cyan_concrete_slab */
+    {18366, {3, 4, 2}}, /* cyan_concrete_slab */
+    {18370, {5, 4, 2}}, /* purple_concrete_slab */
+    {18369, {5, 4, 247}}, /* purple_concrete_slab */
+    {18372, {3, 4, 2}}, /* purple_concrete_slab */
+    {18376, {5, 4, 2}}, /* blue_concrete_slab */
+    {18375, {5, 4, 248}}, /* blue_concrete_slab */
+    {18378, {3, 4, 2}}, /* blue_concrete_slab */
+    {18382, {5, 4, 2}}, /* brown_concrete_slab */
+    {18381, {5, 4, 249}}, /* brown_concrete_slab */
+    {18384, {3, 4, 2}}, /* brown_concrete_slab */
+    {18388, {5, 4, 2}}, /* green_concrete_slab */
+    {18387, {5, 4, 250}}, /* green_concrete_slab */
+    {18390, {3, 4, 2}}, /* green_concrete_slab */
+    {18394, {5, 4, 2}}, /* red_concrete_slab */
+    {18393, {5, 4, 251}}, /* red_concrete_slab */
+    {18396, {3, 4, 2}}, /* red_concrete_slab */
+    {18400, {5, 4, 2}}, /* black_concrete_slab */
+    {18399, {5, 4, 252}}, /* black_concrete_slab */
+    {18402, {3, 4, 2}}, /* black_concrete_slab */
+    {18403, {253, 4, 2}}, /* white_concrete_powder */
+    {18404, {254, 4, 2}}, /* orange_concrete_powder */
+    {18405, {255, 4, 2}}, /* magenta_concrete_powder */
+    {18406, {256, 4, 2}}, /* light_blue_concrete_powder */
+    {18407, {257, 4, 2}}, /* yellow_concrete_powder */
+    {18408, {258, 4, 2}}, /* lime_concrete_powder */
+    {18409, {259, 4, 2}}, /* pink_concrete_powder */
+    {18410, {260, 4, 2}}, /* gray_concrete_powder */
+    {18411, {261, 4, 2}}, /* light_gray_concrete_powder */
+    {18412, {262, 4, 2}}, /* cyan_concrete_powder */
+    {18413, {263, 4, 2}}, /* purple_concrete_powder */
+    {18414, {264, 4, 2}}, /* blue_concrete_powder */
+    {18415, {265, 4, 2}}, /* brown_concrete_powder */
+    {18416, {266, 4, 2}}, /* green_concrete_powder */
+    {18417, {267, 4, 2}}, /* red_concrete_powder */
+    {18418, {268, 4, 2}}, /* black_concrete_powder */
+    {18419, {5, 4, 2}}, /* kelp */
+    {18445, {5, 269, 2}}, /* kelp_plant */
+    {18446, {3, 4, 2}}, /* dried_kelp_block */
+    {18447, {3, 4, 2}}, /* turtle_egg */
+    {18459, {3, 4, 2}}, /* sniffer_egg */
+    {18463, {5, 4, 2}}, /* dried_ghast */
+    {18462, {5, 4, 270}}, /* dried_ghast */
+    {18494, {3, 4, 2}}, /* dead_tube_coral_block */
+    {18495, {3, 4, 2}}, /* dead_brain_coral_block */
+    {18496, {3, 4, 2}}, /* dead_bubble_coral_block */
+    {18497, {3, 4, 2}}, /* dead_fire_coral_block */
+    {18498, {3, 4, 2}}, /* dead_horn_coral_block */
+    {18499, {3, 4, 2}}, /* tube_coral_block */
+    {18500, {3, 4, 2}}, /* brain_coral_block */
+    {18501, {3, 4, 2}}, /* bubble_coral_block */
+    {18502, {3, 4, 2}}, /* fire_coral_block */
+    {18503, {3, 4, 2}}, /* horn_coral_block */
+    {18504, {5, 4, 271}}, /* dead_tube_coral */
+    {18505, {5, 4, 2}}, /* dead_tube_coral */
+    {18506, {5, 4, 272}}, /* dead_brain_coral */
+    {18507, {5, 4, 2}}, /* dead_brain_coral */
+    {18508, {5, 4, 273}}, /* dead_bubble_coral */
+    {18509, {5, 4, 2}}, /* dead_bubble_coral */
+    {18510, {5, 4, 274}}, /* dead_fire_coral */
+    {18511, {5, 4, 2}}, /* dead_fire_coral */
+    {18512, {5, 4, 275}}, /* dead_horn_coral */
+    {18513, {5, 4, 2}}, /* dead_horn_coral */
+    {18514, {5, 4, 276}}, /* tube_coral */
+    {18515, {5, 4, 2}}, /* tube_coral */
+    {18516, {5, 4, 277}}, /* brain_coral */
+    {18517, {5, 4, 2}}, /* brain_coral */
+    {18518, {5, 4, 278}}, /* bubble_coral */
+    {18519, {5, 4, 2}}, /* bubble_coral */
+    {18520, {5, 4, 279}}, /* fire_coral */
+    {18521, {5, 4, 2}}, /* fire_coral */
+    {18522, {5, 4, 280}}, /* horn_coral */
+    {18523, {5, 4, 2}}, /* horn_coral */
+    {18524, {5, 4, 281}}, /* dead_tube_coral_fan */
+    {18525, {5, 4, 2}}, /* dead_tube_coral_fan */
+    {18526, {5, 4, 282}}, /* dead_brain_coral_fan */
+    {18527, {5, 4, 2}}, /* dead_brain_coral_fan */
+    {18528, {5, 4, 283}}, /* dead_bubble_coral_fan */
+    {18529, {5, 4, 2}}, /* dead_bubble_coral_fan */
+    {18530, {5, 4, 284}}, /* dead_fire_coral_fan */
+    {18531, {5, 4, 2}}, /* dead_fire_coral_fan */
+    {18532, {5, 4, 285}}, /* dead_horn_coral_fan */
+    {18533, {5, 4, 2}}, /* dead_horn_coral_fan */
+    {18534, {5, 4, 286}}, /* tube_coral_fan */
+    {18535, {5, 4, 2}}, /* tube_coral_fan */
+    {18536, {5, 4, 287}}, /* brain_coral_fan */
+    {18537, {5, 4, 2}}, /* brain_coral_fan */
+    {18538, {5, 4, 288}}, /* bubble_coral_fan */
+    {18539, {5, 4, 2}}, /* bubble_coral_fan */
+    {18540, {5, 4, 289}}, /* fire_coral_fan */
+    {18541, {5, 4, 2}}, /* fire_coral_fan */
+    {18542, {5, 4, 290}}, /* horn_coral_fan */
+    {18543, {5, 4, 2}}, /* horn_coral_fan */
+    {18544, {5, 4, 6}}, /* dead_tube_coral_wall_fan */
+    {18545, {5, 4, 2}}, /* dead_tube_coral_wall_fan */
+    {18552, {5, 4, 6}}, /* dead_brain_coral_wall_fan */
+    {18553, {5, 4, 2}}, /* dead_brain_coral_wall_fan */
+    {18560, {5, 4, 6}}, /* dead_bubble_coral_wall_fan */
+    {18561, {5, 4, 2}}, /* dead_bubble_coral_wall_fan */
+    {18568, {5, 4, 6}}, /* dead_fire_coral_wall_fan */
+    {18569, {5, 4, 2}}, /* dead_fire_coral_wall_fan */
+    {18576, {5, 4, 6}}, /* dead_horn_coral_wall_fan */
+    {18577, {5, 4, 2}}, /* dead_horn_coral_wall_fan */
+    {18584, {5, 4, 6}}, /* tube_coral_wall_fan */
+    {18585, {5, 4, 2}}, /* tube_coral_wall_fan */
+    {18592, {5, 4, 6}}, /* brain_coral_wall_fan */
+    {18593, {5, 4, 2}}, /* brain_coral_wall_fan */
+    {18600, {5, 4, 6}}, /* bubble_coral_wall_fan */
+    {18601, {5, 4, 2}}, /* bubble_coral_wall_fan */
+    {18608, {5, 4, 6}}, /* fire_coral_wall_fan */
+    {18609, {5, 4, 2}}, /* fire_coral_wall_fan */
+    {18616, {5, 4, 6}}, /* horn_coral_wall_fan */
+    {18617, {5, 4, 2}}, /* horn_coral_wall_fan */
+    {18624, {5, 4, 291}}, /* sea_pickle */
+    {18625, {5, 4, 2}}, /* sea_pickle */
+    {18632, {3, 4, 2}}, /* blue_ice */
+    {18633, {5, 4, 292}}, /* conduit */
+    {18634, {5, 4, 2}}, /* conduit */
+    {18635, {3, 4, 2}}, /* bamboo_sapling */
+    {18636, {59, 60, 2}}, /* bamboo */
+    {18648, {3, 4, 2}}, /* potted_bamboo */
+    {18649, {0, 1, 2}}, /* void_air */
+    {18650, {0, 1, 2}}, /* cave_air */
+    {18651, {0, 1, 6}}, /* bubble_column */
+    {18664, {5, 4, 2}}, /* polished_granite_stairs */
+    {18663, {5, 4, 293}}, /* polished_granite_stairs */
+    {18744, {5, 4, 2}}, /* smooth_red_sandstone_stairs */
+    {18743, {5, 4, 294}}, /* smooth_red_sandstone_stairs */
+    {18824, {5, 4, 2}}, /* mossy_stone_brick_stairs */
+    {18823, {5, 4, 295}}, /* mossy_stone_brick_stairs */
+    {18904, {5, 4, 2}}, /* polished_diorite_stairs */
+    {18903, {5, 4, 296}}, /* polished_diorite_stairs */
+    {18984, {5, 4, 2}}, /* mossy_cobblestone_stairs */
+    {18983, {5, 4, 297}}, /* mossy_cobblestone_stairs */
+    {19064, {5, 4, 2}}, /* end_stone_brick_stairs */
+    {19063, {5, 4, 298}}, /* end_stone_brick_stairs */
+    {19144, {5, 4, 2}}, /* stone_stairs */
+    {19143, {5, 4, 299}}, /* stone_stairs */
+    {19224, {5, 4, 2}}, /* smooth_sandstone_stairs */
+    {19223, {5, 4, 300}}, /* smooth_sandstone_stairs */
+    {19304, {5, 4, 2}}, /* smooth_quartz_stairs */
+    {19303, {5, 4, 301}}, /* smooth_quartz_stairs */
+    {19384, {5, 4, 2}}, /* granite_stairs */
+    {19383, {5, 4, 302}}, /* granite_stairs */
+    {19464, {5, 4, 2}}, /* andesite_stairs */
+    {19463, {5, 4, 303}}, /* andesite_stairs */
+    {19544, {5, 4, 2}}, /* red_nether_brick_stairs */
+    {19543, {5, 4, 304}}, /* red_nether_brick_stairs */
+    {19624, {5, 4, 2}}, /* polished_andesite_stairs */
+    {19623, {5, 4, 305}}, /* polished_andesite_stairs */
+    {19704, {5, 4, 2}}, /* diorite_stairs */
+    {19703, {5, 4, 306}}, /* diorite_stairs */
+    {19776, {5, 4, 2}}, /* polished_granite_slab */
+    {19775, {5, 4, 307}}, /* polished_granite_slab */
+    {19778, {3, 4, 2}}, /* polished_granite_slab */
+    {19782, {5, 4, 2}}, /* smooth_red_sandstone_slab */
+    {19781, {5, 4, 308}}, /* smooth_red_sandstone_slab */
+    {19784, {3, 4, 2}}, /* smooth_red_sandstone_slab */
+    {19788, {5, 4, 2}}, /* mossy_stone_brick_slab */
+    {19787, {5, 4, 309}}, /* mossy_stone_brick_slab */
+    {19790, {3, 4, 2}}, /* mossy_stone_brick_slab */
+    {19794, {5, 4, 2}}, /* polished_diorite_slab */
+    {19793, {5, 4, 310}}, /* polished_diorite_slab */
+    {19796, {3, 4, 2}}, /* polished_diorite_slab */
+    {19800, {5, 4, 2}}, /* mossy_cobblestone_slab */
+    {19799, {5, 4, 311}}, /* mossy_cobblestone_slab */
+    {19802, {3, 4, 2}}, /* mossy_cobblestone_slab */
+    {19806, {5, 4, 2}}, /* end_stone_brick_slab */
+    {19805, {5, 4, 312}}, /* end_stone_brick_slab */
+    {19808, {3, 4, 2}}, /* end_stone_brick_slab */
+    {19812, {5, 4, 2}}, /* smooth_sandstone_slab */
+    {19811, {5, 4, 313}}, /* smooth_sandstone_slab */
+    {19814, {3, 4, 2}}, /* smooth_sandstone_slab */
+    {19818, {5, 4, 2}}, /* smooth_quartz_slab */
+    {19817, {5, 4, 314}}, /* smooth_quartz_slab */
+    {19820, {3, 4, 2}}, /* smooth_quartz_slab */
+    {19824, {5, 4, 2}}, /* granite_slab */
+    {19823, {5, 4, 315}}, /* granite_slab */
+    {19826, {3, 4, 2}}, /* granite_slab */
+    {19830, {5, 4, 2}}, /* andesite_slab */
+    {19829, {5, 4, 316}}, /* andesite_slab */
+    {19832, {3, 4, 2}}, /* andesite_slab */
+    {19836, {5, 4, 2}}, /* red_nether_brick_slab */
+    {19835, {5, 4, 317}}, /* red_nether_brick_slab */
+    {19838, {3, 4, 2}}, /* red_nether_brick_slab */
+    {19842, {5, 4, 2}}, /* polished_andesite_slab */
+    {19841, {5, 4, 318}}, /* polished_andesite_slab */
+    {19844, {3, 4, 2}}, /* polished_andesite_slab */
+    {19848, {5, 4, 2}}, /* diorite_slab */
+    {19847, {5, 4, 319}}, /* diorite_slab */
+    {19850, {3, 4, 2}}, /* diorite_slab */
+    {19854, {5, 4, 2}}, /* brick_wall */
+    {19851, {5, 4, 320}}, /* brick_wall */
+    {20178, {5, 4, 2}}, /* prismarine_wall */
+    {20175, {5, 4, 321}}, /* prismarine_wall */
+    {20502, {5, 4, 2}}, /* red_sandstone_wall */
+    {20499, {5, 4, 322}}, /* red_sandstone_wall */
+    {20826, {5, 4, 2}}, /* mossy_stone_brick_wall */
+    {20823, {5, 4, 323}}, /* mossy_stone_brick_wall */
+    {21150, {5, 4, 2}}, /* granite_wall */
+    {21147, {5, 4, 324}}, /* granite_wall */
+    {21474, {5, 4, 2}}, /* stone_brick_wall */
+    {21471, {5, 4, 325}}, /* stone_brick_wall */
+    {21798, {5, 4, 2}}, /* mud_brick_wall */
+    {21795, {5, 4, 326}}, /* mud_brick_wall */
+    {22122, {5, 4, 2}}, /* nether_brick_wall */
+    {22119, {5, 4, 327}}, /* nether_brick_wall */
+    {22446, {5, 4, 2}}, /* andesite_wall */
+    {22443, {5, 4, 328}}, /* andesite_wall */
+    {22770, {5, 4, 2}}, /* red_nether_brick_wall */
+    {22767, {5, 4, 329}}, /* red_nether_brick_wall */
+    {23094, {5, 4, 2}}, /* sandstone_wall */
+    {23091, {5, 4, 330}}, /* sandstone_wall */
+    {23418, {5, 4, 2}}, /* end_stone_brick_wall */
+    {23415, {5, 4, 331}}, /* end_stone_brick_wall */
+    {23742, {5, 4, 2}}, /* diorite_wall */
+    {23739, {5, 4, 332}}, /* diorite_wall */
+    {24094, {5, 4, 2}}, /* scaffolding */
+    {24093, {5, 4, 333}}, /* scaffolding */
+    {24095, {3, 4, 2}}, /* loom */
+    {24100, {3, 4, 2}}, /* barrel */
+    {24112, {3, 4, 2}}, /* smoker */
+    {24120, {3, 4, 2}}, /* blast_furnace */
+    {24127, {3, 4, 2}}, /* cartography_table */
+    {24128, {3, 4, 2}}, /* fletching_table */
+    {24133, {3, 4, 2}}, /* grindstone */
+    {24144, {3, 4, 2}}, /* lectern */
+    {24157, {3, 4, 2}}, /* smithing_table */
+    {24158, {3, 4, 2}}, /* stonecutter */
+    {24163, {3, 4, 2}}, /* bell */
+    {24197, {5, 4, 2}}, /* lantern */
+    {24196, {5, 4, 334}}, /* lantern */
+    {24201, {5, 4, 2}}, /* soul_lantern */
+    {24200, {5, 4, 335}}, /* soul_lantern */
+    {24205, {5, 4, 2}}, /* copper_lantern */
+    {24204, {5, 4, 336}}, /* copper_lantern */
+    {24209, {5, 4, 2}}, /* exposed_copper_lantern */
+    {24208, {5, 4, 337}}, /* exposed_copper_lantern */
+    {24213, {5, 4, 2}}, /* weathered_copper_lantern */
+    {24212, {5, 4, 338}}, /* weathered_copper_lantern */
+    {24217, {5, 4, 2}}, /* oxidized_copper_lantern */
+    {24216, {5, 4, 339}}, /* oxidized_copper_lantern */
+    {24221, {5, 4, 2}}, /* waxed_copper_lantern */
+    {24220, {5, 4, 340}}, /* waxed_copper_lantern */
+    {24225, {5, 4, 2}}, /* waxed_exposed_copper_lantern */
+    {24224, {5, 4, 341}}, /* waxed_exposed_copper_lantern */
+    {24229, {5, 4, 2}}, /* waxed_weathered_copper_lantern */
+    {24228, {5, 4, 342}}, /* waxed_weathered_copper_lantern */
+    {24233, {5, 4, 2}}, /* waxed_oxidized_copper_lantern */
+    {24232, {5, 4, 343}}, /* waxed_oxidized_copper_lantern */
+    {24237, {344, 4, 2}}, /* campfire */
+    {24236, {5, 4, 345}}, /* campfire */
+    {24269, {346, 4, 2}}, /* soul_campfire */
+    {24268, {5, 4, 347}}, /* soul_campfire */
+    {24298, {3, 4, 2}}, /* sweet_berry_bush */
+    {24303, {3, 4, 2}}, /* warped_stem */
+    {24306, {3, 4, 2}}, /* stripped_warped_stem */
+    {24309, {3, 4, 2}}, /* warped_hyphae */
+    {24312, {3, 4, 2}}, /* stripped_warped_hyphae */
+    {24314, {3, 4, 2}}, /* warped_nylium */
+    {24315, {3, 4, 2}}, /* warped_fungus */
+    {24316, {3, 4, 2}}, /* warped_wart_block */
+    {24317, {3, 4, 2}}, /* warped_roots */
+    {24318, {3, 4, 2}}, /* nether_sprouts */
+    {24320, {3, 4, 2}}, /* crimson_stem */
+    {24323, {3, 4, 2}}, /* stripped_crimson_stem */
+    {24326, {3, 4, 2}}, /* crimson_hyphae */
+    {24329, {3, 4, 2}}, /* stripped_crimson_hyphae */
+    {24331, {3, 4, 2}}, /* crimson_nylium */
+    {24332, {3, 4, 2}}, /* crimson_fungus */
+    {24333, {3, 4, 2}}, /* shroomlight */
+    {24334, {3, 4, 2}}, /* weeping_vines */
+    {24360, {3, 4, 2}}, /* weeping_vines_plant */
+    {24361, {3, 4, 2}}, /* twisting_vines */
+    {24387, {348, 349, 2}}, /* twisting_vines_plant */
+    {24388, {3, 4, 2}}, /* crimson_roots */
+    {24389, {3, 4, 2}}, /* crimson_planks */
+    {24390, {3, 4, 2}}, /* warped_planks */
+    {24394, {5, 4, 2}}, /* crimson_slab */
+    {24393, {5, 4, 350}}, /* crimson_slab */
+    {24396, {3, 4, 2}}, /* crimson_slab */
+    {24400, {5, 4, 2}}, /* warped_slab */
+    {24399, {5, 4, 351}}, /* warped_slab */
+    {24402, {3, 4, 2}}, /* warped_slab */
+    {24404, {3, 4, 2}}, /* crimson_pressure_plate */
+    {24406, {3, 4, 2}}, /* warped_pressure_plate */
+    {24438, {5, 4, 2}}, /* crimson_fence */
+    {24436, {5, 4, 352}}, /* crimson_fence */
+    {24470, {5, 4, 2}}, /* warped_fence */
+    {24468, {5, 4, 353}}, /* warped_fence */
+    {24486, {5, 4, 2}}, /* crimson_trapdoor */
+    {24485, {5, 4, 354}}, /* crimson_trapdoor */
+    {24550, {5, 4, 2}}, /* warped_trapdoor */
+    {24549, {5, 4, 355}}, /* warped_trapdoor */
+    {24606, {3, 4, 2}}, /* crimson_fence_gate */
+    {24638, {3, 4, 2}}, /* warped_fence_gate */
+    {24674, {5, 4, 2}}, /* crimson_stairs */
+    {24673, {5, 4, 356}}, /* crimson_stairs */
+    {24754, {5, 4, 2}}, /* warped_stairs */
+    {24753, {5, 4, 357}}, /* warped_stairs */
+    {24832, {0, 1, 2}}, /* crimson_button */
+    {24856, {0, 1, 2}}, /* warped_button */
+    {24882, {59, 60, 2}}, /* crimson_door */
+    {24946, {59, 60, 2}}, /* warped_door */
+    {25016, {5, 4, 2}}, /* crimson_sign */
+    {25015, {5, 4, 358}}, /* crimson_sign */
+    {25048, {5, 4, 2}}, /* warped_sign */
+    {25047, {5, 4, 359}}, /* warped_sign */
+    {25064, {5, 60, 2}}, /* crimson_wall_sign */
+    {25063, {5, 60, 6}}, /* crimson_wall_sign */
+    {25072, {5, 60, 2}}, /* warped_wall_sign */
+    {25071, {5, 60, 6}}, /* warped_wall_sign */
+    {25080, {3, 4, 2}}, /* structure_block */
+    {25093, {3, 4, 2}}, /* jigsaw */
+    {25095, {3, 4, 2}}, /* test_block */
+    {25099, {3, 4, 2}}, /* test_instance_block */
+    {25100, {3, 4, 2}}, /* composter */
+    {25109, {3, 4, 2}}, /* target */
+    {25125, {3, 4, 2}}, /* bee_nest */
+    {25149, {3, 4, 2}}, /* beehive */
+    {25173, {3, 4, 2}}, /* honey_block */
+    {25174, {3, 4, 2}}, /* honeycomb_block */
+    {25175, {3, 4, 2}}, /* netherite_block */
+    {25176, {3, 4, 2}}, /* ancient_debris */
+    {25177, {3, 4, 2}}, /* crying_obsidian */
+    {25178, {3, 4, 2}}, /* respawn_anchor */
+    {25183, {3, 4, 2}}, /* potted_crimson_fungus */
+    {25184, {3, 4, 2}}, /* potted_warped_fungus */
+    {25185, {3, 4, 2}}, /* potted_crimson_roots */
+    {25186, {3, 4, 2}}, /* potted_warped_roots */
+    {25187, {3, 4, 2}}, /* lodestone */
+    {25188, {3, 4, 2}}, /* blackstone */
+    {25200, {5, 4, 2}}, /* blackstone_stairs */
+    {25199, {5, 4, 360}}, /* blackstone_stairs */
+    {25272, {5, 4, 2}}, /* blackstone_wall */
+    {25269, {5, 4, 361}}, /* blackstone_wall */
+    {25596, {5, 4, 2}}, /* blackstone_slab */
+    {25595, {5, 4, 362}}, /* blackstone_slab */
+    {25598, {3, 4, 2}}, /* blackstone_slab */
+    {25599, {3, 4, 2}}, /* polished_blackstone */
+    {25600, {3, 4, 2}}, /* polished_blackstone_bricks */
+    {25601, {3, 4, 2}}, /* cracked_polished_blackstone_bricks */
+    {25602, {3, 4, 2}}, /* chiseled_polished_blackstone */
+    {25606, {5, 4, 2}}, /* polished_blackstone_brick_slab */
+    {25605, {5, 4, 363}}, /* polished_blackstone_brick_slab */
+    {25608, {3, 4, 2}}, /* polished_blackstone_brick_slab */
+    {25620, {5, 4, 2}}, /* polished_blackstone_brick_stairs */
+    {25619, {5, 4, 364}}, /* polished_blackstone_brick_stairs */
+    {25692, {5, 4, 2}}, /* polished_blackstone_brick_wall */
+    {25689, {5, 4, 365}}, /* polished_blackstone_brick_wall */
+    {26013, {3, 4, 2}}, /* gilded_blackstone */
+    {26025, {5, 4, 2}}, /* polished_blackstone_stairs */
+    {26024, {5, 4, 366}}, /* polished_blackstone_stairs */
+    {26097, {5, 4, 2}}, /* polished_blackstone_slab */
+    {26096, {5, 4, 367}}, /* polished_blackstone_slab */
+    {26099, {3, 4, 2}}, /* polished_blackstone_slab */
+    {26101, {3, 4, 2}}, /* polished_blackstone_pressure_plate */
+    {26111, {0, 1, 2}}, /* polished_blackstone_button */
+    {26129, {5, 4, 2}}, /* polished_blackstone_wall */
+    {26126, {5, 4, 368}}, /* polished_blackstone_wall */
+    {26450, {3, 4, 2}}, /* chiseled_nether_bricks */
+    {26451, {3, 4, 2}}, /* cracked_nether_bricks */
+    {26452, {3, 4, 2}}, /* quartz_bricks */
+    {26456, {369, 4, 2}}, /* candle */
+    {26455, {5, 4, 370}}, /* candle */
+    {26472, {371, 4, 2}}, /* white_candle */
+    {26471, {5, 4, 372}}, /* white_candle */
+    {26488, {373, 4, 2}}, /* orange_candle */
+    {26487, {5, 4, 374}}, /* orange_candle */
+    {26504, {375, 4, 2}}, /* magenta_candle */
+    {26503, {5, 4, 376}}, /* magenta_candle */
+    {26520, {377, 4, 2}}, /* light_blue_candle */
+    {26519, {5, 4, 378}}, /* light_blue_candle */
+    {26536, {379, 4, 2}}, /* yellow_candle */
+    {26535, {5, 4, 380}}, /* yellow_candle */
+    {26552, {381, 4, 2}}, /* lime_candle */
+    {26551, {5, 4, 382}}, /* lime_candle */
+    {26568, {383, 4, 2}}, /* pink_candle */
+    {26567, {5, 4, 384}}, /* pink_candle */
+    {26584, {385, 4, 2}}, /* gray_candle */
+    {26583, {5, 4, 386}}, /* gray_candle */
+    {26600, {387, 4, 2}}, /* light_gray_candle */
+    {26599, {5, 4, 388}}, /* light_gray_candle */
+    {26616, {389, 4, 2}}, /* cyan_candle */
+    {26615, {5, 4, 390}}, /* cyan_candle */
+    {26632, {391, 4, 2}}, /* purple_candle */
+    {26631, {5, 4, 392}}, /* purple_candle */
+    {26648, {393, 4, 2}}, /* blue_candle */
+    {26647, {5, 4, 394}}, /* blue_candle */
+    {26664, {395, 4, 2}}, /* brown_candle */
+    {26663, {5, 4, 396}}, /* brown_candle */
+    {26680, {397, 4, 2}}, /* green_candle */
+    {26679, {5, 4, 398}}, /* green_candle */
+    {26696, {399, 4, 2}}, /* red_candle */
+    {26695, {5, 4, 400}}, /* red_candle */
+    {26712, {401, 4, 2}}, /* black_candle */
+    {26711, {5, 4, 402}}, /* black_candle */
+    {26726, {3, 4, 2}}, /* candle_cake */
+    {26728, {3, 4, 2}}, /* white_candle_cake */
+    {26730, {3, 4, 2}}, /* orange_candle_cake */
+    {26732, {3, 4, 2}}, /* magenta_candle_cake */
+    {26734, {3, 4, 2}}, /* light_blue_candle_cake */
+    {26736, {3, 4, 2}}, /* yellow_candle_cake */
+    {26738, {3, 4, 2}}, /* lime_candle_cake */
+    {26740, {3, 4, 2}}, /* pink_candle_cake */
+    {26742, {3, 4, 2}}, /* gray_candle_cake */
+    {26744, {3, 4, 2}}, /* light_gray_candle_cake */
+    {26746, {3, 4, 2}}, /* cyan_candle_cake */
+    {26748, {3, 4, 2}}, /* purple_candle_cake */
+    {26750, {3, 4, 2}}, /* blue_candle_cake */
+    {26752, {3, 4, 2}}, /* brown_candle_cake */
+    {26754, {3, 4, 2}}, /* green_candle_cake */
+    {26756, {3, 4, 2}}, /* red_candle_cake */
+    {26758, {3, 4, 2}}, /* black_candle_cake */
+    {26759, {3, 4, 2}}, /* amethyst_block */
+    {26760, {3, 4, 2}}, /* budding_amethyst */
+    {26770, {5, 4, 2}}, /* amethyst_cluster */
+    {26769, {5, 4, 403}}, /* amethyst_cluster */
+    {26782, {5, 4, 2}}, /* large_amethyst_bud */
+    {26781, {5, 4, 404}}, /* large_amethyst_bud */
+    {26794, {5, 4, 2}}, /* medium_amethyst_bud */
+    {26793, {5, 4, 405}}, /* medium_amethyst_bud */
+    {26806, {5, 4, 2}}, /* small_amethyst_bud */
+    {26805, {5, 4, 406}}, /* small_amethyst_bud */
+    {26809, {3, 4, 2}}, /* tuff */
+    {26813, {5, 4, 2}}, /* tuff_slab */
+    {26812, {5, 4, 407}}, /* tuff_slab */
+    {26815, {3, 4, 2}}, /* tuff_slab */
+    {26827, {5, 4, 2}}, /* tuff_stairs */
+    {26826, {5, 4, 408}}, /* tuff_stairs */
+    {26899, {5, 4, 2}}, /* tuff_wall */
+    {26896, {5, 4, 409}}, /* tuff_wall */
+    {27220, {3, 4, 2}}, /* polished_tuff */
+    {27224, {5, 4, 2}}, /* polished_tuff_slab */
+    {27223, {5, 4, 410}}, /* polished_tuff_slab */
+    {27226, {3, 4, 2}}, /* polished_tuff_slab */
+    {27238, {5, 4, 2}}, /* polished_tuff_stairs */
+    {27237, {5, 4, 411}}, /* polished_tuff_stairs */
+    {27310, {5, 4, 2}}, /* polished_tuff_wall */
+    {27307, {5, 4, 412}}, /* polished_tuff_wall */
+    {27631, {3, 4, 2}}, /* chiseled_tuff */
+    {27632, {3, 4, 2}}, /* tuff_bricks */
+    {27636, {5, 4, 2}}, /* tuff_brick_slab */
+    {27635, {5, 4, 413}}, /* tuff_brick_slab */
+    {27638, {3, 4, 2}}, /* tuff_brick_slab */
+    {27650, {5, 4, 2}}, /* tuff_brick_stairs */
+    {27649, {5, 4, 414}}, /* tuff_brick_stairs */
+    {27722, {5, 4, 2}}, /* tuff_brick_wall */
+    {27719, {5, 4, 415}}, /* tuff_brick_wall */
+    {28043, {3, 4, 2}}, /* chiseled_tuff_bricks */
+    {28044, {3, 4, 2}}, /* sulfur */
+    {28045, {416, 4, 2}}, /* potent_sulfur */
+    {28053, {5, 4, 2}}, /* sulfur_slab */
+    {28052, {5, 4, 417}}, /* sulfur_slab */
+    {28055, {3, 4, 2}}, /* sulfur_slab */
+    {28067, {5, 4, 2}}, /* sulfur_stairs */
+    {28066, {5, 4, 418}}, /* sulfur_stairs */
+    {28139, {5, 4, 2}}, /* sulfur_wall */
+    {28136, {5, 4, 419}}, /* sulfur_wall */
+    {28460, {3, 4, 2}}, /* polished_sulfur */
+    {28464, {5, 4, 2}}, /* polished_sulfur_slab */
+    {28463, {5, 4, 420}}, /* polished_sulfur_slab */
+    {28466, {3, 4, 2}}, /* polished_sulfur_slab */
+    {28478, {5, 4, 2}}, /* polished_sulfur_stairs */
+    {28477, {5, 4, 421}}, /* polished_sulfur_stairs */
+    {28550, {5, 4, 2}}, /* polished_sulfur_wall */
+    {28547, {5, 4, 422}}, /* polished_sulfur_wall */
+    {28871, {3, 4, 2}}, /* sulfur_bricks */
+    {28875, {5, 4, 2}}, /* sulfur_brick_slab */
+    {28874, {5, 4, 423}}, /* sulfur_brick_slab */
+    {28877, {3, 4, 2}}, /* sulfur_brick_slab */
+    {28889, {5, 4, 2}}, /* sulfur_brick_stairs */
+    {28888, {5, 4, 424}}, /* sulfur_brick_stairs */
+    {28961, {5, 4, 2}}, /* sulfur_brick_wall */
+    {28958, {5, 4, 425}}, /* sulfur_brick_wall */
+    {29282, {3, 4, 2}}, /* chiseled_sulfur */
+    {29283, {3, 4, 2}}, /* cinnabar */
+    {29287, {5, 4, 2}}, /* cinnabar_slab */
+    {29286, {5, 4, 426}}, /* cinnabar_slab */
+    {29289, {3, 4, 2}}, /* cinnabar_slab */
+    {29301, {5, 4, 2}}, /* cinnabar_stairs */
+    {29300, {5, 4, 427}}, /* cinnabar_stairs */
+    {29373, {5, 4, 2}}, /* cinnabar_wall */
+    {29370, {5, 4, 428}}, /* cinnabar_wall */
+    {29694, {3, 4, 2}}, /* polished_cinnabar */
+    {29698, {5, 4, 2}}, /* polished_cinnabar_slab */
+    {29697, {5, 4, 429}}, /* polished_cinnabar_slab */
+    {29700, {3, 4, 2}}, /* polished_cinnabar_slab */
+    {29712, {5, 4, 2}}, /* polished_cinnabar_stairs */
+    {29711, {5, 4, 430}}, /* polished_cinnabar_stairs */
+    {29784, {5, 4, 2}}, /* polished_cinnabar_wall */
+    {29781, {5, 4, 431}}, /* polished_cinnabar_wall */
+    {30105, {3, 4, 2}}, /* cinnabar_bricks */
+    {30109, {5, 4, 2}}, /* cinnabar_brick_slab */
+    {30108, {5, 4, 432}}, /* cinnabar_brick_slab */
+    {30111, {3, 4, 2}}, /* cinnabar_brick_slab */
+    {30123, {5, 4, 2}}, /* cinnabar_brick_stairs */
+    {30122, {5, 4, 433}}, /* cinnabar_brick_stairs */
+    {30195, {5, 4, 2}}, /* cinnabar_brick_wall */
+    {30192, {5, 4, 434}}, /* cinnabar_brick_wall */
+    {30516, {3, 4, 2}}, /* chiseled_cinnabar */
+    {30517, {3, 4, 2}}, /* calcite */
+    {30518, {3, 4, 2}}, /* tinted_glass */
+    {30519, {3, 4, 435}}, /* powder_snow */
+    {30521, {5, 4, 2}}, /* sculk_sensor */
+    {30520, {5, 4, 436}}, /* sculk_sensor */
+    {30617, {5, 4, 2}}, /* calibrated_sculk_sensor */
+    {30616, {5, 4, 437}}, /* calibrated_sculk_sensor */
+    {31000, {3, 4, 2}}, /* sculk */
+    {31128, {5, 4, 2}}, /* sculk_vein */
+    {31126, {5, 4, 6}}, /* sculk_vein */
+    {31130, {3, 4, 2}}, /* sculk_catalyst */
+    {31138, {5, 4, 2}}, /* sculk_shrieker */
+    {31137, {5, 4, 438}}, /* sculk_shrieker */
+    {31139, {3, 4, 2}}, /* copper_block */
+    {31140, {3, 4, 2}}, /* exposed_copper */
+    {31141, {3, 4, 2}}, /* weathered_copper */
+    {31142, {3, 4, 2}}, /* oxidized_copper */
+    {31143, {3, 4, 2}}, /* waxed_copper_block */
+    {31144, {3, 4, 2}}, /* waxed_exposed_copper */
+    {31145, {3, 4, 2}}, /* waxed_weathered_copper */
+    {31146, {3, 4, 2}}, /* waxed_oxidized_copper */
+    {31147, {3, 4, 2}}, /* copper_ore */
+    {31148, {3, 4, 2}}, /* deepslate_copper_ore */
+    {31149, {3, 4, 2}}, /* cut_copper */
+    {31150, {3, 4, 2}}, /* exposed_cut_copper */
+    {31151, {3, 4, 2}}, /* weathered_cut_copper */
+    {31152, {3, 4, 2}}, /* oxidized_cut_copper */
+    {31153, {3, 4, 2}}, /* waxed_cut_copper */
+    {31154, {3, 4, 2}}, /* waxed_exposed_cut_copper */
+    {31155, {3, 4, 2}}, /* waxed_weathered_cut_copper */
+    {31156, {3, 4, 2}}, /* waxed_oxidized_cut_copper */
+    {31157, {3, 4, 2}}, /* chiseled_copper */
+    {31158, {3, 4, 2}}, /* exposed_chiseled_copper */
+    {31159, {3, 4, 2}}, /* weathered_chiseled_copper */
+    {31160, {3, 4, 2}}, /* oxidized_chiseled_copper */
+    {31161, {3, 4, 2}}, /* waxed_chiseled_copper */
+    {31162, {3, 4, 2}}, /* waxed_exposed_chiseled_copper */
+    {31163, {3, 4, 2}}, /* waxed_weathered_chiseled_copper */
+    {31164, {3, 4, 2}}, /* waxed_oxidized_chiseled_copper */
+    {31176, {5, 4, 2}}, /* cut_copper_stairs */
+    {31175, {5, 4, 439}}, /* cut_copper_stairs */
+    {31256, {5, 4, 2}}, /* exposed_cut_copper_stairs */
+    {31255, {5, 4, 440}}, /* exposed_cut_copper_stairs */
+    {31336, {5, 4, 2}}, /* weathered_cut_copper_stairs */
+    {31335, {5, 4, 441}}, /* weathered_cut_copper_stairs */
+    {31416, {5, 4, 2}}, /* oxidized_cut_copper_stairs */
+    {31415, {5, 4, 442}}, /* oxidized_cut_copper_stairs */
+    {31496, {5, 4, 2}}, /* waxed_cut_copper_stairs */
+    {31495, {5, 4, 443}}, /* waxed_cut_copper_stairs */
+    {31576, {5, 4, 2}}, /* waxed_exposed_cut_copper_stairs */
+    {31575, {5, 4, 444}}, /* waxed_exposed_cut_copper_stairs */
+    {31656, {5, 4, 2}}, /* waxed_weathered_cut_copper_stairs */
+    {31655, {5, 4, 445}}, /* waxed_weathered_cut_copper_stairs */
+    {31736, {5, 4, 2}}, /* waxed_oxidized_cut_copper_stairs */
+    {31735, {5, 4, 446}}, /* waxed_oxidized_cut_copper_stairs */
+    {31808, {5, 4, 2}}, /* cut_copper_slab */
+    {31807, {5, 4, 447}}, /* cut_copper_slab */
+    {31810, {3, 4, 2}}, /* cut_copper_slab */
+    {31814, {5, 4, 2}}, /* exposed_cut_copper_slab */
+    {31813, {5, 4, 448}}, /* exposed_cut_copper_slab */
+    {31816, {3, 4, 2}}, /* exposed_cut_copper_slab */
+    {31820, {5, 4, 2}}, /* weathered_cut_copper_slab */
+    {31819, {5, 4, 449}}, /* weathered_cut_copper_slab */
+    {31822, {3, 4, 2}}, /* weathered_cut_copper_slab */
+    {31826, {5, 4, 2}}, /* oxidized_cut_copper_slab */
+    {31825, {5, 4, 450}}, /* oxidized_cut_copper_slab */
+    {31828, {3, 4, 2}}, /* oxidized_cut_copper_slab */
+    {31832, {5, 4, 2}}, /* waxed_cut_copper_slab */
+    {31831, {5, 4, 451}}, /* waxed_cut_copper_slab */
+    {31834, {3, 4, 2}}, /* waxed_cut_copper_slab */
+    {31838, {5, 4, 2}}, /* waxed_exposed_cut_copper_slab */
+    {31837, {5, 4, 452}}, /* waxed_exposed_cut_copper_slab */
+    {31840, {3, 4, 2}}, /* waxed_exposed_cut_copper_slab */
+    {31844, {5, 4, 2}}, /* waxed_weathered_cut_copper_slab */
+    {31843, {5, 4, 453}}, /* waxed_weathered_cut_copper_slab */
+    {31846, {3, 4, 2}}, /* waxed_weathered_cut_copper_slab */
+    {31850, {5, 4, 2}}, /* waxed_oxidized_cut_copper_slab */
+    {31849, {5, 4, 454}}, /* waxed_oxidized_cut_copper_slab */
+    {31852, {3, 4, 2}}, /* waxed_oxidized_cut_copper_slab */
+    {31864, {59, 60, 2}}, /* copper_door */
+    {31928, {59, 60, 2}}, /* exposed_copper_door */
+    {31992, {59, 60, 2}}, /* weathered_copper_door */
+    {32056, {59, 60, 2}}, /* oxidized_copper_door */
+    {32120, {59, 60, 2}}, /* waxed_copper_door */
+    {32184, {59, 60, 2}}, /* waxed_exposed_copper_door */
+    {32248, {59, 60, 2}}, /* waxed_weathered_copper_door */
+    {32312, {59, 60, 2}}, /* waxed_oxidized_copper_door */
+    {32380, {5, 4, 2}}, /* copper_trapdoor */
+    {32379, {5, 4, 455}}, /* copper_trapdoor */
+    {32444, {5, 4, 2}}, /* exposed_copper_trapdoor */
+    {32443, {5, 4, 456}}, /* exposed_copper_trapdoor */
+    {32508, {5, 4, 2}}, /* weathered_copper_trapdoor */
+    {32507, {5, 4, 457}}, /* weathered_copper_trapdoor */
+    {32572, {5, 4, 2}}, /* oxidized_copper_trapdoor */
+    {32571, {5, 4, 458}}, /* oxidized_copper_trapdoor */
+    {32636, {5, 4, 2}}, /* waxed_copper_trapdoor */
+    {32635, {5, 4, 459}}, /* waxed_copper_trapdoor */
+    {32700, {5, 4, 2}}, /* waxed_exposed_copper_trapdoor */
+    {32699, {5, 4, 460}}, /* waxed_exposed_copper_trapdoor */
+    {32764, {5, 4, 2}}, /* waxed_weathered_copper_trapdoor */
+    {32763, {5, 4, 461}}, /* waxed_weathered_copper_trapdoor */
+    {32828, {5, 4, 2}}, /* waxed_oxidized_copper_trapdoor */
+    {32827, {5, 4, 462}}, /* waxed_oxidized_copper_trapdoor */
+    {32878, {5, 4, 2}}, /* copper_grate */
+    {32877, {5, 4, 463}}, /* copper_grate */
+    {32880, {5, 4, 2}}, /* exposed_copper_grate */
+    {32879, {5, 4, 464}}, /* exposed_copper_grate */
+    {32882, {5, 4, 2}}, /* weathered_copper_grate */
+    {32881, {5, 4, 465}}, /* weathered_copper_grate */
+    {32884, {5, 4, 2}}, /* oxidized_copper_grate */
+    {32883, {5, 4, 466}}, /* oxidized_copper_grate */
+    {32886, {5, 4, 2}}, /* waxed_copper_grate */
+    {32885, {5, 4, 467}}, /* waxed_copper_grate */
+    {32888, {5, 4, 2}}, /* waxed_exposed_copper_grate */
+    {32887, {5, 4, 468}}, /* waxed_exposed_copper_grate */
+    {32890, {5, 4, 2}}, /* waxed_weathered_copper_grate */
+    {32889, {5, 4, 469}}, /* waxed_weathered_copper_grate */
+    {32892, {5, 4, 2}}, /* waxed_oxidized_copper_grate */
+    {32891, {5, 4, 470}}, /* waxed_oxidized_copper_grate */
+    {32896, {3, 4, 2}}, /* copper_bulb */
+    {32900, {3, 4, 2}}, /* exposed_copper_bulb */
+    {32904, {3, 4, 2}}, /* weathered_copper_bulb */
+    {32908, {3, 4, 2}}, /* oxidized_copper_bulb */
+    {32912, {3, 4, 2}}, /* waxed_copper_bulb */
+    {32916, {3, 4, 2}}, /* waxed_exposed_copper_bulb */
+    {32920, {3, 4, 2}}, /* waxed_weathered_copper_bulb */
+    {32924, {3, 4, 2}}, /* waxed_oxidized_copper_bulb */
+    {32926, {5, 4, 2}}, /* copper_chest */
+    {32925, {5, 4, 471}}, /* copper_chest */
+    {32950, {5, 4, 2}}, /* exposed_copper_chest */
+    {32949, {5, 4, 472}}, /* exposed_copper_chest */
+    {32974, {5, 4, 2}}, /* weathered_copper_chest */
+    {32973, {5, 4, 473}}, /* weathered_copper_chest */
+    {32998, {5, 4, 2}}, /* oxidized_copper_chest */
+    {32997, {5, 4, 474}}, /* oxidized_copper_chest */
+    {33022, {5, 4, 2}}, /* waxed_copper_chest */
+    {33021, {5, 4, 475}}, /* waxed_copper_chest */
+    {33046, {5, 4, 2}}, /* waxed_exposed_copper_chest */
+    {33045, {5, 4, 476}}, /* waxed_exposed_copper_chest */
+    {33070, {5, 4, 2}}, /* waxed_weathered_copper_chest */
+    {33069, {5, 4, 477}}, /* waxed_weathered_copper_chest */
+    {33094, {5, 4, 2}}, /* waxed_oxidized_copper_chest */
+    {33093, {5, 4, 478}}, /* waxed_oxidized_copper_chest */
+    {33118, {5, 4, 2}}, /* copper_golem_statue */
+    {33117, {5, 4, 479}}, /* copper_golem_statue */
+    {33150, {5, 4, 2}}, /* exposed_copper_golem_statue */
+    {33149, {5, 4, 480}}, /* exposed_copper_golem_statue */
+    {33182, {5, 4, 2}}, /* weathered_copper_golem_statue */
+    {33181, {5, 4, 481}}, /* weathered_copper_golem_statue */
+    {33214, {5, 4, 2}}, /* oxidized_copper_golem_statue */
+    {33213, {5, 4, 482}}, /* oxidized_copper_golem_statue */
+    {33246, {5, 4, 2}}, /* waxed_copper_golem_statue */
+    {33245, {5, 4, 483}}, /* waxed_copper_golem_statue */
+    {33278, {5, 4, 2}}, /* waxed_exposed_copper_golem_statue */
+    {33277, {5, 4, 484}}, /* waxed_exposed_copper_golem_statue */
+    {33310, {5, 4, 2}}, /* waxed_weathered_copper_golem_statue */
+    {33309, {5, 4, 485}}, /* waxed_weathered_copper_golem_statue */
+    {33342, {5, 4, 2}}, /* waxed_oxidized_copper_golem_statue */
+    {33341, {5, 4, 486}}, /* waxed_oxidized_copper_golem_statue */
+    {33392, {5, 4, 2}}, /* lightning_rod */
+    {33391, {5, 4, 487}}, /* lightning_rod */
+    {33416, {5, 4, 2}}, /* exposed_lightning_rod */
+    {33415, {5, 4, 488}}, /* exposed_lightning_rod */
+    {33440, {5, 4, 2}}, /* weathered_lightning_rod */
+    {33439, {5, 4, 489}}, /* weathered_lightning_rod */
+    {33464, {5, 4, 2}}, /* oxidized_lightning_rod */
+    {33463, {5, 4, 490}}, /* oxidized_lightning_rod */
+    {33488, {5, 4, 2}}, /* waxed_lightning_rod */
+    {33487, {5, 4, 491}}, /* waxed_lightning_rod */
+    {33512, {5, 4, 2}}, /* waxed_exposed_lightning_rod */
+    {33511, {5, 4, 492}}, /* waxed_exposed_lightning_rod */
+    {33536, {5, 4, 2}}, /* waxed_weathered_lightning_rod */
+    {33535, {5, 4, 493}}, /* waxed_weathered_lightning_rod */
+    {33560, {5, 4, 2}}, /* waxed_oxidized_lightning_rod */
+    {33559, {5, 4, 494}}, /* waxed_oxidized_lightning_rod */
+    {33565, {3, 4, 2}}, /* dripstone_block */
+    {33571, {5, 4, 2}}, /* pointed_dripstone */
+    {33570, {5, 4, 495}}, /* pointed_dripstone */
+    {33591, {5, 4, 2}}, /* sulfur_spike */
+    {33590, {5, 4, 496}}, /* sulfur_spike */
+    {33607, {3, 4, 2}}, /* cave_vines */
+    {33659, {3, 4, 2}}, /* cave_vines_plant */
+    {33660, {3, 4, 2}}, /* spore_blossom */
+    {33661, {3, 4, 2}}, /* azalea */
+    {33662, {3, 4, 2}}, /* flowering_azalea */
+    {33663, {3, 4, 2}}, /* moss_carpet */
+    {33664, {3, 4, 2}}, /* pink_petals */
+    {33680, {3, 4, 2}}, /* wildflowers */
+    {33696, {3, 4, 2}}, /* leaf_litter */
+    {33712, {3, 4, 2}}, /* moss_block */
+    {33714, {5, 4, 2}}, /* big_dripleaf */
+    {33713, {5, 4, 6}}, /* big_dripleaf */
+    {33746, {5, 1, 2}}, /* big_dripleaf_stem */
+    {33745, {5, 1, 6}}, /* big_dripleaf_stem */
+    {33756, {5, 4, 2}}, /* small_dripleaf */
+    {33755, {5, 4, 6}}, /* small_dripleaf */
+    {33770, {5, 4, 2}}, /* hanging_roots */
+    {33769, {5, 4, 6}}, /* hanging_roots */
+    {33771, {3, 4, 2}}, /* rooted_dirt */
+    {33772, {3, 4, 2}}, /* mud */
+    {33774, {3, 4, 2}}, /* deepslate */
+    {33776, {3, 4, 2}}, /* cobbled_deepslate */
+    {33788, {5, 4, 2}}, /* cobbled_deepslate_stairs */
+    {33787, {5, 4, 497}}, /* cobbled_deepslate_stairs */
+    {33860, {5, 4, 2}}, /* cobbled_deepslate_slab */
+    {33859, {5, 4, 498}}, /* cobbled_deepslate_slab */
+    {33862, {3, 4, 2}}, /* cobbled_deepslate_slab */
+    {33866, {5, 4, 2}}, /* cobbled_deepslate_wall */
+    {33863, {5, 4, 499}}, /* cobbled_deepslate_wall */
+    {34187, {3, 4, 2}}, /* polished_deepslate */
+    {34199, {5, 4, 2}}, /* polished_deepslate_stairs */
+    {34198, {5, 4, 500}}, /* polished_deepslate_stairs */
+    {34271, {5, 4, 2}}, /* polished_deepslate_slab */
+    {34270, {5, 4, 501}}, /* polished_deepslate_slab */
+    {34273, {3, 4, 2}}, /* polished_deepslate_slab */
+    {34277, {5, 4, 2}}, /* polished_deepslate_wall */
+    {34274, {5, 4, 502}}, /* polished_deepslate_wall */
+    {34598, {3, 4, 2}}, /* deepslate_tiles */
+    {34610, {5, 4, 2}}, /* deepslate_tile_stairs */
+    {34609, {5, 4, 503}}, /* deepslate_tile_stairs */
+    {34682, {5, 4, 2}}, /* deepslate_tile_slab */
+    {34681, {5, 4, 504}}, /* deepslate_tile_slab */
+    {34684, {3, 4, 2}}, /* deepslate_tile_slab */
+    {34688, {5, 4, 2}}, /* deepslate_tile_wall */
+    {34685, {5, 4, 505}}, /* deepslate_tile_wall */
+    {35009, {3, 4, 2}}, /* deepslate_bricks */
+    {35021, {5, 4, 2}}, /* deepslate_brick_stairs */
+    {35020, {5, 4, 506}}, /* deepslate_brick_stairs */
+    {35093, {5, 4, 2}}, /* deepslate_brick_slab */
+    {35092, {5, 4, 507}}, /* deepslate_brick_slab */
+    {35095, {3, 4, 2}}, /* deepslate_brick_slab */
+    {35099, {5, 4, 2}}, /* deepslate_brick_wall */
+    {35096, {5, 4, 508}}, /* deepslate_brick_wall */
+    {35420, {3, 4, 2}}, /* chiseled_deepslate */
+    {35421, {3, 4, 2}}, /* cracked_deepslate_bricks */
+    {35422, {3, 4, 2}}, /* cracked_deepslate_tiles */
+    {35424, {3, 4, 2}}, /* infested_deepslate */
+    {35426, {3, 4, 2}}, /* smooth_basalt */
+    {35427, {3, 4, 2}}, /* raw_iron_block */
+    {35428, {3, 4, 2}}, /* raw_copper_block */
+    {35429, {3, 4, 2}}, /* raw_gold_block */
+    {35430, {3, 4, 2}}, /* potted_azalea_bush */
+    {35431, {3, 4, 2}}, /* potted_flowering_azalea_bush */
+    {35433, {3, 4, 2}}, /* ochre_froglight */
+    {35436, {3, 4, 2}}, /* verdant_froglight */
+    {35439, {3, 4, 2}}, /* pearlescent_froglight */
+    {35441, {3, 4, 2}}, /* frogspawn */
+    {35442, {3, 4, 2}}, /* reinforced_deepslate */
+    {35452, {5, 4, 2}}, /* decorated_pot */
+    {35451, {5, 4, 509}}, /* decorated_pot */
+    {35504, {3, 4, 2}}, /* crafter */
+    {35513, {3, 4, 2}}, /* trial_spawner */
+    {35523, {3, 4, 2}}, /* vault */
+    {35552, {5, 4, 2}}, /* heavy_core */
+    {35551, {5, 4, 510}}, /* heavy_core */
+    {35553, {3, 4, 2}}, /* pale_moss_block */
+    {35554, {3, 4, 2}}, /* pale_moss_carpet */
+    {35716, {3, 4, 2}}, /* pale_hanging_moss */
+    {35718, {0, 1, 2}}, /* open_eyeblossom */
+    {35719, {0, 1, 2}}, /* closed_eyeblossom */
+    {35720, {3, 4, 2}}, /* potted_open_eyeblossom */
+    {35721, {3, 4, 2}}, /* potted_closed_eyeblossom */
+    {35722, {3, 4, 2}}, /* firefly_bush */
+};
+/* An empty bucket, one in the main hand outside creative, used looking
+ * straight down at a water source at (0, 63, 0) over the default state of
+ * every block at (0, 62, 0): the floor's state, the InteractionResult, the
+ * item id in the hand and the states at y 62, 63 and 64 (0 floors left
+ * out where the bare level of the oracle threw) */
+static const FluidFloorCase fluid_floors[1286] = {
+    {0, USE_RESULT_SUCCESS_PREDICTED, 1129, 0, 0, 0}, /* air */
+    {1, USE_RESULT_SUCCESS_PREDICTED, 1129, 1, 0, 0}, /* stone */
+    {2, USE_RESULT_SUCCESS_PREDICTED, 1129, 2, 0, 0}, /* granite */
+    {3, USE_RESULT_SUCCESS_PREDICTED, 1129, 3, 0, 0}, /* polished_granite */
+    {4, USE_RESULT_SUCCESS_PREDICTED, 1129, 4, 0, 0}, /* diorite */
+    {5, USE_RESULT_SUCCESS_PREDICTED, 1129, 5, 0, 0}, /* polished_diorite */
+    {6, USE_RESULT_SUCCESS_PREDICTED, 1129, 6, 0, 0}, /* andesite */
+    {7, USE_RESULT_SUCCESS_PREDICTED, 1129, 7, 0, 0}, /* polished_andesite */
+    {9, USE_RESULT_SUCCESS_PREDICTED, 1129, 9, 0, 0}, /* grass_block */
+    {10, USE_RESULT_SUCCESS_PREDICTED, 1129, 10, 0, 0}, /* dirt */
+    {11, USE_RESULT_SUCCESS_PREDICTED, 1129, 11, 0, 0}, /* coarse_dirt */
+    {13, USE_RESULT_SUCCESS_PREDICTED, 1129, 13, 0, 0}, /* podzol */
+    {14, USE_RESULT_SUCCESS_PREDICTED, 1129, 14, 0, 0}, /* cobblestone */
+    {15, USE_RESULT_SUCCESS_PREDICTED, 1129, 15, 0, 0}, /* oak_planks */
+    {16, USE_RESULT_SUCCESS_PREDICTED, 1129, 16, 0, 0}, /* spruce_planks */
+    {17, USE_RESULT_SUCCESS_PREDICTED, 1129, 17, 0, 0}, /* birch_planks */
+    {18, USE_RESULT_SUCCESS_PREDICTED, 1129, 18, 0, 0}, /* jungle_planks */
+    {19, USE_RESULT_SUCCESS_PREDICTED, 1129, 19, 0, 0}, /* acacia_planks */
+    {20, USE_RESULT_SUCCESS_PREDICTED, 1129, 20, 0, 0}, /* cherry_planks */
+    {21, USE_RESULT_SUCCESS_PREDICTED, 1129, 21, 0, 0}, /* dark_oak_planks */
+    {23, USE_RESULT_SUCCESS_PREDICTED, 1129, 23, 0, 0}, /* pale_oak_wood */
+    {25, USE_RESULT_SUCCESS_PREDICTED, 1129, 25, 0, 0}, /* pale_oak_planks */
+    {26, USE_RESULT_SUCCESS_PREDICTED, 1129, 26, 0, 0}, /* mangrove_planks */
+    {27, USE_RESULT_SUCCESS_PREDICTED, 1129, 27, 0, 0}, /* poplar_planks */
+    {28, USE_RESULT_SUCCESS_PREDICTED, 1129, 28, 0, 0}, /* bamboo_planks */
+    {29, USE_RESULT_SUCCESS_PREDICTED, 1129, 29, 0, 0}, /* bamboo_mosaic */
+    {30, USE_RESULT_SUCCESS_PREDICTED, 1129, 30, 0, 0}, /* oak_sapling */
+    {32, USE_RESULT_SUCCESS_PREDICTED, 1129, 32, 0, 0}, /* spruce_sapling */
+    {34, USE_RESULT_SUCCESS_PREDICTED, 1129, 34, 0, 0}, /* birch_sapling */
+    {36, USE_RESULT_SUCCESS_PREDICTED, 1129, 36, 0, 0}, /* jungle_sapling */
+    {38, USE_RESULT_SUCCESS_PREDICTED, 1129, 38, 0, 0}, /* acacia_sapling */
+    {40, USE_RESULT_SUCCESS_PREDICTED, 1129, 40, 0, 0}, /* cherry_sapling */
+    {42, USE_RESULT_SUCCESS_PREDICTED, 1129, 42, 0, 0}, /* dark_oak_sapling */
+    {44, USE_RESULT_SUCCESS_PREDICTED, 1129, 44, 0, 0}, /* pale_oak_sapling */
+    {51, USE_RESULT_SUCCESS_PREDICTED, 1129, 51, 0, 0}, /* mangrove_propagule */
+    {86, USE_RESULT_SUCCESS_PREDICTED, 1129, 86, 0, 0}, /* poplar_sapling */
+    {88, USE_RESULT_SUCCESS_PREDICTED, 1129, 88, 0, 0}, /* bedrock */
+    {89, USE_RESULT_SUCCESS_PREDICTED, 1129, 89, 0, 0}, /* water */
+    {105, USE_RESULT_SUCCESS_PREDICTED, 1129, 105, 0, 0}, /* lava */
+    {121, USE_RESULT_SUCCESS_PREDICTED, 1129, 121, 0, 0}, /* sand */
+    {122, USE_RESULT_SUCCESS_PREDICTED, 1129, 122, 0, 0}, /* suspicious_sand */
+    {126, USE_RESULT_SUCCESS_PREDICTED, 1129, 126, 0, 0}, /* red_sand */
+    {127, USE_RESULT_SUCCESS_PREDICTED, 1129, 127, 0, 0}, /* gravel */
+    {128, USE_RESULT_SUCCESS_PREDICTED, 1129, 128, 0, 0}, /* suspicious_gravel */
+    {132, USE_RESULT_SUCCESS_PREDICTED, 1129, 132, 0, 0}, /* gold_ore */
+    {133, USE_RESULT_SUCCESS_PREDICTED, 1129, 133, 0, 0}, /* deepslate_gold_ore */
+    {134, USE_RESULT_SUCCESS_PREDICTED, 1129, 134, 0, 0}, /* iron_ore */
+    {135, USE_RESULT_SUCCESS_PREDICTED, 1129, 135, 0, 0}, /* deepslate_iron_ore */
+    {136, USE_RESULT_SUCCESS_PREDICTED, 1129, 136, 0, 0}, /* coal_ore */
+    {137, USE_RESULT_SUCCESS_PREDICTED, 1129, 137, 0, 0}, /* deepslate_coal_ore */
+    {138, USE_RESULT_SUCCESS_PREDICTED, 1129, 138, 0, 0}, /* nether_gold_ore */
+    {140, USE_RESULT_SUCCESS_PREDICTED, 1129, 140, 0, 0}, /* oak_log */
+    {143, USE_RESULT_SUCCESS_PREDICTED, 1129, 143, 0, 0}, /* spruce_log */
+    {146, USE_RESULT_SUCCESS_PREDICTED, 1129, 146, 0, 0}, /* birch_log */
+    {149, USE_RESULT_SUCCESS_PREDICTED, 1129, 149, 0, 0}, /* jungle_log */
+    {152, USE_RESULT_SUCCESS_PREDICTED, 1129, 152, 0, 0}, /* acacia_log */
+    {155, USE_RESULT_SUCCESS_PREDICTED, 1129, 155, 0, 0}, /* cherry_log */
+    {158, USE_RESULT_SUCCESS_PREDICTED, 1129, 158, 0, 0}, /* dark_oak_log */
+    {161, USE_RESULT_SUCCESS_PREDICTED, 1129, 161, 0, 0}, /* pale_oak_log */
+    {164, USE_RESULT_SUCCESS_PREDICTED, 1129, 164, 0, 0}, /* mangrove_log */
+    {167, USE_RESULT_SUCCESS_PREDICTED, 1129, 167, 0, 0}, /* poplar_log */
+    {170, USE_RESULT_SUCCESS_PREDICTED, 1129, 170, 0, 0}, /* mangrove_roots */
+    {172, USE_RESULT_SUCCESS_PREDICTED, 1129, 172, 0, 0}, /* muddy_mangrove_roots */
+    {175, USE_RESULT_SUCCESS_PREDICTED, 1129, 175, 0, 0}, /* bamboo_block */
+    {178, USE_RESULT_SUCCESS_PREDICTED, 1129, 178, 0, 0}, /* stripped_spruce_log */
+    {181, USE_RESULT_SUCCESS_PREDICTED, 1129, 181, 0, 0}, /* stripped_birch_log */
+    {184, USE_RESULT_SUCCESS_PREDICTED, 1129, 184, 0, 0}, /* stripped_jungle_log */
+    {187, USE_RESULT_SUCCESS_PREDICTED, 1129, 187, 0, 0}, /* stripped_acacia_log */
+    {190, USE_RESULT_SUCCESS_PREDICTED, 1129, 190, 0, 0}, /* stripped_cherry_log */
+    {193, USE_RESULT_SUCCESS_PREDICTED, 1129, 193, 0, 0}, /* stripped_dark_oak_log */
+    {196, USE_RESULT_SUCCESS_PREDICTED, 1129, 196, 0, 0}, /* stripped_pale_oak_log */
+    {199, USE_RESULT_SUCCESS_PREDICTED, 1129, 199, 0, 0}, /* stripped_oak_log */
+    {202, USE_RESULT_SUCCESS_PREDICTED, 1129, 202, 0, 0}, /* stripped_mangrove_log */
+    {205, USE_RESULT_SUCCESS_PREDICTED, 1129, 205, 0, 0}, /* stripped_poplar_log */
+    {208, USE_RESULT_SUCCESS_PREDICTED, 1129, 208, 0, 0}, /* stripped_bamboo_block */
+    {211, USE_RESULT_SUCCESS_PREDICTED, 1129, 211, 0, 0}, /* oak_wood */
+    {214, USE_RESULT_SUCCESS_PREDICTED, 1129, 214, 0, 0}, /* spruce_wood */
+    {217, USE_RESULT_SUCCESS_PREDICTED, 1129, 217, 0, 0}, /* birch_wood */
+    {220, USE_RESULT_SUCCESS_PREDICTED, 1129, 220, 0, 0}, /* jungle_wood */
+    {223, USE_RESULT_SUCCESS_PREDICTED, 1129, 223, 0, 0}, /* acacia_wood */
+    {226, USE_RESULT_SUCCESS_PREDICTED, 1129, 226, 0, 0}, /* cherry_wood */
+    {229, USE_RESULT_SUCCESS_PREDICTED, 1129, 229, 0, 0}, /* dark_oak_wood */
+    {232, USE_RESULT_SUCCESS_PREDICTED, 1129, 232, 0, 0}, /* mangrove_wood */
+    {235, USE_RESULT_SUCCESS_PREDICTED, 1129, 235, 0, 0}, /* poplar_wood */
+    {238, USE_RESULT_SUCCESS_PREDICTED, 1129, 238, 0, 0}, /* stripped_oak_wood */
+    {241, USE_RESULT_SUCCESS_PREDICTED, 1129, 241, 0, 0}, /* stripped_spruce_wood */
+    {244, USE_RESULT_SUCCESS_PREDICTED, 1129, 244, 0, 0}, /* stripped_birch_wood */
+    {247, USE_RESULT_SUCCESS_PREDICTED, 1129, 247, 0, 0}, /* stripped_jungle_wood */
+    {250, USE_RESULT_SUCCESS_PREDICTED, 1129, 250, 0, 0}, /* stripped_acacia_wood */
+    {253, USE_RESULT_SUCCESS_PREDICTED, 1129, 253, 0, 0}, /* stripped_cherry_wood */
+    {256, USE_RESULT_SUCCESS_PREDICTED, 1129, 256, 0, 0}, /* stripped_dark_oak_wood */
+    {259, USE_RESULT_SUCCESS_PREDICTED, 1129, 259, 0, 0}, /* stripped_pale_oak_wood */
+    {262, USE_RESULT_SUCCESS_PREDICTED, 1129, 262, 0, 0}, /* stripped_mangrove_wood */
+    {265, USE_RESULT_SUCCESS_PREDICTED, 1129, 265, 0, 0}, /* stripped_poplar_wood */
+    {294, USE_RESULT_SUCCESS_PREDICTED, 1129, 294, 0, 0}, /* oak_leaves */
+    {322, USE_RESULT_SUCCESS_PREDICTED, 1129, 322, 0, 0}, /* spruce_leaves */
+    {350, USE_RESULT_SUCCESS_PREDICTED, 1129, 350, 0, 0}, /* birch_leaves */
+    {378, USE_RESULT_SUCCESS_PREDICTED, 1129, 378, 0, 0}, /* jungle_leaves */
+    {406, USE_RESULT_SUCCESS_PREDICTED, 1129, 406, 0, 0}, /* acacia_leaves */
+    {434, USE_RESULT_SUCCESS_PREDICTED, 1129, 434, 0, 0}, /* cherry_leaves */
+    {462, USE_RESULT_SUCCESS_PREDICTED, 1129, 462, 0, 0}, /* dark_oak_leaves */
+    {490, USE_RESULT_SUCCESS_PREDICTED, 1129, 490, 0, 0}, /* pale_oak_leaves */
+    {518, USE_RESULT_SUCCESS_PREDICTED, 1129, 518, 0, 0}, /* mangrove_leaves */
+    {546, USE_RESULT_SUCCESS_PREDICTED, 1129, 546, 0, 0}, /* red_poplar_leaves */
+    {574, USE_RESULT_SUCCESS_PREDICTED, 1129, 574, 0, 0}, /* orange_poplar_leaves */
+    {602, USE_RESULT_SUCCESS_PREDICTED, 1129, 602, 0, 0}, /* yellow_poplar_leaves */
+    {630, USE_RESULT_SUCCESS_PREDICTED, 1129, 630, 0, 0}, /* azalea_leaves */
+    {658, USE_RESULT_SUCCESS_PREDICTED, 1129, 658, 0, 0}, /* flowering_azalea_leaves */
+    {659, USE_RESULT_SUCCESS_PREDICTED, 1129, 659, 0, 0}, /* sponge */
+    {660, USE_RESULT_SUCCESS_PREDICTED, 1129, 660, 0, 0}, /* wet_sponge */
+    {661, USE_RESULT_SUCCESS_PREDICTED, 1129, 661, 0, 0}, /* glass */
+    {662, USE_RESULT_SUCCESS_PREDICTED, 1129, 662, 0, 0}, /* lapis_ore */
+    {663, USE_RESULT_SUCCESS_PREDICTED, 1129, 663, 0, 0}, /* deepslate_lapis_ore */
+    {664, USE_RESULT_SUCCESS_PREDICTED, 1129, 664, 0, 0}, /* lapis_block */
+    {666, USE_RESULT_SUCCESS_PREDICTED, 1129, 666, 0, 0}, /* dispenser */
+    {677, USE_RESULT_SUCCESS_PREDICTED, 1129, 677, 0, 0}, /* sandstone */
+    {678, USE_RESULT_SUCCESS_PREDICTED, 1129, 678, 0, 0}, /* chiseled_sandstone */
+    {679, USE_RESULT_SUCCESS_PREDICTED, 1129, 679, 0, 0}, /* cut_sandstone */
+    {681, USE_RESULT_SUCCESS_PREDICTED, 1129, 681, 0, 0}, /* note_block */
+    {2033, USE_RESULT_SUCCESS_PREDICTED, 1129, 2033, 0, 0}, /* white_bed */
+    {2049, USE_RESULT_SUCCESS_PREDICTED, 1129, 2049, 0, 0}, /* orange_bed */
+    {2065, USE_RESULT_SUCCESS_PREDICTED, 1129, 2065, 0, 0}, /* magenta_bed */
+    {2081, USE_RESULT_SUCCESS_PREDICTED, 1129, 2081, 0, 0}, /* light_blue_bed */
+    {2097, USE_RESULT_SUCCESS_PREDICTED, 1129, 2097, 0, 0}, /* yellow_bed */
+    {2113, USE_RESULT_SUCCESS_PREDICTED, 1129, 2113, 0, 0}, /* lime_bed */
+    {2129, USE_RESULT_SUCCESS_PREDICTED, 1129, 2129, 0, 0}, /* pink_bed */
+    {2145, USE_RESULT_SUCCESS_PREDICTED, 1129, 2145, 0, 0}, /* gray_bed */
+    {2161, USE_RESULT_SUCCESS_PREDICTED, 1129, 2161, 0, 0}, /* light_gray_bed */
+    {2177, USE_RESULT_SUCCESS_PREDICTED, 1129, 2177, 0, 0}, /* cyan_bed */
+    {2193, USE_RESULT_SUCCESS_PREDICTED, 1129, 2193, 0, 0}, /* purple_bed */
+    {2209, USE_RESULT_SUCCESS_PREDICTED, 1129, 2209, 0, 0}, /* blue_bed */
+    {2225, USE_RESULT_SUCCESS_PREDICTED, 1129, 2225, 0, 0}, /* brown_bed */
+    {2241, USE_RESULT_SUCCESS_PREDICTED, 1129, 2241, 0, 0}, /* green_bed */
+    {2257, USE_RESULT_SUCCESS_PREDICTED, 1129, 2257, 0, 0}, /* red_bed */
+    {2273, USE_RESULT_SUCCESS_PREDICTED, 1129, 2273, 0, 0}, /* black_bed */
+    {2289, USE_RESULT_SUCCESS_PREDICTED, 1129, 2289, 0, 0}, /* straw_bed */
+    {2315, USE_RESULT_SUCCESS_PREDICTED, 1129, 2315, 0, 0}, /* powered_rail */
+    {2339, USE_RESULT_SUCCESS_PREDICTED, 1129, 2339, 0, 0}, /* detector_rail */
+    {2356, USE_RESULT_SUCCESS_PREDICTED, 1129, 2356, 0, 0}, /* sticky_piston */
+    {2362, USE_RESULT_SUCCESS_PREDICTED, 1129, 2362, 0, 0}, /* cobweb */
+    {2363, USE_RESULT_SUCCESS_PREDICTED, 1129, 2363, 0, 0}, /* short_grass */
+    {2364, USE_RESULT_SUCCESS_PREDICTED, 1129, 2364, 0, 0}, /* fern */
+    {2365, USE_RESULT_SUCCESS_PREDICTED, 1129, 2365, 0, 0}, /* dead_bush */
+    {2366, USE_RESULT_SUCCESS_PREDICTED, 1129, 2366, 0, 0}, /* bush */
+    {2367, USE_RESULT_SUCCESS_PREDICTED, 1129, 2367, 0, 0}, /* red_shrub */
+    {2368, USE_RESULT_SUCCESS_PREDICTED, 1129, 2368, 0, 0}, /* short_dry_grass */
+    {2369, USE_RESULT_SUCCESS_PREDICTED, 1129, 2369, 0, 0}, /* tall_dry_grass */
+    {2370, USE_RESULT_SUCCESS_PREDICTED, 1129, 2370, 0, 0}, /* seagrass */
+    {2372, USE_RESULT_SUCCESS_PREDICTED, 1129, 2372, 0, 0}, /* tall_seagrass */
+    {2379, USE_RESULT_SUCCESS_PREDICTED, 1129, 2379, 0, 0}, /* piston */
+    {2387, USE_RESULT_SUCCESS_PREDICTED, 1129, 2387, 0, 0}, /* piston_head */
+    {2409, USE_RESULT_SUCCESS_PREDICTED, 1129, 2409, 0, 0}, /* white_wool */
+    {2410, USE_RESULT_SUCCESS_PREDICTED, 1129, 2410, 0, 0}, /* orange_wool */
+    {2411, USE_RESULT_SUCCESS_PREDICTED, 1129, 2411, 0, 0}, /* magenta_wool */
+    {2412, USE_RESULT_SUCCESS_PREDICTED, 1129, 2412, 0, 0}, /* light_blue_wool */
+    {2413, USE_RESULT_SUCCESS_PREDICTED, 1129, 2413, 0, 0}, /* yellow_wool */
+    {2414, USE_RESULT_SUCCESS_PREDICTED, 1129, 2414, 0, 0}, /* lime_wool */
+    {2415, USE_RESULT_SUCCESS_PREDICTED, 1129, 2415, 0, 0}, /* pink_wool */
+    {2416, USE_RESULT_SUCCESS_PREDICTED, 1129, 2416, 0, 0}, /* gray_wool */
+    {2417, USE_RESULT_SUCCESS_PREDICTED, 1129, 2417, 0, 0}, /* light_gray_wool */
+    {2418, USE_RESULT_SUCCESS_PREDICTED, 1129, 2418, 0, 0}, /* cyan_wool */
+    {2419, USE_RESULT_SUCCESS_PREDICTED, 1129, 2419, 0, 0}, /* purple_wool */
+    {2420, USE_RESULT_SUCCESS_PREDICTED, 1129, 2420, 0, 0}, /* blue_wool */
+    {2421, USE_RESULT_SUCCESS_PREDICTED, 1129, 2421, 0, 0}, /* brown_wool */
+    {2422, USE_RESULT_SUCCESS_PREDICTED, 1129, 2422, 0, 0}, /* green_wool */
+    {2423, USE_RESULT_SUCCESS_PREDICTED, 1129, 2423, 0, 0}, /* red_wool */
+    {2424, USE_RESULT_SUCCESS_PREDICTED, 1129, 2424, 0, 0}, /* black_wool */
+    {2436, USE_RESULT_SUCCESS_PREDICTED, 1129, 2436, 0, 0}, /* white_wool_stairs */
+    {2516, USE_RESULT_SUCCESS_PREDICTED, 1129, 2516, 0, 0}, /* orange_wool_stairs */
+    {2596, USE_RESULT_SUCCESS_PREDICTED, 1129, 2596, 0, 0}, /* magenta_wool_stairs */
+    {2676, USE_RESULT_SUCCESS_PREDICTED, 1129, 2676, 0, 0}, /* light_blue_wool_stairs */
+    {2756, USE_RESULT_SUCCESS_PREDICTED, 1129, 2756, 0, 0}, /* yellow_wool_stairs */
+    {2836, USE_RESULT_SUCCESS_PREDICTED, 1129, 2836, 0, 0}, /* lime_wool_stairs */
+    {2916, USE_RESULT_SUCCESS_PREDICTED, 1129, 2916, 0, 0}, /* pink_wool_stairs */
+    {2996, USE_RESULT_SUCCESS_PREDICTED, 1129, 2996, 0, 0}, /* gray_wool_stairs */
+    {3076, USE_RESULT_SUCCESS_PREDICTED, 1129, 3076, 0, 0}, /* light_gray_wool_stairs */
+    {3156, USE_RESULT_SUCCESS_PREDICTED, 1129, 3156, 0, 0}, /* cyan_wool_stairs */
+    {3236, USE_RESULT_SUCCESS_PREDICTED, 1129, 3236, 0, 0}, /* purple_wool_stairs */
+    {3316, USE_RESULT_SUCCESS_PREDICTED, 1129, 3316, 0, 0}, /* blue_wool_stairs */
+    {3396, USE_RESULT_SUCCESS_PREDICTED, 1129, 3396, 0, 0}, /* brown_wool_stairs */
+    {3476, USE_RESULT_SUCCESS_PREDICTED, 1129, 3476, 0, 0}, /* green_wool_stairs */
+    {3556, USE_RESULT_SUCCESS_PREDICTED, 1129, 3556, 0, 0}, /* red_wool_stairs */
+    {3636, USE_RESULT_SUCCESS_PREDICTED, 1129, 3636, 0, 0}, /* black_wool_stairs */
+    {3708, USE_RESULT_SUCCESS_PREDICTED, 1129, 3708, 0, 0}, /* white_wool_slab */
+    {3714, USE_RESULT_SUCCESS_PREDICTED, 1129, 3714, 0, 0}, /* orange_wool_slab */
+    {3720, USE_RESULT_SUCCESS_PREDICTED, 1129, 3720, 0, 0}, /* magenta_wool_slab */
+    {3726, USE_RESULT_SUCCESS_PREDICTED, 1129, 3726, 0, 0}, /* light_blue_wool_slab */
+    {3732, USE_RESULT_SUCCESS_PREDICTED, 1129, 3732, 0, 0}, /* yellow_wool_slab */
+    {3738, USE_RESULT_SUCCESS_PREDICTED, 1129, 3738, 0, 0}, /* lime_wool_slab */
+    {3744, USE_RESULT_SUCCESS_PREDICTED, 1129, 3744, 0, 0}, /* pink_wool_slab */
+    {3750, USE_RESULT_SUCCESS_PREDICTED, 1129, 3750, 0, 0}, /* gray_wool_slab */
+    {3756, USE_RESULT_SUCCESS_PREDICTED, 1129, 3756, 0, 0}, /* light_gray_wool_slab */
+    {3762, USE_RESULT_SUCCESS_PREDICTED, 1129, 3762, 0, 0}, /* cyan_wool_slab */
+    {3768, USE_RESULT_SUCCESS_PREDICTED, 1129, 3768, 0, 0}, /* purple_wool_slab */
+    {3774, USE_RESULT_SUCCESS_PREDICTED, 1129, 3774, 0, 0}, /* blue_wool_slab */
+    {3780, USE_RESULT_SUCCESS_PREDICTED, 1129, 3780, 0, 0}, /* brown_wool_slab */
+    {3786, USE_RESULT_SUCCESS_PREDICTED, 1129, 3786, 0, 0}, /* green_wool_slab */
+    {3792, USE_RESULT_SUCCESS_PREDICTED, 1129, 3792, 0, 0}, /* red_wool_slab */
+    {3798, USE_RESULT_SUCCESS_PREDICTED, 1129, 3798, 0, 0}, /* black_wool_slab */
+    {3801, USE_RESULT_SUCCESS_PREDICTED, 1129, 3801, 0, 0}, /* moving_piston */
+    {3813, USE_RESULT_SUCCESS_PREDICTED, 1129, 3813, 0, 0}, /* dandelion */
+    {3814, USE_RESULT_SUCCESS_PREDICTED, 1129, 3814, 0, 0}, /* golden_dandelion */
+    {3815, USE_RESULT_SUCCESS_PREDICTED, 1129, 3815, 0, 0}, /* torchflower */
+    {3816, USE_RESULT_SUCCESS_PREDICTED, 1129, 3816, 0, 0}, /* poppy */
+    {3817, USE_RESULT_SUCCESS_PREDICTED, 1129, 3817, 0, 0}, /* blue_orchid */
+    {3818, USE_RESULT_SUCCESS_PREDICTED, 1129, 3818, 0, 0}, /* allium */
+    {3819, USE_RESULT_SUCCESS_PREDICTED, 1129, 3819, 0, 0}, /* azure_bluet */
+    {3820, USE_RESULT_SUCCESS_PREDICTED, 1129, 3820, 0, 0}, /* red_tulip */
+    {3821, USE_RESULT_SUCCESS_PREDICTED, 1129, 3821, 0, 0}, /* orange_tulip */
+    {3822, USE_RESULT_SUCCESS_PREDICTED, 1129, 3822, 0, 0}, /* white_tulip */
+    {3823, USE_RESULT_SUCCESS_PREDICTED, 1129, 3823, 0, 0}, /* pink_tulip */
+    {3824, USE_RESULT_SUCCESS_PREDICTED, 1129, 3824, 0, 0}, /* oxeye_daisy */
+    {3825, USE_RESULT_SUCCESS_PREDICTED, 1129, 3825, 0, 0}, /* cornflower */
+    {3826, USE_RESULT_SUCCESS_PREDICTED, 1129, 3826, 0, 0}, /* wither_rose */
+    {3827, USE_RESULT_SUCCESS_PREDICTED, 1129, 3827, 0, 0}, /* lily_of_the_valley */
+    {3828, USE_RESULT_SUCCESS_PREDICTED, 1129, 3828, 0, 0}, /* brown_mushroom */
+    {3829, USE_RESULT_SUCCESS_PREDICTED, 1129, 3829, 0, 0}, /* red_mushroom */
+    {3830, USE_RESULT_SUCCESS_PREDICTED, 1129, 3830, 0, 0}, /* gold_block */
+    {3831, USE_RESULT_SUCCESS_PREDICTED, 1129, 3831, 0, 0}, /* iron_block */
+    {3832, USE_RESULT_SUCCESS_PREDICTED, 1129, 3832, 0, 0}, /* bricks */
+    {3834, USE_RESULT_SUCCESS_PREDICTED, 1129, 3834, 0, 0}, /* tnt */
+    {3835, USE_RESULT_SUCCESS_PREDICTED, 1129, 3835, 0, 0}, /* bookshelf */
+    {3899, USE_RESULT_SUCCESS_PREDICTED, 1129, 3899, 0, 0}, /* chiseled_bookshelf */
+    {4101, USE_RESULT_SUCCESS_PREDICTED, 1129, 4101, 0, 0}, /* acacia_shelf */
+    {4165, USE_RESULT_SUCCESS_PREDICTED, 1129, 4165, 0, 0}, /* bamboo_shelf */
+    {4229, USE_RESULT_SUCCESS_PREDICTED, 1129, 4229, 0, 0}, /* birch_shelf */
+    {4293, USE_RESULT_SUCCESS_PREDICTED, 1129, 4293, 0, 0}, /* cherry_shelf */
+    {4357, USE_RESULT_SUCCESS_PREDICTED, 1129, 4357, 0, 0}, /* crimson_shelf */
+    {4421, USE_RESULT_SUCCESS_PREDICTED, 1129, 4421, 0, 0}, /* dark_oak_shelf */
+    {4485, USE_RESULT_SUCCESS_PREDICTED, 1129, 4485, 0, 0}, /* jungle_shelf */
+    {4549, USE_RESULT_SUCCESS_PREDICTED, 1129, 4549, 0, 0}, /* mangrove_shelf */
+    {4613, USE_RESULT_SUCCESS_PREDICTED, 1129, 4613, 0, 0}, /* oak_shelf */
+    {4677, USE_RESULT_SUCCESS_PREDICTED, 1129, 4677, 0, 0}, /* pale_oak_shelf */
+    {4741, USE_RESULT_SUCCESS_PREDICTED, 1129, 4741, 0, 0}, /* poplar_shelf */
+    {4805, USE_RESULT_SUCCESS_PREDICTED, 1129, 4805, 0, 0}, /* spruce_shelf */
+    {4869, USE_RESULT_SUCCESS_PREDICTED, 1129, 4869, 0, 0}, /* warped_shelf */
+    {4924, USE_RESULT_SUCCESS_PREDICTED, 1129, 4924, 0, 0}, /* mossy_cobblestone */
+    {4925, USE_RESULT_SUCCESS_PREDICTED, 1129, 4925, 0, 0}, /* obsidian */
+    {4926, USE_RESULT_SUCCESS_PREDICTED, 1129, 4926, 0, 0}, /* torch */
+    {4927, USE_RESULT_SUCCESS_PREDICTED, 1129, 4927, 0, 0}, /* wall_torch */
+    {4962, USE_RESULT_SUCCESS_PREDICTED, 1129, 4962, 0, 0}, /* fire */
+    {5443, USE_RESULT_SUCCESS_PREDICTED, 1129, 5443, 0, 0}, /* soul_fire */
+    {5444, USE_RESULT_SUCCESS_PREDICTED, 1129, 5444, 0, 0}, /* spawner */
+    {5452, USE_RESULT_SUCCESS_PREDICTED, 1129, 5452, 0, 0}, /* creaking_heart */
+    {5474, USE_RESULT_SUCCESS_PREDICTED, 1129, 5474, 0, 0}, /* oak_stairs */
+    {5544, USE_RESULT_SUCCESS_PREDICTED, 1129, 5544, 0, 0}, /* chest */
+    {6727, USE_RESULT_SUCCESS_PREDICTED, 1129, 6727, 0, 0}, /* redstone_wire */
+    {6863, USE_RESULT_SUCCESS_PREDICTED, 1129, 6863, 0, 0}, /* diamond_ore */
+    {6864, USE_RESULT_SUCCESS_PREDICTED, 1129, 6864, 0, 0}, /* deepslate_diamond_ore */
+    {6865, USE_RESULT_SUCCESS_PREDICTED, 1129, 6865, 0, 0}, /* diamond_block */
+    {6866, USE_RESULT_SUCCESS_PREDICTED, 1129, 6866, 0, 0}, /* crafting_table */
+    {6867, USE_RESULT_SUCCESS_PREDICTED, 1129, 6867, 0, 0}, /* wheat */
+    {6875, USE_RESULT_SUCCESS_PREDICTED, 1129, 6875, 0, 0}, /* farmland */
+    {6884, USE_RESULT_SUCCESS_PREDICTED, 1129, 6884, 0, 0}, /* furnace */
+    {6908, USE_RESULT_SUCCESS_PREDICTED, 1129, 6908, 0, 0}, /* oak_sign */
+    {6940, USE_RESULT_SUCCESS_PREDICTED, 1129, 6940, 0, 0}, /* spruce_sign */
+    {6972, USE_RESULT_SUCCESS_PREDICTED, 1129, 6972, 0, 0}, /* birch_sign */
+    {7004, USE_RESULT_SUCCESS_PREDICTED, 1129, 7004, 0, 0}, /* acacia_sign */
+    {7036, USE_RESULT_SUCCESS_PREDICTED, 1129, 7036, 0, 0}, /* cherry_sign */
+    {7068, USE_RESULT_SUCCESS_PREDICTED, 1129, 7068, 0, 0}, /* jungle_sign */
+    {7100, USE_RESULT_SUCCESS_PREDICTED, 1129, 7100, 0, 0}, /* dark_oak_sign */
+    {7132, USE_RESULT_SUCCESS_PREDICTED, 1129, 7132, 0, 0}, /* pale_oak_sign */
+    {7164, USE_RESULT_SUCCESS_PREDICTED, 1129, 7164, 0, 0}, /* mangrove_sign */
+    {7196, USE_RESULT_SUCCESS_PREDICTED, 1129, 7196, 0, 0}, /* poplar_sign */
+    {7228, USE_RESULT_SUCCESS_PREDICTED, 1129, 7228, 0, 0}, /* bamboo_sign */
+    {7254, USE_RESULT_SUCCESS_PREDICTED, 1129, 7254, 0, 0}, /* oak_door */
+    {7308, USE_RESULT_SUCCESS_PREDICTED, 1129, 7308, 0, 0}, /* ladder */
+    {7316, USE_RESULT_SUCCESS_PREDICTED, 1129, 7316, 0, 0}, /* rail */
+    {7346, USE_RESULT_SUCCESS_PREDICTED, 1129, 7346, 0, 0}, /* cobblestone_stairs */
+    {7416, USE_RESULT_SUCCESS_PREDICTED, 1129, 7416, 0, 0}, /* oak_wall_sign */
+    {7424, USE_RESULT_SUCCESS_PREDICTED, 1129, 7424, 0, 0}, /* spruce_wall_sign */
+    {7432, USE_RESULT_SUCCESS_PREDICTED, 1129, 7432, 0, 0}, /* birch_wall_sign */
+    {7440, USE_RESULT_SUCCESS_PREDICTED, 1129, 7440, 0, 0}, /* acacia_wall_sign */
+    {7448, USE_RESULT_SUCCESS_PREDICTED, 1129, 7448, 0, 0}, /* cherry_wall_sign */
+    {7456, USE_RESULT_SUCCESS_PREDICTED, 1129, 7456, 0, 0}, /* jungle_wall_sign */
+    {7464, USE_RESULT_SUCCESS_PREDICTED, 1129, 7464, 0, 0}, /* dark_oak_wall_sign */
+    {7472, USE_RESULT_SUCCESS_PREDICTED, 1129, 7472, 0, 0}, /* pale_oak_wall_sign */
+    {7480, USE_RESULT_SUCCESS_PREDICTED, 1129, 7480, 0, 0}, /* mangrove_wall_sign */
+    {7488, USE_RESULT_SUCCESS_PREDICTED, 1129, 7488, 0, 0}, /* poplar_wall_sign */
+    {7496, USE_RESULT_SUCCESS_PREDICTED, 1129, 7496, 0, 0}, /* bamboo_wall_sign */
+    {7552, USE_RESULT_SUCCESS_PREDICTED, 1129, 7552, 0, 0}, /* oak_hanging_sign */
+    {7616, USE_RESULT_SUCCESS_PREDICTED, 1129, 7616, 0, 0}, /* spruce_hanging_sign */
+    {7680, USE_RESULT_SUCCESS_PREDICTED, 1129, 7680, 0, 0}, /* birch_hanging_sign */
+    {7744, USE_RESULT_SUCCESS_PREDICTED, 1129, 7744, 0, 0}, /* acacia_hanging_sign */
+    {7808, USE_RESULT_SUCCESS_PREDICTED, 1129, 7808, 0, 0}, /* cherry_hanging_sign */
+    {7872, USE_RESULT_SUCCESS_PREDICTED, 1129, 7872, 0, 0}, /* jungle_hanging_sign */
+    {7936, USE_RESULT_SUCCESS_PREDICTED, 1129, 7936, 0, 0}, /* dark_oak_hanging_sign */
+    {8000, USE_RESULT_SUCCESS_PREDICTED, 1129, 8000, 0, 0}, /* pale_oak_hanging_sign */
+    {8064, USE_RESULT_SUCCESS_PREDICTED, 1129, 8064, 0, 0}, /* crimson_hanging_sign */
+    {8128, USE_RESULT_SUCCESS_PREDICTED, 1129, 8128, 0, 0}, /* warped_hanging_sign */
+    {8192, USE_RESULT_SUCCESS_PREDICTED, 1129, 8192, 0, 0}, /* mangrove_hanging_sign */
+    {8256, USE_RESULT_SUCCESS_PREDICTED, 1129, 8256, 0, 0}, /* poplar_hanging_sign */
+    {8320, USE_RESULT_SUCCESS_PREDICTED, 1129, 8320, 0, 0}, /* bamboo_hanging_sign */
+    {8336, USE_RESULT_SUCCESS_PREDICTED, 1129, 8336, 0, 0}, /* oak_wall_hanging_sign */
+    {8344, USE_RESULT_SUCCESS_PREDICTED, 1129, 8344, 0, 0}, /* spruce_wall_hanging_sign */
+    {8352, USE_RESULT_SUCCESS_PREDICTED, 1129, 8352, 0, 0}, /* birch_wall_hanging_sign */
+    {8360, USE_RESULT_SUCCESS_PREDICTED, 1129, 8360, 0, 0}, /* acacia_wall_hanging_sign */
+    {8368, USE_RESULT_SUCCESS_PREDICTED, 1129, 8368, 0, 0}, /* cherry_wall_hanging_sign */
+    {8376, USE_RESULT_SUCCESS_PREDICTED, 1129, 8376, 0, 0}, /* jungle_wall_hanging_sign */
+    {8384, USE_RESULT_SUCCESS_PREDICTED, 1129, 8384, 0, 0}, /* dark_oak_wall_hanging_sign */
+    {8392, USE_RESULT_SUCCESS_PREDICTED, 1129, 8392, 0, 0}, /* pale_oak_wall_hanging_sign */
+    {8400, USE_RESULT_SUCCESS_PREDICTED, 1129, 8400, 0, 0}, /* mangrove_wall_hanging_sign */
+    {8408, USE_RESULT_SUCCESS_PREDICTED, 1129, 8408, 0, 0}, /* poplar_wall_hanging_sign */
+    {8416, USE_RESULT_SUCCESS_PREDICTED, 1129, 8416, 0, 0}, /* crimson_wall_hanging_sign */
+    {8424, USE_RESULT_SUCCESS_PREDICTED, 1129, 8424, 0, 0}, /* warped_wall_hanging_sign */
+    {8432, USE_RESULT_SUCCESS_PREDICTED, 1129, 8432, 0, 0}, /* bamboo_wall_hanging_sign */
+    {8448, USE_RESULT_SUCCESS_PREDICTED, 1129, 8448, 0, 0}, /* lever */
+    {8464, USE_RESULT_SUCCESS_PREDICTED, 1129, 8464, 0, 0}, /* stone_pressure_plate */
+    {8476, USE_RESULT_SUCCESS_PREDICTED, 1129, 8476, 0, 0}, /* iron_door */
+    {8530, USE_RESULT_SUCCESS_PREDICTED, 1129, 8530, 0, 0}, /* oak_pressure_plate */
+    {8532, USE_RESULT_SUCCESS_PREDICTED, 1129, 8532, 0, 0}, /* spruce_pressure_plate */
+    {8534, USE_RESULT_SUCCESS_PREDICTED, 1129, 8534, 0, 0}, /* birch_pressure_plate */
+    {8536, USE_RESULT_SUCCESS_PREDICTED, 1129, 8536, 0, 0}, /* jungle_pressure_plate */
+    {8538, USE_RESULT_SUCCESS_PREDICTED, 1129, 8538, 0, 0}, /* acacia_pressure_plate */
+    {8540, USE_RESULT_SUCCESS_PREDICTED, 1129, 8540, 0, 0}, /* cherry_pressure_plate */
+    {8542, USE_RESULT_SUCCESS_PREDICTED, 1129, 8542, 0, 0}, /* dark_oak_pressure_plate */
+    {8544, USE_RESULT_SUCCESS_PREDICTED, 1129, 8544, 0, 0}, /* pale_oak_pressure_plate */
+    {8546, USE_RESULT_SUCCESS_PREDICTED, 1129, 8546, 0, 0}, /* mangrove_pressure_plate */
+    {8548, USE_RESULT_SUCCESS_PREDICTED, 1129, 8548, 0, 0}, /* poplar_pressure_plate */
+    {8550, USE_RESULT_SUCCESS_PREDICTED, 1129, 8550, 0, 0}, /* bamboo_pressure_plate */
+    {8552, USE_RESULT_SUCCESS_PREDICTED, 1129, 8552, 0, 0}, /* redstone_ore */
+    {8554, USE_RESULT_SUCCESS_PREDICTED, 1129, 8554, 0, 0}, /* deepslate_redstone_ore */
+    {8555, USE_RESULT_SUCCESS_PREDICTED, 1129, 8555, 0, 0}, /* redstone_torch */
+    {8557, USE_RESULT_SUCCESS_PREDICTED, 1129, 8557, 0, 0}, /* redstone_wall_torch */
+    {8574, USE_RESULT_SUCCESS_PREDICTED, 1129, 8574, 0, 0}, /* stone_button */
+    {8589, USE_RESULT_SUCCESS_PREDICTED, 1129, 8589, 0, 0}, /* snow */
+    {8597, USE_RESULT_SUCCESS_PREDICTED, 1129, 8597, 0, 0}, /* ice */
+    {8598, USE_RESULT_SUCCESS_PREDICTED, 1129, 8598, 0, 0}, /* snow_block */
+    {8599, USE_RESULT_SUCCESS_PREDICTED, 1129, 8599, 0, 0}, /* cactus */
+    {8615, USE_RESULT_SUCCESS_PREDICTED, 1129, 8615, 0, 0}, /* cactus_flower */
+    {8616, USE_RESULT_SUCCESS_PREDICTED, 1129, 8616, 0, 0}, /* clay */
+    {8617, USE_RESULT_SUCCESS_PREDICTED, 1129, 8617, 0, 0}, /* sugar_cane */
+    {8634, USE_RESULT_SUCCESS_PREDICTED, 1129, 8634, 0, 0}, /* jukebox */
+    {8666, USE_RESULT_SUCCESS_PREDICTED, 1129, 8666, 0, 0}, /* oak_fence */
+    {8667, USE_RESULT_SUCCESS_PREDICTED, 1129, 8667, 0, 0}, /* netherrack */
+    {8668, USE_RESULT_SUCCESS_PREDICTED, 1129, 8668, 0, 0}, /* soul_sand */
+    {8669, USE_RESULT_SUCCESS_PREDICTED, 1129, 8669, 0, 0}, /* soul_soil */
+    {8671, USE_RESULT_SUCCESS_PREDICTED, 1129, 8671, 0, 0}, /* basalt */
+    {8674, USE_RESULT_SUCCESS_PREDICTED, 1129, 8674, 0, 0}, /* polished_basalt */
+    {8676, USE_RESULT_SUCCESS_PREDICTED, 1129, 8676, 0, 0}, /* soul_torch */
+    {8677, USE_RESULT_SUCCESS_PREDICTED, 1129, 8677, 0, 0}, /* soul_wall_torch */
+    {8681, USE_RESULT_SUCCESS_PREDICTED, 1129, 8681, 0, 0}, /* copper_torch */
+    {8682, USE_RESULT_SUCCESS_PREDICTED, 1129, 8682, 0, 0}, /* copper_wall_torch */
+    {8686, USE_RESULT_SUCCESS_PREDICTED, 1129, 8686, 0, 0}, /* glowstone */
+    {8687, USE_RESULT_SUCCESS_PREDICTED, 1129, 8687, 0, 0}, /* nether_portal */
+    {8689, USE_RESULT_SUCCESS_PREDICTED, 1129, 8689, 0, 0}, /* carved_pumpkin */
+    {8693, USE_RESULT_SUCCESS_PREDICTED, 1129, 8693, 0, 0}, /* jack_o_lantern */
+    {8697, USE_RESULT_SUCCESS_PREDICTED, 1129, 8697, 0, 0}, /* cake */
+    {8707, USE_RESULT_SUCCESS_PREDICTED, 1129, 8707, 0, 0}, /* repeater */
+    {8768, USE_RESULT_SUCCESS_PREDICTED, 1129, 8768, 0, 0}, /* white_stained_glass */
+    {8769, USE_RESULT_SUCCESS_PREDICTED, 1129, 8769, 0, 0}, /* orange_stained_glass */
+    {8770, USE_RESULT_SUCCESS_PREDICTED, 1129, 8770, 0, 0}, /* magenta_stained_glass */
+    {8771, USE_RESULT_SUCCESS_PREDICTED, 1129, 8771, 0, 0}, /* light_blue_stained_glass */
+    {8772, USE_RESULT_SUCCESS_PREDICTED, 1129, 8772, 0, 0}, /* yellow_stained_glass */
+    {8773, USE_RESULT_SUCCESS_PREDICTED, 1129, 8773, 0, 0}, /* lime_stained_glass */
+    {8774, USE_RESULT_SUCCESS_PREDICTED, 1129, 8774, 0, 0}, /* pink_stained_glass */
+    {8775, USE_RESULT_SUCCESS_PREDICTED, 1129, 8775, 0, 0}, /* gray_stained_glass */
+    {8776, USE_RESULT_SUCCESS_PREDICTED, 1129, 8776, 0, 0}, /* light_gray_stained_glass */
+    {8777, USE_RESULT_SUCCESS_PREDICTED, 1129, 8777, 0, 0}, /* cyan_stained_glass */
+    {8778, USE_RESULT_SUCCESS_PREDICTED, 1129, 8778, 0, 0}, /* purple_stained_glass */
+    {8779, USE_RESULT_SUCCESS_PREDICTED, 1129, 8779, 0, 0}, /* blue_stained_glass */
+    {8780, USE_RESULT_SUCCESS_PREDICTED, 1129, 8780, 0, 0}, /* brown_stained_glass */
+    {8781, USE_RESULT_SUCCESS_PREDICTED, 1129, 8781, 0, 0}, /* green_stained_glass */
+    {8782, USE_RESULT_SUCCESS_PREDICTED, 1129, 8782, 0, 0}, /* red_stained_glass */
+    {8783, USE_RESULT_SUCCESS_PREDICTED, 1129, 8783, 0, 0}, /* black_stained_glass */
+    {8799, USE_RESULT_SUCCESS_PREDICTED, 1129, 8799, 0, 0}, /* oak_trapdoor */
+    {8863, USE_RESULT_SUCCESS_PREDICTED, 1129, 8863, 0, 0}, /* spruce_trapdoor */
+    {8927, USE_RESULT_SUCCESS_PREDICTED, 1129, 8927, 0, 0}, /* birch_trapdoor */
+    {8991, USE_RESULT_SUCCESS_PREDICTED, 1129, 8991, 0, 0}, /* jungle_trapdoor */
+    {9055, USE_RESULT_SUCCESS_PREDICTED, 1129, 9055, 0, 0}, /* acacia_trapdoor */
+    {9119, USE_RESULT_SUCCESS_PREDICTED, 1129, 9119, 0, 0}, /* cherry_trapdoor */
+    {9183, USE_RESULT_SUCCESS_PREDICTED, 1129, 9183, 0, 0}, /* dark_oak_trapdoor */
+    {9247, USE_RESULT_SUCCESS_PREDICTED, 1129, 9247, 0, 0}, /* pale_oak_trapdoor */
+    {9311, USE_RESULT_SUCCESS_PREDICTED, 1129, 9311, 0, 0}, /* mangrove_trapdoor */
+    {9375, USE_RESULT_SUCCESS_PREDICTED, 1129, 9375, 0, 0}, /* poplar_trapdoor */
+    {9439, USE_RESULT_SUCCESS_PREDICTED, 1129, 9439, 0, 0}, /* bamboo_trapdoor */
+    {9488, USE_RESULT_SUCCESS_PREDICTED, 1129, 9488, 0, 0}, /* stone_bricks */
+    {9489, USE_RESULT_SUCCESS_PREDICTED, 1129, 9489, 0, 0}, /* mossy_stone_bricks */
+    {9490, USE_RESULT_SUCCESS_PREDICTED, 1129, 9490, 0, 0}, /* cracked_stone_bricks */
+    {9491, USE_RESULT_SUCCESS_PREDICTED, 1129, 9491, 0, 0}, /* chiseled_stone_bricks */
+    {9492, USE_RESULT_SUCCESS_PREDICTED, 1129, 9492, 0, 0}, /* packed_mud */
+    {9493, USE_RESULT_SUCCESS_PREDICTED, 1129, 9493, 0, 0}, /* mud_bricks */
+    {9494, USE_RESULT_SUCCESS_PREDICTED, 1129, 9494, 0, 0}, /* infested_stone */
+    {9495, USE_RESULT_SUCCESS_PREDICTED, 1129, 9495, 0, 0}, /* infested_cobblestone */
+    {9496, USE_RESULT_SUCCESS_PREDICTED, 1129, 9496, 0, 0}, /* infested_stone_bricks */
+    {9497, USE_RESULT_SUCCESS_PREDICTED, 1129, 9497, 0, 0}, /* infested_mossy_stone_bricks */
+    {9498, USE_RESULT_SUCCESS_PREDICTED, 1129, 9498, 0, 0}, /* infested_cracked_stone_bricks */
+    {9499, USE_RESULT_SUCCESS_PREDICTED, 1129, 9499, 0, 0}, /* infested_chiseled_stone_bricks */
+    {9500, USE_RESULT_SUCCESS_PREDICTED, 1129, 9500, 0, 0}, /* brown_mushroom_block */
+    {9564, USE_RESULT_SUCCESS_PREDICTED, 1129, 9564, 0, 0}, /* red_mushroom_block */
+    {9628, USE_RESULT_SUCCESS_PREDICTED, 1129, 9628, 0, 0}, /* mushroom_stem */
+    {9723, USE_RESULT_SUCCESS_PREDICTED, 1129, 9723, 0, 0}, /* iron_bars */
+    {9755, USE_RESULT_SUCCESS_PREDICTED, 1129, 9755, 0, 0}, /* copper_bars */
+    {9787, USE_RESULT_SUCCESS_PREDICTED, 1129, 9787, 0, 0}, /* exposed_copper_bars */
+    {9819, USE_RESULT_SUCCESS_PREDICTED, 1129, 9819, 0, 0}, /* weathered_copper_bars */
+    {9851, USE_RESULT_SUCCESS_PREDICTED, 1129, 9851, 0, 0}, /* oxidized_copper_bars */
+    {9883, USE_RESULT_SUCCESS_PREDICTED, 1129, 9883, 0, 0}, /* waxed_copper_bars */
+    {9915, USE_RESULT_SUCCESS_PREDICTED, 1129, 9915, 0, 0}, /* waxed_exposed_copper_bars */
+    {9947, USE_RESULT_SUCCESS_PREDICTED, 1129, 9947, 0, 0}, /* waxed_weathered_copper_bars */
+    {9979, USE_RESULT_SUCCESS_PREDICTED, 1129, 9979, 0, 0}, /* waxed_oxidized_copper_bars */
+    {9983, USE_RESULT_SUCCESS_PREDICTED, 1129, 9983, 0, 0}, /* iron_chain */
+    {9989, USE_RESULT_SUCCESS_PREDICTED, 1129, 9989, 0, 0}, /* copper_chain */
+    {9995, USE_RESULT_SUCCESS_PREDICTED, 1129, 9995, 0, 0}, /* exposed_copper_chain */
+    {10001, USE_RESULT_SUCCESS_PREDICTED, 1129, 10001, 0, 0}, /* weathered_copper_chain */
+    {10007, USE_RESULT_SUCCESS_PREDICTED, 1129, 10007, 0, 0}, /* oxidized_copper_chain */
+    {10013, USE_RESULT_SUCCESS_PREDICTED, 1129, 10013, 0, 0}, /* waxed_copper_chain */
+    {10019, USE_RESULT_SUCCESS_PREDICTED, 1129, 10019, 0, 0}, /* waxed_exposed_copper_chain */
+    {10025, USE_RESULT_SUCCESS_PREDICTED, 1129, 10025, 0, 0}, /* waxed_weathered_copper_chain */
+    {10031, USE_RESULT_SUCCESS_PREDICTED, 1129, 10031, 0, 0}, /* waxed_oxidized_copper_chain */
+    {10065, USE_RESULT_SUCCESS_PREDICTED, 1129, 10065, 0, 0}, /* glass_pane */
+    {10066, USE_RESULT_SUCCESS_PREDICTED, 1129, 10066, 0, 0}, /* pumpkin */
+    {10067, USE_RESULT_SUCCESS_PREDICTED, 1129, 10067, 0, 0}, /* melon */
+    {10068, USE_RESULT_SUCCESS_PREDICTED, 1129, 10068, 0, 0}, /* attached_pumpkin_stem */
+    {10072, USE_RESULT_SUCCESS_PREDICTED, 1129, 10072, 0, 0}, /* attached_melon_stem */
+    {10076, USE_RESULT_SUCCESS_PREDICTED, 1129, 10076, 0, 0}, /* pumpkin_stem */
+    {10084, USE_RESULT_SUCCESS_PREDICTED, 1129, 10084, 0, 0}, /* melon_stem */
+    {10123, USE_RESULT_SUCCESS_PREDICTED, 1129, 10123, 0, 0}, /* vine */
+    {10251, USE_RESULT_SUCCESS_PREDICTED, 1129, 10251, 0, 0}, /* glow_lichen */
+    {10379, USE_RESULT_SUCCESS_PREDICTED, 1129, 10379, 0, 0}, /* resin_clump */
+    {10387, USE_RESULT_SUCCESS_PREDICTED, 1129, 10387, 0, 0}, /* oak_fence_gate */
+    {10423, USE_RESULT_SUCCESS_PREDICTED, 1129, 10423, 0, 0}, /* brick_stairs */
+    {10503, USE_RESULT_SUCCESS_PREDICTED, 1129, 10503, 0, 0}, /* stone_brick_stairs */
+    {10583, USE_RESULT_SUCCESS_PREDICTED, 1129, 10583, 0, 0}, /* mud_brick_stairs */
+    {10653, USE_RESULT_SUCCESS_PREDICTED, 1129, 10653, 0, 0}, /* mycelium */
+    {10654, USE_RESULT_SUCCESS_PREDICTED, 1129, 10654, 0, 0}, /* lily_pad */
+    {10655, USE_RESULT_SUCCESS_PREDICTED, 1129, 10655, 0, 0}, /* resin_block */
+    {10656, USE_RESULT_SUCCESS_PREDICTED, 1129, 10656, 0, 0}, /* resin_bricks */
+    {10668, USE_RESULT_SUCCESS_PREDICTED, 1129, 10668, 0, 0}, /* resin_brick_stairs */
+    {10740, USE_RESULT_SUCCESS_PREDICTED, 1129, 10740, 0, 0}, /* resin_brick_slab */
+    {10746, USE_RESULT_SUCCESS_PREDICTED, 1129, 10746, 0, 0}, /* resin_brick_wall */
+    {11067, USE_RESULT_SUCCESS_PREDICTED, 1129, 11067, 0, 0}, /* chiseled_resin_bricks */
+    {11068, USE_RESULT_SUCCESS_PREDICTED, 1129, 11068, 0, 0}, /* nether_bricks */
+    {11100, USE_RESULT_SUCCESS_PREDICTED, 1129, 11100, 0, 0}, /* nether_brick_fence */
+    {11112, USE_RESULT_SUCCESS_PREDICTED, 1129, 11112, 0, 0}, /* nether_brick_stairs */
+    {11181, USE_RESULT_SUCCESS_PREDICTED, 1129, 11181, 0, 0}, /* nether_wart */
+    {11185, USE_RESULT_SUCCESS_PREDICTED, 1129, 11185, 0, 0}, /* enchanting_table */
+    {11193, USE_RESULT_SUCCESS_PREDICTED, 1129, 11193, 0, 0}, /* brewing_stand */
+    {11194, USE_RESULT_SUCCESS_PREDICTED, 1129, 11194, 0, 0}, /* cauldron */
+    {11195, USE_RESULT_SUCCESS_PREDICTED, 1129, 11195, 0, 0}, /* water_cauldron */
+    {11198, USE_RESULT_SUCCESS_PREDICTED, 1129, 11198, 0, 0}, /* lava_cauldron */
+    {11199, USE_RESULT_SUCCESS_PREDICTED, 1129, 11199, 0, 0}, /* powder_snow_cauldron */
+    {11202, USE_RESULT_SUCCESS_PREDICTED, 1129, 11202, 0, 0}, /* end_portal */
+    {11207, USE_RESULT_SUCCESS_PREDICTED, 1129, 11207, 0, 0}, /* end_portal_frame */
+    {11211, USE_RESULT_SUCCESS_PREDICTED, 1129, 11211, 0, 0}, /* end_stone */
+    {11212, USE_RESULT_SUCCESS_PREDICTED, 1129, 11212, 0, 0}, /* dragon_egg */
+    {11214, USE_RESULT_SUCCESS_PREDICTED, 1129, 11214, 0, 0}, /* redstone_lamp */
+    {11215, USE_RESULT_SUCCESS_PREDICTED, 1129, 11215, 0, 0}, /* cocoa */
+    {11227, USE_RESULT_SUCCESS_PREDICTED, 1129, 11227, 0, 0}, /* shelf_mushroom */
+    {11246, USE_RESULT_SUCCESS_PREDICTED, 1129, 11246, 0, 0}, /* sandstone_stairs */
+    {11315, USE_RESULT_SUCCESS_PREDICTED, 1129, 11315, 0, 0}, /* emerald_ore */
+    {11316, USE_RESULT_SUCCESS_PREDICTED, 1129, 11316, 0, 0}, /* deepslate_emerald_ore */
+    {11318, USE_RESULT_SUCCESS_PREDICTED, 1129, 11318, 0, 0}, /* ender_chest */
+    {11334, USE_RESULT_SUCCESS_PREDICTED, 1129, 11334, 0, 0}, /* tripwire_hook */
+    {11468, USE_RESULT_SUCCESS_PREDICTED, 1129, 11468, 0, 0}, /* tripwire */
+    {11469, USE_RESULT_SUCCESS_PREDICTED, 1129, 11469, 0, 0}, /* emerald_block */
+    {11481, USE_RESULT_SUCCESS_PREDICTED, 1129, 11481, 0, 0}, /* spruce_stairs */
+    {11561, USE_RESULT_SUCCESS_PREDICTED, 1129, 11561, 0, 0}, /* birch_stairs */
+    {11641, USE_RESULT_SUCCESS_PREDICTED, 1129, 11641, 0, 0}, /* jungle_stairs */
+    {11716, USE_RESULT_SUCCESS_PREDICTED, 1129, 11716, 0, 0}, /* command_block */
+    {11722, USE_RESULT_SUCCESS_PREDICTED, 1129, 11722, 0, 0}, /* beacon */
+    {11726, USE_RESULT_SUCCESS_PREDICTED, 1129, 11726, 0, 0}, /* cobblestone_wall */
+    {12050, USE_RESULT_SUCCESS_PREDICTED, 1129, 12050, 0, 0}, /* mossy_cobblestone_wall */
+    {12371, USE_RESULT_SUCCESS_PREDICTED, 1129, 12371, 0, 0}, /* flower_pot */
+    {12372, USE_RESULT_SUCCESS_PREDICTED, 1129, 12372, 0, 0}, /* potted_torchflower */
+    {12373, USE_RESULT_SUCCESS_PREDICTED, 1129, 12373, 0, 0}, /* potted_oak_sapling */
+    {12374, USE_RESULT_SUCCESS_PREDICTED, 1129, 12374, 0, 0}, /* potted_spruce_sapling */
+    {12375, USE_RESULT_SUCCESS_PREDICTED, 1129, 12375, 0, 0}, /* potted_birch_sapling */
+    {12376, USE_RESULT_SUCCESS_PREDICTED, 1129, 12376, 0, 0}, /* potted_jungle_sapling */
+    {12377, USE_RESULT_SUCCESS_PREDICTED, 1129, 12377, 0, 0}, /* potted_acacia_sapling */
+    {12378, USE_RESULT_SUCCESS_PREDICTED, 1129, 12378, 0, 0}, /* potted_cherry_sapling */
+    {12379, USE_RESULT_SUCCESS_PREDICTED, 1129, 12379, 0, 0}, /* potted_dark_oak_sapling */
+    {12380, USE_RESULT_SUCCESS_PREDICTED, 1129, 12380, 0, 0}, /* potted_pale_oak_sapling */
+    {12381, USE_RESULT_SUCCESS_PREDICTED, 1129, 12381, 0, 0}, /* potted_poplar_sapling */
+    {12382, USE_RESULT_SUCCESS_PREDICTED, 1129, 12382, 0, 0}, /* potted_mangrove_propagule */
+    {12383, USE_RESULT_SUCCESS_PREDICTED, 1129, 12383, 0, 0}, /* potted_fern */
+    {12384, USE_RESULT_SUCCESS_PREDICTED, 1129, 12384, 0, 0}, /* potted_dandelion */
+    {12385, USE_RESULT_SUCCESS_PREDICTED, 1129, 12385, 0, 0}, /* potted_golden_dandelion */
+    {12386, USE_RESULT_SUCCESS_PREDICTED, 1129, 12386, 0, 0}, /* potted_poppy */
+    {12387, USE_RESULT_SUCCESS_PREDICTED, 1129, 12387, 0, 0}, /* potted_blue_orchid */
+    {12388, USE_RESULT_SUCCESS_PREDICTED, 1129, 12388, 0, 0}, /* potted_allium */
+    {12389, USE_RESULT_SUCCESS_PREDICTED, 1129, 12389, 0, 0}, /* potted_azure_bluet */
+    {12390, USE_RESULT_SUCCESS_PREDICTED, 1129, 12390, 0, 0}, /* potted_red_tulip */
+    {12391, USE_RESULT_SUCCESS_PREDICTED, 1129, 12391, 0, 0}, /* potted_orange_tulip */
+    {12392, USE_RESULT_SUCCESS_PREDICTED, 1129, 12392, 0, 0}, /* potted_white_tulip */
+    {12393, USE_RESULT_SUCCESS_PREDICTED, 1129, 12393, 0, 0}, /* potted_pink_tulip */
+    {12394, USE_RESULT_SUCCESS_PREDICTED, 1129, 12394, 0, 0}, /* potted_oxeye_daisy */
+    {12395, USE_RESULT_SUCCESS_PREDICTED, 1129, 12395, 0, 0}, /* potted_cornflower */
+    {12396, USE_RESULT_SUCCESS_PREDICTED, 1129, 12396, 0, 0}, /* potted_lily_of_the_valley */
+    {12397, USE_RESULT_SUCCESS_PREDICTED, 1129, 12397, 0, 0}, /* potted_wither_rose */
+    {12398, USE_RESULT_SUCCESS_PREDICTED, 1129, 12398, 0, 0}, /* potted_red_mushroom */
+    {12399, USE_RESULT_SUCCESS_PREDICTED, 1129, 12399, 0, 0}, /* potted_brown_mushroom */
+    {12400, USE_RESULT_SUCCESS_PREDICTED, 1129, 12400, 0, 0}, /* potted_dead_bush */
+    {12401, USE_RESULT_SUCCESS_PREDICTED, 1129, 12401, 0, 0}, /* potted_cactus */
+    {12402, USE_RESULT_SUCCESS_PREDICTED, 1129, 12402, 0, 0}, /* carrots */
+    {12410, USE_RESULT_SUCCESS_PREDICTED, 1129, 12410, 0, 0}, /* potatoes */
+    {12427, USE_RESULT_SUCCESS_PREDICTED, 1129, 12427, 0, 0}, /* oak_button */
+    {12451, USE_RESULT_SUCCESS_PREDICTED, 1129, 12451, 0, 0}, /* spruce_button */
+    {12475, USE_RESULT_SUCCESS_PREDICTED, 1129, 12475, 0, 0}, /* birch_button */
+    {12499, USE_RESULT_SUCCESS_PREDICTED, 1129, 12499, 0, 0}, /* jungle_button */
+    {12523, USE_RESULT_SUCCESS_PREDICTED, 1129, 12523, 0, 0}, /* acacia_button */
+    {12547, USE_RESULT_SUCCESS_PREDICTED, 1129, 12547, 0, 0}, /* cherry_button */
+    {12571, USE_RESULT_SUCCESS_PREDICTED, 1129, 12571, 0, 0}, /* dark_oak_button */
+    {12595, USE_RESULT_SUCCESS_PREDICTED, 1129, 12595, 0, 0}, /* pale_oak_button */
+    {12619, USE_RESULT_SUCCESS_PREDICTED, 1129, 12619, 0, 0}, /* mangrove_button */
+    {12643, USE_RESULT_SUCCESS_PREDICTED, 1129, 12643, 0, 0}, /* poplar_button */
+    {12667, USE_RESULT_SUCCESS_PREDICTED, 1129, 12667, 0, 0}, /* bamboo_button */
+    {12698, USE_RESULT_SUCCESS_PREDICTED, 1129, 12698, 0, 0}, /* skeleton_skull */
+    {12715, USE_RESULT_SUCCESS_PREDICTED, 1129, 12715, 0, 0}, /* skeleton_wall_skull */
+    {12738, USE_RESULT_SUCCESS_PREDICTED, 1129, 12738, 0, 0}, /* wither_skeleton_skull */
+    {12755, USE_RESULT_SUCCESS_PREDICTED, 1129, 12755, 0, 0}, /* wither_skeleton_wall_skull */
+    {12778, USE_RESULT_SUCCESS_PREDICTED, 1129, 12778, 0, 0}, /* zombie_head */
+    {12795, USE_RESULT_SUCCESS_PREDICTED, 1129, 12795, 0, 0}, /* zombie_wall_head */
+    {12818, USE_RESULT_SUCCESS_PREDICTED, 1129, 12818, 0, 0}, /* player_head */
+    {12835, USE_RESULT_SUCCESS_PREDICTED, 1129, 12835, 0, 0}, /* player_wall_head */
+    {12858, USE_RESULT_SUCCESS_PREDICTED, 1129, 12858, 0, 0}, /* creeper_head */
+    {12875, USE_RESULT_SUCCESS_PREDICTED, 1129, 12875, 0, 0}, /* creeper_wall_head */
+    {12898, USE_RESULT_SUCCESS_PREDICTED, 1129, 12898, 0, 0}, /* dragon_head */
+    {12915, USE_RESULT_SUCCESS_PREDICTED, 1129, 12915, 0, 0}, /* dragon_wall_head */
+    {12938, USE_RESULT_SUCCESS_PREDICTED, 1129, 12938, 0, 0}, /* piglin_head */
+    {12955, USE_RESULT_SUCCESS_PREDICTED, 1129, 12955, 0, 0}, /* piglin_wall_head */
+    {12962, USE_RESULT_SUCCESS_PREDICTED, 1129, 12962, 0, 0}, /* anvil */
+    {12966, USE_RESULT_SUCCESS_PREDICTED, 1129, 12966, 0, 0}, /* chipped_anvil */
+    {12970, USE_RESULT_SUCCESS_PREDICTED, 1129, 12970, 0, 0}, /* damaged_anvil */
+    {12975, USE_RESULT_SUCCESS_PREDICTED, 1129, 12975, 0, 0}, /* trapped_chest */
+    {12998, USE_RESULT_SUCCESS_PREDICTED, 1129, 12998, 0, 0}, /* light_weighted_pressure_plate */
+    {13014, USE_RESULT_SUCCESS_PREDICTED, 1129, 13014, 0, 0}, /* heavy_weighted_pressure_plate */
+    {13031, USE_RESULT_SUCCESS_PREDICTED, 1129, 13031, 0, 0}, /* comparator */
+    {13062, USE_RESULT_SUCCESS_PREDICTED, 1129, 13062, 0, 0}, /* daylight_detector */
+    {13078, USE_RESULT_SUCCESS_PREDICTED, 1129, 13078, 0, 0}, /* redstone_block */
+    {13079, USE_RESULT_SUCCESS_PREDICTED, 1129, 13079, 0, 0}, /* nether_quartz_ore */
+    {13080, USE_RESULT_SUCCESS_PREDICTED, 1129, 13080, 0, 0}, /* hopper */
+    {13090, USE_RESULT_SUCCESS_PREDICTED, 1129, 13090, 0, 0}, /* quartz_block */
+    {13091, USE_RESULT_SUCCESS_PREDICTED, 1129, 13091, 0, 0}, /* chiseled_quartz_block */
+    {13093, USE_RESULT_SUCCESS_PREDICTED, 1129, 13093, 0, 0}, /* quartz_pillar */
+    {13106, USE_RESULT_SUCCESS_PREDICTED, 1129, 13106, 0, 0}, /* quartz_stairs */
+    {13188, USE_RESULT_SUCCESS_PREDICTED, 1129, 13188, 0, 0}, /* activator_rail */
+    {13200, USE_RESULT_SUCCESS_PREDICTED, 1129, 13200, 0, 0}, /* dropper */
+    {13211, USE_RESULT_SUCCESS_PREDICTED, 1129, 13211, 0, 0}, /* white_terracotta */
+    {13212, USE_RESULT_SUCCESS_PREDICTED, 1129, 13212, 0, 0}, /* orange_terracotta */
+    {13213, USE_RESULT_SUCCESS_PREDICTED, 1129, 13213, 0, 0}, /* magenta_terracotta */
+    {13214, USE_RESULT_SUCCESS_PREDICTED, 1129, 13214, 0, 0}, /* light_blue_terracotta */
+    {13215, USE_RESULT_SUCCESS_PREDICTED, 1129, 13215, 0, 0}, /* yellow_terracotta */
+    {13216, USE_RESULT_SUCCESS_PREDICTED, 1129, 13216, 0, 0}, /* lime_terracotta */
+    {13217, USE_RESULT_SUCCESS_PREDICTED, 1129, 13217, 0, 0}, /* pink_terracotta */
+    {13218, USE_RESULT_SUCCESS_PREDICTED, 1129, 13218, 0, 0}, /* gray_terracotta */
+    {13219, USE_RESULT_SUCCESS_PREDICTED, 1129, 13219, 0, 0}, /* light_gray_terracotta */
+    {13220, USE_RESULT_SUCCESS_PREDICTED, 1129, 13220, 0, 0}, /* cyan_terracotta */
+    {13221, USE_RESULT_SUCCESS_PREDICTED, 1129, 13221, 0, 0}, /* purple_terracotta */
+    {13222, USE_RESULT_SUCCESS_PREDICTED, 1129, 13222, 0, 0}, /* blue_terracotta */
+    {13223, USE_RESULT_SUCCESS_PREDICTED, 1129, 13223, 0, 0}, /* brown_terracotta */
+    {13224, USE_RESULT_SUCCESS_PREDICTED, 1129, 13224, 0, 0}, /* green_terracotta */
+    {13225, USE_RESULT_SUCCESS_PREDICTED, 1129, 13225, 0, 0}, /* red_terracotta */
+    {13226, USE_RESULT_SUCCESS_PREDICTED, 1129, 13226, 0, 0}, /* black_terracotta */
+    {13258, USE_RESULT_SUCCESS_PREDICTED, 1129, 13258, 0, 0}, /* white_stained_glass_pane */
+    {13290, USE_RESULT_SUCCESS_PREDICTED, 1129, 13290, 0, 0}, /* orange_stained_glass_pane */
+    {13322, USE_RESULT_SUCCESS_PREDICTED, 1129, 13322, 0, 0}, /* magenta_stained_glass_pane */
+    {13354, USE_RESULT_SUCCESS_PREDICTED, 1129, 13354, 0, 0}, /* light_blue_stained_glass_pane */
+    {13386, USE_RESULT_SUCCESS_PREDICTED, 1129, 13386, 0, 0}, /* yellow_stained_glass_pane */
+    {13418, USE_RESULT_SUCCESS_PREDICTED, 1129, 13418, 0, 0}, /* lime_stained_glass_pane */
+    {13450, USE_RESULT_SUCCESS_PREDICTED, 1129, 13450, 0, 0}, /* pink_stained_glass_pane */
+    {13482, USE_RESULT_SUCCESS_PREDICTED, 1129, 13482, 0, 0}, /* gray_stained_glass_pane */
+    {13514, USE_RESULT_SUCCESS_PREDICTED, 1129, 13514, 0, 0}, /* light_gray_stained_glass_pane */
+    {13546, USE_RESULT_SUCCESS_PREDICTED, 1129, 13546, 0, 0}, /* cyan_stained_glass_pane */
+    {13578, USE_RESULT_SUCCESS_PREDICTED, 1129, 13578, 0, 0}, /* purple_stained_glass_pane */
+    {13610, USE_RESULT_SUCCESS_PREDICTED, 1129, 13610, 0, 0}, /* blue_stained_glass_pane */
+    {13642, USE_RESULT_SUCCESS_PREDICTED, 1129, 13642, 0, 0}, /* brown_stained_glass_pane */
+    {13674, USE_RESULT_SUCCESS_PREDICTED, 1129, 13674, 0, 0}, /* green_stained_glass_pane */
+    {13706, USE_RESULT_SUCCESS_PREDICTED, 1129, 13706, 0, 0}, /* red_stained_glass_pane */
+    {13738, USE_RESULT_SUCCESS_PREDICTED, 1129, 13738, 0, 0}, /* black_stained_glass_pane */
+    {13750, USE_RESULT_SUCCESS_PREDICTED, 1129, 13750, 0, 0}, /* acacia_stairs */
+    {13830, USE_RESULT_SUCCESS_PREDICTED, 1129, 13830, 0, 0}, /* cherry_stairs */
+    {13910, USE_RESULT_SUCCESS_PREDICTED, 1129, 13910, 0, 0}, /* dark_oak_stairs */
+    {13990, USE_RESULT_SUCCESS_PREDICTED, 1129, 13990, 0, 0}, /* pale_oak_stairs */
+    {14070, USE_RESULT_SUCCESS_PREDICTED, 1129, 14070, 0, 0}, /* mangrove_stairs */
+    {14150, USE_RESULT_SUCCESS_PREDICTED, 1129, 14150, 0, 0}, /* poplar_stairs */
+    {14230, USE_RESULT_SUCCESS_PREDICTED, 1129, 14230, 0, 0}, /* bamboo_stairs */
+    {14310, USE_RESULT_SUCCESS_PREDICTED, 1129, 14310, 0, 0}, /* bamboo_mosaic_stairs */
+    {14379, USE_RESULT_SUCCESS_PREDICTED, 1129, 14379, 0, 0}, /* slime_block */
+    {14381, USE_RESULT_SUCCESS_PREDICTED, 1129, 14381, 0, 0}, /* barrier */
+    {14413, USE_RESULT_SUCCESS_PREDICTED, 1129, 14413, 0, 0}, /* light */
+    {14429, USE_RESULT_SUCCESS_PREDICTED, 1129, 14429, 0, 0}, /* iron_trapdoor */
+    {14478, USE_RESULT_SUCCESS_PREDICTED, 1129, 14478, 0, 0}, /* prismarine */
+    {14479, USE_RESULT_SUCCESS_PREDICTED, 1129, 14479, 0, 0}, /* prismarine_bricks */
+    {14480, USE_RESULT_SUCCESS_PREDICTED, 1129, 14480, 0, 0}, /* dark_prismarine */
+    {14492, USE_RESULT_SUCCESS_PREDICTED, 1129, 14492, 0, 0}, /* prismarine_stairs */
+    {14572, USE_RESULT_SUCCESS_PREDICTED, 1129, 14572, 0, 0}, /* prismarine_brick_stairs */
+    {14652, USE_RESULT_SUCCESS_PREDICTED, 1129, 14652, 0, 0}, /* dark_prismarine_stairs */
+    {14724, USE_RESULT_SUCCESS_PREDICTED, 1129, 14724, 0, 0}, /* prismarine_slab */
+    {14730, USE_RESULT_SUCCESS_PREDICTED, 1129, 14730, 0, 0}, /* prismarine_brick_slab */
+    {14736, USE_RESULT_SUCCESS_PREDICTED, 1129, 14736, 0, 0}, /* dark_prismarine_slab */
+    {14739, USE_RESULT_SUCCESS_PREDICTED, 1129, 14739, 0, 0}, /* sea_lantern */
+    {14741, USE_RESULT_SUCCESS_PREDICTED, 1129, 14741, 0, 0}, /* hay_block */
+    {14743, USE_RESULT_SUCCESS_PREDICTED, 1129, 14743, 0, 0}, /* white_carpet */
+    {14744, USE_RESULT_SUCCESS_PREDICTED, 1129, 14744, 0, 0}, /* orange_carpet */
+    {14745, USE_RESULT_SUCCESS_PREDICTED, 1129, 14745, 0, 0}, /* magenta_carpet */
+    {14746, USE_RESULT_SUCCESS_PREDICTED, 1129, 14746, 0, 0}, /* light_blue_carpet */
+    {14747, USE_RESULT_SUCCESS_PREDICTED, 1129, 14747, 0, 0}, /* yellow_carpet */
+    {14748, USE_RESULT_SUCCESS_PREDICTED, 1129, 14748, 0, 0}, /* lime_carpet */
+    {14749, USE_RESULT_SUCCESS_PREDICTED, 1129, 14749, 0, 0}, /* pink_carpet */
+    {14750, USE_RESULT_SUCCESS_PREDICTED, 1129, 14750, 0, 0}, /* gray_carpet */
+    {14751, USE_RESULT_SUCCESS_PREDICTED, 1129, 14751, 0, 0}, /* light_gray_carpet */
+    {14752, USE_RESULT_SUCCESS_PREDICTED, 1129, 14752, 0, 0}, /* cyan_carpet */
+    {14753, USE_RESULT_SUCCESS_PREDICTED, 1129, 14753, 0, 0}, /* purple_carpet */
+    {14754, USE_RESULT_SUCCESS_PREDICTED, 1129, 14754, 0, 0}, /* blue_carpet */
+    {14755, USE_RESULT_SUCCESS_PREDICTED, 1129, 14755, 0, 0}, /* brown_carpet */
+    {14756, USE_RESULT_SUCCESS_PREDICTED, 1129, 14756, 0, 0}, /* green_carpet */
+    {14757, USE_RESULT_SUCCESS_PREDICTED, 1129, 14757, 0, 0}, /* red_carpet */
+    {14758, USE_RESULT_SUCCESS_PREDICTED, 1129, 14758, 0, 0}, /* black_carpet */
+    {14759, USE_RESULT_SUCCESS_PREDICTED, 1129, 14759, 0, 0}, /* terracotta */
+    {14760, USE_RESULT_SUCCESS_PREDICTED, 1129, 14760, 0, 0}, /* coal_block */
+    {14761, USE_RESULT_SUCCESS_PREDICTED, 1129, 14761, 0, 0}, /* packed_ice */
+    {14763, USE_RESULT_SUCCESS_PREDICTED, 1129, 14763, 0, 0}, /* sunflower */
+    {14765, USE_RESULT_SUCCESS_PREDICTED, 1129, 14765, 0, 0}, /* lilac */
+    {14767, USE_RESULT_SUCCESS_PREDICTED, 1129, 14767, 0, 0}, /* rose_bush */
+    {14769, USE_RESULT_SUCCESS_PREDICTED, 1129, 14769, 0, 0}, /* peony */
+    {14771, USE_RESULT_SUCCESS_PREDICTED, 1129, 14771, 0, 0}, /* tall_grass */
+    {14773, USE_RESULT_SUCCESS_PREDICTED, 1129, 14773, 0, 0}, /* large_fern */
+    {14782, USE_RESULT_SUCCESS_PREDICTED, 1129, 14782, 0, 0}, /* white_banner */
+    {14798, USE_RESULT_SUCCESS_PREDICTED, 1129, 14798, 0, 0}, /* orange_banner */
+    {14814, USE_RESULT_SUCCESS_PREDICTED, 1129, 14814, 0, 0}, /* magenta_banner */
+    {14830, USE_RESULT_SUCCESS_PREDICTED, 1129, 14830, 0, 0}, /* light_blue_banner */
+    {14846, USE_RESULT_SUCCESS_PREDICTED, 1129, 14846, 0, 0}, /* yellow_banner */
+    {14862, USE_RESULT_SUCCESS_PREDICTED, 1129, 14862, 0, 0}, /* lime_banner */
+    {14878, USE_RESULT_SUCCESS_PREDICTED, 1129, 14878, 0, 0}, /* pink_banner */
+    {14894, USE_RESULT_SUCCESS_PREDICTED, 1129, 14894, 0, 0}, /* gray_banner */
+    {14910, USE_RESULT_SUCCESS_PREDICTED, 1129, 14910, 0, 0}, /* light_gray_banner */
+    {14926, USE_RESULT_SUCCESS_PREDICTED, 1129, 14926, 0, 0}, /* cyan_banner */
+    {14942, USE_RESULT_SUCCESS_PREDICTED, 1129, 14942, 0, 0}, /* purple_banner */
+    {14958, USE_RESULT_SUCCESS_PREDICTED, 1129, 14958, 0, 0}, /* blue_banner */
+    {14974, USE_RESULT_SUCCESS_PREDICTED, 1129, 14974, 0, 0}, /* brown_banner */
+    {14990, USE_RESULT_SUCCESS_PREDICTED, 1129, 14990, 0, 0}, /* green_banner */
+    {15006, USE_RESULT_SUCCESS_PREDICTED, 1129, 15006, 0, 0}, /* red_banner */
+    {15022, USE_RESULT_SUCCESS_PREDICTED, 1129, 15022, 0, 0}, /* black_banner */
+    {15030, USE_RESULT_SUCCESS_PREDICTED, 1129, 15030, 0, 0}, /* white_wall_banner */
+    {15034, USE_RESULT_SUCCESS_PREDICTED, 1129, 15034, 0, 0}, /* orange_wall_banner */
+    {15038, USE_RESULT_SUCCESS_PREDICTED, 1129, 15038, 0, 0}, /* magenta_wall_banner */
+    {15042, USE_RESULT_SUCCESS_PREDICTED, 1129, 15042, 0, 0}, /* light_blue_wall_banner */
+    {15046, USE_RESULT_SUCCESS_PREDICTED, 1129, 15046, 0, 0}, /* yellow_wall_banner */
+    {15050, USE_RESULT_SUCCESS_PREDICTED, 1129, 15050, 0, 0}, /* lime_wall_banner */
+    {15054, USE_RESULT_SUCCESS_PREDICTED, 1129, 15054, 0, 0}, /* pink_wall_banner */
+    {15058, USE_RESULT_SUCCESS_PREDICTED, 1129, 15058, 0, 0}, /* gray_wall_banner */
+    {15062, USE_RESULT_SUCCESS_PREDICTED, 1129, 15062, 0, 0}, /* light_gray_wall_banner */
+    {15066, USE_RESULT_SUCCESS_PREDICTED, 1129, 15066, 0, 0}, /* cyan_wall_banner */
+    {15070, USE_RESULT_SUCCESS_PREDICTED, 1129, 15070, 0, 0}, /* purple_wall_banner */
+    {15074, USE_RESULT_SUCCESS_PREDICTED, 1129, 15074, 0, 0}, /* blue_wall_banner */
+    {15078, USE_RESULT_SUCCESS_PREDICTED, 1129, 15078, 0, 0}, /* brown_wall_banner */
+    {15082, USE_RESULT_SUCCESS_PREDICTED, 1129, 15082, 0, 0}, /* green_wall_banner */
+    {15086, USE_RESULT_SUCCESS_PREDICTED, 1129, 15086, 0, 0}, /* red_wall_banner */
+    {15090, USE_RESULT_SUCCESS_PREDICTED, 1129, 15090, 0, 0}, /* black_wall_banner */
+    {15094, USE_RESULT_SUCCESS_PREDICTED, 1129, 15094, 0, 0}, /* red_sandstone */
+    {15095, USE_RESULT_SUCCESS_PREDICTED, 1129, 15095, 0, 0}, /* chiseled_red_sandstone */
+    {15096, USE_RESULT_SUCCESS_PREDICTED, 1129, 15096, 0, 0}, /* cut_red_sandstone */
+    {15108, USE_RESULT_SUCCESS_PREDICTED, 1129, 15108, 0, 0}, /* red_sandstone_stairs */
+    {15180, USE_RESULT_SUCCESS_PREDICTED, 1129, 15180, 0, 0}, /* oak_slab */
+    {15186, USE_RESULT_SUCCESS_PREDICTED, 1129, 15186, 0, 0}, /* spruce_slab */
+    {15192, USE_RESULT_SUCCESS_PREDICTED, 1129, 15192, 0, 0}, /* birch_slab */
+    {15198, USE_RESULT_SUCCESS_PREDICTED, 1129, 15198, 0, 0}, /* jungle_slab */
+    {15204, USE_RESULT_SUCCESS_PREDICTED, 1129, 15204, 0, 0}, /* acacia_slab */
+    {15210, USE_RESULT_SUCCESS_PREDICTED, 1129, 15210, 0, 0}, /* cherry_slab */
+    {15216, USE_RESULT_SUCCESS_PREDICTED, 1129, 15216, 0, 0}, /* dark_oak_slab */
+    {15222, USE_RESULT_SUCCESS_PREDICTED, 1129, 15222, 0, 0}, /* pale_oak_slab */
+    {15228, USE_RESULT_SUCCESS_PREDICTED, 1129, 15228, 0, 0}, /* mangrove_slab */
+    {15234, USE_RESULT_SUCCESS_PREDICTED, 1129, 15234, 0, 0}, /* poplar_slab */
+    {15240, USE_RESULT_SUCCESS_PREDICTED, 1129, 15240, 0, 0}, /* bamboo_slab */
+    {15246, USE_RESULT_SUCCESS_PREDICTED, 1129, 15246, 0, 0}, /* bamboo_mosaic_slab */
+    {15252, USE_RESULT_SUCCESS_PREDICTED, 1129, 15252, 0, 0}, /* stone_slab */
+    {15258, USE_RESULT_SUCCESS_PREDICTED, 1129, 15258, 0, 0}, /* sandstone_slab */
+    {15264, USE_RESULT_SUCCESS_PREDICTED, 1129, 15264, 0, 0}, /* cut_sandstone_slab */
+    {15270, USE_RESULT_SUCCESS_PREDICTED, 1129, 15270, 0, 0}, /* petrified_oak_slab */
+    {15276, USE_RESULT_SUCCESS_PREDICTED, 1129, 15276, 0, 0}, /* cobblestone_slab */
+    {15282, USE_RESULT_SUCCESS_PREDICTED, 1129, 15282, 0, 0}, /* brick_slab */
+    {15288, USE_RESULT_SUCCESS_PREDICTED, 1129, 15288, 0, 0}, /* stone_brick_slab */
+    {15294, USE_RESULT_SUCCESS_PREDICTED, 1129, 15294, 0, 0}, /* mud_brick_slab */
+    {15300, USE_RESULT_SUCCESS_PREDICTED, 1129, 15300, 0, 0}, /* nether_brick_slab */
+    {15306, USE_RESULT_SUCCESS_PREDICTED, 1129, 15306, 0, 0}, /* quartz_slab */
+    {15312, USE_RESULT_SUCCESS_PREDICTED, 1129, 15312, 0, 0}, /* red_sandstone_slab */
+    {15318, USE_RESULT_SUCCESS_PREDICTED, 1129, 15318, 0, 0}, /* cut_red_sandstone_slab */
+    {15321, USE_RESULT_SUCCESS_PREDICTED, 1129, 15321, 0, 0}, /* smooth_stone */
+    {15325, USE_RESULT_SUCCESS_PREDICTED, 1129, 15325, 0, 0}, /* smooth_stone_slab */
+    {15328, USE_RESULT_SUCCESS_PREDICTED, 1129, 15328, 0, 0}, /* smooth_sandstone */
+    {15329, USE_RESULT_SUCCESS_PREDICTED, 1129, 15329, 0, 0}, /* smooth_quartz */
+    {15330, USE_RESULT_SUCCESS_PREDICTED, 1129, 15330, 0, 0}, /* smooth_red_sandstone */
+    {15338, USE_RESULT_SUCCESS_PREDICTED, 1129, 15338, 0, 0}, /* spruce_fence_gate */
+    {15370, USE_RESULT_SUCCESS_PREDICTED, 1129, 15370, 0, 0}, /* birch_fence_gate */
+    {15402, USE_RESULT_SUCCESS_PREDICTED, 1129, 15402, 0, 0}, /* jungle_fence_gate */
+    {15434, USE_RESULT_SUCCESS_PREDICTED, 1129, 15434, 0, 0}, /* acacia_fence_gate */
+    {15466, USE_RESULT_SUCCESS_PREDICTED, 1129, 15466, 0, 0}, /* cherry_fence_gate */
+    {15498, USE_RESULT_SUCCESS_PREDICTED, 1129, 15498, 0, 0}, /* dark_oak_fence_gate */
+    {15530, USE_RESULT_SUCCESS_PREDICTED, 1129, 15530, 0, 0}, /* pale_oak_fence_gate */
+    {15562, USE_RESULT_SUCCESS_PREDICTED, 1129, 15562, 0, 0}, /* mangrove_fence_gate */
+    {15594, USE_RESULT_SUCCESS_PREDICTED, 1129, 15594, 0, 0}, /* poplar_fence_gate */
+    {15626, USE_RESULT_SUCCESS_PREDICTED, 1129, 15626, 0, 0}, /* bamboo_fence_gate */
+    {15682, USE_RESULT_SUCCESS_PREDICTED, 1129, 15682, 0, 0}, /* spruce_fence */
+    {15714, USE_RESULT_SUCCESS_PREDICTED, 1129, 15714, 0, 0}, /* birch_fence */
+    {15746, USE_RESULT_SUCCESS_PREDICTED, 1129, 15746, 0, 0}, /* jungle_fence */
+    {15778, USE_RESULT_SUCCESS_PREDICTED, 1129, 15778, 0, 0}, /* acacia_fence */
+    {15810, USE_RESULT_SUCCESS_PREDICTED, 1129, 15810, 0, 0}, /* cherry_fence */
+    {15842, USE_RESULT_SUCCESS_PREDICTED, 1129, 15842, 0, 0}, /* dark_oak_fence */
+    {15874, USE_RESULT_SUCCESS_PREDICTED, 1129, 15874, 0, 0}, /* pale_oak_fence */
+    {15906, USE_RESULT_SUCCESS_PREDICTED, 1129, 15906, 0, 0}, /* mangrove_fence */
+    {15938, USE_RESULT_SUCCESS_PREDICTED, 1129, 15938, 0, 0}, /* poplar_fence */
+    {15970, USE_RESULT_SUCCESS_PREDICTED, 1129, 15970, 0, 0}, /* bamboo_fence */
+    {15982, USE_RESULT_SUCCESS_PREDICTED, 1129, 15982, 0, 0}, /* spruce_door */
+    {16046, USE_RESULT_SUCCESS_PREDICTED, 1129, 16046, 0, 0}, /* birch_door */
+    {16110, USE_RESULT_SUCCESS_PREDICTED, 1129, 16110, 0, 0}, /* jungle_door */
+    {16174, USE_RESULT_SUCCESS_PREDICTED, 1129, 16174, 0, 0}, /* acacia_door */
+    {16238, USE_RESULT_SUCCESS_PREDICTED, 1129, 16238, 0, 0}, /* cherry_door */
+    {16302, USE_RESULT_SUCCESS_PREDICTED, 1129, 16302, 0, 0}, /* dark_oak_door */
+    {16366, USE_RESULT_SUCCESS_PREDICTED, 1129, 16366, 0, 0}, /* pale_oak_door */
+    {16430, USE_RESULT_SUCCESS_PREDICTED, 1129, 16430, 0, 0}, /* mangrove_door */
+    {16494, USE_RESULT_SUCCESS_PREDICTED, 1129, 16494, 0, 0}, /* poplar_door */
+    {16558, USE_RESULT_SUCCESS_PREDICTED, 1129, 16558, 0, 0}, /* bamboo_door */
+    {16615, USE_RESULT_SUCCESS_PREDICTED, 1129, 16615, 0, 0}, /* end_rod */
+    {16680, USE_RESULT_SUCCESS_PREDICTED, 1129, 16680, 0, 0}, /* chorus_plant */
+    {16681, USE_RESULT_SUCCESS_PREDICTED, 1129, 16681, 0, 0}, /* chorus_flower */
+    {16687, USE_RESULT_SUCCESS_PREDICTED, 1129, 16687, 0, 0}, /* purpur_block */
+    {16691, USE_RESULT_SUCCESS_PREDICTED, 1129, 16691, 0, 0}, /* purpur_slab */
+    {16695, USE_RESULT_SUCCESS_PREDICTED, 1129, 16695, 0, 0}, /* purpur_pillar */
+    {16708, USE_RESULT_SUCCESS_PREDICTED, 1129, 16708, 0, 0}, /* purpur_stairs */
+    {16777, USE_RESULT_SUCCESS_PREDICTED, 1129, 16777, 0, 0}, /* end_stone_bricks */
+    {16778, USE_RESULT_SUCCESS_PREDICTED, 1129, 16778, 0, 0}, /* torchflower_crop */
+    {16781, USE_RESULT_SUCCESS_PREDICTED, 1129, 16781, 0, 0}, /* pitcher_crop */
+    {16791, USE_RESULT_SUCCESS_PREDICTED, 1129, 16791, 0, 0}, /* pitcher_plant */
+    {16792, USE_RESULT_SUCCESS_PREDICTED, 1129, 16792, 0, 0}, /* beetroots */
+    {16796, USE_RESULT_SUCCESS_PREDICTED, 1129, 16796, 0, 0}, /* dirt_path */
+    {16797, USE_RESULT_SUCCESS_PREDICTED, 1129, 16797, 0, 0}, /* end_gateway */
+    {16804, USE_RESULT_SUCCESS_PREDICTED, 1129, 16804, 0, 0}, /* repeating_command_block */
+    {16816, USE_RESULT_SUCCESS_PREDICTED, 1129, 16816, 0, 0}, /* chain_command_block */
+    {16822, USE_RESULT_SUCCESS_PREDICTED, 1129, 16822, 0, 0}, /* frosted_ice */
+    {16826, USE_RESULT_SUCCESS_PREDICTED, 1129, 16826, 0, 0}, /* magma_block */
+    {16827, USE_RESULT_SUCCESS_PREDICTED, 1129, 16827, 0, 0}, /* nether_wart_block */
+    {16828, USE_RESULT_SUCCESS_PREDICTED, 1129, 16828, 0, 0}, /* red_nether_bricks */
+    {16830, USE_RESULT_SUCCESS_PREDICTED, 1129, 16830, 0, 0}, /* bone_block */
+    {16832, USE_RESULT_SUCCESS_PREDICTED, 1129, 16832, 0, 0}, /* structure_void */
+    {16838, USE_RESULT_SUCCESS_PREDICTED, 1129, 16838, 0, 0}, /* observer */
+    {16849, USE_RESULT_SUCCESS_PREDICTED, 1129, 16849, 0, 0}, /* shulker_box */
+    {16855, USE_RESULT_SUCCESS_PREDICTED, 1129, 16855, 0, 0}, /* white_shulker_box */
+    {16861, USE_RESULT_SUCCESS_PREDICTED, 1129, 16861, 0, 0}, /* orange_shulker_box */
+    {16867, USE_RESULT_SUCCESS_PREDICTED, 1129, 16867, 0, 0}, /* magenta_shulker_box */
+    {16873, USE_RESULT_SUCCESS_PREDICTED, 1129, 16873, 0, 0}, /* light_blue_shulker_box */
+    {16879, USE_RESULT_SUCCESS_PREDICTED, 1129, 16879, 0, 0}, /* yellow_shulker_box */
+    {16885, USE_RESULT_SUCCESS_PREDICTED, 1129, 16885, 0, 0}, /* lime_shulker_box */
+    {16891, USE_RESULT_SUCCESS_PREDICTED, 1129, 16891, 0, 0}, /* pink_shulker_box */
+    {16897, USE_RESULT_SUCCESS_PREDICTED, 1129, 16897, 0, 0}, /* gray_shulker_box */
+    {16903, USE_RESULT_SUCCESS_PREDICTED, 1129, 16903, 0, 0}, /* light_gray_shulker_box */
+    {16909, USE_RESULT_SUCCESS_PREDICTED, 1129, 16909, 0, 0}, /* cyan_shulker_box */
+    {16915, USE_RESULT_SUCCESS_PREDICTED, 1129, 16915, 0, 0}, /* purple_shulker_box */
+    {16921, USE_RESULT_SUCCESS_PREDICTED, 1129, 16921, 0, 0}, /* blue_shulker_box */
+    {16927, USE_RESULT_SUCCESS_PREDICTED, 1129, 16927, 0, 0}, /* brown_shulker_box */
+    {16933, USE_RESULT_SUCCESS_PREDICTED, 1129, 16933, 0, 0}, /* green_shulker_box */
+    {16939, USE_RESULT_SUCCESS_PREDICTED, 1129, 16939, 0, 0}, /* red_shulker_box */
+    {16945, USE_RESULT_SUCCESS_PREDICTED, 1129, 16945, 0, 0}, /* black_shulker_box */
+    {16947, USE_RESULT_SUCCESS_PREDICTED, 1129, 16947, 0, 0}, /* white_glazed_terracotta */
+    {16951, USE_RESULT_SUCCESS_PREDICTED, 1129, 16951, 0, 0}, /* orange_glazed_terracotta */
+    {16955, USE_RESULT_SUCCESS_PREDICTED, 1129, 16955, 0, 0}, /* magenta_glazed_terracotta */
+    {16959, USE_RESULT_SUCCESS_PREDICTED, 1129, 16959, 0, 0}, /* light_blue_glazed_terracotta */
+    {16963, USE_RESULT_SUCCESS_PREDICTED, 1129, 16963, 0, 0}, /* yellow_glazed_terracotta */
+    {16967, USE_RESULT_SUCCESS_PREDICTED, 1129, 16967, 0, 0}, /* lime_glazed_terracotta */
+    {16971, USE_RESULT_SUCCESS_PREDICTED, 1129, 16971, 0, 0}, /* pink_glazed_terracotta */
+    {16975, USE_RESULT_SUCCESS_PREDICTED, 1129, 16975, 0, 0}, /* gray_glazed_terracotta */
+    {16979, USE_RESULT_SUCCESS_PREDICTED, 1129, 16979, 0, 0}, /* light_gray_glazed_terracotta */
+    {16983, USE_RESULT_SUCCESS_PREDICTED, 1129, 16983, 0, 0}, /* cyan_glazed_terracotta */
+    {16987, USE_RESULT_SUCCESS_PREDICTED, 1129, 16987, 0, 0}, /* purple_glazed_terracotta */
+    {16991, USE_RESULT_SUCCESS_PREDICTED, 1129, 16991, 0, 0}, /* blue_glazed_terracotta */
+    {16995, USE_RESULT_SUCCESS_PREDICTED, 1129, 16995, 0, 0}, /* brown_glazed_terracotta */
+    {16999, USE_RESULT_SUCCESS_PREDICTED, 1129, 16999, 0, 0}, /* green_glazed_terracotta */
+    {17003, USE_RESULT_SUCCESS_PREDICTED, 1129, 17003, 0, 0}, /* red_glazed_terracotta */
+    {17007, USE_RESULT_SUCCESS_PREDICTED, 1129, 17007, 0, 0}, /* black_glazed_terracotta */
+    {17011, USE_RESULT_SUCCESS_PREDICTED, 1129, 17011, 0, 0}, /* white_concrete */
+    {17012, USE_RESULT_SUCCESS_PREDICTED, 1129, 17012, 0, 0}, /* orange_concrete */
+    {17013, USE_RESULT_SUCCESS_PREDICTED, 1129, 17013, 0, 0}, /* magenta_concrete */
+    {17014, USE_RESULT_SUCCESS_PREDICTED, 1129, 17014, 0, 0}, /* light_blue_concrete */
+    {17015, USE_RESULT_SUCCESS_PREDICTED, 1129, 17015, 0, 0}, /* yellow_concrete */
+    {17016, USE_RESULT_SUCCESS_PREDICTED, 1129, 17016, 0, 0}, /* lime_concrete */
+    {17017, USE_RESULT_SUCCESS_PREDICTED, 1129, 17017, 0, 0}, /* pink_concrete */
+    {17018, USE_RESULT_SUCCESS_PREDICTED, 1129, 17018, 0, 0}, /* gray_concrete */
+    {17019, USE_RESULT_SUCCESS_PREDICTED, 1129, 17019, 0, 0}, /* light_gray_concrete */
+    {17020, USE_RESULT_SUCCESS_PREDICTED, 1129, 17020, 0, 0}, /* cyan_concrete */
+    {17021, USE_RESULT_SUCCESS_PREDICTED, 1129, 17021, 0, 0}, /* purple_concrete */
+    {17022, USE_RESULT_SUCCESS_PREDICTED, 1129, 17022, 0, 0}, /* blue_concrete */
+    {17023, USE_RESULT_SUCCESS_PREDICTED, 1129, 17023, 0, 0}, /* brown_concrete */
+    {17024, USE_RESULT_SUCCESS_PREDICTED, 1129, 17024, 0, 0}, /* green_concrete */
+    {17025, USE_RESULT_SUCCESS_PREDICTED, 1129, 17025, 0, 0}, /* red_concrete */
+    {17026, USE_RESULT_SUCCESS_PREDICTED, 1129, 17026, 0, 0}, /* black_concrete */
+    {17038, USE_RESULT_SUCCESS_PREDICTED, 1129, 17038, 0, 0}, /* white_concrete_stairs */
+    {17118, USE_RESULT_SUCCESS_PREDICTED, 1129, 17118, 0, 0}, /* orange_concrete_stairs */
+    {17198, USE_RESULT_SUCCESS_PREDICTED, 1129, 17198, 0, 0}, /* magenta_concrete_stairs */
+    {17278, USE_RESULT_SUCCESS_PREDICTED, 1129, 17278, 0, 0}, /* light_blue_concrete_stairs */
+    {17358, USE_RESULT_SUCCESS_PREDICTED, 1129, 17358, 0, 0}, /* yellow_concrete_stairs */
+    {17438, USE_RESULT_SUCCESS_PREDICTED, 1129, 17438, 0, 0}, /* lime_concrete_stairs */
+    {17518, USE_RESULT_SUCCESS_PREDICTED, 1129, 17518, 0, 0}, /* pink_concrete_stairs */
+    {17598, USE_RESULT_SUCCESS_PREDICTED, 1129, 17598, 0, 0}, /* gray_concrete_stairs */
+    {17678, USE_RESULT_SUCCESS_PREDICTED, 1129, 17678, 0, 0}, /* light_gray_concrete_stairs */
+    {17758, USE_RESULT_SUCCESS_PREDICTED, 1129, 17758, 0, 0}, /* cyan_concrete_stairs */
+    {17838, USE_RESULT_SUCCESS_PREDICTED, 1129, 17838, 0, 0}, /* purple_concrete_stairs */
+    {17918, USE_RESULT_SUCCESS_PREDICTED, 1129, 17918, 0, 0}, /* blue_concrete_stairs */
+    {17998, USE_RESULT_SUCCESS_PREDICTED, 1129, 17998, 0, 0}, /* brown_concrete_stairs */
+    {18078, USE_RESULT_SUCCESS_PREDICTED, 1129, 18078, 0, 0}, /* green_concrete_stairs */
+    {18158, USE_RESULT_SUCCESS_PREDICTED, 1129, 18158, 0, 0}, /* red_concrete_stairs */
+    {18238, USE_RESULT_SUCCESS_PREDICTED, 1129, 18238, 0, 0}, /* black_concrete_stairs */
+    {18310, USE_RESULT_SUCCESS_PREDICTED, 1129, 18310, 0, 0}, /* white_concrete_slab */
+    {18316, USE_RESULT_SUCCESS_PREDICTED, 1129, 18316, 0, 0}, /* orange_concrete_slab */
+    {18322, USE_RESULT_SUCCESS_PREDICTED, 1129, 18322, 0, 0}, /* magenta_concrete_slab */
+    {18328, USE_RESULT_SUCCESS_PREDICTED, 1129, 18328, 0, 0}, /* light_blue_concrete_slab */
+    {18334, USE_RESULT_SUCCESS_PREDICTED, 1129, 18334, 0, 0}, /* yellow_concrete_slab */
+    {18340, USE_RESULT_SUCCESS_PREDICTED, 1129, 18340, 0, 0}, /* lime_concrete_slab */
+    {18346, USE_RESULT_SUCCESS_PREDICTED, 1129, 18346, 0, 0}, /* pink_concrete_slab */
+    {18352, USE_RESULT_SUCCESS_PREDICTED, 1129, 18352, 0, 0}, /* gray_concrete_slab */
+    {18358, USE_RESULT_SUCCESS_PREDICTED, 1129, 18358, 0, 0}, /* light_gray_concrete_slab */
+    {18364, USE_RESULT_SUCCESS_PREDICTED, 1129, 18364, 0, 0}, /* cyan_concrete_slab */
+    {18370, USE_RESULT_SUCCESS_PREDICTED, 1129, 18370, 0, 0}, /* purple_concrete_slab */
+    {18376, USE_RESULT_SUCCESS_PREDICTED, 1129, 18376, 0, 0}, /* blue_concrete_slab */
+    {18382, USE_RESULT_SUCCESS_PREDICTED, 1129, 18382, 0, 0}, /* brown_concrete_slab */
+    {18388, USE_RESULT_SUCCESS_PREDICTED, 1129, 18388, 0, 0}, /* green_concrete_slab */
+    {18394, USE_RESULT_SUCCESS_PREDICTED, 1129, 18394, 0, 0}, /* red_concrete_slab */
+    {18400, USE_RESULT_SUCCESS_PREDICTED, 1129, 18400, 0, 0}, /* black_concrete_slab */
+    {18403, USE_RESULT_SUCCESS_PREDICTED, 1129, 18403, 0, 0}, /* white_concrete_powder */
+    {18404, USE_RESULT_SUCCESS_PREDICTED, 1129, 18404, 0, 0}, /* orange_concrete_powder */
+    {18405, USE_RESULT_SUCCESS_PREDICTED, 1129, 18405, 0, 0}, /* magenta_concrete_powder */
+    {18406, USE_RESULT_SUCCESS_PREDICTED, 1129, 18406, 0, 0}, /* light_blue_concrete_powder */
+    {18407, USE_RESULT_SUCCESS_PREDICTED, 1129, 18407, 0, 0}, /* yellow_concrete_powder */
+    {18408, USE_RESULT_SUCCESS_PREDICTED, 1129, 18408, 0, 0}, /* lime_concrete_powder */
+    {18409, USE_RESULT_SUCCESS_PREDICTED, 1129, 18409, 0, 0}, /* pink_concrete_powder */
+    {18410, USE_RESULT_SUCCESS_PREDICTED, 1129, 18410, 0, 0}, /* gray_concrete_powder */
+    {18411, USE_RESULT_SUCCESS_PREDICTED, 1129, 18411, 0, 0}, /* light_gray_concrete_powder */
+    {18412, USE_RESULT_SUCCESS_PREDICTED, 1129, 18412, 0, 0}, /* cyan_concrete_powder */
+    {18413, USE_RESULT_SUCCESS_PREDICTED, 1129, 18413, 0, 0}, /* purple_concrete_powder */
+    {18414, USE_RESULT_SUCCESS_PREDICTED, 1129, 18414, 0, 0}, /* blue_concrete_powder */
+    {18415, USE_RESULT_SUCCESS_PREDICTED, 1129, 18415, 0, 0}, /* brown_concrete_powder */
+    {18416, USE_RESULT_SUCCESS_PREDICTED, 1129, 18416, 0, 0}, /* green_concrete_powder */
+    {18417, USE_RESULT_SUCCESS_PREDICTED, 1129, 18417, 0, 0}, /* red_concrete_powder */
+    {18418, USE_RESULT_SUCCESS_PREDICTED, 1129, 18418, 0, 0}, /* black_concrete_powder */
+    {18419, USE_RESULT_SUCCESS_PREDICTED, 1129, 18419, 0, 0}, /* kelp */
+    {18445, USE_RESULT_SUCCESS_PREDICTED, 1129, 18442, 0, 0}, /* kelp_plant */
+    {18446, USE_RESULT_SUCCESS_PREDICTED, 1129, 18446, 0, 0}, /* dried_kelp_block */
+    {18447, USE_RESULT_SUCCESS_PREDICTED, 1129, 18447, 0, 0}, /* turtle_egg */
+    {18459, USE_RESULT_SUCCESS_PREDICTED, 1129, 18459, 0, 0}, /* sniffer_egg */
+    {18463, USE_RESULT_SUCCESS_PREDICTED, 1129, 18463, 0, 0}, /* dried_ghast */
+    {18494, USE_RESULT_SUCCESS_PREDICTED, 1129, 18494, 0, 0}, /* dead_tube_coral_block */
+    {18495, USE_RESULT_SUCCESS_PREDICTED, 1129, 18495, 0, 0}, /* dead_brain_coral_block */
+    {18496, USE_RESULT_SUCCESS_PREDICTED, 1129, 18496, 0, 0}, /* dead_bubble_coral_block */
+    {18497, USE_RESULT_SUCCESS_PREDICTED, 1129, 18497, 0, 0}, /* dead_fire_coral_block */
+    {18498, USE_RESULT_SUCCESS_PREDICTED, 1129, 18498, 0, 0}, /* dead_horn_coral_block */
+    {18499, USE_RESULT_SUCCESS_PREDICTED, 1129, 18499, 0, 0}, /* tube_coral_block */
+    {18500, USE_RESULT_SUCCESS_PREDICTED, 1129, 18500, 0, 0}, /* brain_coral_block */
+    {18501, USE_RESULT_SUCCESS_PREDICTED, 1129, 18501, 0, 0}, /* bubble_coral_block */
+    {18502, USE_RESULT_SUCCESS_PREDICTED, 1129, 18502, 0, 0}, /* fire_coral_block */
+    {18503, USE_RESULT_SUCCESS_PREDICTED, 1129, 18503, 0, 0}, /* horn_coral_block */
+    {18504, USE_RESULT_SUCCESS_PREDICTED, 1129, 18504, 0, 0}, /* dead_tube_coral */
+    {18506, USE_RESULT_SUCCESS_PREDICTED, 1129, 18506, 0, 0}, /* dead_brain_coral */
+    {18508, USE_RESULT_SUCCESS_PREDICTED, 1129, 18508, 0, 0}, /* dead_bubble_coral */
+    {18510, USE_RESULT_SUCCESS_PREDICTED, 1129, 18510, 0, 0}, /* dead_fire_coral */
+    {18512, USE_RESULT_SUCCESS_PREDICTED, 1129, 18512, 0, 0}, /* dead_horn_coral */
+    {18514, USE_RESULT_SUCCESS_PREDICTED, 1129, 18514, 0, 0}, /* tube_coral */
+    {18516, USE_RESULT_SUCCESS_PREDICTED, 1129, 18516, 0, 0}, /* brain_coral */
+    {18518, USE_RESULT_SUCCESS_PREDICTED, 1129, 18518, 0, 0}, /* bubble_coral */
+    {18520, USE_RESULT_SUCCESS_PREDICTED, 1129, 18520, 0, 0}, /* fire_coral */
+    {18522, USE_RESULT_SUCCESS_PREDICTED, 1129, 18522, 0, 0}, /* horn_coral */
+    {18524, USE_RESULT_SUCCESS_PREDICTED, 1129, 18524, 0, 0}, /* dead_tube_coral_fan */
+    {18526, USE_RESULT_SUCCESS_PREDICTED, 1129, 18526, 0, 0}, /* dead_brain_coral_fan */
+    {18528, USE_RESULT_SUCCESS_PREDICTED, 1129, 18528, 0, 0}, /* dead_bubble_coral_fan */
+    {18530, USE_RESULT_SUCCESS_PREDICTED, 1129, 18530, 0, 0}, /* dead_fire_coral_fan */
+    {18532, USE_RESULT_SUCCESS_PREDICTED, 1129, 18532, 0, 0}, /* dead_horn_coral_fan */
+    {18534, USE_RESULT_SUCCESS_PREDICTED, 1129, 18534, 0, 0}, /* tube_coral_fan */
+    {18536, USE_RESULT_SUCCESS_PREDICTED, 1129, 18536, 0, 0}, /* brain_coral_fan */
+    {18538, USE_RESULT_SUCCESS_PREDICTED, 1129, 18538, 0, 0}, /* bubble_coral_fan */
+    {18540, USE_RESULT_SUCCESS_PREDICTED, 1129, 18540, 0, 0}, /* fire_coral_fan */
+    {18542, USE_RESULT_SUCCESS_PREDICTED, 1129, 18542, 0, 0}, /* horn_coral_fan */
+    {18544, USE_RESULT_SUCCESS_PREDICTED, 1129, 18544, 0, 0}, /* dead_tube_coral_wall_fan */
+    {18552, USE_RESULT_SUCCESS_PREDICTED, 1129, 18552, 0, 0}, /* dead_brain_coral_wall_fan */
+    {18560, USE_RESULT_SUCCESS_PREDICTED, 1129, 18560, 0, 0}, /* dead_bubble_coral_wall_fan */
+    {18568, USE_RESULT_SUCCESS_PREDICTED, 1129, 18568, 0, 0}, /* dead_fire_coral_wall_fan */
+    {18576, USE_RESULT_SUCCESS_PREDICTED, 1129, 18576, 0, 0}, /* dead_horn_coral_wall_fan */
+    {18584, USE_RESULT_SUCCESS_PREDICTED, 1129, 18584, 0, 0}, /* tube_coral_wall_fan */
+    {18592, USE_RESULT_SUCCESS_PREDICTED, 1129, 18592, 0, 0}, /* brain_coral_wall_fan */
+    {18600, USE_RESULT_SUCCESS_PREDICTED, 1129, 18600, 0, 0}, /* bubble_coral_wall_fan */
+    {18608, USE_RESULT_SUCCESS_PREDICTED, 1129, 18608, 0, 0}, /* fire_coral_wall_fan */
+    {18616, USE_RESULT_SUCCESS_PREDICTED, 1129, 18616, 0, 0}, /* horn_coral_wall_fan */
+    {18624, USE_RESULT_SUCCESS_PREDICTED, 1129, 18624, 0, 0}, /* sea_pickle */
+    {18632, USE_RESULT_SUCCESS_PREDICTED, 1129, 18632, 0, 0}, /* blue_ice */
+    {18633, USE_RESULT_SUCCESS_PREDICTED, 1129, 18633, 0, 0}, /* conduit */
+    {18635, USE_RESULT_SUCCESS_PREDICTED, 1129, 18635, 0, 0}, /* bamboo_sapling */
+    {18636, USE_RESULT_SUCCESS_PREDICTED, 1129, 18636, 0, 0}, /* bamboo */
+    {18648, USE_RESULT_SUCCESS_PREDICTED, 1129, 18648, 0, 0}, /* potted_bamboo */
+    {18649, USE_RESULT_SUCCESS_PREDICTED, 1129, 0, 0, 0}, /* void_air */
+    {18650, USE_RESULT_SUCCESS_PREDICTED, 1129, 0, 0, 0}, /* cave_air */
+    {18651, USE_RESULT_SUCCESS_PREDICTED, 1129, 18651, 0, 0}, /* bubble_column */
+    {18664, USE_RESULT_SUCCESS_PREDICTED, 1129, 18664, 0, 0}, /* polished_granite_stairs */
+    {18744, USE_RESULT_SUCCESS_PREDICTED, 1129, 18744, 0, 0}, /* smooth_red_sandstone_stairs */
+    {18824, USE_RESULT_SUCCESS_PREDICTED, 1129, 18824, 0, 0}, /* mossy_stone_brick_stairs */
+    {18904, USE_RESULT_SUCCESS_PREDICTED, 1129, 18904, 0, 0}, /* polished_diorite_stairs */
+    {18984, USE_RESULT_SUCCESS_PREDICTED, 1129, 18984, 0, 0}, /* mossy_cobblestone_stairs */
+    {19064, USE_RESULT_SUCCESS_PREDICTED, 1129, 19064, 0, 0}, /* end_stone_brick_stairs */
+    {19144, USE_RESULT_SUCCESS_PREDICTED, 1129, 19144, 0, 0}, /* stone_stairs */
+    {19224, USE_RESULT_SUCCESS_PREDICTED, 1129, 19224, 0, 0}, /* smooth_sandstone_stairs */
+    {19304, USE_RESULT_SUCCESS_PREDICTED, 1129, 19304, 0, 0}, /* smooth_quartz_stairs */
+    {19384, USE_RESULT_SUCCESS_PREDICTED, 1129, 19384, 0, 0}, /* granite_stairs */
+    {19464, USE_RESULT_SUCCESS_PREDICTED, 1129, 19464, 0, 0}, /* andesite_stairs */
+    {19544, USE_RESULT_SUCCESS_PREDICTED, 1129, 19544, 0, 0}, /* red_nether_brick_stairs */
+    {19624, USE_RESULT_SUCCESS_PREDICTED, 1129, 19624, 0, 0}, /* polished_andesite_stairs */
+    {19704, USE_RESULT_SUCCESS_PREDICTED, 1129, 19704, 0, 0}, /* diorite_stairs */
+    {19776, USE_RESULT_SUCCESS_PREDICTED, 1129, 19776, 0, 0}, /* polished_granite_slab */
+    {19782, USE_RESULT_SUCCESS_PREDICTED, 1129, 19782, 0, 0}, /* smooth_red_sandstone_slab */
+    {19788, USE_RESULT_SUCCESS_PREDICTED, 1129, 19788, 0, 0}, /* mossy_stone_brick_slab */
+    {19794, USE_RESULT_SUCCESS_PREDICTED, 1129, 19794, 0, 0}, /* polished_diorite_slab */
+    {19800, USE_RESULT_SUCCESS_PREDICTED, 1129, 19800, 0, 0}, /* mossy_cobblestone_slab */
+    {19806, USE_RESULT_SUCCESS_PREDICTED, 1129, 19806, 0, 0}, /* end_stone_brick_slab */
+    {19812, USE_RESULT_SUCCESS_PREDICTED, 1129, 19812, 0, 0}, /* smooth_sandstone_slab */
+    {19818, USE_RESULT_SUCCESS_PREDICTED, 1129, 19818, 0, 0}, /* smooth_quartz_slab */
+    {19824, USE_RESULT_SUCCESS_PREDICTED, 1129, 19824, 0, 0}, /* granite_slab */
+    {19830, USE_RESULT_SUCCESS_PREDICTED, 1129, 19830, 0, 0}, /* andesite_slab */
+    {19836, USE_RESULT_SUCCESS_PREDICTED, 1129, 19836, 0, 0}, /* red_nether_brick_slab */
+    {19842, USE_RESULT_SUCCESS_PREDICTED, 1129, 19842, 0, 0}, /* polished_andesite_slab */
+    {19848, USE_RESULT_SUCCESS_PREDICTED, 1129, 19848, 0, 0}, /* diorite_slab */
+    {19854, USE_RESULT_SUCCESS_PREDICTED, 1129, 19854, 0, 0}, /* brick_wall */
+    {20178, USE_RESULT_SUCCESS_PREDICTED, 1129, 20178, 0, 0}, /* prismarine_wall */
+    {20502, USE_RESULT_SUCCESS_PREDICTED, 1129, 20502, 0, 0}, /* red_sandstone_wall */
+    {20826, USE_RESULT_SUCCESS_PREDICTED, 1129, 20826, 0, 0}, /* mossy_stone_brick_wall */
+    {21150, USE_RESULT_SUCCESS_PREDICTED, 1129, 21150, 0, 0}, /* granite_wall */
+    {21474, USE_RESULT_SUCCESS_PREDICTED, 1129, 21474, 0, 0}, /* stone_brick_wall */
+    {21798, USE_RESULT_SUCCESS_PREDICTED, 1129, 21798, 0, 0}, /* mud_brick_wall */
+    {22122, USE_RESULT_SUCCESS_PREDICTED, 1129, 22122, 0, 0}, /* nether_brick_wall */
+    {22446, USE_RESULT_SUCCESS_PREDICTED, 1129, 22446, 0, 0}, /* andesite_wall */
+    {22770, USE_RESULT_SUCCESS_PREDICTED, 1129, 22770, 0, 0}, /* red_nether_brick_wall */
+    {23094, USE_RESULT_SUCCESS_PREDICTED, 1129, 23094, 0, 0}, /* sandstone_wall */
+    {23418, USE_RESULT_SUCCESS_PREDICTED, 1129, 23418, 0, 0}, /* end_stone_brick_wall */
+    {23742, USE_RESULT_SUCCESS_PREDICTED, 1129, 23742, 0, 0}, /* diorite_wall */
+    {24094, USE_RESULT_SUCCESS_PREDICTED, 1129, 24094, 0, 0}, /* scaffolding */
+    {24095, USE_RESULT_SUCCESS_PREDICTED, 1129, 24095, 0, 0}, /* loom */
+    {24100, USE_RESULT_SUCCESS_PREDICTED, 1129, 24100, 0, 0}, /* barrel */
+    {24112, USE_RESULT_SUCCESS_PREDICTED, 1129, 24112, 0, 0}, /* smoker */
+    {24120, USE_RESULT_SUCCESS_PREDICTED, 1129, 24120, 0, 0}, /* blast_furnace */
+    {24127, USE_RESULT_SUCCESS_PREDICTED, 1129, 24127, 0, 0}, /* cartography_table */
+    {24128, USE_RESULT_SUCCESS_PREDICTED, 1129, 24128, 0, 0}, /* fletching_table */
+    {24133, USE_RESULT_SUCCESS_PREDICTED, 1129, 24133, 0, 0}, /* grindstone */
+    {24144, USE_RESULT_SUCCESS_PREDICTED, 1129, 24144, 0, 0}, /* lectern */
+    {24157, USE_RESULT_SUCCESS_PREDICTED, 1129, 24157, 0, 0}, /* smithing_table */
+    {24158, USE_RESULT_SUCCESS_PREDICTED, 1129, 24158, 0, 0}, /* stonecutter */
+    {24163, USE_RESULT_SUCCESS_PREDICTED, 1129, 24163, 0, 0}, /* bell */
+    {24197, USE_RESULT_SUCCESS_PREDICTED, 1129, 24197, 0, 0}, /* lantern */
+    {24201, USE_RESULT_SUCCESS_PREDICTED, 1129, 24201, 0, 0}, /* soul_lantern */
+    {24205, USE_RESULT_SUCCESS_PREDICTED, 1129, 24205, 0, 0}, /* copper_lantern */
+    {24209, USE_RESULT_SUCCESS_PREDICTED, 1129, 24209, 0, 0}, /* exposed_copper_lantern */
+    {24213, USE_RESULT_SUCCESS_PREDICTED, 1129, 24213, 0, 0}, /* weathered_copper_lantern */
+    {24217, USE_RESULT_SUCCESS_PREDICTED, 1129, 24217, 0, 0}, /* oxidized_copper_lantern */
+    {24221, USE_RESULT_SUCCESS_PREDICTED, 1129, 24221, 0, 0}, /* waxed_copper_lantern */
+    {24225, USE_RESULT_SUCCESS_PREDICTED, 1129, 24225, 0, 0}, /* waxed_exposed_copper_lantern */
+    {24229, USE_RESULT_SUCCESS_PREDICTED, 1129, 24229, 0, 0}, /* waxed_weathered_copper_lantern */
+    {24233, USE_RESULT_SUCCESS_PREDICTED, 1129, 24233, 0, 0}, /* waxed_oxidized_copper_lantern */
+    {24237, USE_RESULT_SUCCESS_PREDICTED, 1129, 24237, 0, 0}, /* campfire */
+    {24269, USE_RESULT_SUCCESS_PREDICTED, 1129, 24269, 0, 0}, /* soul_campfire */
+    {24298, USE_RESULT_SUCCESS_PREDICTED, 1129, 24298, 0, 0}, /* sweet_berry_bush */
+    {24303, USE_RESULT_SUCCESS_PREDICTED, 1129, 24303, 0, 0}, /* warped_stem */
+    {24306, USE_RESULT_SUCCESS_PREDICTED, 1129, 24306, 0, 0}, /* stripped_warped_stem */
+    {24309, USE_RESULT_SUCCESS_PREDICTED, 1129, 24309, 0, 0}, /* warped_hyphae */
+    {24312, USE_RESULT_SUCCESS_PREDICTED, 1129, 24312, 0, 0}, /* stripped_warped_hyphae */
+    {24314, USE_RESULT_SUCCESS_PREDICTED, 1129, 24314, 0, 0}, /* warped_nylium */
+    {24315, USE_RESULT_SUCCESS_PREDICTED, 1129, 24315, 0, 0}, /* warped_fungus */
+    {24316, USE_RESULT_SUCCESS_PREDICTED, 1129, 24316, 0, 0}, /* warped_wart_block */
+    {24317, USE_RESULT_SUCCESS_PREDICTED, 1129, 24317, 0, 0}, /* warped_roots */
+    {24318, USE_RESULT_SUCCESS_PREDICTED, 1129, 24318, 0, 0}, /* nether_sprouts */
+    {24320, USE_RESULT_SUCCESS_PREDICTED, 1129, 24320, 0, 0}, /* crimson_stem */
+    {24323, USE_RESULT_SUCCESS_PREDICTED, 1129, 24323, 0, 0}, /* stripped_crimson_stem */
+    {24326, USE_RESULT_SUCCESS_PREDICTED, 1129, 24326, 0, 0}, /* crimson_hyphae */
+    {24329, USE_RESULT_SUCCESS_PREDICTED, 1129, 24329, 0, 0}, /* stripped_crimson_hyphae */
+    {24331, USE_RESULT_SUCCESS_PREDICTED, 1129, 24331, 0, 0}, /* crimson_nylium */
+    {24332, USE_RESULT_SUCCESS_PREDICTED, 1129, 24332, 0, 0}, /* crimson_fungus */
+    {24333, USE_RESULT_SUCCESS_PREDICTED, 1129, 24333, 0, 0}, /* shroomlight */
+    {24334, USE_RESULT_SUCCESS_PREDICTED, 1129, 24334, 0, 0}, /* weeping_vines */
+    {24360, USE_RESULT_SUCCESS_PREDICTED, 1129, 24360, 0, 0}, /* weeping_vines_plant */
+    {24361, USE_RESULT_SUCCESS_PREDICTED, 1129, 24361, 0, 0}, /* twisting_vines */
+    {24387, USE_RESULT_SUCCESS_PREDICTED, 1129, 24384, 0, 0}, /* twisting_vines_plant */
+    {24388, USE_RESULT_SUCCESS_PREDICTED, 1129, 24388, 0, 0}, /* crimson_roots */
+    {24389, USE_RESULT_SUCCESS_PREDICTED, 1129, 24389, 0, 0}, /* crimson_planks */
+    {24390, USE_RESULT_SUCCESS_PREDICTED, 1129, 24390, 0, 0}, /* warped_planks */
+    {24394, USE_RESULT_SUCCESS_PREDICTED, 1129, 24394, 0, 0}, /* crimson_slab */
+    {24400, USE_RESULT_SUCCESS_PREDICTED, 1129, 24400, 0, 0}, /* warped_slab */
+    {24404, USE_RESULT_SUCCESS_PREDICTED, 1129, 24404, 0, 0}, /* crimson_pressure_plate */
+    {24406, USE_RESULT_SUCCESS_PREDICTED, 1129, 24406, 0, 0}, /* warped_pressure_plate */
+    {24438, USE_RESULT_SUCCESS_PREDICTED, 1129, 24438, 0, 0}, /* crimson_fence */
+    {24470, USE_RESULT_SUCCESS_PREDICTED, 1129, 24470, 0, 0}, /* warped_fence */
+    {24486, USE_RESULT_SUCCESS_PREDICTED, 1129, 24486, 0, 0}, /* crimson_trapdoor */
+    {24550, USE_RESULT_SUCCESS_PREDICTED, 1129, 24550, 0, 0}, /* warped_trapdoor */
+    {24606, USE_RESULT_SUCCESS_PREDICTED, 1129, 24606, 0, 0}, /* crimson_fence_gate */
+    {24638, USE_RESULT_SUCCESS_PREDICTED, 1129, 24638, 0, 0}, /* warped_fence_gate */
+    {24674, USE_RESULT_SUCCESS_PREDICTED, 1129, 24674, 0, 0}, /* crimson_stairs */
+    {24754, USE_RESULT_SUCCESS_PREDICTED, 1129, 24754, 0, 0}, /* warped_stairs */
+    {24832, USE_RESULT_SUCCESS_PREDICTED, 1129, 24832, 0, 0}, /* crimson_button */
+    {24856, USE_RESULT_SUCCESS_PREDICTED, 1129, 24856, 0, 0}, /* warped_button */
+    {24882, USE_RESULT_SUCCESS_PREDICTED, 1129, 24882, 0, 0}, /* crimson_door */
+    {24946, USE_RESULT_SUCCESS_PREDICTED, 1129, 24946, 0, 0}, /* warped_door */
+    {25016, USE_RESULT_SUCCESS_PREDICTED, 1129, 25016, 0, 0}, /* crimson_sign */
+    {25048, USE_RESULT_SUCCESS_PREDICTED, 1129, 25048, 0, 0}, /* warped_sign */
+    {25064, USE_RESULT_SUCCESS_PREDICTED, 1129, 25064, 0, 0}, /* crimson_wall_sign */
+    {25072, USE_RESULT_SUCCESS_PREDICTED, 1129, 25072, 0, 0}, /* warped_wall_sign */
+    {25080, USE_RESULT_SUCCESS_PREDICTED, 1129, 25080, 0, 0}, /* structure_block */
+    {25093, USE_RESULT_SUCCESS_PREDICTED, 1129, 25093, 0, 0}, /* jigsaw */
+    {25095, USE_RESULT_SUCCESS_PREDICTED, 1129, 25095, 0, 0}, /* test_block */
+    {25099, USE_RESULT_SUCCESS_PREDICTED, 1129, 25099, 0, 0}, /* test_instance_block */
+    {25100, USE_RESULT_SUCCESS_PREDICTED, 1129, 25100, 0, 0}, /* composter */
+    {25109, USE_RESULT_SUCCESS_PREDICTED, 1129, 25109, 0, 0}, /* target */
+    {25125, USE_RESULT_SUCCESS_PREDICTED, 1129, 25125, 0, 0}, /* bee_nest */
+    {25149, USE_RESULT_SUCCESS_PREDICTED, 1129, 25149, 0, 0}, /* beehive */
+    {25173, USE_RESULT_SUCCESS_PREDICTED, 1129, 25173, 0, 0}, /* honey_block */
+    {25174, USE_RESULT_SUCCESS_PREDICTED, 1129, 25174, 0, 0}, /* honeycomb_block */
+    {25175, USE_RESULT_SUCCESS_PREDICTED, 1129, 25175, 0, 0}, /* netherite_block */
+    {25176, USE_RESULT_SUCCESS_PREDICTED, 1129, 25176, 0, 0}, /* ancient_debris */
+    {25177, USE_RESULT_SUCCESS_PREDICTED, 1129, 25177, 0, 0}, /* crying_obsidian */
+    {25178, USE_RESULT_SUCCESS_PREDICTED, 1129, 25178, 0, 0}, /* respawn_anchor */
+    {25183, USE_RESULT_SUCCESS_PREDICTED, 1129, 25183, 0, 0}, /* potted_crimson_fungus */
+    {25184, USE_RESULT_SUCCESS_PREDICTED, 1129, 25184, 0, 0}, /* potted_warped_fungus */
+    {25185, USE_RESULT_SUCCESS_PREDICTED, 1129, 25185, 0, 0}, /* potted_crimson_roots */
+    {25186, USE_RESULT_SUCCESS_PREDICTED, 1129, 25186, 0, 0}, /* potted_warped_roots */
+    {25187, USE_RESULT_SUCCESS_PREDICTED, 1129, 25187, 0, 0}, /* lodestone */
+    {25188, USE_RESULT_SUCCESS_PREDICTED, 1129, 25188, 0, 0}, /* blackstone */
+    {25200, USE_RESULT_SUCCESS_PREDICTED, 1129, 25200, 0, 0}, /* blackstone_stairs */
+    {25272, USE_RESULT_SUCCESS_PREDICTED, 1129, 25272, 0, 0}, /* blackstone_wall */
+    {25596, USE_RESULT_SUCCESS_PREDICTED, 1129, 25596, 0, 0}, /* blackstone_slab */
+    {25599, USE_RESULT_SUCCESS_PREDICTED, 1129, 25599, 0, 0}, /* polished_blackstone */
+    {25600, USE_RESULT_SUCCESS_PREDICTED, 1129, 25600, 0, 0}, /* polished_blackstone_bricks */
+    {25601, USE_RESULT_SUCCESS_PREDICTED, 1129, 25601, 0, 0}, /* cracked_polished_blackstone_bricks */
+    {25602, USE_RESULT_SUCCESS_PREDICTED, 1129, 25602, 0, 0}, /* chiseled_polished_blackstone */
+    {25606, USE_RESULT_SUCCESS_PREDICTED, 1129, 25606, 0, 0}, /* polished_blackstone_brick_slab */
+    {25620, USE_RESULT_SUCCESS_PREDICTED, 1129, 25620, 0, 0}, /* polished_blackstone_brick_stairs */
+    {25692, USE_RESULT_SUCCESS_PREDICTED, 1129, 25692, 0, 0}, /* polished_blackstone_brick_wall */
+    {26013, USE_RESULT_SUCCESS_PREDICTED, 1129, 26013, 0, 0}, /* gilded_blackstone */
+    {26025, USE_RESULT_SUCCESS_PREDICTED, 1129, 26025, 0, 0}, /* polished_blackstone_stairs */
+    {26097, USE_RESULT_SUCCESS_PREDICTED, 1129, 26097, 0, 0}, /* polished_blackstone_slab */
+    {26101, USE_RESULT_SUCCESS_PREDICTED, 1129, 26101, 0, 0}, /* polished_blackstone_pressure_plate */
+    {26111, USE_RESULT_SUCCESS_PREDICTED, 1129, 26111, 0, 0}, /* polished_blackstone_button */
+    {26129, USE_RESULT_SUCCESS_PREDICTED, 1129, 26129, 0, 0}, /* polished_blackstone_wall */
+    {26450, USE_RESULT_SUCCESS_PREDICTED, 1129, 26450, 0, 0}, /* chiseled_nether_bricks */
+    {26451, USE_RESULT_SUCCESS_PREDICTED, 1129, 26451, 0, 0}, /* cracked_nether_bricks */
+    {26452, USE_RESULT_SUCCESS_PREDICTED, 1129, 26452, 0, 0}, /* quartz_bricks */
+    {26456, USE_RESULT_SUCCESS_PREDICTED, 1129, 26456, 0, 0}, /* candle */
+    {26472, USE_RESULT_SUCCESS_PREDICTED, 1129, 26472, 0, 0}, /* white_candle */
+    {26488, USE_RESULT_SUCCESS_PREDICTED, 1129, 26488, 0, 0}, /* orange_candle */
+    {26504, USE_RESULT_SUCCESS_PREDICTED, 1129, 26504, 0, 0}, /* magenta_candle */
+    {26520, USE_RESULT_SUCCESS_PREDICTED, 1129, 26520, 0, 0}, /* light_blue_candle */
+    {26536, USE_RESULT_SUCCESS_PREDICTED, 1129, 26536, 0, 0}, /* yellow_candle */
+    {26552, USE_RESULT_SUCCESS_PREDICTED, 1129, 26552, 0, 0}, /* lime_candle */
+    {26568, USE_RESULT_SUCCESS_PREDICTED, 1129, 26568, 0, 0}, /* pink_candle */
+    {26584, USE_RESULT_SUCCESS_PREDICTED, 1129, 26584, 0, 0}, /* gray_candle */
+    {26600, USE_RESULT_SUCCESS_PREDICTED, 1129, 26600, 0, 0}, /* light_gray_candle */
+    {26616, USE_RESULT_SUCCESS_PREDICTED, 1129, 26616, 0, 0}, /* cyan_candle */
+    {26632, USE_RESULT_SUCCESS_PREDICTED, 1129, 26632, 0, 0}, /* purple_candle */
+    {26648, USE_RESULT_SUCCESS_PREDICTED, 1129, 26648, 0, 0}, /* blue_candle */
+    {26664, USE_RESULT_SUCCESS_PREDICTED, 1129, 26664, 0, 0}, /* brown_candle */
+    {26680, USE_RESULT_SUCCESS_PREDICTED, 1129, 26680, 0, 0}, /* green_candle */
+    {26696, USE_RESULT_SUCCESS_PREDICTED, 1129, 26696, 0, 0}, /* red_candle */
+    {26712, USE_RESULT_SUCCESS_PREDICTED, 1129, 26712, 0, 0}, /* black_candle */
+    {26726, USE_RESULT_SUCCESS_PREDICTED, 1129, 26726, 0, 0}, /* candle_cake */
+    {26728, USE_RESULT_SUCCESS_PREDICTED, 1129, 26728, 0, 0}, /* white_candle_cake */
+    {26730, USE_RESULT_SUCCESS_PREDICTED, 1129, 26730, 0, 0}, /* orange_candle_cake */
+    {26732, USE_RESULT_SUCCESS_PREDICTED, 1129, 26732, 0, 0}, /* magenta_candle_cake */
+    {26734, USE_RESULT_SUCCESS_PREDICTED, 1129, 26734, 0, 0}, /* light_blue_candle_cake */
+    {26736, USE_RESULT_SUCCESS_PREDICTED, 1129, 26736, 0, 0}, /* yellow_candle_cake */
+    {26738, USE_RESULT_SUCCESS_PREDICTED, 1129, 26738, 0, 0}, /* lime_candle_cake */
+    {26740, USE_RESULT_SUCCESS_PREDICTED, 1129, 26740, 0, 0}, /* pink_candle_cake */
+    {26742, USE_RESULT_SUCCESS_PREDICTED, 1129, 26742, 0, 0}, /* gray_candle_cake */
+    {26744, USE_RESULT_SUCCESS_PREDICTED, 1129, 26744, 0, 0}, /* light_gray_candle_cake */
+    {26746, USE_RESULT_SUCCESS_PREDICTED, 1129, 26746, 0, 0}, /* cyan_candle_cake */
+    {26748, USE_RESULT_SUCCESS_PREDICTED, 1129, 26748, 0, 0}, /* purple_candle_cake */
+    {26750, USE_RESULT_SUCCESS_PREDICTED, 1129, 26750, 0, 0}, /* blue_candle_cake */
+    {26752, USE_RESULT_SUCCESS_PREDICTED, 1129, 26752, 0, 0}, /* brown_candle_cake */
+    {26754, USE_RESULT_SUCCESS_PREDICTED, 1129, 26754, 0, 0}, /* green_candle_cake */
+    {26756, USE_RESULT_SUCCESS_PREDICTED, 1129, 26756, 0, 0}, /* red_candle_cake */
+    {26758, USE_RESULT_SUCCESS_PREDICTED, 1129, 26758, 0, 0}, /* black_candle_cake */
+    {26759, USE_RESULT_SUCCESS_PREDICTED, 1129, 26759, 0, 0}, /* amethyst_block */
+    {26760, USE_RESULT_SUCCESS_PREDICTED, 1129, 26760, 0, 0}, /* budding_amethyst */
+    {26770, USE_RESULT_SUCCESS_PREDICTED, 1129, 26770, 0, 0}, /* amethyst_cluster */
+    {26782, USE_RESULT_SUCCESS_PREDICTED, 1129, 26782, 0, 0}, /* large_amethyst_bud */
+    {26794, USE_RESULT_SUCCESS_PREDICTED, 1129, 26794, 0, 0}, /* medium_amethyst_bud */
+    {26806, USE_RESULT_SUCCESS_PREDICTED, 1129, 26806, 0, 0}, /* small_amethyst_bud */
+    {26809, USE_RESULT_SUCCESS_PREDICTED, 1129, 26809, 0, 0}, /* tuff */
+    {26813, USE_RESULT_SUCCESS_PREDICTED, 1129, 26813, 0, 0}, /* tuff_slab */
+    {26827, USE_RESULT_SUCCESS_PREDICTED, 1129, 26827, 0, 0}, /* tuff_stairs */
+    {26899, USE_RESULT_SUCCESS_PREDICTED, 1129, 26899, 0, 0}, /* tuff_wall */
+    {27220, USE_RESULT_SUCCESS_PREDICTED, 1129, 27220, 0, 0}, /* polished_tuff */
+    {27224, USE_RESULT_SUCCESS_PREDICTED, 1129, 27224, 0, 0}, /* polished_tuff_slab */
+    {27238, USE_RESULT_SUCCESS_PREDICTED, 1129, 27238, 0, 0}, /* polished_tuff_stairs */
+    {27310, USE_RESULT_SUCCESS_PREDICTED, 1129, 27310, 0, 0}, /* polished_tuff_wall */
+    {27631, USE_RESULT_SUCCESS_PREDICTED, 1129, 27631, 0, 0}, /* chiseled_tuff */
+    {27632, USE_RESULT_SUCCESS_PREDICTED, 1129, 27632, 0, 0}, /* tuff_bricks */
+    {27636, USE_RESULT_SUCCESS_PREDICTED, 1129, 27636, 0, 0}, /* tuff_brick_slab */
+    {27650, USE_RESULT_SUCCESS_PREDICTED, 1129, 27650, 0, 0}, /* tuff_brick_stairs */
+    {27722, USE_RESULT_SUCCESS_PREDICTED, 1129, 27722, 0, 0}, /* tuff_brick_wall */
+    {28043, USE_RESULT_SUCCESS_PREDICTED, 1129, 28043, 0, 0}, /* chiseled_tuff_bricks */
+    {28044, USE_RESULT_SUCCESS_PREDICTED, 1129, 28044, 0, 0}, /* sulfur */
+    {28045, USE_RESULT_SUCCESS_PREDICTED, 1129, 28045, 0, 0}, /* potent_sulfur */
+    {28053, USE_RESULT_SUCCESS_PREDICTED, 1129, 28053, 0, 0}, /* sulfur_slab */
+    {28067, USE_RESULT_SUCCESS_PREDICTED, 1129, 28067, 0, 0}, /* sulfur_stairs */
+    {28139, USE_RESULT_SUCCESS_PREDICTED, 1129, 28139, 0, 0}, /* sulfur_wall */
+    {28460, USE_RESULT_SUCCESS_PREDICTED, 1129, 28460, 0, 0}, /* polished_sulfur */
+    {28464, USE_RESULT_SUCCESS_PREDICTED, 1129, 28464, 0, 0}, /* polished_sulfur_slab */
+    {28478, USE_RESULT_SUCCESS_PREDICTED, 1129, 28478, 0, 0}, /* polished_sulfur_stairs */
+    {28550, USE_RESULT_SUCCESS_PREDICTED, 1129, 28550, 0, 0}, /* polished_sulfur_wall */
+    {28871, USE_RESULT_SUCCESS_PREDICTED, 1129, 28871, 0, 0}, /* sulfur_bricks */
+    {28875, USE_RESULT_SUCCESS_PREDICTED, 1129, 28875, 0, 0}, /* sulfur_brick_slab */
+    {28889, USE_RESULT_SUCCESS_PREDICTED, 1129, 28889, 0, 0}, /* sulfur_brick_stairs */
+    {28961, USE_RESULT_SUCCESS_PREDICTED, 1129, 28961, 0, 0}, /* sulfur_brick_wall */
+    {29282, USE_RESULT_SUCCESS_PREDICTED, 1129, 29282, 0, 0}, /* chiseled_sulfur */
+    {29283, USE_RESULT_SUCCESS_PREDICTED, 1129, 29283, 0, 0}, /* cinnabar */
+    {29287, USE_RESULT_SUCCESS_PREDICTED, 1129, 29287, 0, 0}, /* cinnabar_slab */
+    {29301, USE_RESULT_SUCCESS_PREDICTED, 1129, 29301, 0, 0}, /* cinnabar_stairs */
+    {29373, USE_RESULT_SUCCESS_PREDICTED, 1129, 29373, 0, 0}, /* cinnabar_wall */
+    {29694, USE_RESULT_SUCCESS_PREDICTED, 1129, 29694, 0, 0}, /* polished_cinnabar */
+    {29698, USE_RESULT_SUCCESS_PREDICTED, 1129, 29698, 0, 0}, /* polished_cinnabar_slab */
+    {29712, USE_RESULT_SUCCESS_PREDICTED, 1129, 29712, 0, 0}, /* polished_cinnabar_stairs */
+    {29784, USE_RESULT_SUCCESS_PREDICTED, 1129, 29784, 0, 0}, /* polished_cinnabar_wall */
+    {30105, USE_RESULT_SUCCESS_PREDICTED, 1129, 30105, 0, 0}, /* cinnabar_bricks */
+    {30109, USE_RESULT_SUCCESS_PREDICTED, 1129, 30109, 0, 0}, /* cinnabar_brick_slab */
+    {30123, USE_RESULT_SUCCESS_PREDICTED, 1129, 30123, 0, 0}, /* cinnabar_brick_stairs */
+    {30195, USE_RESULT_SUCCESS_PREDICTED, 1129, 30195, 0, 0}, /* cinnabar_brick_wall */
+    {30516, USE_RESULT_SUCCESS_PREDICTED, 1129, 30516, 0, 0}, /* chiseled_cinnabar */
+    {30517, USE_RESULT_SUCCESS_PREDICTED, 1129, 30517, 0, 0}, /* calcite */
+    {30518, USE_RESULT_SUCCESS_PREDICTED, 1129, 30518, 0, 0}, /* tinted_glass */
+    {30519, USE_RESULT_SUCCESS_PREDICTED, 1129, 30519, 0, 0}, /* powder_snow */
+    {30521, USE_RESULT_SUCCESS_PREDICTED, 1129, 30521, 0, 0}, /* sculk_sensor */
+    {30617, USE_RESULT_SUCCESS_PREDICTED, 1129, 30617, 0, 0}, /* calibrated_sculk_sensor */
+    {31000, USE_RESULT_SUCCESS_PREDICTED, 1129, 31000, 0, 0}, /* sculk */
+    {31128, USE_RESULT_SUCCESS_PREDICTED, 1129, 31128, 0, 0}, /* sculk_vein */
+    {31130, USE_RESULT_SUCCESS_PREDICTED, 1129, 31130, 0, 0}, /* sculk_catalyst */
+    {31138, USE_RESULT_SUCCESS_PREDICTED, 1129, 31138, 0, 0}, /* sculk_shrieker */
+    {31139, USE_RESULT_SUCCESS_PREDICTED, 1129, 31139, 0, 0}, /* copper_block */
+    {31140, USE_RESULT_SUCCESS_PREDICTED, 1129, 31140, 0, 0}, /* exposed_copper */
+    {31141, USE_RESULT_SUCCESS_PREDICTED, 1129, 31141, 0, 0}, /* weathered_copper */
+    {31142, USE_RESULT_SUCCESS_PREDICTED, 1129, 31142, 0, 0}, /* oxidized_copper */
+    {31143, USE_RESULT_SUCCESS_PREDICTED, 1129, 31143, 0, 0}, /* waxed_copper_block */
+    {31144, USE_RESULT_SUCCESS_PREDICTED, 1129, 31144, 0, 0}, /* waxed_exposed_copper */
+    {31145, USE_RESULT_SUCCESS_PREDICTED, 1129, 31145, 0, 0}, /* waxed_weathered_copper */
+    {31146, USE_RESULT_SUCCESS_PREDICTED, 1129, 31146, 0, 0}, /* waxed_oxidized_copper */
+    {31147, USE_RESULT_SUCCESS_PREDICTED, 1129, 31147, 0, 0}, /* copper_ore */
+    {31148, USE_RESULT_SUCCESS_PREDICTED, 1129, 31148, 0, 0}, /* deepslate_copper_ore */
+    {31149, USE_RESULT_SUCCESS_PREDICTED, 1129, 31149, 0, 0}, /* cut_copper */
+    {31150, USE_RESULT_SUCCESS_PREDICTED, 1129, 31150, 0, 0}, /* exposed_cut_copper */
+    {31151, USE_RESULT_SUCCESS_PREDICTED, 1129, 31151, 0, 0}, /* weathered_cut_copper */
+    {31152, USE_RESULT_SUCCESS_PREDICTED, 1129, 31152, 0, 0}, /* oxidized_cut_copper */
+    {31153, USE_RESULT_SUCCESS_PREDICTED, 1129, 31153, 0, 0}, /* waxed_cut_copper */
+    {31154, USE_RESULT_SUCCESS_PREDICTED, 1129, 31154, 0, 0}, /* waxed_exposed_cut_copper */
+    {31155, USE_RESULT_SUCCESS_PREDICTED, 1129, 31155, 0, 0}, /* waxed_weathered_cut_copper */
+    {31156, USE_RESULT_SUCCESS_PREDICTED, 1129, 31156, 0, 0}, /* waxed_oxidized_cut_copper */
+    {31157, USE_RESULT_SUCCESS_PREDICTED, 1129, 31157, 0, 0}, /* chiseled_copper */
+    {31158, USE_RESULT_SUCCESS_PREDICTED, 1129, 31158, 0, 0}, /* exposed_chiseled_copper */
+    {31159, USE_RESULT_SUCCESS_PREDICTED, 1129, 31159, 0, 0}, /* weathered_chiseled_copper */
+    {31160, USE_RESULT_SUCCESS_PREDICTED, 1129, 31160, 0, 0}, /* oxidized_chiseled_copper */
+    {31161, USE_RESULT_SUCCESS_PREDICTED, 1129, 31161, 0, 0}, /* waxed_chiseled_copper */
+    {31162, USE_RESULT_SUCCESS_PREDICTED, 1129, 31162, 0, 0}, /* waxed_exposed_chiseled_copper */
+    {31163, USE_RESULT_SUCCESS_PREDICTED, 1129, 31163, 0, 0}, /* waxed_weathered_chiseled_copper */
+    {31164, USE_RESULT_SUCCESS_PREDICTED, 1129, 31164, 0, 0}, /* waxed_oxidized_chiseled_copper */
+    {31176, USE_RESULT_SUCCESS_PREDICTED, 1129, 31176, 0, 0}, /* cut_copper_stairs */
+    {31256, USE_RESULT_SUCCESS_PREDICTED, 1129, 31256, 0, 0}, /* exposed_cut_copper_stairs */
+    {31336, USE_RESULT_SUCCESS_PREDICTED, 1129, 31336, 0, 0}, /* weathered_cut_copper_stairs */
+    {31416, USE_RESULT_SUCCESS_PREDICTED, 1129, 31416, 0, 0}, /* oxidized_cut_copper_stairs */
+    {31496, USE_RESULT_SUCCESS_PREDICTED, 1129, 31496, 0, 0}, /* waxed_cut_copper_stairs */
+    {31576, USE_RESULT_SUCCESS_PREDICTED, 1129, 31576, 0, 0}, /* waxed_exposed_cut_copper_stairs */
+    {31656, USE_RESULT_SUCCESS_PREDICTED, 1129, 31656, 0, 0}, /* waxed_weathered_cut_copper_stairs */
+    {31736, USE_RESULT_SUCCESS_PREDICTED, 1129, 31736, 0, 0}, /* waxed_oxidized_cut_copper_stairs */
+    {31808, USE_RESULT_SUCCESS_PREDICTED, 1129, 31808, 0, 0}, /* cut_copper_slab */
+    {31814, USE_RESULT_SUCCESS_PREDICTED, 1129, 31814, 0, 0}, /* exposed_cut_copper_slab */
+    {31820, USE_RESULT_SUCCESS_PREDICTED, 1129, 31820, 0, 0}, /* weathered_cut_copper_slab */
+    {31826, USE_RESULT_SUCCESS_PREDICTED, 1129, 31826, 0, 0}, /* oxidized_cut_copper_slab */
+    {31832, USE_RESULT_SUCCESS_PREDICTED, 1129, 31832, 0, 0}, /* waxed_cut_copper_slab */
+    {31838, USE_RESULT_SUCCESS_PREDICTED, 1129, 31838, 0, 0}, /* waxed_exposed_cut_copper_slab */
+    {31844, USE_RESULT_SUCCESS_PREDICTED, 1129, 31844, 0, 0}, /* waxed_weathered_cut_copper_slab */
+    {31850, USE_RESULT_SUCCESS_PREDICTED, 1129, 31850, 0, 0}, /* waxed_oxidized_cut_copper_slab */
+    {31864, USE_RESULT_SUCCESS_PREDICTED, 1129, 31864, 0, 0}, /* copper_door */
+    {31928, USE_RESULT_SUCCESS_PREDICTED, 1129, 31928, 0, 0}, /* exposed_copper_door */
+    {31992, USE_RESULT_SUCCESS_PREDICTED, 1129, 31992, 0, 0}, /* weathered_copper_door */
+    {32056, USE_RESULT_SUCCESS_PREDICTED, 1129, 32056, 0, 0}, /* oxidized_copper_door */
+    {32120, USE_RESULT_SUCCESS_PREDICTED, 1129, 32120, 0, 0}, /* waxed_copper_door */
+    {32184, USE_RESULT_SUCCESS_PREDICTED, 1129, 32184, 0, 0}, /* waxed_exposed_copper_door */
+    {32248, USE_RESULT_SUCCESS_PREDICTED, 1129, 32248, 0, 0}, /* waxed_weathered_copper_door */
+    {32312, USE_RESULT_SUCCESS_PREDICTED, 1129, 32312, 0, 0}, /* waxed_oxidized_copper_door */
+    {32380, USE_RESULT_SUCCESS_PREDICTED, 1129, 32380, 0, 0}, /* copper_trapdoor */
+    {32444, USE_RESULT_SUCCESS_PREDICTED, 1129, 32444, 0, 0}, /* exposed_copper_trapdoor */
+    {32508, USE_RESULT_SUCCESS_PREDICTED, 1129, 32508, 0, 0}, /* weathered_copper_trapdoor */
+    {32572, USE_RESULT_SUCCESS_PREDICTED, 1129, 32572, 0, 0}, /* oxidized_copper_trapdoor */
+    {32636, USE_RESULT_SUCCESS_PREDICTED, 1129, 32636, 0, 0}, /* waxed_copper_trapdoor */
+    {32700, USE_RESULT_SUCCESS_PREDICTED, 1129, 32700, 0, 0}, /* waxed_exposed_copper_trapdoor */
+    {32764, USE_RESULT_SUCCESS_PREDICTED, 1129, 32764, 0, 0}, /* waxed_weathered_copper_trapdoor */
+    {32828, USE_RESULT_SUCCESS_PREDICTED, 1129, 32828, 0, 0}, /* waxed_oxidized_copper_trapdoor */
+    {32878, USE_RESULT_SUCCESS_PREDICTED, 1129, 32878, 0, 0}, /* copper_grate */
+    {32880, USE_RESULT_SUCCESS_PREDICTED, 1129, 32880, 0, 0}, /* exposed_copper_grate */
+    {32882, USE_RESULT_SUCCESS_PREDICTED, 1129, 32882, 0, 0}, /* weathered_copper_grate */
+    {32884, USE_RESULT_SUCCESS_PREDICTED, 1129, 32884, 0, 0}, /* oxidized_copper_grate */
+    {32886, USE_RESULT_SUCCESS_PREDICTED, 1129, 32886, 0, 0}, /* waxed_copper_grate */
+    {32888, USE_RESULT_SUCCESS_PREDICTED, 1129, 32888, 0, 0}, /* waxed_exposed_copper_grate */
+    {32890, USE_RESULT_SUCCESS_PREDICTED, 1129, 32890, 0, 0}, /* waxed_weathered_copper_grate */
+    {32892, USE_RESULT_SUCCESS_PREDICTED, 1129, 32892, 0, 0}, /* waxed_oxidized_copper_grate */
+    {32896, USE_RESULT_SUCCESS_PREDICTED, 1129, 32896, 0, 0}, /* copper_bulb */
+    {32900, USE_RESULT_SUCCESS_PREDICTED, 1129, 32900, 0, 0}, /* exposed_copper_bulb */
+    {32904, USE_RESULT_SUCCESS_PREDICTED, 1129, 32904, 0, 0}, /* weathered_copper_bulb */
+    {32908, USE_RESULT_SUCCESS_PREDICTED, 1129, 32908, 0, 0}, /* oxidized_copper_bulb */
+    {32912, USE_RESULT_SUCCESS_PREDICTED, 1129, 32912, 0, 0}, /* waxed_copper_bulb */
+    {32916, USE_RESULT_SUCCESS_PREDICTED, 1129, 32916, 0, 0}, /* waxed_exposed_copper_bulb */
+    {32920, USE_RESULT_SUCCESS_PREDICTED, 1129, 32920, 0, 0}, /* waxed_weathered_copper_bulb */
+    {32924, USE_RESULT_SUCCESS_PREDICTED, 1129, 32924, 0, 0}, /* waxed_oxidized_copper_bulb */
+    {32926, USE_RESULT_SUCCESS_PREDICTED, 1129, 32926, 0, 0}, /* copper_chest */
+    {32950, USE_RESULT_SUCCESS_PREDICTED, 1129, 32950, 0, 0}, /* exposed_copper_chest */
+    {32974, USE_RESULT_SUCCESS_PREDICTED, 1129, 32974, 0, 0}, /* weathered_copper_chest */
+    {32998, USE_RESULT_SUCCESS_PREDICTED, 1129, 32998, 0, 0}, /* oxidized_copper_chest */
+    {33022, USE_RESULT_SUCCESS_PREDICTED, 1129, 33022, 0, 0}, /* waxed_copper_chest */
+    {33046, USE_RESULT_SUCCESS_PREDICTED, 1129, 33046, 0, 0}, /* waxed_exposed_copper_chest */
+    {33070, USE_RESULT_SUCCESS_PREDICTED, 1129, 33070, 0, 0}, /* waxed_weathered_copper_chest */
+    {33094, USE_RESULT_SUCCESS_PREDICTED, 1129, 33094, 0, 0}, /* waxed_oxidized_copper_chest */
+    {33118, USE_RESULT_SUCCESS_PREDICTED, 1129, 33118, 0, 0}, /* copper_golem_statue */
+    {33150, USE_RESULT_SUCCESS_PREDICTED, 1129, 33150, 0, 0}, /* exposed_copper_golem_statue */
+    {33182, USE_RESULT_SUCCESS_PREDICTED, 1129, 33182, 0, 0}, /* weathered_copper_golem_statue */
+    {33214, USE_RESULT_SUCCESS_PREDICTED, 1129, 33214, 0, 0}, /* oxidized_copper_golem_statue */
+    {33246, USE_RESULT_SUCCESS_PREDICTED, 1129, 33246, 0, 0}, /* waxed_copper_golem_statue */
+    {33278, USE_RESULT_SUCCESS_PREDICTED, 1129, 33278, 0, 0}, /* waxed_exposed_copper_golem_statue */
+    {33310, USE_RESULT_SUCCESS_PREDICTED, 1129, 33310, 0, 0}, /* waxed_weathered_copper_golem_statue */
+    {33342, USE_RESULT_SUCCESS_PREDICTED, 1129, 33342, 0, 0}, /* waxed_oxidized_copper_golem_statue */
+    {33392, USE_RESULT_SUCCESS_PREDICTED, 1129, 33392, 0, 0}, /* lightning_rod */
+    {33416, USE_RESULT_SUCCESS_PREDICTED, 1129, 33416, 0, 0}, /* exposed_lightning_rod */
+    {33440, USE_RESULT_SUCCESS_PREDICTED, 1129, 33440, 0, 0}, /* weathered_lightning_rod */
+    {33464, USE_RESULT_SUCCESS_PREDICTED, 1129, 33464, 0, 0}, /* oxidized_lightning_rod */
+    {33488, USE_RESULT_SUCCESS_PREDICTED, 1129, 33488, 0, 0}, /* waxed_lightning_rod */
+    {33512, USE_RESULT_SUCCESS_PREDICTED, 1129, 33512, 0, 0}, /* waxed_exposed_lightning_rod */
+    {33536, USE_RESULT_SUCCESS_PREDICTED, 1129, 33536, 0, 0}, /* waxed_weathered_lightning_rod */
+    {33560, USE_RESULT_SUCCESS_PREDICTED, 1129, 33560, 0, 0}, /* waxed_oxidized_lightning_rod */
+    {33565, USE_RESULT_SUCCESS_PREDICTED, 1129, 33565, 0, 0}, /* dripstone_block */
+    {33571, USE_RESULT_SUCCESS_PREDICTED, 1129, 33571, 0, 0}, /* pointed_dripstone */
+    {33591, USE_RESULT_SUCCESS_PREDICTED, 1129, 33591, 0, 0}, /* sulfur_spike */
+    {33607, USE_RESULT_SUCCESS_PREDICTED, 1129, 33607, 0, 0}, /* cave_vines */
+    {33659, USE_RESULT_SUCCESS_PREDICTED, 1129, 33659, 0, 0}, /* cave_vines_plant */
+    {33660, USE_RESULT_SUCCESS_PREDICTED, 1129, 33660, 0, 0}, /* spore_blossom */
+    {33661, USE_RESULT_SUCCESS_PREDICTED, 1129, 33661, 0, 0}, /* azalea */
+    {33662, USE_RESULT_SUCCESS_PREDICTED, 1129, 33662, 0, 0}, /* flowering_azalea */
+    {33663, USE_RESULT_SUCCESS_PREDICTED, 1129, 33663, 0, 0}, /* moss_carpet */
+    {33664, USE_RESULT_SUCCESS_PREDICTED, 1129, 33664, 0, 0}, /* pink_petals */
+    {33680, USE_RESULT_SUCCESS_PREDICTED, 1129, 33680, 0, 0}, /* wildflowers */
+    {33696, USE_RESULT_SUCCESS_PREDICTED, 1129, 33696, 0, 0}, /* leaf_litter */
+    {33712, USE_RESULT_SUCCESS_PREDICTED, 1129, 33712, 0, 0}, /* moss_block */
+    {33714, USE_RESULT_SUCCESS_PREDICTED, 1129, 33714, 0, 0}, /* big_dripleaf */
+    {33746, USE_RESULT_SUCCESS_PREDICTED, 1129, 33746, 0, 0}, /* big_dripleaf_stem */
+    {33756, USE_RESULT_SUCCESS_PREDICTED, 1129, 33756, 0, 0}, /* small_dripleaf */
+    {33770, USE_RESULT_SUCCESS_PREDICTED, 1129, 33770, 0, 0}, /* hanging_roots */
+    {33771, USE_RESULT_SUCCESS_PREDICTED, 1129, 33771, 0, 0}, /* rooted_dirt */
+    {33772, USE_RESULT_SUCCESS_PREDICTED, 1129, 33772, 0, 0}, /* mud */
+    {33774, USE_RESULT_SUCCESS_PREDICTED, 1129, 33774, 0, 0}, /* deepslate */
+    {33776, USE_RESULT_SUCCESS_PREDICTED, 1129, 33776, 0, 0}, /* cobbled_deepslate */
+    {33788, USE_RESULT_SUCCESS_PREDICTED, 1129, 33788, 0, 0}, /* cobbled_deepslate_stairs */
+    {33860, USE_RESULT_SUCCESS_PREDICTED, 1129, 33860, 0, 0}, /* cobbled_deepslate_slab */
+    {33866, USE_RESULT_SUCCESS_PREDICTED, 1129, 33866, 0, 0}, /* cobbled_deepslate_wall */
+    {34187, USE_RESULT_SUCCESS_PREDICTED, 1129, 34187, 0, 0}, /* polished_deepslate */
+    {34199, USE_RESULT_SUCCESS_PREDICTED, 1129, 34199, 0, 0}, /* polished_deepslate_stairs */
+    {34271, USE_RESULT_SUCCESS_PREDICTED, 1129, 34271, 0, 0}, /* polished_deepslate_slab */
+    {34277, USE_RESULT_SUCCESS_PREDICTED, 1129, 34277, 0, 0}, /* polished_deepslate_wall */
+    {34598, USE_RESULT_SUCCESS_PREDICTED, 1129, 34598, 0, 0}, /* deepslate_tiles */
+    {34610, USE_RESULT_SUCCESS_PREDICTED, 1129, 34610, 0, 0}, /* deepslate_tile_stairs */
+    {34682, USE_RESULT_SUCCESS_PREDICTED, 1129, 34682, 0, 0}, /* deepslate_tile_slab */
+    {34688, USE_RESULT_SUCCESS_PREDICTED, 1129, 34688, 0, 0}, /* deepslate_tile_wall */
+    {35009, USE_RESULT_SUCCESS_PREDICTED, 1129, 35009, 0, 0}, /* deepslate_bricks */
+    {35021, USE_RESULT_SUCCESS_PREDICTED, 1129, 35021, 0, 0}, /* deepslate_brick_stairs */
+    {35093, USE_RESULT_SUCCESS_PREDICTED, 1129, 35093, 0, 0}, /* deepslate_brick_slab */
+    {35099, USE_RESULT_SUCCESS_PREDICTED, 1129, 35099, 0, 0}, /* deepslate_brick_wall */
+    {35420, USE_RESULT_SUCCESS_PREDICTED, 1129, 35420, 0, 0}, /* chiseled_deepslate */
+    {35421, USE_RESULT_SUCCESS_PREDICTED, 1129, 35421, 0, 0}, /* cracked_deepslate_bricks */
+    {35422, USE_RESULT_SUCCESS_PREDICTED, 1129, 35422, 0, 0}, /* cracked_deepslate_tiles */
+    {35424, USE_RESULT_SUCCESS_PREDICTED, 1129, 35424, 0, 0}, /* infested_deepslate */
+    {35426, USE_RESULT_SUCCESS_PREDICTED, 1129, 35426, 0, 0}, /* smooth_basalt */
+    {35427, USE_RESULT_SUCCESS_PREDICTED, 1129, 35427, 0, 0}, /* raw_iron_block */
+    {35428, USE_RESULT_SUCCESS_PREDICTED, 1129, 35428, 0, 0}, /* raw_copper_block */
+    {35429, USE_RESULT_SUCCESS_PREDICTED, 1129, 35429, 0, 0}, /* raw_gold_block */
+    {35430, USE_RESULT_SUCCESS_PREDICTED, 1129, 35430, 0, 0}, /* potted_azalea_bush */
+    {35431, USE_RESULT_SUCCESS_PREDICTED, 1129, 35431, 0, 0}, /* potted_flowering_azalea_bush */
+    {35433, USE_RESULT_SUCCESS_PREDICTED, 1129, 35433, 0, 0}, /* ochre_froglight */
+    {35436, USE_RESULT_SUCCESS_PREDICTED, 1129, 35436, 0, 0}, /* verdant_froglight */
+    {35439, USE_RESULT_SUCCESS_PREDICTED, 1129, 35439, 0, 0}, /* pearlescent_froglight */
+    {35441, USE_RESULT_SUCCESS_PREDICTED, 1129, 35441, 0, 0}, /* frogspawn */
+    {35442, USE_RESULT_SUCCESS_PREDICTED, 1129, 35442, 0, 0}, /* reinforced_deepslate */
+    {35452, USE_RESULT_SUCCESS_PREDICTED, 1129, 35452, 0, 0}, /* decorated_pot */
+    {35504, USE_RESULT_SUCCESS_PREDICTED, 1129, 35504, 0, 0}, /* crafter */
+    {35513, USE_RESULT_SUCCESS_PREDICTED, 1129, 35513, 0, 0}, /* trial_spawner */
+    {35523, USE_RESULT_SUCCESS_PREDICTED, 1129, 35523, 0, 0}, /* vault */
+    {35552, USE_RESULT_SUCCESS_PREDICTED, 1129, 35552, 0, 0}, /* heavy_core */
+    {35553, USE_RESULT_SUCCESS_PREDICTED, 1129, 35553, 0, 0}, /* pale_moss_block */
+    {35554, USE_RESULT_SUCCESS_PREDICTED, 1129, 35554, 0, 0}, /* pale_moss_carpet */
+    {35716, USE_RESULT_SUCCESS_PREDICTED, 1129, 35716, 0, 0}, /* pale_hanging_moss */
+    {35718, USE_RESULT_SUCCESS_PREDICTED, 1129, 35718, 0, 0}, /* open_eyeblossom */
+    {35719, USE_RESULT_SUCCESS_PREDICTED, 1129, 35719, 0, 0}, /* closed_eyeblossom */
+    {35720, USE_RESULT_SUCCESS_PREDICTED, 1129, 35720, 0, 0}, /* potted_open_eyeblossom */
+    {35721, USE_RESULT_SUCCESS_PREDICTED, 1129, 35721, 0, 0}, /* potted_closed_eyeblossom */
+    {35722, USE_RESULT_SUCCESS_PREDICTED, 1129, 35722, 0, 0}, /* firefly_bush */
+};
+/* ---- END GENERATED fluids ---- */
+
+typedef struct {
+    const char *key;
+    int32_t count;
+    const char *patch;               /* DataComponentPatch.STREAM_CODEC bytes in hex, "" for none */
+    int32_t difficulty;              /* Difficulty.getId of the level */
+    bool on_block;                   /* ItemStack.useOn on the block looked at, else ItemStack.use */
+    float yaw, pitch;
+    int32_t block_x, block_y, block_z, block_state; /* the block set in the arena, state -1 for none */
+    UseResult result;
+    int32_t left_item, left_count;   /* the item in the hand after the use */
+    int32_t cooldown;                /* ItemCooldowns.tick calls until the used stack is off cooldown */
+} EggCase;
+
+/* ---- BEGIN GENERATED eggs: tools/unit_oracle/gamemode/run.sh ---- */
+/* SpawnEggItem.use and SpawnEggItem.useOn on a client level: the stack (item
+ * key, count, DataComponentPatch bytes), Difficulty.getId of the level,
+ * whether the item is used on the block (ItemStack.useOn) or with nothing
+ * targeted (ItemStack.use), the scene (yaw, pitch, the block set and its
+ * state id, -1 without one); then the InteractionResult, the item id and
+ * count left in the hand and the ItemCooldowns.tick calls until the stack
+ * is off cooldown */
+static const EggCase egg_cases[31] = {
+    /* pig_spawn_egg x2: the ray misses, normal, use */
+    {"minecraft:pig_spawn_egg", 2, "", 2, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 1282, 2, 0},
+    /* zombie_spawn_egg x1: the ray misses, peaceful, use */
+    {"minecraft:zombie_spawn_egg", 1, "", 0, false, 90.5F, -12.25F, 0, 0, 0, -1,
+        USE_RESULT_PASS, 1333, 1, 0},
+    /* pig_spawn_egg x2: a water source, normal, use, looking at water (state 89) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 2, "", 2, false, 0.0F, 90.0F, 0, 63, 0, 89,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 2, 0},
+    /* pig_spawn_egg x2: flowing water is not picked, normal, use, looking at water (state 92) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 2, "", 2, false, 0.0F, 90.0F, 0, 63, 0, 92,
+        USE_RESULT_PASS, 1282, 2, 0},
+    /* zombie_spawn_egg x1: a water source, peaceful, use, looking at water (state 89) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 0, false, 0.0F, 90.0F, 0, 63, 0, 89,
+        USE_RESULT_FAIL, 1333, 1, 0},
+    /* pig_spawn_egg x2, normal, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 2, "", 2, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 2, 0},
+    /* pig_spawn_egg x2, peaceful, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 2, "", 0, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 2, 0},
+    /* zombie_spawn_egg x1, peaceful, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 0, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1333, 1, 0},
+    /* zombie_spawn_egg x1, easy, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 1, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1333, 1, 0},
+    /* zombie_spawn_egg x1, normal, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 2, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1333, 1, 0},
+    /* zombie_spawn_egg x1, hard, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 3, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1333, 1, 0},
+    /* pig_spawn_egg x1 without entity_data, normal, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 1, "00013c", 2, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1282, 1, 0},
+    /* pig_spawn_egg x1 with the entity_data of a zombie, normal, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 1, "01003c9a010a00", 2, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 1, 0},
+    /* pig_spawn_egg x1 with the entity_data of a zombie, peaceful, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 1, "01003c9a010a00", 0, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1282, 1, 0},
+    /* zombie_spawn_egg x1 with the entity_data of a pig, peaceful, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "01003c650a08000a437573746f6d4e616d6500017800", 0, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1333, 1, 0},
+    /* pig_spawn_egg x3, use_cooldown 0.5 s, normal, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 3, "01001a3f00000000", 2, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 3, 10},
+    /* zombie_spawn_egg x3, use_cooldown 0.5 s, peaceful, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 3, "01001a3f00000000", 0, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1333, 3, 0},
+    /* pig_spawn_egg x3, use_remainder stone, use_cooldown 0.5 s, normal, use, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 3, "02001a3f000000001901010000", 2, false, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 3, 10},
+    /* pig_spawn_egg x2, normal, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 2, "", 2, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 2, 0},
+    /* pig_spawn_egg x2, peaceful, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 2, "", 0, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 2, 0},
+    /* zombie_spawn_egg x1, peaceful, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 0, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1333, 1, 0},
+    /* zombie_spawn_egg x1, easy, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 1, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1333, 1, 0},
+    /* zombie_spawn_egg x1, normal, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 2, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1333, 1, 0},
+    /* zombie_spawn_egg x1, hard, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "", 3, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1333, 1, 0},
+    /* pig_spawn_egg x1 without entity_data, normal, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 1, "00013c", 2, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1282, 1, 0},
+    /* pig_spawn_egg x1 with the entity_data of a zombie, normal, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 1, "01003c9a010a00", 2, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 1, 0},
+    /* pig_spawn_egg x1 with the entity_data of a zombie, peaceful, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 1, "01003c9a010a00", 0, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1282, 1, 0},
+    /* zombie_spawn_egg x1 with the entity_data of a pig, peaceful, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 1, "01003c650a08000a437573746f6d4e616d6500017800", 0, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1333, 1, 0},
+    /* pig_spawn_egg x3, use_cooldown 0.5 s, normal, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 3, "01001a3f00000000", 2, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 3, 10},
+    /* zombie_spawn_egg x3, use_cooldown 0.5 s, peaceful, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:zombie_spawn_egg", 3, "01001a3f00000000", 0, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_FAIL, 1333, 3, 0},
+    /* pig_spawn_egg x3, use_remainder stone, use_cooldown 0.5 s, normal, useOn, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:pig_spawn_egg", 3, "02001a3f000000001901010000", 2, true, 0.0F, 90.0F, 0, 63, 0, 1,
+        USE_RESULT_SUCCESS_PREDICTED, 1282, 3, 10},
+};
+/* every SpawnEggItem: the item id and the entity type id of
+ * SpawnEggItem.getType(new ItemStack(item)) */
+static const int32_t egg_types[88][2] = {
+    {1280, 26}, /* chicken_spawn_egg */
+    {1281, 30}, /* cow_spawn_egg */
+    {1282, 101}, /* pig_spawn_egg */
+    {1283, 114}, /* sheep_spawn_egg */
+    {1284, 19}, /* camel_spawn_egg */
+    {1285, 37}, /* donkey_spawn_egg */
+    {1286, 67}, /* horse_spawn_egg */
+    {1287, 88}, /* mule_spawn_egg */
+    {1288, 21}, /* cat_spawn_egg */
+    {1289, 99}, /* parrot_spawn_egg */
+    {1290, 152}, /* wolf_spawn_egg */
+    {1291, 4}, /* armadillo_spawn_egg */
+    {1292, 10}, /* bat_spawn_egg */
+    {1293, 11}, /* bee_spawn_egg */
+    {1294, 55}, /* fox_spawn_egg */
+    {1295, 63}, /* goat_spawn_egg */
+    {1296, 79}, /* llama_spawn_egg */
+    {1297, 92}, /* ocelot_spawn_egg */
+    {1298, 97}, /* panda_spawn_egg */
+    {1299, 105}, /* polar_bear_spawn_egg */
+    {1300, 111}, /* rabbit_spawn_egg */
+    {1301, 7}, /* axolotl_spawn_egg */
+    {1302, 27}, /* cod_spawn_egg */
+    {1303, 36}, /* dolphin_spawn_egg */
+    {1304, 56}, /* frog_spawn_egg */
+    {1305, 62}, /* glow_squid_spawn_egg */
+    {1306, 89}, /* nautilus_spawn_egg */
+    {1307, 110}, /* pufferfish_spawn_egg */
+    {1308, 113}, /* salmon_spawn_egg */
+    {1309, 130}, /* squid_spawn_egg */
+    {1310, 134}, /* tadpole_spawn_egg */
+    {1311, 140}, /* tropical_fish_spawn_egg */
+    {1312, 141}, /* turtle_spawn_egg */
+    {1313, 2}, /* allay_spawn_egg */
+    {1314, 87}, /* mooshroom_spawn_egg */
+    {1315, 122}, /* sniffer_spawn_egg */
+    {1316, 133}, /* sulfur_cube_spawn_egg */
+    {1317, 28}, /* copper_golem_spawn_egg */
+    {1318, 71}, /* iron_golem_spawn_egg */
+    {1319, 124}, /* snow_golem_spawn_egg */
+    {1320, 138}, /* trader_llama_spawn_egg */
+    {1321, 143}, /* villager_spawn_egg */
+    {1322, 145}, /* wandering_trader_spawn_egg */
+    {1323, 16}, /* bogged_spawn_egg */
+    {1324, 20}, /* camel_husk_spawn_egg */
+    {1325, 39}, /* drowned_spawn_egg */
+    {1326, 68}, /* husk_spawn_egg */
+    {1327, 98}, /* parched_spawn_egg */
+    {1328, 118}, /* skeleton_spawn_egg */
+    {1329, 119}, /* skeleton_horse_spawn_egg */
+    {1330, 131}, /* stray_spawn_egg */
+    {1331, 149}, /* wither_spawn_egg */
+    {1332, 150}, /* wither_skeleton_spawn_egg */
+    {1333, 154}, /* zombie_spawn_egg */
+    {1334, 155}, /* zombie_horse_spawn_egg */
+    {1335, 156}, /* zombie_nautilus_spawn_egg */
+    {1336, 157}, /* zombie_villager_spawn_egg */
+    {1337, 22}, /* cave_spider_spawn_egg */
+    {1338, 127}, /* spider_spawn_egg */
+    {1339, 17}, /* breeze_spawn_egg */
+    {1340, 31}, /* creaking_spawn_egg */
+    {1341, 32}, /* creeper_spawn_egg */
+    {1342, 41}, /* elder_guardian_spawn_egg */
+    {1343, 64}, /* guardian_spawn_egg */
+    {1344, 100}, /* phantom_spawn_egg */
+    {1345, 117}, /* silverfish_spawn_egg */
+    {1346, 120}, /* slime_spawn_egg */
+    {1347, 146}, /* warden_spawn_egg */
+    {1348, 148}, /* witch_spawn_egg */
+    {1349, 47}, /* evoker_spawn_egg */
+    {1350, 104}, /* pillager_spawn_egg */
+    {1351, 112}, /* ravager_spawn_egg */
+    {1352, 144}, /* vindicator_spawn_egg */
+    {1353, 142}, /* vex_spawn_egg */
+    {1354, 14}, /* blaze_spawn_egg */
+    {1355, 58}, /* ghast_spawn_egg */
+    {1356, 59}, /* happy_ghast_spawn_egg */
+    {1357, 65}, /* hoglin_spawn_egg */
+    {1358, 81}, /* magma_cube_spawn_egg */
+    {1359, 102}, /* piglin_spawn_egg */
+    {1360, 103}, /* piglin_brute_spawn_egg */
+    {1361, 132}, /* strider_spawn_egg */
+    {1362, 153}, /* zoglin_spawn_egg */
+    {1363, 158}, /* zombified_piglin_spawn_egg */
+    {1364, 44}, /* ender_dragon_spawn_egg */
+    {1365, 42}, /* enderman_spawn_egg */
+    {1366, 43}, /* endermite_spawn_egg */
+    {1367, 115}, /* shulker_spawn_egg */
+};
+/* EntityType.isAllowedInPeaceful by entity type id (every type requires
+ * FeatureFlags.VANILLA_SET only) */
+static const uint8_t entity_allowed_in_peaceful[161] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0,
+    1, 0, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1,
+    0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1,
+    1,
+};
+/* ---- END GENERATED eggs ---- */
+
+typedef struct {
+    const char *key;
+    int32_t count;
+    const char *patch;               /* DataComponentPatch.STREAM_CODEC bytes in hex, "" for none */
+    bool infinite;                   /* Player.hasInfiniteMaterials */
+    float yaw, pitch;
+    int32_t block_x, block_y, block_z, block_state; /* the block set in the arena, state -1 for none */
+    int32_t entity_type;             /* another entity of the level, -1 for none */
+    double entity_x, entity_y, entity_z;
+    bool vine;                       /* a vine fills the other entity's block */
+    double border;                   /* the size of the world border around (0, 0), 0 for the default */
+    UseResult result;
+    int32_t left_item, left_count;   /* the item in the hand after the use */
+    int32_t cooldown;                /* ItemCooldowns.tick calls until the used stack is off cooldown */
+} BoatCase;
+
+/* ---- BEGIN GENERATED boats: tools/unit_oracle/gamemode/run.sh ---- */
+/* BoatItem.use on a client level whose entities are the player and at most
+ * one more: the stack (item key, count, DataComponentPatch bytes), infinite
+ * materials, the scene (yaw, pitch, the block set and its state id), the
+ * other entity (EntityType id, -1 for none, its position, and whether a
+ * vine fills its block), the size of the world border (0: the default); then the
+ * InteractionResult, the item id and count left in the hand and the
+ * ItemCooldowns.tick calls until the stack is off cooldown */
+#define BOAT_VINE_STATE 10123  /* minecraft:vine, the default state */
+#define BOAT_HAPPY_GHAST 59  /* EntityType id of minecraft:happy_ghast */
+#define BOAT_PLAYER 159  /* EntityType id of minecraft:player */
+static const BoatCase boat_cases[48] = {
+    /* oak_boat x1: the ray misses */
+    {"minecraft:oak_boat", 1, "", false, 90.5F, -12.25F, 0, 0, 0, -1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: on the block under the player, whose own box is in the way, looking at stone (state 1) at 0 63 0 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 90.0F, 0, 63, 0, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: on water under the player, looking at water (state 89) at 0 63 0 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 90.0F, 0, 63, 0, 89, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1, infinite materials, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", true, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x2, use_cooldown 0.5 s, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:oak_boat", 2, "01001a3f00000000", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 2, 10},
+    /* oak_boat x2, use_remainder stone, use_cooldown 0.5 s, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:oak_boat", 2, "02001a3f000000001901010000", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 2, 10},
+    /* oak_boat x1: a water source, looking at water (state 89) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 89, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: flowing water, looking at water (state 92) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 92, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: the side of a block, looking at stone (state 1) at 0 65 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 0.0F, 0, 65, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: the top of a slab, looking at oak_slab (state 15180) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 15180, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: a fence, looking at oak_fence (state 8666) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 8666, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x2, use_cooldown 0.5 s: the side of a block, looking at stone (state 1) at 0 65 2 */
+    {"minecraft:oak_boat", 2, "01001a3f00000000", false, 0.0F, 0.0F, 0, 65, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_FAIL, 975, 2, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, pig at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, oak_boat at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 90, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, minecart at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 86, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, item at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 72, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, armor_stand at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 5, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, shulker at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 115, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, experience_orb at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 50, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, arrow at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 6, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, zombie at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 154, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, item_frame at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 74, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, end_crystal at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 46, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: an entity where the boat would be, looking at stone (state 1) at 0 63 2, happy_ghast at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 59, 0.5, 64.0, 2.5, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: a pig clear of the boat's box, looking at stone (state 1) at 0 63 2, pig at 0.5 64.0 4.0 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 0.5, 64.0, 4.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: a pig above the boat's box, looking at stone (state 1) at 0 63 2, pig at 0.5 64.5625 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 0.5, 64.5625, 2.5, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: a pig that reaches into the boat's box, looking at stone (state 1) at 0 63 2, pig at 0.5 64.5 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 0.5, 64.5, 2.5, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: an entity whose box holds the eye, looking at stone (state 1) at 0 63 2, pig at 0.5 65.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 0.5, 65.5, 0.5, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: an entity whose box holds the eye, looking at stone (state 1) at 0 63 2, armor_stand at 0.5 65.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 5, 0.5, 65.5, 0.5, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: an entity whose box holds the eye, looking at stone (state 1) at 0 63 2, item at 0.5 65.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 72, 0.5, 65.5, 0.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: an entity whose box holds the eye, looking at stone (state 1) at 0 63 2, oak_boat at 0.5 65.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 90, 0.5, 65.5, 0.5, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: an entity whose box holds the eye, looking at stone (state 1) at 0 63 2, arrow at 0.5 65.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 6, 0.5, 65.5, 0.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: an entity whose box holds the eye, looking at stone (state 1) at 0 63 2, fireball at 0.5 65.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 53, 0.5, 65.5, 0.5, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: an entity whose box holds the eye, looking at stone (state 1) at 0 63 2, experience_orb at 0.5 65.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 50, 0.5, 65.5, 0.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: a fireball within its pick radius of the eye, looking at stone (state 1) at 0 63 2, fireball at 0.5 66.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 53, 0.5, 66.5, 0.5, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: a fireball out of its pick radius, looking at stone (state 1) at 0 63 2, fireball at 0.5 66.75 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 53, 0.5, 66.75, 0.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: a pig over the eye, looking at stone (state 1) at 0 63 2, pig at 0.5 66.0 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 0.5, 66.0, 0.5, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: the ray misses, an entity holds the eye, pig at 0.5 65.5 0.5 */
+    {"minecraft:oak_boat", 1, "", false, 90.5F, -12.25F, 0, 0, 0, -1, 101, 0.5, 65.5, 0.5, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: a pig that reaches the side of the boat's box, looking at stone (state 1) at 0 63 2, pig at 1.55 64.0 2.12 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 1.55, 64.0, 2.12, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: a pig beside the boat's box, looking at stone (state 1) at 0 63 2, pig at 1.7 64.0 2.12 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 1.7, 64.0, 2.12, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: the underside of a scaffolding's top, looking at scaffolding (state 24094) at 0 65 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, -7.3F, 0, 65, 2, 24094, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: level at a scaffolding, between its legs, looking at scaffolding (state 24094) at 0 65 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 0.0F, 0, 65, 2, 24094, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_PASS, 975, 1, 0},
+    /* oak_boat x1: a happy ghast that reaches into the boat's box, looking at stone (state 1) at 0 63 2, happy_ghast at 0.5 64.0 4.6 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 59, 0.5, 64.0, 4.6, false, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: a shulker on a vine where the boat would be, looking at stone (state 1) at 0 63 2, shulker at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 115, 0.5, 64.0, 2.5, true, 0.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: a pig on a vine where the boat would be, looking at stone (state 1) at 0 63 2, pig at 0.5 64.0 2.5 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, 101, 0.5, 64.0, 2.5, true, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_boat x1: the world border through the boat's box, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 4.0,
+        USE_RESULT_FAIL, 975, 1, 0},
+    /* oak_boat x1: the world border's edge inside the box, its collision shape clear of it, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 5.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+};
+/* every BoatItem in the scene of the first plain success above (each makes
+ * an AbstractBoat 1.375 wide and 0.5625 high), in the columns of boat_cases */
+static const BoatCase boat_items[22] = {
+    /* oak_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 975, 1, 0},
+    /* oak_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:oak_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 976, 1, 0},
+    /* spruce_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:spruce_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 977, 1, 0},
+    /* spruce_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:spruce_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 978, 1, 0},
+    /* birch_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:birch_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 979, 1, 0},
+    /* birch_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:birch_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 980, 1, 0},
+    /* jungle_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:jungle_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 981, 1, 0},
+    /* jungle_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:jungle_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 982, 1, 0},
+    /* acacia_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:acacia_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 983, 1, 0},
+    /* acacia_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:acacia_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 984, 1, 0},
+    /* cherry_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:cherry_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 985, 1, 0},
+    /* cherry_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:cherry_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 986, 1, 0},
+    /* dark_oak_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:dark_oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 987, 1, 0},
+    /* dark_oak_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:dark_oak_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 988, 1, 0},
+    /* pale_oak_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:pale_oak_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 989, 1, 0},
+    /* pale_oak_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:pale_oak_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 990, 1, 0},
+    /* mangrove_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:mangrove_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 991, 1, 0},
+    /* mangrove_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:mangrove_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 992, 1, 0},
+    /* poplar_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:poplar_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 993, 1, 0},
+    /* poplar_chest_boat, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:poplar_chest_boat", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 994, 1, 0},
+    /* bamboo_raft, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:bamboo_raft", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 995, 1, 0},
+    /* bamboo_chest_raft, looking at stone (state 1) at 0 63 2 */
+    {"minecraft:bamboo_chest_raft", 1, "", false, 0.0F, 45.0F, 0, 63, 2, 1, -1, 0.0, 0.0, 0.0, false, 0.0,
+        USE_RESULT_SUCCESS_PREDICTED, 996, 1, 0},
+};
+/* ---- END GENERATED boats ---- */
+
+typedef struct {
+    int32_t x, y, z, state;          /* state -1 for none */
+} PadBlock;
+
+typedef struct {
+    const char *key;
+    int32_t count;
+    const char *patch;               /* DataComponentPatch.STREAM_CODEC bytes in hex, "" for none */
+    bool infinite;                   /* Player.hasInfiniteMaterials */
+    bool may_build;                  /* Abilities.mayBuild */
+    float yaw, pitch;
+    PadBlock blocks[3];              /* the blocks set in the arena */
+    UseResult result;
+    bool changed;                    /* one block changed: its position and new state */
+    int32_t changed_x, changed_y, changed_z, changed_state;
+    int32_t left_count;              /* the count in the hand after the use, 0 when it is empty */
+    int32_t cooldown;                /* ItemCooldowns.tick calls until the used stack is off cooldown */
+} PadCase;
+
+/* ---- BEGIN GENERATED pads: tools/unit_oracle/gamemode/run.sh ---- */
+/* update_tags with minecraft:supports_frogspawn and minecraft:supports_lily_pad of the block and the fluid registry */
+#define PAD_TAGS \
+    "020f6d696e6563726166743a626c6f636b021c6d696e6563726166743a737570" \
+    "706f7274735f66726f67737061776e001b6d696e6563726166743a737570706f" \
+    "7274735f6c696c795f70616402c602d8050f6d696e6563726166743a666c7569" \
+    "64021c6d696e6563726166743a737570706f7274735f66726f67737061776e01" \
+    "021b6d696e6563726166743a737570706f7274735f6c696c795f7061640102"
+/* PlaceOnWaterBlockItem.use on a client level that holds its player: the stack (item key, count,
+ * DataComponentPatch bytes), infinite materials, Abilities.mayBuild, the
+ * rotation and up to three blocks (position, state id; -1 for none); then
+ * the InteractionResult, the one block that changed (position and new state
+ * id), the count left in the hand and the ItemCooldowns.tick calls until
+ * the stack is off cooldown */
+static const PadCase pad_cases[26] = {
+    /* lily_pad x3 on a water source: water (state 89) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 2, 0},
+    /* lily_pad x3 on a water source, infinite materials: water (state 89) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", true, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 3, 0},
+    /* lily_pad x1 on a water source: water (state 89) at 2 63 0 */
+    {"minecraft:lily_pad", 1, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 0, 0},
+    /* lily_pad x3 on a water source, a player that may not build: water (state 89) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", false, false, -90.0F, 41.0F, {{2, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 2, 0},
+    /* lily_pad x3, use_cooldown 0.5 s, on a water source: water (state 89) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "01001a3f00000000", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 2, 10},
+    /* lily_pad x3, use_remainder stone, infinite materials, on a water source: water (state 89) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "01001901010000", true, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 3, 0},
+    /* frogspawn x3 on a water source: water (state 89) at 2 63 0 */
+    {"minecraft:frogspawn", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 35441, 2, 0},
+    /* lily_pad x3 on ice: ice (state 8597) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 8597}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 2, 0},
+    /* lily_pad x3 on frosted ice: frosted_ice (state 16822) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 16822}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 2, 0},
+    /* lily_pad x3 on packed ice: packed_ice (state 14761) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 14761}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* frogspawn x3 on ice: ice (state 8597) at 2 63 0 */
+    {"minecraft:frogspawn", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 8597}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* lily_pad x3 on stone: stone (state 1) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 1}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* lily_pad x3, nothing in reach */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{0, 0, 0, -1}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* frogspawn x3, nothing in reach */
+    {"minecraft:frogspawn", 3, "", false, true, -90.0F, 41.0F, {{0, 0, 0, -1}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* lily_pad x3 through flowing water: water (state 90) at 2 63 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 90}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* lily_pad x3 through flowing water onto stone: water (state 90) at 2 63 0, stone (state 1) at 3 62 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 90}, {3, 62, 0, 1}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* lily_pad x3 through flowing water onto a water source: water (state 90) at 2 63 0, water (state 89) at 3 62 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 90}, {3, 62, 0, 89}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 3, 63, 0, 10654, 2, 0},
+    /* lily_pad x3 on a water source under flowing water: water (state 89) at 2 63 0, water (state 90) at 2 64 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {2, 64, 0, 90}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* lily_pad x3 on a water source under a top slab: water (state 89) at 2 63 0, oak_slab (state 15178) at 2 64 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {2, 64, 0, 15178}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* lily_pad x3 on a top slab that holds water: water (state 89) at 2 63 0, oak_slab (state 15177) at 2 64 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {2, 64, 0, 15177}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 65, 0, 10654, 2, 0},
+    /* lily_pad x3 on water two blocks deep: water (state 89) at 2 63 0, water (state 89) at 2 64 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {2, 64, 0, 89}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 65, 0, 10654, 2, 0},
+    /* lily_pad x3 on a lily pad: water (state 89) at 2 63 0, lily_pad (state 10654) at 2 64 0 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {2, 64, 0, 10654}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* frogspawn x3 on frogspawn: water (state 89) at 2 63 0, frogspawn (state 35441) at 2 64 0 */
+    {"minecraft:frogspawn", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {2, 64, 0, 35441}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* lily_pad x3 on a water source with stone around: water (state 89) at 2 63 0, stone (state 1) at 3 64 0, stone (state 1) at 2 64 1 */
+    {"minecraft:lily_pad", 3, "", false, true, -90.0F, 41.0F, {{2, 63, 0, 89}, {3, 64, 0, 1}, {2, 64, 1, 1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 2, 64, 0, 10654, 2, 0},
+    /* lily_pad x3 on water under the player: water (state 89) at 0 63 0 */
+    {"minecraft:lily_pad", 3, "", false, true, 0.0F, 90.0F, {{0, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_FAIL, false, 0, 0, 0, 0, 3, 0},
+    /* frogspawn x3 on water under the player: water (state 89) at 0 63 0 */
+    {"minecraft:frogspawn", 3, "", false, true, 0.0F, 90.0F, {{0, 63, 0, 89}, {0, 0, 0, -1}, {0, 0, 0, -1}},
+        USE_RESULT_SUCCESS_PREDICTED, true, 0, 64, 0, 35441, 2, 0},
+};
+/* ---- END GENERATED pads ---- */
+
+typedef struct {
+    const char *key;                 /* the item used */
+    int32_t count;
+    const char *patch;               /* its DataComponentPatch.STREAM_CODEC bytes (hex), "" without a patch */
+    bool infinite;                   /* Player.hasInfiniteMaterials */
+    int32_t food_before;             /* FoodData.foodLevel (the saturation is 5) */
+    const char *worn_key;            /* an item worn before the use, "" for none */
+    int32_t worn_slot;               /* its Inventory slot, -1 */
+    bool full;                       /* slots 1 to 35 hold stone x64 */
+    int32_t jump_amplifier, jump_ticks; /* a jump boost before the use, 0 ticks for none */
+    int32_t mode;                    /* 0 the use; 1 then entity event 9; 2 another stack object, then entity event 9 */
+    UseResult result;
+    int32_t left_item, left_count;   /* the hand afterwards (0, 0 when empty) */
+    bool using_item;                 /* LivingEntity.isUsingItem afterwards */
+    int32_t cooldown;                /* ItemCooldowns.tick calls until the used stack is off cooldown */
+    int32_t food;                    /* FoodData.foodLevel afterwards */
+    uint32_t saturation;             /* the bits of FoodData.saturationLevel */
+    uint32_t effects;                /* bit n: the effect with MOB_EFFECT registry id n is active */
+    bool jump;                       /* the jump boost afterwards */
+    int32_t jump_now_amplifier, jump_now_ticks;
+    int32_t hidden, hidden_amplifier, hidden_ticks; /* its hiddenEffect chain and the first link */
+    bool dropped;                    /* LivingEntity.drop swung the arm */
+    const char *inventory;           /* the other slots that are not empty: "slot:item*count ..." without the off hand */
+} ConsumeCase;
+
+typedef struct {
+    int32_t amplifier, duration;
+    bool ambient, visible, show_icon;
+} EffectLink;
+
+typedef struct {
+    int32_t steps;                   /* LivingEntity.addEffect calls */
+    EffectLink step[4];
+    int32_t links;                   /* the active instance and its hiddenEffect chain */
+    EffectLink link[5];
+} EffectCase;
+
+/* ---- BEGIN GENERATED consume: tools/unit_oracle/gamemode/run.sh ---- */
+/* ItemStack.use and Player.handleEntityEvent(9) on a client-side player:
+ * the uses that run Consumable.onConsume or leave more than a count behind.
+ * Before: the stack, infinite materials, the food level, the item worn and
+ * its Inventory slot, a full inventory, a jump boost (amplifier, ticks), the
+ * mode (0 the use; 1 the use, then entity event 9; 2 the use, another stack
+ * object in the hand, then entity event 9). After: the InteractionResult,
+ * the hand, LivingEntity.isUsingItem, the cooldown ticks, the food level and
+ * saturation bits, the active effects below registry id 32, the jump boost
+ * (present, amplifier, ticks, hidden effects, the first hidden one), the
+ * swing of LivingEntity.drop, the other inventory slots */
+static const ConsumeCase consume_cases[42] = {
+    /* apple x3, consume_seconds 0, hungry */
+    {"minecraft:apple", 3, "0100180000000001bf050100", false, 10, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 1007, 2, false, 0, 14, 0x40eccccdU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* apple x3, consume_seconds 0, not hungry: Player.canEat */
+    {"minecraft:apple", 3, "0100180000000001bf050100", false, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_FAIL, 1007, 3, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* golden_apple x1, consume_seconds 0, not hungry: canAlwaysEat */
+    {"minecraft:golden_apple", 1, "0100180000000001bf050100", false, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 0, 0, false, 0, 20, 0x4169999aU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* apple x1, consume_seconds 0, use_remainder stone, use_cooldown 0.5 s */
+    {"minecraft:apple", 1, "03001a3f000000001901010000180000000001bf050100", false, 10, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 1, 1, false, 10, 14, 0x40eccccdU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* apple x3, consume_seconds 0, use_remainder stone */
+    {"minecraft:apple", 3, "02001901010000180000000001bf050100", false, 10, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 1007, 2, false, 0, 14, 0x40eccccdU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* apple x1, consume_seconds 0, use_remainder stone, infinite materials */
+    {"minecraft:apple", 1, "02001901010000180000000001bf050100", true, 10, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 1007, 1, false, 0, 14, 0x40eccccdU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* suspicious_stew (jump boost 100, blindness 60), consume_seconds 0 */
+    {"minecraft:suspicious_stew", 1, "0200370207640e3c180000000001bf050100", false, 10, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 1006, 1, false, 0, 16, 0x41433334U, 0x4080U, true, 0, 100, 0, 0, 0, false,
+        ""},
+    /* suspicious_stew (jump boost 100), consume_seconds 0, jump boost II for 50 ticks */
+    {"minecraft:suspicious_stew", 1, "020037010764180000000001bf050100", false, 10, "", -1, false, 1, 50, 0,
+        USE_RESULT_SUCCESS_NONE, 1006, 1, false, 0, 16, 0x41433334U, 0x80U, true, 1, 50, 1, 0, 100, false,
+        ""},
+    /* suspicious_stew (jump boost 100), consume_seconds 0, jump boost I for 500 ticks */
+    {"minecraft:suspicious_stew", 1, "020037010764180000000001bf050100", false, 10, "", -1, false, 0, 500, 0,
+        USE_RESULT_SUCCESS_NONE, 1006, 1, false, 0, 16, 0x41433334U, 0x80U, true, 0, 500, 0, 0, 0, false,
+        ""},
+    /* suspicious_stew (jump boost 100), consume_seconds 0, jump boost I for 40 ticks */
+    {"minecraft:suspicious_stew", 1, "020037010764180000000001bf050100", false, 10, "", -1, false, 0, 40, 0,
+        USE_RESULT_SUCCESS_NONE, 1006, 1, false, 0, 16, 0x41433334U, 0x80U, true, 0, 100, 0, 0, 0, false,
+        ""},
+    /* suspicious_stew (jump boost 100), consume_seconds 0, jump boost II for 500 ticks */
+    {"minecraft:suspicious_stew", 1, "020037010764180000000001bf050100", false, 10, "", -1, false, 1, 500, 0,
+        USE_RESULT_SUCCESS_NONE, 1006, 1, false, 0, 16, 0x41433334U, 0x80U, true, 1, 500, 0, 0, 0, false,
+        ""},
+    /* ominous_bottle x2 (amplifier 2), consume_seconds 0 */
+    {"minecraft:ominous_bottle", 2, "02004102180000000001bf050100", false, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 1657, 1, false, 0, 20, 0x40a00000U, 0x40000000U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* golden_apple x1, consume_seconds 0, starving: the saturation stops at the food level */
+    {"minecraft:golden_apple", 1, "0100180000000001bf050100", false, 2, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 0, 0, false, 0, 6, 0x40c00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* honey_bottle x1, consume_seconds 0 */
+    {"minecraft:honey_bottle", 1, "0100180000000001bf050100", false, 10, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 1270, 1, false, 0, 16, 0x40c66666U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* honey_bottle x3, consume_seconds 0 */
+    {"minecraft:honey_bottle", 3, "0100180000000001bf050100", false, 10, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_NONE, 1533, 2, false, 0, 16, 0x40c66666U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* iron_helmet x2 */
+    {"minecraft:iron_helmet", 2, "", false, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1080, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        "39:1080*1"},
+    /* iron_helmet x2, a leather helmet on */
+    {"minecraft:iron_helmet", 2, "", false, 20, "minecraft:leather_helmet", 39, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1080, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        "1:1068*1 39:1080*1"},
+    /* iron_helmet x2, a leather helmet on, no room */
+    {"minecraft:iron_helmet", 2, "", false, 20, "minecraft:leather_helmet", 39, true, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1080, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, true,
+        "1:1*64 2:1*64 3:1*64 4:1*64 5:1*64 6:1*64 7:1*64 8:1*64 9:1*64 10:1*64 11:1*64 12:1*64 13:1*64 14:1*64 15:1*64 16:1*64 17:1*64 18:1*64 19:1*64 20:1*64 21:1*64 22:1*64 23:1*64 24:1*64 25:1*64 26:1*64 27:1*64 28:1*64 29:1*64 30:1*64 31:1*64 32:1*64 33:1*64 34:1*64 35:1*64 39:1080*1"},
+    /* iron_helmet x2, a leather helmet on, infinite materials */
+    {"minecraft:iron_helmet", 2, "", true, 20, "minecraft:leather_helmet", 39, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1080, 2, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        "1:1068*1 39:1080*1"},
+    /* iron_helmet x2, a leather helmet on, no room, infinite materials */
+    {"minecraft:iron_helmet", 2, "", true, 20, "minecraft:leather_helmet", 39, true, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1080, 2, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        "1:1*64 2:1*64 3:1*64 4:1*64 5:1*64 6:1*64 7:1*64 8:1*64 9:1*64 10:1*64 11:1*64 12:1*64 13:1*64 14:1*64 15:1*64 16:1*64 17:1*64 18:1*64 19:1*64 20:1*64 21:1*64 22:1*64 23:1*64 24:1*64 25:1*64 26:1*64 27:1*64 28:1*64 29:1*64 30:1*64 31:1*64 32:1*64 33:1*64 34:1*64 35:1*64 39:1080*1"},
+    /* iron_helmet x1, use_remainder stone, use_cooldown 0.5 s */
+    {"minecraft:iron_helmet", 1, "02001a3f000000001901010000", false, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1, 1, false, 10, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        "39:1080*1"},
+    /* iron_helmet x1, use_remainder stone, a leather helmet on */
+    {"minecraft:iron_helmet", 1, "01001901010000", false, 20, "minecraft:leather_helmet", 39, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1068, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        "39:1080*1"},
+    /* iron_helmet x2, use_remainder stone, use_cooldown 0.5 s */
+    {"minecraft:iron_helmet", 2, "02001a3f000000001901010000", false, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1080, 1, false, 10, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        "39:1080*1"},
+    /* iron_helmet x1, use_remainder stone, infinite materials */
+    {"minecraft:iron_helmet", 1, "01001901010000", true, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 0, 0, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        "39:1080*1"},
+    /* snowball x1, use_remainder stone */
+    {"minecraft:snowball", 1, "01001901010000", false, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* snowball x2, use_remainder stone, use_cooldown 0.5 s */
+    {"minecraft:snowball", 2, "02001a3f000000001901010000", false, 20, "", -1, false, 0, 0, 0,
+        USE_RESULT_SUCCESS_PREDICTED, 1132, 1, false, 10, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* apple x3, hungry, then entity event 9 */
+    {"minecraft:apple", 3, "", false, 10, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1007, 2, false, 0, 14, 0x40eccccdU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* apple x3, hungry, infinite materials, then entity event 9 */
+    {"minecraft:apple", 3, "", true, 10, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1007, 3, false, 0, 14, 0x40eccccdU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* apple x3, use_cooldown 0.5 s, hungry, then entity event 9 */
+    {"minecraft:apple", 3, "01001a3f00000000", false, 18, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1007, 2, false, 10, 20, 0x40eccccdU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* golden_apple x1, then entity event 9 */
+    {"minecraft:golden_apple", 1, "", false, 20, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 0, 0, false, 0, 20, 0x4169999aU, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* golden_apple x1, starving: the saturation stops at the food level, then entity event 9 */
+    {"minecraft:golden_apple", 1, "", false, 2, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 0, 0, false, 0, 6, 0x40c00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* honey_bottle x1, then entity event 9 */
+    {"minecraft:honey_bottle", 1, "", false, 10, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1270, 1, false, 0, 16, 0x40c66666U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* honey_bottle x3, then entity event 9 */
+    {"minecraft:honey_bottle", 3, "", false, 10, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1533, 2, false, 0, 16, 0x40c66666U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* mushroom_stew x1, then entity event 9 */
+    {"minecraft:mushroom_stew", 1, "", false, 10, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1006, 1, false, 0, 16, 0x41433334U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* milk_bucket x1, then entity event 9 */
+    {"minecraft:milk_bucket", 1, "", false, 20, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1128, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* suspicious_stew (jump boost 100, blindness 60), jump boost II for 50 ticks, then entity event 9 */
+    {"minecraft:suspicious_stew", 1, "0100370207640e3c", false, 10, "", -1, false, 1, 50, 1,
+        USE_RESULT_SUCCESS_NONE, 1006, 1, false, 0, 16, 0x41433334U, 0x4080U, true, 1, 50, 1, 0, 100, false,
+        ""},
+    /* ominous_bottle x1 (amplifier 1), then entity event 9 */
+    {"minecraft:ominous_bottle", 1, "01004101", false, 20, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 0, 0, false, 0, 20, 0x40a00000U, 0x40000000U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* bread x2, use_remainder stone, then entity event 9 */
+    {"minecraft:bread", 2, "01001901010000", false, 10, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1067, 1, false, 0, 15, 0x41300000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* bow x1, infinite materials: no consumable, then entity event 9 */
+    {"minecraft:bow", 1, "", true, 20, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1008, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* spyglass x1: SpyglassItem.finishUsingItem, then entity event 9 */
+    {"minecraft:spyglass", 1, "", false, 20, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1188, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* shield x1: no consumable, then entity event 9 */
+    {"minecraft:shield", 1, "", false, 20, "", -1, false, 0, 0, 1,
+        USE_RESULT_SUCCESS_NONE, 1446, 1, false, 0, 20, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+    /* apple x3, hungry, another stack object in the hand, then entity event 9 */
+    {"minecraft:apple", 3, "", false, 10, "", -1, false, 0, 0, 2,
+        USE_RESULT_SUCCESS_NONE, 1007, 3, false, 0, 10, 0x40a00000U, 0x0U, false, 0, 0, 0, 0, 0, false,
+        ""},
+};
+/* LivingEntity.addEffect of jump boost instances in a row on a client-side
+ * player: the steps (amplifier, duration, ambient, visible, showIcon), then
+ * the active instance and its MobEffectInstance.hiddenEffect chain */
+static const EffectCase effect_cases[30] = {
+    {1, {{0, 100, false, true, true}},
+        1, {{0, 100, false, true, true}}},
+    {2, {{0, 100, false, true, true}, {0, 200, false, true, true}},
+        1, {{0, 200, false, true, true}}},
+    {2, {{0, 200, false, true, true}, {0, 100, false, true, true}},
+        1, {{0, 200, false, true, true}}},
+    {2, {{0, 500, false, true, true}, {2, 100, false, true, true}},
+        2, {{2, 100, false, true, true}, {0, 500, false, true, true}}},
+    {2, {{0, 100, false, true, true}, {2, 500, false, true, true}},
+        1, {{2, 500, false, true, true}}},
+    {2, {{2, 100, false, true, true}, {0, 500, false, true, true}},
+        2, {{2, 100, false, true, true}, {0, 500, false, true, true}}},
+    {2, {{2, 500, false, true, true}, {0, 100, false, true, true}},
+        1, {{2, 500, false, true, true}}},
+    {3, {{0, 900, false, true, true}, {1, 600, false, true, true}, {2, 300, false, true, true}},
+        3, {{2, 300, false, true, true}, {1, 600, false, true, true}, {0, 900, false, true, true}}},
+    {3, {{2, 300, false, true, true}, {0, 900, false, true, true}, {1, 600, false, true, true}},
+        3, {{2, 300, false, true, true}, {1, 600, false, true, true}, {0, 900, false, true, true}}},
+    {3, {{2, 300, false, true, true}, {1, 600, false, true, true}, {0, 900, false, true, true}},
+        3, {{2, 300, false, true, true}, {1, 600, false, true, true}, {0, 900, false, true, true}}},
+    {3, {{2, 300, false, true, true}, {0, 900, false, true, true}, {1, 1200, false, true, true}},
+        2, {{2, 300, false, true, true}, {1, 1200, false, true, true}}},
+    {4, {{3, 100, false, true, true}, {2, 200, false, true, true}, {1, 300, false, true, true}, {0, 400, false, true, true}},
+        4, {{3, 100, false, true, true}, {2, 200, false, true, true}, {1, 300, false, true, true}, {0, 400, false, true, true}}},
+    {4, {{0, 400, false, true, true}, {1, 300, false, true, true}, {2, 200, false, true, true}, {3, 100, false, true, true}},
+        4, {{3, 100, false, true, true}, {2, 200, false, true, true}, {1, 300, false, true, true}, {0, 400, false, true, true}}},
+    {4, {{3, 100, false, true, true}, {0, 400, false, true, true}, {1, 300, false, true, true}, {2, 200, false, true, true}},
+        4, {{3, 100, false, true, true}, {2, 200, false, true, true}, {1, 300, false, true, true}, {0, 400, false, true, true}}},
+    {3, {{3, 100, false, true, true}, {1, 300, false, true, true}, {1, 350, false, true, true}},
+        2, {{3, 100, false, true, true}, {1, 350, false, true, true}}},
+    {2, {{0, -1, false, true, true}, {1, 100, false, true, true}},
+        2, {{1, 100, false, true, true}, {0, -1, false, true, true}}},
+    {2, {{1, 100, false, true, true}, {0, -1, false, true, true}},
+        2, {{1, 100, false, true, true}, {0, -1, false, true, true}}},
+    {2, {{0, 100, false, true, true}, {0, -1, false, true, true}},
+        1, {{0, -1, false, true, true}}},
+    {2, {{0, -1, false, true, true}, {0, 100, false, true, true}},
+        1, {{0, -1, false, true, true}}},
+    {2, {{1, -1, false, true, true}, {0, 100, false, true, true}},
+        1, {{1, -1, false, true, true}}},
+    {2, {{0, 100, true, true, true}, {0, 50, false, true, true}},
+        1, {{0, 100, false, true, true}}},
+    {2, {{0, 100, false, true, true}, {0, 50, true, true, true}},
+        1, {{0, 100, false, true, true}}},
+    {2, {{0, 100, false, true, true}, {0, 200, true, true, true}},
+        1, {{0, 200, true, true, true}}},
+    {2, {{0, 100, false, true, true}, {0, 50, false, false, true}},
+        1, {{0, 100, false, false, true}}},
+    {2, {{0, 100, false, true, true}, {0, 50, false, true, false}},
+        1, {{0, 100, false, true, false}}},
+    {2, {{0, 100, false, false, false}, {1, 50, true, true, true}},
+        2, {{1, 50, true, true, true}, {0, 100, false, false, false}}},
+    {2, {{1, 50, true, false, true}, {0, 100, false, true, false}},
+        2, {{1, 50, false, true, false}, {0, 100, false, true, false}}},
+    {3, {{2, 100, false, true, true}, {0, 500, true, false, false}, {1, 300, false, true, true}},
+        3, {{2, 100, false, true, true}, {1, 300, false, true, true}, {0, 500, true, false, false}}},
+    {2, {{300, 100, false, true, true}, {255, 200, false, true, true}},
+        1, {{255, 200, false, true, true}}},
+    {2, {{-3, 100, false, true, true}, {0, 50, false, true, true}},
+        1, {{0, 100, false, true, true}}},
+};
+/* ---- END GENERATED consume ---- */
+
+typedef struct {
+    const char *block;
+    int32_t state;
+    bool infinite;      /* abilities.instabuild */
+    int32_t event;      /* the entity event that set the permissions */
+    int32_t result;     /* USE_RESULT_* of the block's own use */
+} MasterCase;
+
+typedef struct {
+    const char *item;
+    float yaw, pitch;   /* the player's rotation */
+    int32_t x, y, z;    /* the stone whose top is clicked */
+    bool infinite;      /* abilities.instabuild */
+    int32_t event;      /* the entity event that set the permissions */
+    int32_t result;     /* USE_RESULT_* of ItemStack.useOn */
+    int32_t placed;     /* state id above the clicked block afterwards */
+} MasterPlaceCase;
+
+/* ---- BEGIN GENERATED masters: tools/unit_oracle/gamemode/run.sh ---- */
+/* The block's own use (BlockState.useItemOn, then useWithoutItem) of the
+ * GameMasterBlocks for the main hand of a client-side player holding stone:
+ * the block and its default state, infinite materials, the entity event
+ * that set the player's permissions (24 none to 28 owner), the result (a
+ * pass goes on to the item) */
+static const MasterCase master_cases[70] = {
+    {"minecraft:command_block", 11716, false, 24, USE_RESULT_PASS},
+    {"minecraft:command_block", 11716, false, 25, USE_RESULT_PASS},
+    {"minecraft:command_block", 11716, false, 26, USE_RESULT_PASS},
+    {"minecraft:command_block", 11716, false, 27, USE_RESULT_PASS},
+    {"minecraft:command_block", 11716, false, 28, USE_RESULT_PASS},
+    {"minecraft:command_block", 11716, true, 24, USE_RESULT_PASS},
+    {"minecraft:command_block", 11716, true, 25, USE_RESULT_PASS},
+    {"minecraft:command_block", 11716, true, 26, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:command_block", 11716, true, 27, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:command_block", 11716, true, 28, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:chain_command_block", 16816, false, 24, USE_RESULT_PASS},
+    {"minecraft:chain_command_block", 16816, false, 25, USE_RESULT_PASS},
+    {"minecraft:chain_command_block", 16816, false, 26, USE_RESULT_PASS},
+    {"minecraft:chain_command_block", 16816, false, 27, USE_RESULT_PASS},
+    {"minecraft:chain_command_block", 16816, false, 28, USE_RESULT_PASS},
+    {"minecraft:chain_command_block", 16816, true, 24, USE_RESULT_PASS},
+    {"minecraft:chain_command_block", 16816, true, 25, USE_RESULT_PASS},
+    {"minecraft:chain_command_block", 16816, true, 26, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:chain_command_block", 16816, true, 27, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:chain_command_block", 16816, true, 28, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:repeating_command_block", 16804, false, 24, USE_RESULT_PASS},
+    {"minecraft:repeating_command_block", 16804, false, 25, USE_RESULT_PASS},
+    {"minecraft:repeating_command_block", 16804, false, 26, USE_RESULT_PASS},
+    {"minecraft:repeating_command_block", 16804, false, 27, USE_RESULT_PASS},
+    {"minecraft:repeating_command_block", 16804, false, 28, USE_RESULT_PASS},
+    {"minecraft:repeating_command_block", 16804, true, 24, USE_RESULT_PASS},
+    {"minecraft:repeating_command_block", 16804, true, 25, USE_RESULT_PASS},
+    {"minecraft:repeating_command_block", 16804, true, 26, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:repeating_command_block", 16804, true, 27, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:repeating_command_block", 16804, true, 28, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:structure_block", 25080, false, 24, USE_RESULT_PASS},
+    {"minecraft:structure_block", 25080, false, 25, USE_RESULT_PASS},
+    {"minecraft:structure_block", 25080, false, 26, USE_RESULT_PASS},
+    {"minecraft:structure_block", 25080, false, 27, USE_RESULT_PASS},
+    {"minecraft:structure_block", 25080, false, 28, USE_RESULT_PASS},
+    {"minecraft:structure_block", 25080, true, 24, USE_RESULT_PASS},
+    {"minecraft:structure_block", 25080, true, 25, USE_RESULT_PASS},
+    {"minecraft:structure_block", 25080, true, 26, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:structure_block", 25080, true, 27, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:structure_block", 25080, true, 28, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:jigsaw", 25093, false, 24, USE_RESULT_PASS},
+    {"minecraft:jigsaw", 25093, false, 25, USE_RESULT_PASS},
+    {"minecraft:jigsaw", 25093, false, 26, USE_RESULT_PASS},
+    {"minecraft:jigsaw", 25093, false, 27, USE_RESULT_PASS},
+    {"minecraft:jigsaw", 25093, false, 28, USE_RESULT_PASS},
+    {"minecraft:jigsaw", 25093, true, 24, USE_RESULT_PASS},
+    {"minecraft:jigsaw", 25093, true, 25, USE_RESULT_PASS},
+    {"minecraft:jigsaw", 25093, true, 26, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:jigsaw", 25093, true, 27, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:jigsaw", 25093, true, 28, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:test_block", 25095, false, 24, USE_RESULT_PASS},
+    {"minecraft:test_block", 25095, false, 25, USE_RESULT_PASS},
+    {"minecraft:test_block", 25095, false, 26, USE_RESULT_PASS},
+    {"minecraft:test_block", 25095, false, 27, USE_RESULT_PASS},
+    {"minecraft:test_block", 25095, false, 28, USE_RESULT_PASS},
+    {"minecraft:test_block", 25095, true, 24, USE_RESULT_PASS},
+    {"minecraft:test_block", 25095, true, 25, USE_RESULT_PASS},
+    {"minecraft:test_block", 25095, true, 26, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:test_block", 25095, true, 27, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:test_block", 25095, true, 28, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:test_instance_block", 25099, false, 24, USE_RESULT_PASS},
+    {"minecraft:test_instance_block", 25099, false, 25, USE_RESULT_PASS},
+    {"minecraft:test_instance_block", 25099, false, 26, USE_RESULT_PASS},
+    {"minecraft:test_instance_block", 25099, false, 27, USE_RESULT_PASS},
+    {"minecraft:test_instance_block", 25099, false, 28, USE_RESULT_PASS},
+    {"minecraft:test_instance_block", 25099, true, 24, USE_RESULT_PASS},
+    {"minecraft:test_instance_block", 25099, true, 25, USE_RESULT_PASS},
+    {"minecraft:test_instance_block", 25099, true, 26, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:test_instance_block", 25099, true, 27, USE_RESULT_SUCCESS_PREDICTED},
+    {"minecraft:test_instance_block", 25099, true, 28, USE_RESULT_SUCCESS_PREDICTED},
+};
+/* ItemStack.useOn of three GameMasterBlockItems on the top of a stone block
+ * (GameMasterBlockItem.getPlacementState): the item, the player's yaw and
+ * pitch, the stone, infinite materials, the entity event that set the
+ * permissions, the result, the state id of the block above the stone
+ * afterwards (0 air) */
+static const MasterPlaceCase master_place_cases[140] = {
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, true, 26, USE_RESULT_SUCCESS_PREDICTED, 11720},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, true, 27, USE_RESULT_SUCCESS_PREDICTED, 11720},
+    {"minecraft:command_block", 0.0F, 60.0F, 0, 63, 1, true, 28, USE_RESULT_SUCCESS_PREDICTED, 11720},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, true, 26, USE_RESULT_SUCCESS_PREDICTED, 11719},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, true, 27, USE_RESULT_SUCCESS_PREDICTED, 11719},
+    {"minecraft:command_block", -90.0F, 30.0F, 3, 63, 0, true, 28, USE_RESULT_SUCCESS_PREDICTED, 11719},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, true, 26, USE_RESULT_SUCCESS_PREDICTED, 16820},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, true, 27, USE_RESULT_SUCCESS_PREDICTED, 16820},
+    {"minecraft:chain_command_block", 0.0F, 60.0F, 0, 63, 1, true, 28, USE_RESULT_SUCCESS_PREDICTED, 16820},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, true, 26, USE_RESULT_SUCCESS_PREDICTED, 16819},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, true, 27, USE_RESULT_SUCCESS_PREDICTED, 16819},
+    {"minecraft:chain_command_block", -90.0F, 30.0F, 3, 63, 0, true, 28, USE_RESULT_SUCCESS_PREDICTED, 16819},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, true, 26, USE_RESULT_SUCCESS_PREDICTED, 16808},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, true, 27, USE_RESULT_SUCCESS_PREDICTED, 16808},
+    {"minecraft:repeating_command_block", 0.0F, 60.0F, 0, 63, 1, true, 28, USE_RESULT_SUCCESS_PREDICTED, 16808},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, true, 26, USE_RESULT_SUCCESS_PREDICTED, 16807},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, true, 27, USE_RESULT_SUCCESS_PREDICTED, 16807},
+    {"minecraft:repeating_command_block", -90.0F, 30.0F, 3, 63, 0, true, 28, USE_RESULT_SUCCESS_PREDICTED, 16807},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, true, 26, USE_RESULT_SUCCESS_PREDICTED, 25080},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, true, 27, USE_RESULT_SUCCESS_PREDICTED, 25080},
+    {"minecraft:structure_block", 0.0F, 60.0F, 0, 63, 1, true, 28, USE_RESULT_SUCCESS_PREDICTED, 25080},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, true, 26, USE_RESULT_SUCCESS_PREDICTED, 25080},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, true, 27, USE_RESULT_SUCCESS_PREDICTED, 25080},
+    {"minecraft:structure_block", -90.0F, 30.0F, 3, 63, 0, true, 28, USE_RESULT_SUCCESS_PREDICTED, 25080},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, true, 26, USE_RESULT_SUCCESS_PREDICTED, 25088},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, true, 27, USE_RESULT_SUCCESS_PREDICTED, 25088},
+    {"minecraft:jigsaw", 0.0F, 60.0F, 0, 63, 1, true, 28, USE_RESULT_SUCCESS_PREDICTED, 25088},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, true, 26, USE_RESULT_SUCCESS_PREDICTED, 25090},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, true, 27, USE_RESULT_SUCCESS_PREDICTED, 25090},
+    {"minecraft:jigsaw", -90.0F, 30.0F, 3, 63, 0, true, 28, USE_RESULT_SUCCESS_PREDICTED, 25090},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, true, 26, USE_RESULT_SUCCESS_PREDICTED, 25095},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, true, 27, USE_RESULT_SUCCESS_PREDICTED, 25095},
+    {"minecraft:test_block", 0.0F, 60.0F, 0, 63, 1, true, 28, USE_RESULT_SUCCESS_PREDICTED, 25095},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, true, 26, USE_RESULT_SUCCESS_PREDICTED, 25095},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, true, 27, USE_RESULT_SUCCESS_PREDICTED, 25095},
+    {"minecraft:test_block", -90.0F, 30.0F, 3, 63, 0, true, 28, USE_RESULT_SUCCESS_PREDICTED, 25095},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, true, 26, USE_RESULT_SUCCESS_PREDICTED, 25099},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, true, 27, USE_RESULT_SUCCESS_PREDICTED, 25099},
+    {"minecraft:test_instance_block", 0.0F, 60.0F, 0, 63, 1, true, 28, USE_RESULT_SUCCESS_PREDICTED, 25099},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, false, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, false, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, false, 26, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, false, 27, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, false, 28, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, true, 24, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, true, 25, USE_RESULT_FAIL, 0},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, true, 26, USE_RESULT_SUCCESS_PREDICTED, 25099},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, true, 27, USE_RESULT_SUCCESS_PREDICTED, 25099},
+    {"minecraft:test_instance_block", -90.0F, 30.0F, 3, 63, 0, true, 28, USE_RESULT_SUCCESS_PREDICTED, 25099},
+};
+/* ---- END GENERATED masters ---- */
+
+/* The scene of a use or ray case: the player at (0.5, 64, 0.5) of the
+ * arena of air with the case's rotation, and at most one block set. */
+static void scene_open(Fixture *f, float yaw, float pitch, int32_t x, int32_t y,
+    int32_t z, int32_t state, const char *what)
+{
+    McError error;
+    mc_error_clear(&error);
+    /* Entity.setPos: the bounding box follows, as for the oracle's player */
+    mc777_entity_set_pos(f->player, mc777_vec3(0.5, 64.0, 0.5));
+    f->player->entity.y_rot = yaw;
+    f->player->entity.x_rot = pitch;
+    check(state < 0 || mc_world_set_block(f->world, x, y, z, state, &error), what);
+}
+
+static void scene_close(Fixture *f, int32_t x, int32_t y, int32_t z, int32_t state)
+{
+    McError error;
+    mc_error_clear(&error);
+    if (state >= 0) (void)mc_world_set_block(f->world, x, y, z, 0, &error);
+    f->player->entity.y_rot = 90.5F;
+    f->player->entity.x_rot = -12.25F;
+}
+
+static void clear_slot(McInventory *inventory, int32_t slot)
+{
+    McItemStack empty;
+    mc_item_stack_init(&empty);
+    McError error;
+    mc_error_clear(&error);
+    check(mc777_inv_set_item(inventory, slot, &empty, &error), "fixture empty slot");
+    mc_item_stack_clear(&empty);
+}
+
+/* Item.getPlayerPOVHitResult against Mojang's Level.clip from the same eye
+ * and rotation (ray_cases): the miss, and for a hit the block, the face and
+ * the location. */
+static void test_pov_rays(Fixture *f)
+{
+    if (f->fake_player) {
+        skip("Item.getPlayerPOVHitResult", "no MEDIUM player");
+        return;
+    }
+    McLocalPlayer *player = f->player;
+    mc777_entity_set_pos_raw(player, 0.5, 64.0, 0.5);
+    check(player->entity.position.y + (double)player->entity.eye_height == USE_EYE_Y,
+        "Entity.getEyeY of the cases' player");
+    for (size_t i = 0U; i < sizeof(ray_cases) / sizeof(ray_cases[0]); i++) {
+        const RayCase *c = &ray_cases[i];
+        char what[160];
+        (void)snprintf(what, sizeof(what), "ray case %zu: the block of the scene", i);
+        scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state,
+            what);
+        Mc777BlockHitResult hit;
+        memset(&hit, 0, sizeof(hit));
+        const bool clipped = mc777_gm_pov_hit(player, c->fluid, &hit);
+        (void)snprintf(what, sizeof(what), "ray case %zu: %s", i, c->miss ? "a miss" : "a hit");
+        check(clipped && hit.miss == c->miss, what);
+        (void)snprintf(what, sizeof(what),
+            "ray case %zu: block %d %d %d, face %d, at %.17g %.17g %.17g", i, (int)c->pos_x,
+            (int)c->pos_y, (int)c->pos_z, (int)c->direction, c->x, c->y, c->z);
+        check(clipped && hit.pos.x == c->pos_x && hit.pos.y == c->pos_y
+            && hit.pos.z == c->pos_z && (int32_t)hit.direction == c->direction
+            && hit.location.x == c->x && hit.location.y == c->y && hit.location.z == c->z,
+            what);
+        scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+    }
+}
+
+/* The outline (ClipContext.Block.OUTLINE) of the blocks with a random
+ * offset, against Mojang's BlockState.getShape (outline_cases): the offset
+ * moves the shape only where the block's getShape applies it. */
+static void test_offset_outlines(Fixture *f)
+{
+    if (f->fake_player) {
+        skip("outlines of blocks with an offset", "no MEDIUM player");
+        return;
+    }
+    Mc777ClipContext context;
+    memset(&context, 0, sizeof(context));
+    context.block = (uint8_t)MC777_CLIP_BLOCK_OUTLINE;
+    context.collision = mc777_collision_context_empty();
+    for (size_t i = 0U; i < sizeof(outline_cases) / sizeof(outline_cases[0]); i++) {
+        const OutlineCase *c = &outline_cases[i];
+        char what[192];
+        const char *name = mc777_block_name(c->state);
+        Mc777Shape shape;
+        const bool shaped = mc777_world_clip_block_shape(f->world, &context, c->state,
+            mc777_block_pos(c->x, c->y, c->z), &shape);
+        const Mc777Aabb bounds = shaped ? mc777_shape_bounds(&shape) : (Mc777Aabb){0};
+        (void)snprintf(what, sizeof(what),
+            "outline of %s at %d %d %d: %.17g %.17g %.17g to %.17g %.17g %.17g",
+            name != NULL ? name : "?", (int)c->x, (int)c->y, (int)c->z, c->min_x, c->min_y,
+            c->min_z, c->max_x, c->max_y, c->max_z);
+        check(shaped && bounds.min_x == c->min_x && bounds.min_y == c->min_y
+            && bounds.min_z == c->min_z && bounds.max_x == c->max_x
+            && bounds.max_y == c->max_y && bounds.max_z == c->max_z, what);
+    }
+}
+
+/* The other modelled Item.use overrides (firework rocket, fishing rod, empty
+ * map, food on a stick, books, ender eye, goat horn, empty bucket, glass
+ * bottle, boats, spawn eggs) and the swing source of the thrown, equipped
+ * and held ones, against Mojang ItemStack.use on a client-side player in
+ * the same scene (use_cases). A Success ends Minecraft.startUseItem; PASS
+ * and FAIL go on to the off hand, here a shield. The hand holds what
+ * Mojang's holds, the item in use is Mojang's, the hand swings only for a
+ * Success with SwingSource.PREDICTED, and the cooldown that follows is
+ * Mojang's (its length needs MATH's Java (int) cast). */
+static void test_use_overrides(Fixture *f)
+{
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    /* the prediction sequence needs a real player and world */
+    if (f->fake_player) {
+        skip("item use overrides", "no MEDIUM player");
+        return;
+    }
+    const bool math = mc777_java_f2i(20.0F) == 20;
+    if (!math) {
+        skip("use_cooldown lengths of item use overrides", "MATH slot (mc777_java_f2i) is a stub");
+    }
+    /* the instrument registry as a vanilla server's configuration phase sends it */
+    unsigned char registry[512];
+    const size_t registry_size = hex_decode(USE_PK_INSTRUMENT_REGISTRY, registry,
+        sizeof(registry));
+    check(registry_size != SIZE_MAX && mc_inventory_apply_configuration_packet(inventory,
+        MC777_INV_CFG_REGISTRY_DATA, registry, registry_size, &error),
+        "registry_data of the instruments");
+    for (size_t i = 0U; i < sizeof(use_cases) / sizeof(use_cases[0]); i++) {
+        const UseCase *c = &use_cases[i];
+        char what[192];
+        const int32_t item = mc777_item_by_key(c->key);
+        unsigned char patch[64];
+        const size_t size = hex_decode(c->patch, patch, sizeof(patch));
+        /* the stack before the use: ItemCooldowns.isOnCooldown(stackBeforeUse) */
+        McItemStack before;
+        mc_item_stack_init(&before);
+        (void)snprintf(what, sizeof(what), "use case %zu (%s x%d): fixture", i, c->key,
+            (int)c->count);
+        check(item > 0 && size != SIZE_MAX && mc_item_stack_set(&before, item, c->count,
+            size != 0U ? patch : NULL, size == SIZE_MAX ? 0U : size, &error), what);
+        if (c->patch[0] != '\0') {
+            put_patch(inventory, 0, item, c->count, c->patch);
+        } else {
+            put(inventory, 0, item, c->count);
+        }
+        put(inventory, MC777_INV_SLOT_OFFHAND, ITEM_SHIELD, 1);
+        player->player.abilities.instabuild = c->infinite;
+        mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING, c->fall_flying);
+        scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state,
+            what);
+        const bool success = c->result >= USE_RESULT_SUCCESS_PREDICTED;
+
+        Mc777GmPlan plan;
+        mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &plan);
+        bool planned = false;
+        switch (c->result) {
+        case USE_RESULT_PASS:
+            planned = plan.kind == MC777_GM_PLAN_PASS;
+            break;
+        case USE_RESULT_FAIL:
+            planned = plan.kind == MC777_GM_PLAN_FAIL
+                || plan.kind == MC777_GM_PLAN_SHRINK_FAIL;
+            break;
+        case USE_RESULT_SUCCESS_PREDICTED:
+            planned = plan.kind == MC777_GM_PLAN_THROW
+                || plan.kind == MC777_GM_PLAN_INSTANT
+                || plan.kind == MC777_GM_PLAN_EQUIP_SWAP;
+            break;
+        case USE_RESULT_SUCCESS_NONE:
+        case USE_RESULT_SUCCESS_SERVER_ONLY:
+            planned = plan.kind == MC777_GM_PLAN_START_USING;
+            break;
+        default:
+            break;
+        }
+        (void)snprintf(what, sizeof(what), "use case %zu (%s x%d): the InteractionResult",
+            i, c->key, (int)c->count);
+        check(planned && (plan.kind == MC777_GM_PLAN_START_USING) == c->using_item, what);
+
+        sent_count = 0U;
+        mc_error_clear(&error);
+        const int32_t swings = mc_local_player_swing_count(player);
+        const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+        (void)snprintf(what, sizeof(what),
+            "use case %zu (%s x%d): use_item of the main hand%s", i, c->key, (int)c->count,
+            success ? ", the offhand is not tried" : ", then of the off hand");
+        check(used && sent_count == (success ? 1U : 2U)
+            && sent[0].id == MC777_INV_SB_USE_ITEM && sent[0].size > 0U
+            && sent[0].data[0] == (unsigned char)MC777_HAND_MAIN
+            && (success || (sent[1].id == MC777_INV_SB_USE_ITEM && sent[1].size > 0U
+                && sent[1].data[0] == (unsigned char)MC777_HAND_OFF)), what);
+        /* LivingEntity.isUsingItem of the main hand, or the off hand's shield after a PASS or FAIL */
+        const bool in_use = success ? c->using_item : true;
+        (void)snprintf(what, sizeof(what), "use case %zu (%s x%d): %s", i, c->key,
+            (int)c->count, !success ? "only the offhand shield is in use"
+                : (c->using_item ? "the main hand is in use" : "nothing in use"));
+        check(player->local.started_using_item == in_use
+            && (!in_use || player->local.using_item_hand
+                == (success ? MC777_HAND_MAIN : MC777_HAND_OFF)), what);
+        (void)snprintf(what, sizeof(what), "use case %zu (%s x%d): %s", i, c->key,
+            (int)c->count, c->result == USE_RESULT_SUCCESS_PREDICTED
+                ? "the hand swings (SwingSource.PREDICTED)" : "no predicted swing");
+        check(mc_local_player_swing_count(player) - swings
+            == (c->result == USE_RESULT_SUCCESS_PREDICTED ? 1 : 0), what);
+        if (player->local.started_using_item) {
+            mc_error_clear(&error);
+            (void)snprintf(what, sizeof(what), "use case %zu (%s x%d): release the use",
+                i, c->key, (int)c->count);
+            check(mc_inventory_release_use_item(inventory, capture, NULL, &error)
+                && !player->local.started_using_item, what);
+        }
+
+        const McItemStack *left = mc_inventory_item(inventory, 0);
+        (void)snprintf(what, sizeof(what), "use case %zu (%s x%d): the hand holds item %d x%d",
+            i, c->key, (int)c->count, (int)c->left_item, (int)c->left_count);
+        check(left != NULL && (c->left_count == 0 ? mc_item_stack_is_empty(left)
+            : (!mc_item_stack_is_empty(left) && left->item_id == c->left_item
+                && left->count == c->left_count)), what);
+
+        const int32_t ticks = cooldown_ticks(inventory, &before);
+        (void)snprintf(what, sizeof(what), "use case %zu (%s x%d): %d ticks of cooldown",
+            i, c->key, (int)c->count, (int)c->cooldown);
+        check((!math && c->cooldown != 0) || ticks == c->cooldown, what);
+        mc_item_stack_clear(&before);
+        scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+        clear_slot(inventory, 0);
+        clear_slot(inventory, MC777_INV_SLOT_HEAD);
+        player->player.abilities.instabuild = false;
+        mc777_entity_set_shared_flag(player, MC777_FLAG_FALL_FLYING, false);
+    }
+}
+
+static void check_use_refused(Fixture *f, const char *key, int32_t count, const char *patch,
+    const char *what);
+static void pad_tags(Fixture *f, bool known);
+
+/* The stack a digest of FluidCase.inventory names for a slot (true), or
+ * false where the slot is not listed. */
+static bool digest_slot(const char *digest, int32_t slot, McItemStack *expected)
+{
+    const char *entry = digest;
+    while (*entry != '\0') {
+        int listed = 0, item = 0, count = 0, used = 0;
+        if (sscanf(entry, "%d:%d:%d:%n", &listed, &item, &count, &used) != 3) return false;
+        const char *patch_text = entry + used;
+        const char *end = strchr(patch_text, ',');
+        if (end == NULL) return false;
+        if (listed == slot) {
+            char hex[160];
+            const size_t length = (size_t)(end - patch_text);
+            if (length >= sizeof(hex)) return false;
+            memcpy(hex, patch_text, length);
+            hex[length] = '\0';
+            unsigned char patch[64];
+            const size_t size = hex_decode(hex, patch, sizeof(patch));
+            McError error;
+            mc_error_clear(&error);
+            return size != SIZE_MAX && mc_item_stack_set(expected, item, count,
+                size != 0U ? patch : NULL, size, &error);
+        }
+        entry = end + 1;
+    }
+    return false;
+}
+
+/* The scene of the fluid cases: the player at (0.5, 64, 0.5) looking
+ * straight down at the block at (0, 63, 0) over the floor at (0, 62, 0),
+ * or with side looking east and 16 degrees down at the west face of the
+ * floor at (3, 64, 0), over the top of the block at (2, 64, 0). The three
+ * positions followed are the floor, the block and the one above the block. */
+static Mc777BlockPos fluid_pos(bool side, int index)
+{
+    if (side) return mc777_block_pos(index == 0 ? 3 : 2, index == 2 ? 65 : 64, 0);
+    return mc777_block_pos(0, 62 + index, 0);
+}
+
+static void fluid_scene(Fixture *f, bool side, int32_t block_state, int32_t floor_state,
+    const char *what)
+{
+    McError error;
+    mc_error_clear(&error);
+    /* Entity.setPos: the bounding box follows, as for the oracle's player */
+    mc777_entity_set_pos(f->player, mc777_vec3(0.5, 64.0, 0.5));
+    f->player->entity.y_rot = side ? -90.0F : 0.0F;
+    f->player->entity.x_rot = side ? 16.0F : 90.0F;
+    bool set = true;
+    /* the floor first: a column that holds nothing yet keeps no kind of air */
+    for (int index = 0; index < 3; index++) {
+        const Mc777BlockPos pos = fluid_pos(side, index);
+        const int32_t state = index == 0 ? floor_state : index == 1 ? block_state : 0;
+        set = mc_world_set_block(f->world, pos.x, pos.y, pos.z, state < 0 ? 0 : state, &error)
+            && set;
+    }
+    check(set, what);
+}
+
+static bool fluid_states(Fixture *f, bool side, int32_t floor, int32_t block, int32_t above)
+{
+    return mc777_world_get_block_state(f->world, fluid_pos(side, 0)) == floor
+        && mc777_world_get_block_state(f->world, fluid_pos(side, 1)) == block
+        && mc777_world_get_block_state(f->world, fluid_pos(side, 2)) == above;
+}
+
+static void fluid_close(Fixture *f)
+{
+    McError error;
+    mc_error_clear(&error);
+    for (int side = 0; side < 2; side++) {
+        for (int index = 0; index < 3; index++) {
+            const Mc777BlockPos pos = fluid_pos(side != 0, index);
+            (void)mc_world_set_block(f->world, pos.x, pos.y, pos.z, 0, &error);
+        }
+    }
+    for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) {
+        if (!mc_item_stack_is_empty(mc_inventory_item(f->inventory, slot))) {
+            clear_slot(f->inventory, slot);
+        }
+    }
+    f->player->player.abilities.instabuild = false;
+    f->player->local.key_presses.shift = false;
+    f->world->water_evaporates = false;
+    f->player->entity.y_rot = 90.5F;
+    f->player->entity.x_rot = -12.25F;
+}
+
+/* Buckets and bottles against Mojang's ItemStack.use on a client-side
+ * player in the same scene (fluid_cases): BucketItem.emptyContents and
+ * BucketPickup.pickupBlock change Mojang's block, and
+ * ItemUtils.createFilledResult leaves Mojang's inventory, stack by stack
+ * (Inventory.add for what the hand does not take, Player.drop's swing for
+ * what does not fit). One use_item leaves, the cooldown is Mojang's, and the
+ * server's block_changed_ack without a block update puts the level back. */
+static void test_fluid_uses(Fixture *f)
+{
+    if (f->fake_player) {
+        skip("buckets and bottles", "no MEDIUM player");
+        return;
+    }
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    const bool math = mc777_java_f2i(20.0F) == 20;
+    const int32_t stick = mc777_item_by_key("minecraft:stick");
+    char what[224];
+    for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) clear_slot(inventory, slot);
+    for (size_t i = 0U; i < sizeof(fluid_cases) / sizeof(fluid_cases[0]); i++) {
+        const FluidCase *c = &fluid_cases[i];
+        const int32_t item = mc777_item_by_key(c->key);
+        unsigned char patch[64];
+        const size_t size = hex_decode(c->patch, patch, sizeof(patch));
+        McItemStack before;
+        mc_item_stack_init(&before);
+        (void)snprintf(what, sizeof(what), "fluid case %zu (%s x%d): fixture", i, c->key,
+            (int)c->count);
+        check(item > 0 && stick > 0 && size != SIZE_MAX && mc_item_stack_set(&before, item,
+            c->count, size != 0U ? patch : NULL, size == SIZE_MAX ? 0U : size, &error), what);
+        if (c->patch[0] != '\0') {
+            put_patch(inventory, 0, item, c->count, c->patch);
+        } else {
+            put(inventory, 0, item, c->count);
+        }
+        if (c->other_slot >= 0) {
+            if (c->other_patch[0] != '\0') {
+                put_patch(inventory, c->other_slot, c->other_item, c->other_count,
+                    c->other_patch);
+            } else {
+                put(inventory, c->other_slot, c->other_item, c->other_count);
+            }
+        }
+        if (c->full) {
+            for (int32_t slot = 0; slot < MC777_INV_MAIN_SIZE; slot++) {
+                if (mc_item_stack_is_empty(mc_inventory_item(inventory, slot))) {
+                    put(inventory, slot, stick, 64);
+                }
+            }
+        }
+        player->player.abilities.instabuild = c->infinite;
+        player->local.key_presses.shift = c->shift;
+        f->world->water_evaporates = c->nether;
+        fluid_scene(f, c->side, c->block_state, c->floor_state, what);
+        const int32_t floor_before = c->floor_state < 0 ? 0 : c->floor_state;
+        const int32_t block_before = c->block_state < 0 ? 0 : c->block_state;
+
+        Mc777GmPlan plan;
+        mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &plan);
+        const bool success = c->result == USE_RESULT_SUCCESS_PREDICTED;
+        (void)snprintf(what, sizeof(what), "fluid case %zu (%s x%d): the InteractionResult",
+            i, c->key, (int)c->count);
+        check(c->result == USE_RESULT_PASS ? plan.kind == MC777_GM_PLAN_PASS
+            : c->result == USE_RESULT_FAIL ? plan.kind == MC777_GM_PLAN_FAIL
+            : (success && plan.kind == MC777_GM_PLAN_FILLED), what);
+
+        sent_count = 0U;
+        mc_error_clear(&error);
+        const int32_t swings = mc_local_player_swing_count(player);
+        const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+        (void)snprintf(what, sizeof(what), "fluid case %zu (%s x%d): one use_item of the main hand",
+            i, c->key, (int)c->count);
+        check(used && sent_count == 1U && sent[0].id == MC777_INV_SB_USE_ITEM
+            && sent[0].size > 0U && sent[0].data[0] == (unsigned char)MC777_HAND_MAIN, what);
+        (void)snprintf(what, sizeof(what), "fluid case %zu (%s x%d): %d swings", i, c->key,
+            (int)c->count, (success ? 1 : 0) + (c->dropped ? 1 : 0));
+        check(mc_local_player_swing_count(player) - swings
+            == (success ? 1 : 0) + (c->dropped ? 1 : 0), what);
+        (void)snprintf(what, sizeof(what),
+            "fluid case %zu (%s x%d): states %d %d %d of the floor, the block and above it", i,
+            c->key, (int)c->count, (int)c->after[0], (int)c->after[1], (int)c->after[2]);
+        check(fluid_states(f, c->side, c->after[0], c->after[1], c->after[2]), what);
+        for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) {
+            McItemStack expected;
+            mc_item_stack_init(&expected);
+            const bool listed = digest_slot(c->inventory, slot, &expected);
+            const McItemStack *actual = mc_inventory_item(inventory, slot);
+            (void)snprintf(what, sizeof(what),
+                "fluid case %zu (%s x%d): slot %d of the inventory (%s)", i, c->key,
+                (int)c->count, (int)slot, c->inventory);
+            check(actual != NULL && (listed ? mc777_stack_matches(&expected, actual)
+                : mc_item_stack_is_empty(actual)), what);
+            mc_item_stack_clear(&expected);
+        }
+        const int32_t ticks = cooldown_ticks(inventory, &before);
+        (void)snprintf(what, sizeof(what), "fluid case %zu (%s x%d): %d ticks of cooldown", i,
+            c->key, (int)c->count, (int)c->cooldown);
+        check((!math && c->cooldown != 0) || ticks == c->cooldown, what);
+        /* ClientboundBlockChangedAckPacket with no block update in between */
+        mc777_wi_pred_end_up_to(player, f->world->prediction_sequence);
+        (void)snprintf(what, sizeof(what),
+            "fluid case %zu (%s x%d): the acknowledgement restores the level", i, c->key,
+            (int)c->count);
+        check(fluid_states(f, c->side, floor_before, block_before, 0), what);
+        mc_item_stack_clear(&before);
+        fluid_close(f);
+    }
+    /* the positional or timed value of gameplay/water_evaporates is not modelled */
+    put(inventory, 0, mc777_item_by_key("minecraft:water_bucket"), 1);
+    fluid_scene(f, false, 1, -1, "water bucket with an unknown water_evaporates: the scene");
+    f->world->water_evaporates_unknown = true;
+    check_use_refused(f, "minecraft:water_bucket", 1, "",
+        "a water bucket is refused where water_evaporates depends on a biome or a timeline");
+    put(inventory, 0, mc777_item_by_key("minecraft:lava_bucket"), 1);
+    Mc777GmPlan lava;
+    mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &lava);
+    check(lava.kind == MC777_GM_PLAN_FILLED, "a lava bucket does not ask water_evaporates");
+    f->world->water_evaporates_unknown = false;
+    /* Player.mayUseItemAt without mayBuild asks the stack's adventure mode predicates */
+    player->player.abilities.may_build = false;
+    check_use_refused(f, "minecraft:water_bucket", 1, "",
+        "a water bucket on a block without mayBuild is refused");
+    player->player.abilities.may_build = true;
+    fluid_close(f);
+}
+
+/* A water bucket, a lava bucket and an empty bucket on every block
+ * (fluid_sweep): where the library plans the use, the result, the hand and
+ * the three states are Mojang's; where it refuses (a neighbour that may
+ * react, a block whose placeLiquid or canSurvive is not modelled), nothing
+ * is sent and nothing changes. */
+static void test_fluid_sweep(Fixture *f)
+{
+    if (f->fake_player) {
+        skip("buckets on every block", "no MEDIUM player");
+        return;
+    }
+    static const char *const buckets[3] = {
+        "minecraft:water_bucket", "minecraft:lava_bucket", "minecraft:bucket"
+    };
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    char what[256];
+    size_t exact[3] = {0U, 0U, 0U}, refused[3] = {0U, 0U, 0U};
+    for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) clear_slot(inventory, slot);
+    for (size_t i = 0U; i < sizeof(fluid_sweep) / sizeof(fluid_sweep[0]); i++) {
+        const FluidSweepCase *c = &fluid_sweep[i];
+        const char *name = mc777_block_name(c->state);
+        for (size_t b = 0U; b < 3U; b++) {
+            if (c->outcome[b] >= sizeof(fluid_outcomes) / sizeof(fluid_outcomes[0])) continue;
+            const FluidOutcome *o = &fluid_outcomes[c->outcome[b]];
+            const int32_t item = mc777_item_by_key(buckets[b]);
+            put(inventory, 0, item, 1);
+            (void)snprintf(what, sizeof(what), "fluid sweep: the scene of state %d",
+                (int)c->state);
+            fluid_scene(f, false, c->state, 1, what);
+            Mc777GmPlan plan;
+            mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &plan);
+            sent_count = 0U;
+            mc_error_clear(&error);
+            const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+            const McItemStack *hand = mc_inventory_item(inventory, 0);
+            if (plan.kind == MC777_GM_PLAN_UNMODELLED) {
+                refused[b]++;
+                (void)snprintf(what, sizeof(what),
+                    "fluid sweep: %s on %s (state %d) is refused before anything is sent or set",
+                    buckets[b], name != NULL ? name : "?", (int)c->state);
+                check(!used && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
+                    && fluid_states(f, false, 1, c->state, 0) && hand != NULL
+                    && !mc_item_stack_is_empty(hand) && hand->item_id == item
+                    && hand->count == 1, what);
+            } else {
+                exact[b]++;
+                const bool planned = o->result == USE_RESULT_PASS
+                    ? plan.kind == MC777_GM_PLAN_PASS
+                    : o->result == USE_RESULT_FAIL ? plan.kind == MC777_GM_PLAN_FAIL
+                    : plan.kind == MC777_GM_PLAN_FILLED;
+                (void)snprintf(what, sizeof(what),
+                    "fluid sweep: %s on %s (state %d): result %d, item %d in hand, states %d %d %d"
+                    " (plan %d, item %d, states %d %d %d)", buckets[b],
+                    name != NULL ? name : "?", (int)c->state, (int)o->result,
+                    (int)o->hand_item, (int)o->after62, (int)o->after63, (int)o->after64,
+                    (int)plan.kind, hand != NULL ? (int)hand->item_id : -1,
+                    (int)mc777_world_get_block_state(f->world, mc777_block_pos(0, 62, 0)),
+                    (int)mc777_world_get_block_state(f->world, mc777_block_pos(0, 63, 0)),
+                    (int)mc777_world_get_block_state(f->world, mc777_block_pos(0, 64, 0)));
+                check(planned && used && sent_count == 1U && hand != NULL
+                    && !mc_item_stack_is_empty(hand) && hand->item_id == o->hand_item
+                    && hand->count == 1
+                    && fluid_states(f, false, o->after62 < 0 ? 1 : o->after62,
+                        o->after63 < 0 ? c->state : o->after63,
+                        o->after64 < 0 ? 0 : o->after64), what);
+            }
+            mc777_wi_pred_end_up_to(player, f->world->prediction_sequence);
+            fluid_close(f);
+        }
+    }
+    /* the block under a water source that an empty bucket takes */
+    size_t floors_exact = 0U, floors_refused = 0U;
+    const int32_t bucket = mc777_item_by_key("minecraft:bucket");
+    for (size_t i = 0U; i < sizeof(fluid_floors) / sizeof(fluid_floors[0]); i++) {
+        const FluidFloorCase *c = &fluid_floors[i];
+        const char *name = mc777_block_name(c->floor);
+        put(inventory, 0, bucket, 1);
+        fluid_scene(f, false, MC777_GEN_WORLD_WATER_FIRST_STATE, c->floor,
+            "fluid floors: the scene");
+        Mc777GmPlan plan;
+        mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &plan);
+        sent_count = 0U;
+        mc_error_clear(&error);
+        const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+        const McItemStack *hand = mc_inventory_item(inventory, 0);
+        if (plan.kind == MC777_GM_PLAN_UNMODELLED) {
+            floors_refused++;
+            (void)snprintf(what, sizeof(what),
+                "fluid floors: a bucket on water over %s (state %d) is refused before anything"
+                " is sent or set", name != NULL ? name : "?", (int)c->floor);
+            check(!used && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
+                && fluid_states(f, false, c->floor, MC777_GEN_WORLD_WATER_FIRST_STATE, 0)
+                && hand != NULL && !mc_item_stack_is_empty(hand) && hand->item_id == bucket,
+                what);
+        } else {
+            floors_exact++;
+            (void)snprintf(what, sizeof(what),
+                "fluid floors: a bucket on water over %s (state %d): result %d, item %d, states"
+                " %d %d %d (plan %d, item %d, states %d %d %d)", name != NULL ? name : "?",
+                (int)c->floor, (int)c->result, (int)c->hand_item, (int)c->after62,
+                (int)c->after63, (int)c->after64, (int)plan.kind,
+                hand != NULL ? (int)hand->item_id : -1,
+                (int)mc777_world_get_block_state(f->world, mc777_block_pos(0, 62, 0)),
+                (int)mc777_world_get_block_state(f->world, mc777_block_pos(0, 63, 0)),
+                (int)mc777_world_get_block_state(f->world, mc777_block_pos(0, 64, 0)));
+            check((c->result == USE_RESULT_SUCCESS_PREDICTED
+                    ? plan.kind == MC777_GM_PLAN_FILLED
+                    : c->result == USE_RESULT_FAIL ? plan.kind == MC777_GM_PLAN_FAIL
+                    : plan.kind == MC777_GM_PLAN_PASS)
+                && used && sent_count == 1U && hand != NULL && !mc_item_stack_is_empty(hand)
+                && hand->item_id == c->hand_item
+                && fluid_states(f, false, c->after62, c->after63, c->after64), what);
+        }
+        mc777_wi_pred_end_up_to(player, f->world->prediction_sequence);
+        fluid_close(f);
+    }
+    printf("INFO medium gamemode fluid sweep over %zu states: water bucket %zu exact, %zu refused;"
+        " lava bucket %zu exact, %zu refused; empty bucket %zu exact, %zu refused; empty bucket"
+        " on water over %zu floors: %zu exact, %zu refused\n",
+        sizeof(fluid_sweep) / sizeof(fluid_sweep[0]), exact[0], refused[0], exact[1], refused[1],
+        exact[2], refused[2], sizeof(fluid_floors) / sizeof(fluid_floors[0]), floors_exact,
+        floors_refused);
+    check(exact[0] > 0U && exact[1] > 0U && exact[2] > 0U && floors_exact > 0U,
+        "fluid sweep: some uses are modelled");
+}
+
+/* The item half of MultiPlayerGameMode.performUseItemOn against Mojang's
+ * ItemStack.useOn on the block the scene's player looks at (use_on_cases):
+ * the eye of ender on an end portal frame, and the use_cooldown that
+ * ItemStack.useOn applies after a Success. The plan's result is Mojang's;
+ * a Success sends one use_item_on, swings the hand, leaves Mojang's stack
+ * and starts Mojang's cooldown. */
+static void test_use_on(Fixture *f)
+{
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    if (f->fake_player) {
+        skip("item use on a block", "no MEDIUM player");
+        return;
+    }
+    const bool math = mc777_java_f2i(20.0F) == 20;
+    for (size_t i = 0U; i < sizeof(use_on_cases) / sizeof(use_on_cases[0]); i++) {
+        const UseCase *c = &use_on_cases[i];
+        char what[192];
+        const int32_t item = mc777_item_by_key(c->key);
+        unsigned char patch[64];
+        const size_t size = hex_decode(c->patch, patch, sizeof(patch));
+        McItemStack before;
+        mc_item_stack_init(&before);
+        (void)snprintf(what, sizeof(what), "use on case %zu (%s x%d): fixture", i, c->key,
+            (int)c->count);
+        check(item > 0 && size != SIZE_MAX && mc_item_stack_set(&before, item, c->count,
+            size != 0U ? patch : NULL, size == SIZE_MAX ? 0U : size, &error), what);
+        if (c->patch[0] != '\0') {
+            put_patch(inventory, 0, item, c->count, c->patch);
+        } else {
+            put(inventory, 0, item, c->count);
+        }
+        clear_slot(inventory, MC777_INV_SLOT_OFFHAND);
+        player->player.abilities.instabuild = c->infinite;
+        scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state,
+            what);
+        Mc777GmHit hit;
+        memset(&hit, 0, sizeof(hit));
+        (void)snprintf(what, sizeof(what), "use on case %zu (%s x%d): the crosshair is on the block",
+            i, c->key, (int)c->count);
+        const bool picked = mc777_pl_pick_hit(inventory, &hit);
+        check(picked && hit.pos.x == c->block_x && hit.pos.y == c->block_y
+            && hit.pos.z == c->block_z, what);
+        Mc777PlacePlan place;
+        memset(&place, 0, sizeof(place));
+        mc_error_clear(&error);
+        const bool planned = picked && mc777_pl_plan(inventory, MC777_HAND_MAIN, &hit, &place,
+            &error);
+        const bool success = c->result == USE_RESULT_SUCCESS_PREDICTED;
+        (void)snprintf(what, sizeof(what), "use on case %zu (%s x%d): the InteractionResult",
+            i, c->key, (int)c->count);
+        check(planned && (c->result == USE_RESULT_PASS ? place.result == MC777_PLACE_PASS
+            : c->result == USE_RESULT_FAIL ? place.result == MC777_PLACE_FAIL
+            : (success && place.result == MC777_PLACE_SUCCESS && place.swing)), what);
+        if (planned && success) {
+            sent_count = 0U;
+            mc_error_clear(&error);
+            const int32_t swings = mc_local_player_swing_count(player);
+            inventory->carried_index = inventory->selected;
+            bool used = mc777_inv_action_begin(inventory, capture, NULL, &error);
+            if (used) {
+                used = mc777_gm_start_use_item_at(inventory, &hit, &error);
+                used = mc777_inv_action_end(inventory, used, &error);
+            }
+            (void)snprintf(what, sizeof(what),
+                "use on case %zu (%s x%d): one use_item_on and a swing", i, c->key,
+                (int)c->count);
+            check(used && sent_count == 1U && sent[0].id == MC777_GM_SB_USE_ITEM_ON
+                && mc_local_player_swing_count(player) == swings + 1
+                && !player->local.started_using_item, what);
+            const McItemStack *left = mc_inventory_item(inventory, 0);
+            (void)snprintf(what, sizeof(what),
+                "use on case %zu (%s x%d): the hand holds item %d x%d", i, c->key,
+                (int)c->count, (int)c->left_item, (int)c->left_count);
+            check(left != NULL && (c->left_count == 0 ? mc_item_stack_is_empty(left)
+                : (!mc_item_stack_is_empty(left) && left->item_id == c->left_item
+                    && left->count == c->left_count)), what);
+            const int32_t ticks = cooldown_ticks(inventory, &before);
+            (void)snprintf(what, sizeof(what), "use on case %zu (%s x%d): %d ticks of cooldown",
+                i, c->key, (int)c->count, (int)c->cooldown);
+            check((!math && c->cooldown != 0) || ticks == c->cooldown, what);
+            /* a placed block goes on the clicked top face */
+            (void)mc_world_set_block(f->world, c->block_x, c->block_y + 1, c->block_z, 0, &error);
+        }
+        mc_item_stack_clear(&before);
+        scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+        clear_slot(inventory, 0);
+        player->player.abilities.instabuild = false;
+    }
+    /* UseRemainder.convertIntoRemainder after the count shrank is not modelled: refused */
+    for (size_t i = 0U; i < sizeof(use_on_cases) / sizeof(use_on_cases[0]); i++) {
+        const UseCase *c = &use_on_cases[i];
+        if (strcmp(c->key, "minecraft:stone") != 0 || c->patch[0] != '\0') continue;
+        /* stone x3 with use_remainder stone (DataComponentPatch: 1 added, 0 removed) */
+        put_patch(inventory, 0, mc777_item_by_key(c->key), c->count, "01001901010000");
+        scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state,
+            "block with use_remainder: the scene");
+        Mc777GmHit hit;
+        memset(&hit, 0, sizeof(hit));
+        Mc777PlacePlan place;
+        memset(&place, 0, sizeof(place));
+        mc_error_clear(&error);
+        check(mc777_pl_pick_hit(inventory, &hit)
+            && !mc777_pl_plan(inventory, MC777_HAND_MAIN, &hit, &place, &error)
+            && error.code == MC_ERROR_INVALID_STATE,
+            "placing a block with use_remainder in survival is refused");
+        scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+        clear_slot(inventory, 0);
+        break;
+    }
+}
+
+/* Spawn eggs against Mojang's SpawnEggItem.use and SpawnEggItem.useOn on a
+ * client level (egg_cases): a pass when the egg's own ray misses, a fail
+ * without an entity type that can spawn in the level's difficulty, else a
+ * success that changes nothing on the client. Every egg's type is the one
+ * of its prototype's entity_data (egg_types) and the peaceful rule is
+ * Mojang's for every entity type (entity_allowed_in_peaceful). */
+static void test_spawn_eggs(Fixture *f)
+{
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    if (f->fake_player) {
+        skip("spawn eggs", "no MEDIUM player");
+        return;
+    }
+    const bool math = mc777_java_f2i(20.0F) == 20;
+    char what[224];
+    const uint8_t difficulty_before = f->world->difficulty;
+    check(difficulty_before == (uint8_t)MC777_DIFFICULTY_NORMAL,
+        "a new level starts with Difficulty.NORMAL");
+    check(sizeof(entity_allowed_in_peaceful) == (size_t)MC777_GEN_ENTITY_TYPE_COUNT,
+        "entity_allowed_in_peaceful covers every entity type");
+    for (int32_t type = 0; type < MC777_GEN_ENTITY_TYPE_COUNT
+        && (size_t)type < sizeof(entity_allowed_in_peaceful); type++) {
+        (void)snprintf(what, sizeof(what), "EntityType.isAllowedInPeaceful of entity type %d",
+            (int)type);
+        check(mc777_gm_entity_allowed_in_peaceful(type)
+            == (entity_allowed_in_peaceful[type] != 0U), what);
+    }
+    size_t eggs = 0U;
+    for (int32_t item = 0; mc777_item_key(item) != NULL; item++) {
+        if (mc777_gm_use_class(mc777_item_key(item)) == MC777_GM_USE_SPAWN_EGG) eggs++;
+    }
+    check(eggs == sizeof(egg_types) / sizeof(egg_types[0]),
+        "the items of the spawn egg class are Mojang's SpawnEggItem items");
+    for (size_t i = 0U; i < sizeof(egg_types) / sizeof(egg_types[0]); i++) {
+        McItemStack stack;
+        mc_item_stack_init(&stack);
+        (void)snprintf(what, sizeof(what), "SpawnEggItem.getType of item %d is entity type %d",
+            (int)egg_types[i][0], (int)egg_types[i][1]);
+        check(mc_item_stack_set(&stack, egg_types[i][0], 1, NULL, 0U, &error)
+            && mc777_item_key(egg_types[i][0]) != NULL
+            && mc777_gm_use_class(mc777_item_key(egg_types[i][0])) == MC777_GM_USE_SPAWN_EGG
+            && mc777_gm_spawn_egg_type(&stack) == egg_types[i][1], what);
+        mc_item_stack_clear(&stack);
+    }
+    {
+        /* EntityType.canSpawn: a type that is not enabled cannot spawn.
+         * (Minecraft.startUseItem stops earlier, at ItemStack.isItemEnabled.) */
+        McItemStack egg;
+        mc_item_stack_init(&egg);
+        const uint32_t features = inventory->enabled_features;
+        check(mc_item_stack_set(&egg, egg_types[0][0], 1, NULL, 0U, &error)
+            && mc777_gm_spawn_egg_can_spawn(inventory, &egg),
+            "a spawn egg's type can spawn in a level of Difficulty.NORMAL");
+        inventory->enabled_features = 0U;
+        check(!mc777_gm_spawn_egg_can_spawn(inventory, &egg),
+            "an entity type that is not enabled cannot spawn");
+        inventory->enabled_features = features;
+        mc_item_stack_clear(&egg);
+    }
+    for (size_t i = 0U; i < sizeof(egg_cases) / sizeof(egg_cases[0]); i++) {
+        const EggCase *c = &egg_cases[i];
+        const int32_t item = mc777_item_by_key(c->key);
+        unsigned char patch[64];
+        const size_t size = hex_decode(c->patch, patch, sizeof(patch));
+        McItemStack before;
+        mc_item_stack_init(&before);
+        (void)snprintf(what, sizeof(what), "egg case %zu (%s x%d): fixture", i, c->key,
+            (int)c->count);
+        check(item > 0 && size != SIZE_MAX && mc_item_stack_set(&before, item, c->count,
+            size != 0U ? patch : NULL, size == SIZE_MAX ? 0U : size, &error), what);
+        if (c->patch[0] != '\0') {
+            put_patch(inventory, 0, item, c->count, c->patch);
+        } else {
+            put(inventory, 0, item, c->count);
+        }
+        clear_slot(inventory, MC777_INV_SLOT_OFFHAND);
+        f->world->difficulty = (uint8_t)c->difficulty;
+        scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state,
+            what);
+        const bool success = c->result == USE_RESULT_SUCCESS_PREDICTED;
+        const int32_t swings = mc_local_player_swing_count(player);
+        sent_count = 0U;
+        mc_error_clear(&error);
+        if (c->on_block) {
+            Mc777GmHit hit;
+            memset(&hit, 0, sizeof(hit));
+            const bool picked = mc777_pl_pick_hit(inventory, &hit);
+            Mc777PlacePlan place;
+            memset(&place, 0, sizeof(place));
+            const bool planned = picked && mc777_pl_plan(inventory, MC777_HAND_MAIN, &hit,
+                &place, &error);
+            (void)snprintf(what, sizeof(what),
+                "egg case %zu (%s x%d, difficulty %d): the InteractionResult of useOn", i,
+                c->key, (int)c->count, (int)c->difficulty);
+            check(planned && (c->result == USE_RESULT_PASS ? place.result == MC777_PLACE_PASS
+                : c->result == USE_RESULT_FAIL ? place.result == MC777_PLACE_FAIL
+                : (success && place.result == MC777_PLACE_SUCCESS && place.swing)), what);
+            inventory->carried_index = inventory->selected;
+            bool used = mc777_inv_action_begin(inventory, capture, NULL, &error);
+            if (used) {
+                used = mc777_gm_start_use_item_at(inventory, &hit, &error);
+                used = mc777_inv_action_end(inventory, used, &error);
+            }
+            /* a Fail ends Minecraft.startUseItem: no use_item follows the use_item_on */
+            (void)snprintf(what, sizeof(what),
+                "egg case %zu (%s x%d, difficulty %d): one use_item_on, %d swings", i, c->key,
+                (int)c->count, (int)c->difficulty, success ? 1 : 0);
+            check(used && sent_count == 1U && sent[0].id == MC777_GM_SB_USE_ITEM_ON
+                && mc_local_player_swing_count(player) == swings + (success ? 1 : 0)
+                && !player->local.started_using_item, what);
+        } else {
+            Mc777GmPlan plan;
+            mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &plan);
+            (void)snprintf(what, sizeof(what),
+                "egg case %zu (%s x%d, difficulty %d): the InteractionResult of use", i, c->key,
+                (int)c->count, (int)c->difficulty);
+            check(c->result == USE_RESULT_PASS ? plan.kind == MC777_GM_PLAN_PASS
+                : c->result == USE_RESULT_FAIL ? plan.kind == MC777_GM_PLAN_FAIL
+                : (success && plan.kind == MC777_GM_PLAN_INSTANT), what);
+            const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+            (void)snprintf(what, sizeof(what),
+                "egg case %zu (%s x%d, difficulty %d): one use_item, %d swings", i, c->key,
+                (int)c->count, (int)c->difficulty, success ? 1 : 0);
+            check(used && sent_count == 1U && sent[0].id == MC777_INV_SB_USE_ITEM
+                && sent[0].size > 0U && sent[0].data[0] == (unsigned char)MC777_HAND_MAIN
+                && mc_local_player_swing_count(player) == swings + (success ? 1 : 0)
+                && !player->local.started_using_item, what);
+        }
+        const McItemStack *left = mc_inventory_item(inventory, 0);
+        (void)snprintf(what, sizeof(what), "egg case %zu (%s x%d): the hand holds item %d x%d",
+            i, c->key, (int)c->count, (int)c->left_item, (int)c->left_count);
+        check(left != NULL && !mc_item_stack_is_empty(left) && left->item_id == c->left_item
+            && left->count == c->left_count && mc777_stack_matches(&before, left), what);
+        const int32_t ticks = cooldown_ticks(inventory, &before);
+        (void)snprintf(what, sizeof(what), "egg case %zu (%s x%d): %d ticks of cooldown", i,
+            c->key, (int)c->count, (int)c->cooldown);
+        check((!math && c->cooldown != 0) || ticks == c->cooldown, what);
+        mc_item_stack_clear(&before);
+        scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+        clear_slot(inventory, 0);
+        f->world->difficulty = difficulty_before;
+    }
+    /* ClientPacketListener.handleChangeDifficulty */
+    static const unsigned char peaceful[] = {0x00, 0x01};
+    static const unsigned char wrapped[] = {0x07, 0x00};      /* id 7 wraps to hard (3) */
+    static const unsigned char trailing[] = {0x01, 0x00, 0x00};
+    mc_error_clear(&error);
+    check(mc777_lp_apply(player, MC777_CB_CHANGE_DIFFICULTY, peaceful, sizeof(peaceful), NULL,
+            NULL, &error) && f->world->difficulty == (uint8_t)MC777_DIFFICULTY_PEACEFUL,
+        "change_difficulty sets the level's difficulty");
+    check(mc777_lp_apply(player, MC777_CB_CHANGE_DIFFICULTY, wrapped, sizeof(wrapped), NULL,
+            NULL, &error) && f->world->difficulty == 3U,
+        "an out of range difficulty id wraps as ByIdMap's WRAP strategy does");
+    mc_error_clear(&error);
+    check(!mc777_lp_apply(player, MC777_CB_CHANGE_DIFFICULTY, trailing, sizeof(trailing), NULL,
+            NULL, &error) && error.code == MC_ERROR_TRAILING_BYTES
+        && f->world->difficulty == 3U, "change_difficulty with trailing bytes is rejected");
+    mc_error_clear(&error);
+    check(!mc777_lp_apply(player, MC777_CB_CHANGE_DIFFICULTY, peaceful, 1U, NULL, NULL, &error)
+        && f->world->difficulty == 3U, "a truncated change_difficulty is rejected");
+    f->world->difficulty = difficulty_before;
+}
+
+/* ClientboundAddEntityPacket of a new entity of a type at a position */
+#define BOAT_DEFAULT_BORDER ((double)5.999997E7F)   /* WorldBorder.MAX_SIZE */
+
+static bool boat_add_entity(McWorld *world, int32_t id, int32_t type, double x, double y,
+    double z)
+{
+    unsigned char body[96];
+    McPacket packet;
+    McError error;
+    mc_error_clear(&error);
+    mc_packet_init(&packet, body, sizeof(body));
+    mc_packet_varint(&packet, id);
+    for (int i = 0; i < 16; i++) mc_packet_u8(&packet, (uint8_t)(0x10 + i));
+    mc_packet_varint(&packet, type);
+    mc_packet_double(&packet, x);
+    mc_packet_double(&packet, y);
+    mc_packet_double(&packet, z);
+    for (int i = 0; i < 4; i++) mc_packet_u8(&packet, 0U);
+    mc_packet_varint(&packet, 0);
+    return mc_world_apply_packet(world, MC777_WORLD_PKT_ADD_ENTITY, body, packet.length, &error)
+        && mc777_world_entity_find(world, id) != SIZE_MAX;
+}
+
+static void boat_case(Fixture *f, const BoatCase *c, const char *table, size_t i)
+{
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    const bool math = mc777_java_f2i(20.0F) == 20;
+    char what[256];
+    const int32_t item = mc777_item_by_key(c->key);
+    unsigned char patch[64];
+    const size_t size = hex_decode(c->patch, patch, sizeof(patch));
+    McItemStack before;
+    mc_item_stack_init(&before);
+    (void)snprintf(what, sizeof(what), "%s %zu (%s x%d): fixture", table, i, c->key,
+        (int)c->count);
+    check(item > 0 && size != SIZE_MAX && mc777_gm_use_class(c->key) == MC777_GM_USE_BOAT
+        && mc_item_stack_set(&before, item, c->count, size != 0U ? patch : NULL,
+            size == SIZE_MAX ? 0U : size, &error), what);
+    if (c->patch[0] != '\0') {
+        put_patch(inventory, 0, item, c->count, c->patch);
+    } else {
+        put(inventory, 0, item, c->count);
+    }
+    clear_slot(inventory, MC777_INV_SLOT_OFFHAND);
+    player->player.abilities.instabuild = c->infinite;
+    scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state, what);
+    const int32_t entity_id = 7001;
+    const Mc777BlockPos vine = mc777_block_pos_containing(c->entity_x, c->entity_y, c->entity_z);
+    if (c->entity_type >= 0) {
+        (void)snprintf(what, sizeof(what), "%s %zu (%s): entity of type %d added", table, i,
+            c->key, (int)c->entity_type);
+        check((!c->vine || mc_world_set_block(f->world, vine.x, vine.y, vine.z, BOAT_VINE_STATE,
+                &error))
+            && boat_add_entity(f->world, entity_id, c->entity_type, c->entity_x, c->entity_y,
+                c->entity_z), what);
+    }
+    if (c->border > 0.0) mc777_border_set(f->world, 0.0, 0.0, c->border);
+    const bool success = c->result == USE_RESULT_SUCCESS_PREDICTED;
+    Mc777GmPlan plan;
+    mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &plan);
+    (void)snprintf(what, sizeof(what),
+        "%s %zu (%s x%d, entity type %d at %.4f %.4f %.4f): the InteractionResult (plan %d)",
+        table, i, c->key, (int)c->count, (int)c->entity_type, c->entity_x, c->entity_y,
+        c->entity_z, (int)plan.kind);
+    check(c->result == USE_RESULT_PASS ? plan.kind == MC777_GM_PLAN_PASS
+        : c->result == USE_RESULT_FAIL ? plan.kind == MC777_GM_PLAN_FAIL
+        : (success && plan.kind == MC777_GM_PLAN_INSTANT), what);
+    sent_count = 0U;
+    mc_error_clear(&error);
+    const int32_t swings = mc_local_player_swing_count(player);
+    const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+    if (c->entity_type < 0) {
+        (void)snprintf(what, sizeof(what), "%s %zu (%s x%d): one use_item, %d swings", table,
+            i, c->key, (int)c->count, success ? 1 : 0);
+        check(used && sent_count == 1U && sent[0].id == MC777_INV_SB_USE_ITEM
+            && sent[0].size > 0U && sent[0].data[0] == (unsigned char)MC777_HAND_MAIN
+            && mc_local_player_swing_count(player) == swings + (success ? 1 : 0)
+            && !player->local.started_using_item, what);
+    } else {
+        /* Minecraft.startUseItem interacts with an entity under the crosshair
+         * first (another behaviour group); the item is used unless that
+         * interaction succeeds, and at most once per hand */
+        size_t uses = 0U;
+        for (size_t k = 0U; k < sent_count; k++) {
+            if (sent[k].id == MC777_INV_SB_USE_ITEM) uses++;
+        }
+        (void)snprintf(what, sizeof(what), "%s %zu (%s x%d): the use goes through with an"
+            " entity around (%zu use_item)", table, i, c->key, (int)c->count, uses);
+        check(used && uses <= 1U && !player->local.started_using_item, what);
+    }
+    const McItemStack *left = mc_inventory_item(inventory, 0);
+    (void)snprintf(what, sizeof(what), "%s %zu (%s x%d): the hand holds item %d x%d", table, i,
+        c->key, (int)c->count, (int)c->left_item, (int)c->left_count);
+    check(left != NULL && !mc_item_stack_is_empty(left) && left->item_id == c->left_item
+        && left->count == c->left_count && mc777_stack_matches(&before, left), what);
+    const int32_t ticks = cooldown_ticks(inventory, &before);
+    (void)snprintf(what, sizeof(what), "%s %zu (%s x%d): %d ticks of cooldown", table, i,
+        c->key, (int)c->count, (int)c->cooldown);
+    check((!math && c->cooldown != 0) || ticks == c->cooldown, what);
+    const size_t index = mc777_world_entity_find(f->world, entity_id);
+    if (index != SIZE_MAX) mc777_world_entity_remove_at(f->world, index);
+    if (c->entity_type >= 0 && c->vine) {
+        (void)mc_world_set_block(f->world, vine.x, vine.y, vine.z, 0, &error);
+    }
+    if (c->border > 0.0) mc777_border_set(f->world, 0.0, 0.0, BOAT_DEFAULT_BORDER);
+    mc_item_stack_clear(&before);
+    scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+    clear_slot(inventory, 0);
+    player->player.abilities.instabuild = false;
+}
+
+/* Boats, chest boats and rafts against Mojang's BoatItem.use on a client
+ * level (boat_cases, boat_items): a pass when the item's Fluid.ANY ray
+ * misses or a pickable entity's box holds the eye, a fail when the boat's
+ * box at the hit location meets a block, the player or an entity that
+ * collides with a boat, else a success that changes nothing on the client. */
+/* update_tags for the block and the fluid registry: the four tags Mojang's
+ * lily pad and frogspawn ask (PAD_TAGS), or no tag at all */
+static void pad_tags(Fixture *f, bool known)
+{
+    static const char none[] =
+        "02" "0f6d696e6563726166743a626c6f636b" "00" "0f6d696e6563726166743a666c756964" "00";
+    unsigned char payload[512];
+    McError error;
+    mc_error_clear(&error);
+    const size_t size = hex_decode(known ? PAD_TAGS : none, payload, sizeof(payload));
+    check(size != SIZE_MAX && mc777_inv_apply_configuration_packet(f->inventory,
+        MC777_INV_CFG_UPDATE_TAGS, payload, size, &error), "update_tags for the lily pad");
+}
+
+#define PAD_BOX_X 7                  /* x -1..5, y 60..67, z -1..1: where the oracle looks for the change */
+#define PAD_BOX_Y 8
+#define PAD_BOX_Z 3
+#define PAD_BOX (PAD_BOX_X * PAD_BOX_Y * PAD_BOX_Z)
+
+static void pad_states(Fixture *f, int32_t states[PAD_BOX])
+{
+    size_t index = 0U;
+    for (int32_t x = -1; x <= 5; x++) {
+        for (int32_t y = 60; y <= 67; y++) {
+            for (int32_t z = -1; z <= 1; z++) {
+                states[index++] = mc777_world_get_block_state(f->world, mc777_block_pos(x, y, z));
+            }
+        }
+    }
+}
+
+/* the blocks of the box that differ from before: their count, and the last one */
+static int pad_changes(Fixture *f, const int32_t before[PAD_BOX], Mc777BlockPos *pos,
+    int32_t *state)
+{
+    int32_t now[PAD_BOX];
+    pad_states(f, now);
+    int changes = 0;
+    size_t index = 0U;
+    for (int32_t x = -1; x <= 5; x++) {
+        for (int32_t y = 60; y <= 67; y++) {
+            for (int32_t z = -1; z <= 1; z++, index++) {
+                if (now[index] == before[index]) continue;
+                changes++;
+                *pos = mc777_block_pos(x, y, z);
+                *state = now[index];
+            }
+        }
+    }
+    return changes;
+}
+
+static void pad_scene(Fixture *f, const PadCase *c, bool set, const char *what)
+{
+    McError error;
+    mc_error_clear(&error);
+    bool ok = true;
+    for (size_t b = 0U; b < 3U; b++) {
+        const PadBlock *block = &c->blocks[b];
+        if (block->state < 0) continue;
+        ok = mc_world_set_block(f->world, block->x, block->y, block->z, set ? block->state : 0,
+            &error) && ok;
+    }
+    /* Entity.setPos: the bounding box follows, as for the oracle's player */
+    mc777_entity_set_pos(f->player, mc777_vec3(0.5, 64.0, 0.5));
+    f->player->entity.y_rot = set ? c->yaw : 90.5F;
+    f->player->entity.x_rot = set ? c->pitch : -12.25F;
+    f->player->player.abilities.instabuild = set && c->infinite;
+    f->player->player.abilities.may_build = !set || c->may_build;
+    check(ok, what);
+}
+
+/* Lily pads and frogspawn against Mojang's PlaceOnWaterBlockItem.use on a
+ * client level that holds its player (pad_cases): BlockItem.useOn with the
+ * Fluid.SOURCE_ONLY ray's position moved one up, so a ray that misses is a
+ * FAIL and a player that may not build places all the same. The block
+ * that changes and the count left are Mojang's; one use_item leaves, and
+ * the server's block_changed_ack without a block update puts the level
+ * back. What supports the two blocks is the server's tags. */
+static void test_pads(Fixture *f)
+{
+    if (f->fake_player) {
+        skip("lily pads and frogspawn", "no MEDIUM player");
+        return;
+    }
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    const bool math = mc777_java_f2i(20.0F) == 20;
+    char what[224];
+    for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) {
+        if (!mc_item_stack_is_empty(mc_inventory_item(inventory, slot))) clear_slot(inventory, slot);
+    }
+    size_t items = 0U;
+    for (int32_t item = 0; mc777_item_key(item) != NULL; item++) {
+        if (mc777_gm_use_class(mc777_item_key(item)) == MC777_GM_USE_PLACE_ON_WATER) items++;
+    }
+    check(items == 2U, "the lily pad and the frogspawn are the PlaceOnWaterBlockItem items");
+    for (int pass = 0; pass < 2; pass++) {
+        /* first on a level whose tags name nothing: no fluid or block supports either */
+        pad_tags(f, pass == 1);
+        for (size_t i = 0U; i < sizeof(pad_cases) / sizeof(pad_cases[0]); i++) {
+            const PadCase *c = &pad_cases[i];
+            const int32_t item = mc777_item_by_key(c->key);
+            unsigned char patch[64];
+            const size_t size = hex_decode(c->patch, patch, sizeof(patch));
+            McItemStack before;
+            mc_item_stack_init(&before);
+            (void)snprintf(what, sizeof(what), "pad case %zu (%s x%d): fixture", i, c->key,
+                (int)c->count);
+            check(item > 0 && size != SIZE_MAX && mc_item_stack_set(&before, item, c->count,
+                size != 0U ? patch : NULL, size == SIZE_MAX ? 0U : size, &error), what);
+            if (c->patch[0] != '\0') {
+                put_patch(inventory, 0, item, c->count, c->patch);
+            } else {
+                put(inventory, 0, item, c->count);
+            }
+            pad_scene(f, c, true, what);
+            int32_t states[PAD_BOX];
+            pad_states(f, states);
+            const bool success = pass == 1 && c->result == USE_RESULT_SUCCESS_PREDICTED;
+
+            Mc777GmPlan plan;
+            mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &plan);
+            (void)snprintf(what, sizeof(what), "pad case %zu (%s x%d)%s: the InteractionResult", i,
+                c->key, (int)c->count, pass == 0 ? " without tags" : "");
+            check(pass == 1 && c->result == USE_RESULT_PASS ? plan.kind == MC777_GM_PLAN_PASS
+                : success ? plan.kind == MC777_GM_PLAN_FILLED
+                : plan.kind == MC777_GM_PLAN_FAIL, what);
+
+            sent_count = 0U;
+            mc_error_clear(&error);
+            const int32_t swings = mc_local_player_swing_count(player);
+            const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+            (void)snprintf(what, sizeof(what),
+                "pad case %zu (%s x%d)%s: one use_item of the main hand, %d swings", i, c->key,
+                (int)c->count, pass == 0 ? " without tags" : "", success ? 1 : 0);
+            check(used && sent_count == 1U && sent[0].id == MC777_INV_SB_USE_ITEM
+                && sent[0].size > 0U && sent[0].data[0] == (unsigned char)MC777_HAND_MAIN
+                && mc_local_player_swing_count(player) - swings == (success ? 1 : 0)
+                && !player->local.started_using_item, what);
+            Mc777BlockPos pos = mc777_block_pos(0, 0, 0);
+            int32_t state = -1;
+            const int changes = pad_changes(f, states, &pos, &state);
+            (void)snprintf(what, sizeof(what),
+                "pad case %zu (%s x%d)%s: %s (%d %d %d becomes state %d)", i, c->key,
+                (int)c->count, pass == 0 ? " without tags" : "",
+                success ? "one block changes" : "no block changes", (int)c->changed_x,
+                (int)c->changed_y, (int)c->changed_z, (int)c->changed_state);
+            check(success ? changes == 1 && c->changed && pos.x == c->changed_x
+                    && pos.y == c->changed_y && pos.z == c->changed_z
+                    && state == c->changed_state
+                : changes == 0 && (pass == 0 || !c->changed), what);
+            const McItemStack *left = mc_inventory_item(inventory, 0);
+            const int32_t left_count = success ? c->left_count : c->count;
+            (void)snprintf(what, sizeof(what), "pad case %zu (%s x%d)%s: %d left in the hand", i,
+                c->key, (int)c->count, pass == 0 ? " without tags" : "", (int)left_count);
+            check(left != NULL && (left_count == 0 ? mc_item_stack_is_empty(left)
+                : (!mc_item_stack_is_empty(left) && left->item_id == item
+                    && left->count == left_count)), what);
+            bool others = true;
+            for (int32_t slot = 1; slot < MC777_INV_SIZE; slot++) {
+                others = others && mc_item_stack_is_empty(mc_inventory_item(inventory, slot));
+            }
+            (void)snprintf(what, sizeof(what), "pad case %zu (%s x%d): nothing else in the inventory",
+                i, c->key, (int)c->count);
+            check(others, what);
+            const int32_t ticks = cooldown_ticks(inventory, &before);
+            const int32_t cooldown = success ? c->cooldown : 0;
+            (void)snprintf(what, sizeof(what), "pad case %zu (%s x%d)%s: %d ticks of cooldown", i,
+                c->key, (int)c->count, pass == 0 ? " without tags" : "", (int)cooldown);
+            check((!math && cooldown != 0) || ticks == cooldown, what);
+            /* ClientboundBlockChangedAckPacket with no block update in between */
+            mc777_wi_pred_end_up_to(player, f->world->prediction_sequence);
+            (void)snprintf(what, sizeof(what),
+                "pad case %zu (%s x%d): the acknowledgement restores the level", i, c->key,
+                (int)c->count);
+            check(pad_changes(f, states, &pos, &state) == 0, what);
+            if (pass == 1 && i == 0U) {
+                /* BlockItem.place: a block that is not enabled is a FAIL.
+                 * (Minecraft.startUseItem stops earlier, at ItemStack.isItemEnabled.) */
+                const uint32_t features = inventory->enabled_features;
+                put(inventory, 0, item, c->count);
+                check(c->result == USE_RESULT_SUCCESS_PREDICTED, "pad case 0 places");
+                inventory->enabled_features = 0U;
+                mc777_gm_plan_use(inventory, MC777_HAND_MAIN, &plan);
+                check(plan.kind == MC777_GM_PLAN_FAIL, "a lily pad that is not enabled: FAIL");
+                inventory->enabled_features = features;
+            }
+            if (pass == 1 && c->patch[0] != '\0' && c->infinite) {
+                /* the row with use_remainder: without infinite materials the
+                 * remainder would be handed out, which is not modelled */
+                player->player.abilities.instabuild = false;
+                clear_slot(inventory, 0);
+                (void)snprintf(what, sizeof(what),
+                    "pad case %zu (%s x%d): refused without infinite materials", i, c->key,
+                    (int)c->count);
+                check_use_refused(f, c->key, c->count, c->patch, what);
+                check(pad_changes(f, states, &pos, &state) == 0,
+                    "a refused lily pad changes no block");
+            }
+            mc_item_stack_clear(&before);
+            if (!mc_item_stack_is_empty(mc_inventory_item(inventory, 0))) clear_slot(inventory, 0);
+            if (!mc_item_stack_is_empty(mc_inventory_item(inventory, MC777_INV_SLOT_OFFHAND))) {
+                clear_slot(inventory, MC777_INV_SLOT_OFFHAND);
+            }
+            pad_scene(f, c, false, "pad case: the arena is cleared");
+        }
+    }
+}
+
+static void test_boats(Fixture *f)
+{
+    if (f->fake_player) {
+        skip("boats", "no MEDIUM player");
+        return;
+    }
+    for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) {
+        if (!mc_item_stack_is_empty(mc_inventory_item(f->inventory, slot))) {
+            clear_slot(f->inventory, slot);
+        }
+    }
+    for (size_t i = 0U; i < sizeof(boat_cases) / sizeof(boat_cases[0]); i++) {
+        boat_case(f, &boat_cases[i], "boat case", i);
+    }
+    size_t boats = 0U;
+    for (int32_t item = 0; mc777_item_key(item) != NULL; item++) {
+        if (mc777_gm_use_class(mc777_item_key(item)) == MC777_GM_USE_BOAT) boats++;
+    }
+    check(boats == sizeof(boat_items) / sizeof(boat_items[0]),
+        "the items of the boat class are Mojang's BoatItem items");
+    /* A happy ghast in a climbable block is not pushable, and whether the
+     * boat collides with it is HappyGhast.isOnStillTimeout, which the
+     * library does not track: refused. (Out of a climbable block it is
+     * pushable, one of the rows above.) */
+    {
+        McError error;
+        mc_error_clear(&error);
+        const BoatCase *c = &boat_cases[3];
+        /* beyond the eye, reaching into the boat's box from the south */
+        const Mc777BlockPos vine = mc777_block_pos(0, 64, 4);
+        scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state,
+            "happy ghast on a vine: the scene");
+        check(c->result == USE_RESULT_SUCCESS_PREDICTED && c->entity_type < 0
+            && mc_world_set_block(f->world, vine.x, vine.y, vine.z, BOAT_VINE_STATE, &error)
+            && boat_add_entity(f->world, 7002, BOAT_HAPPY_GHAST, 0.5, 64.0, 4.6),
+            "happy ghast on a vine: the fixture");
+        Mc777GmPlan plan;
+        put(f->inventory, 0, mc777_item_by_key(c->key), 1);
+        mc777_gm_plan_use(f->inventory, MC777_HAND_MAIN, &plan);
+        check(plan.kind == MC777_GM_PLAN_UNMODELLED,
+            "a boat onto a happy ghast that is not pushable is not modelled");
+        const size_t index = mc777_world_entity_find(f->world, 7002);
+        if (index != SIZE_MAX) mc777_world_entity_remove_at(f->world, index);
+        mc777_gm_plan_use(f->inventory, MC777_HAND_MAIN, &plan);
+        check(plan.kind == MC777_GM_PLAN_INSTANT, "and succeeds once the happy ghast is gone");
+        /* EntitySelector.NO_SPECTATORS in getEntityCollisions: another player
+         * where the boat would be is pushable (FAIL) until the tab list says
+         * it is a spectator. Read from Mojang's code, not from the oracle,
+         * whose level has no tab list. */
+        Mc777EntWorld *ent = mc777_ent_world(f->world);
+        Mc777EntProfile *profile = NULL;
+        for (int k = 0; ent != NULL && k < MC777_ENT_MAX_PROFILES && profile == NULL; k++) {
+            if (!ent->profiles[k].used) profile = &ent->profiles[k];
+        }
+        check(profile != NULL && boat_add_entity(f->world, 7003, BOAT_PLAYER, 0.5, 64.0, 2.5),
+            "another player where the boat would be: the fixture");
+        const size_t other = mc777_world_entity_find(f->world, 7003);
+        if (profile != NULL && other != SIZE_MAX) {
+            mc777_gm_plan_use(f->inventory, MC777_HAND_MAIN, &plan);
+            check(plan.kind == MC777_GM_PLAN_FAIL, "another player in the boat's box: FAIL");
+            memset(profile, 0, sizeof(*profile));
+            profile->used = true;
+            memcpy(profile->uuid, f->world->entities[other].uuid, sizeof(profile->uuid));
+            profile->game_mode = MC777_ENT_GAME_MODE_SPECTATOR;
+            mc777_gm_plan_use(f->inventory, MC777_HAND_MAIN, &plan);
+            check(plan.kind == MC777_GM_PLAN_INSTANT,
+                "a spectator in the boat's box is not in its way");
+            memset(profile, 0, sizeof(*profile));
+            mc777_world_entity_remove_at(f->world, other);
+        }
+        /* EntityType.create is null for a type that is not enabled: FAIL.
+         * (Minecraft.startUseItem stops earlier, at ItemStack.isItemEnabled.) */
+        const uint32_t features = f->inventory->enabled_features;
+        f->inventory->enabled_features = 0U;
+        mc777_gm_plan_use(f->inventory, MC777_HAND_MAIN, &plan);
+        check(plan.kind == MC777_GM_PLAN_FAIL, "a boat type that is not enabled: FAIL");
+        f->inventory->enabled_features = features;
+        (void)mc_world_set_block(f->world, vine.x, vine.y, vine.z, 0, &error);
+        scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+        clear_slot(f->inventory, 0);
+    }
+    for (size_t i = 0U; i < sizeof(boat_items) / sizeof(boat_items[0]); i++) {
+        boat_case(f, &boat_items[i], "boat item", i);
+    }
+}
+
+/* MC_ERROR_INVALID_STATE before any packet, the hand and the swing count untouched */
+static void check_use_refused(Fixture *f, const char *key, int32_t count, const char *patch,
+    const char *what)
+{
+    McInventory *inventory = f->inventory;
+    McError error;
+    mc_error_clear(&error);
+    const int32_t item = mc777_item_by_key(key);
+    if (patch[0] != '\0') {
+        put_patch(inventory, 0, item, count, patch);
+    } else {
+        put(inventory, 0, item, count);
+    }
+    put(inventory, MC777_INV_SLOT_OFFHAND, ITEM_SHIELD, 1);
+    sent_count = 0U;
+    const int32_t swings = mc_local_player_swing_count(f->player);
+    const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+    const McItemStack *left = mc_inventory_item(inventory, 0);
+    check(item > 0 && !used && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
+        && !f->player->local.started_using_item
+        && mc_local_player_swing_count(f->player) == swings
+        && left != NULL && !mc_item_stack_is_empty(left) && left->item_id == item
+        && left->count == count, what);
+    clear_slot(inventory, 0);
+}
+
+/* The uses that stay refused: where Mojang's Item.use goes on into code the
+ * library does not model (use_refused_cases holds Mojang's outcome), the
+ * client refuses before sending anything. */
+static void test_use_refusals(Fixture *f)
+{
+    if (f->fake_player) {
+        skip("refused item uses", "no MEDIUM player");
+        return;
+    }
+    char what[192];
+    /* the lily pad's row gets as far as its remainder only on a level whose
+     * tags say that water supports it */
+    pad_tags(f, true);
+    for (size_t i = 0U; i < sizeof(use_refused_cases) / sizeof(use_refused_cases[0]); i++) {
+        const UseCase *c = &use_refused_cases[i];
+        (void)snprintf(what, sizeof(what), "refused use %zu (%s x%d): the scene", i, c->key,
+            (int)c->count);
+        scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state,
+            what);
+        (void)snprintf(what, sizeof(what),
+            "refused use %zu (%s x%d): refused before sending", i, c->key, (int)c->count);
+        check_use_refused(f, c->key, c->count, c->patch, what);
+        scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+    }
+    /* Player.mayUseItemAt without mayBuild asks the stack's adventure mode
+     * predicates: the bucket's FAIL on a plain block is no longer certain */
+    for (size_t i = 0U; i < sizeof(use_cases) / sizeof(use_cases[0]); i++) {
+        const UseCase *c = &use_cases[i];
+        if (strcmp(c->key, "minecraft:bucket") != 0 || c->result != USE_RESULT_FAIL) continue;
+        scene_open(f, c->yaw, c->pitch, c->block_x, c->block_y, c->block_z, c->block_state,
+            "bucket without mayBuild: the scene");
+        f->player->player.abilities.may_build = false;
+        check_use_refused(f, c->key, c->count, "",
+            "bucket on a block without mayBuild is refused");
+        f->player->player.abilities.may_build = true;
+        scene_close(f, c->block_x, c->block_y, c->block_z, c->block_state);
+        break;
+    }
+    /* a use with no model at all */
+    check_use_refused(f, "minecraft:bundle", 1, "", "BundleItem.use is refused");
+}
+
+/* The uses that run Consumable.onConsume or leave more than a count behind
+ * (a consumable without a duration, an equippable in a stack,
+ * use_remainder), and the server's order to finish the item in use (entity
+ * event 9, LivingEntity.completeUsingItem), against Mojang's ItemStack.use
+ * and Player.handleEntityEvent on a client-side player (consume_cases): the
+ * hand, the item in use, the swings, the cooldown, the food, the effects
+ * and the rest of the inventory. */
+static void test_consume(Fixture *f)
+{
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    if (f->fake_player) {
+        skip("consumables, equipment stacks and entity event 9", "no MEDIUM player");
+        return;
+    }
+    const bool math = mc777_java_f2i(20.0F) == 20;
+    const int32_t stone = mc777_item_by_key("minecraft:stone");
+    const int32_t jump_id = mc777_gen_effects[MC777_EFFECT_JUMP_BOOST].registry_id;
+    for (size_t i = 0U; i < sizeof(consume_cases) / sizeof(consume_cases[0]); i++) {
+        const ConsumeCase *c = &consume_cases[i];
+        char what[256];
+        const int32_t item = mc777_item_by_key(c->key);
+        unsigned char patch[256];
+        const size_t size = hex_decode(c->patch, patch, sizeof(patch));
+        McItemStack before;
+        mc_item_stack_init(&before);
+        for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) clear_slot(inventory, slot);
+        (void)snprintf(what, sizeof(what), "consume case %zu (%s x%d, mode %d): fixture", i,
+            c->key, (int)c->count, (int)c->mode);
+        check(item > 0 && size != SIZE_MAX && mc_item_stack_set(&before, item, c->count,
+            size != 0U ? patch : NULL, size == SIZE_MAX ? 0U : size, &error)
+            && mc777_inv_set_item(inventory, 0, &before, &error), what);
+        if (c->worn_key[0] != '\0') put(inventory, c->worn_slot, mc777_item_by_key(c->worn_key), 1);
+        if (c->full) {
+            for (int32_t slot = 1; slot < 36; slot++) put(inventory, slot, stone, 64);
+        }
+        player->player.abilities.instabuild = c->infinite;
+        player->player.food_level = c->food_before;
+        player->player.saturation_level = 5.0F;
+        player->player.hud_effects = 0U;
+        memset(player->living.effects, 0, sizeof(player->living.effects));
+        if (c->jump_ticks != 0) {
+            check(mc777_living_add_effect(player, MC777_EFFECT_JUMP_BOOST, c->jump_amplifier,
+                c->jump_ticks, false, true, true), "fixture jump boost");
+            player->player.hud_effects |= UINT32_C(1) << (unsigned)jump_id;
+        }
+        scene_open(f, 90.5F, -12.25F, 0, 0, 0, -1, what);
+
+        sent_count = 0U;
+        mc_error_clear(&error);
+        const int32_t swings = mc_local_player_swing_count(player);
+        const bool used = mc_inventory_use_item(inventory, capture, NULL, &error);
+        (void)snprintf(what, sizeof(what),
+            "consume case %zu (%s x%d, mode %d): use_item of the main hand", i, c->key,
+            (int)c->count, (int)c->mode);
+        check(used && sent_count == 1U && sent[0].id == MC777_INV_SB_USE_ITEM
+            && sent[0].size > 0U && sent[0].data[0] == (unsigned char)MC777_HAND_MAIN, what);
+        if (c->mode != 0) {
+            (void)snprintf(what, sizeof(what),
+                "consume case %zu (%s x%d, mode %d): in use, then entity event 9", i, c->key,
+                (int)c->count, (int)c->mode);
+            bool ok = player->local.started_using_item;
+            if (c->mode == 2) {
+                /* Inventory.setItem with an equal stack: another ItemStack object */
+                McItemStack copy;
+                mc_item_stack_init(&copy);
+                ok = ok && mc777_stack_copy(&copy, item_must(inventory, 0), &error)
+                    && mc777_inv_set_item(inventory, 0, &copy, &error);
+                mc_item_stack_clear(&copy);
+            }
+            const uint32_t id = (uint32_t)player->entity.id;
+            const unsigned char event[5] = {(unsigned char)(id >> 24), (unsigned char)(id >> 16),
+                (unsigned char)(id >> 8), (unsigned char)id, 9U};
+            check(ok && mc_inventory_apply_packet(inventory, MC777_INV_CB_ENTITY_EVENT, event,
+                sizeof(event), &error), what);
+        }
+
+        (void)snprintf(what, sizeof(what), "consume case %zu (%s x%d, mode %d): %d swing(s)", i,
+            c->key, (int)c->count, (int)c->mode,
+            (c->result == USE_RESULT_SUCCESS_PREDICTED ? 1 : 0) + (c->dropped ? 1 : 0));
+        check(mc_local_player_swing_count(player) - swings
+            == (c->result == USE_RESULT_SUCCESS_PREDICTED ? 1 : 0) + (c->dropped ? 1 : 0), what);
+        (void)snprintf(what, sizeof(what), "consume case %zu (%s x%d, mode %d): %s", i, c->key,
+            (int)c->count, (int)c->mode, c->using_item ? "the item is in use" : "nothing in use");
+        check(player->local.started_using_item == c->using_item, what);
+        const McItemStack *left = mc_inventory_item(inventory, 0);
+        (void)snprintf(what, sizeof(what),
+            "consume case %zu (%s x%d, mode %d): the hand holds item %d x%d, not %d x%d", i,
+            c->key, (int)c->count, (int)c->mode, (int)c->left_item, (int)c->left_count,
+            left != NULL ? (int)left->item_id : -1, left != NULL ? (int)left->count : -1);
+        check(left != NULL && (c->left_count == 0 ? mc_item_stack_is_empty(left)
+            : (!mc_item_stack_is_empty(left) && left->item_id == c->left_item
+                && left->count == c->left_count)), what);
+        uint32_t saturation = 0U;
+        memcpy(&saturation, &player->player.saturation_level, sizeof(saturation));
+        (void)snprintf(what, sizeof(what),
+            "consume case %zu (%s x%d, mode %d): food %d, saturation %08x, not %d, %08x", i,
+            c->key, (int)c->count, (int)c->mode, (int)c->food, (unsigned)c->saturation,
+            (int)player->player.food_level, (unsigned)saturation);
+        check(player->player.food_level == c->food && saturation == c->saturation, what);
+        const Mc777EffectInstance *jump = &player->living.effects[MC777_EFFECT_JUMP_BOOST];
+        (void)snprintf(what, sizeof(what),
+            "consume case %zu (%s x%d, mode %d): effects %08x (jump %d: %d for %d, %d hidden), not %08x (%d: %d for %d, %d hidden)",
+            i, c->key, (int)c->count, (int)c->mode, (unsigned)c->effects, (int)c->jump,
+            (int)c->jump_now_amplifier, (int)c->jump_now_ticks, (int)c->hidden,
+            (unsigned)player->player.hud_effects, (int)jump->active, (int)jump->details.amplifier,
+            (int)jump->details.duration, (int)jump->hidden_count);
+        check(player->player.hud_effects == c->effects && jump->active == c->jump
+            && (!c->jump || (jump->details.amplifier == c->jump_now_amplifier
+                && jump->details.duration == c->jump_now_ticks
+                && (int32_t)jump->hidden_count == c->hidden
+                && (c->hidden == 0 || (jump->hidden[0].amplifier == c->hidden_amplifier
+                    && jump->hidden[0].duration == c->hidden_ticks)))), what);
+        char digest[640];
+        size_t length = 0U;
+        digest[0] = '\0';
+        for (int32_t slot = 1; slot < MC777_INV_SIZE; slot++) {
+            const McItemStack *other = mc_inventory_item(inventory, slot);
+            if (slot == MC777_INV_SLOT_OFFHAND || other == NULL || mc_item_stack_is_empty(other)) {
+                continue;
+            }
+            const int written = snprintf(digest + length, sizeof(digest) - length, "%s%d:%d*%d",
+                length != 0U ? " " : "", (int)slot, (int)other->item_id, (int)other->count);
+            if (written < 0 || (size_t)written >= sizeof(digest) - length) break;
+            length += (size_t)written;
+        }
+        (void)snprintf(what, sizeof(what), "consume case %zu (%s x%d, mode %d): the inventory is \"%.60s\", not \"%.60s\"",
+            i, c->key, (int)c->count, (int)c->mode, c->inventory, digest);
+        check(strcmp(digest, c->inventory) == 0, what);
+        const int32_t ticks = cooldown_ticks(inventory, &before);
+        (void)snprintf(what, sizeof(what),
+            "consume case %zu (%s x%d, mode %d): %d ticks of cooldown, not %d", i, c->key,
+            (int)c->count, (int)c->mode, (int)c->cooldown, (int)ticks);
+        check((!math && c->cooldown != 0) || ticks == c->cooldown, what);
+        mc_item_stack_clear(&before);
+        if (player->local.started_using_item) mc777_lp_stop_using_item(player);
+        player->player.abilities.instabuild = false;
+    }
+    for (int32_t slot = 0; slot < MC777_INV_SIZE; slot++) clear_slot(inventory, slot);
+    player->player.food_level = 20;
+    player->player.saturation_level = 5.0F;
+
+    /* LivingEntity.addEffect over an effect the player has: MobEffectInstance.update */
+    for (size_t i = 0U; i < sizeof(effect_cases) / sizeof(effect_cases[0]); i++) {
+        const EffectCase *c = &effect_cases[i];
+        char what[256];
+        player->player.hud_effects = 0U;
+        memset(player->living.effects, 0, sizeof(player->living.effects));
+        for (int32_t step = 0; step < c->steps; step++) {
+            mc777_living_add_effect_instance(player, jump_id, c->step[step].amplifier,
+                c->step[step].duration, c->step[step].ambient, c->step[step].visible,
+                c->step[step].show_icon);
+        }
+        const Mc777EffectInstance *jump = &player->living.effects[MC777_EFFECT_JUMP_BOOST];
+        (void)snprintf(what, sizeof(what),
+            "effect case %zu: %d link(s), not %d (active %d)", i, (int)c->links,
+            (int)jump->hidden_count + 1, (int)jump->active);
+        check(jump->active && (int32_t)jump->hidden_count + 1 == c->links
+            && player->player.hud_effects == UINT32_C(1) << (unsigned)jump_id, what);
+        for (int32_t link = 0; link < c->links && link <= (int32_t)jump->hidden_count; link++) {
+            const Mc777EffectDetails *have = link == 0 ? &jump->details : &jump->hidden[link - 1];
+            const EffectLink *want = &c->link[link];
+            (void)snprintf(what, sizeof(what),
+                "effect case %zu link %d: %d for %d (%d %d %d), not %d for %d (%d %d %d)", i,
+                (int)link, (int)want->amplifier, (int)want->duration, (int)want->ambient,
+                (int)want->visible, (int)want->show_icon, (int)have->amplifier,
+                (int)have->duration, (int)have->ambient, (int)have->visible,
+                (int)have->show_icon);
+            check(have->amplifier == want->amplifier && have->duration == want->duration
+                && have->ambient == want->ambient && have->visible == want->visible
+                && have->show_icon == want->show_icon, what);
+        }
+    }
+    player->player.hud_effects = 0U;
+    memset(player->living.effects, 0, sizeof(player->living.effects));
+
+    /* the other entity events of the local player */
+    const uint32_t id = (uint32_t)player->entity.id;
+    unsigned char event[5] = {(unsigned char)(id >> 24), (unsigned char)(id >> 16),
+        (unsigned char)(id >> 8), (unsigned char)id, 55U};
+    const int32_t apple = mc777_item_by_key("minecraft:apple");
+    put(inventory, 0, apple, 3);
+    put(inventory, MC777_INV_SLOT_OFFHAND, stone, 7);
+    check(mc_inventory_apply_packet(inventory, MC777_INV_CB_ENTITY_EVENT, event, sizeof(event),
+        &error) && item_must(inventory, 0)->item_id == stone && item_must(inventory, 0)->count == 7
+        && item_must(inventory, MC777_INV_SLOT_OFFHAND)->item_id == apple
+        && item_must(inventory, MC777_INV_SLOT_OFFHAND)->count == 3,
+        "entity event 55 swaps the hands (LivingEntity.swapHandItems)");
+    event[3] = (unsigned char)(id + 1U);
+    check(mc_inventory_apply_packet(inventory, MC777_INV_CB_ENTITY_EVENT, event, sizeof(event),
+        &error) && item_must(inventory, 0)->item_id == stone,
+        "an entity event of another entity changes nothing");
+    event[3] = (unsigned char)id;
+    for (int level = 0; level <= 4; level++) {
+        event[4] = (unsigned char)(24 + level);
+        check(mc_local_player_apply_packet(player, MC777_CB_ENTITY_EVENT, event, sizeof(event),
+            &error) && mc_local_player_permission_level(player) == level,
+            "entity events 24 to 28 set the permission level");
+    }
+    event[4] = 22U;
+    check(mc_local_player_apply_packet(player, MC777_CB_ENTITY_EVENT, event, sizeof(event), &error)
+        && player->local.reduced_debug_info, "entity event 22: reduced debug info");
+    event[4] = 23U;
+    check(mc_local_player_apply_packet(player, MC777_CB_ENTITY_EVENT, event, sizeof(event), &error)
+        && !player->local.reduced_debug_info, "entity event 23: full debug info");
+    event[4] = 24U;
+    check(mc_local_player_apply_packet(player, MC777_CB_ENTITY_EVENT, event, sizeof(event), &error)
+        && mc_local_player_permission_level(player) == 0, "back to no permissions");
+    check(!mc_local_player_apply_packet(player, MC777_CB_ENTITY_EVENT, event, 4U, &error),
+        "a short entity event packet is refused");
+    mc_error_clear(&error);
+    clear_slot(inventory, 0);
+    clear_slot(inventory, MC777_INV_SLOT_OFFHAND);
+}
+
+/* The use key on a command, structure, jigsaw or test block against Mojang's
+ * BlockState.useItemOn and useWithoutItem (master_cases): a player that
+ * canUseGameMasterBlocks gets the block's SUCCESS (the edit screen is the
+ * application's) and the stone in the hand is not placed; any other player
+ * gets a pass and the stone goes on the block. */
+static void test_master_blocks(Fixture *f)
+{
+    McInventory *inventory = f->inventory;
+    McLocalPlayer *player = f->player;
+    McError error;
+    mc_error_clear(&error);
+    if (f->fake_player) {
+        skip("game master blocks", "no MEDIUM player");
+        return;
+    }
+    const int32_t stone = mc777_item_by_key("minecraft:stone");
+    const uint32_t id = (uint32_t)player->entity.id;
+    unsigned char event[5] = {(unsigned char)(id >> 24), (unsigned char)(id >> 16),
+        (unsigned char)(id >> 8), (unsigned char)id, 24U};
+    const bool may_build = player->player.abilities.may_build;
+    player->player.abilities.may_build = true;
+    int successes = 0;
+    for (size_t i = 0U; i < sizeof(master_cases) / sizeof(master_cases[0]); i++) {
+        const MasterCase *c = &master_cases[i];
+        char what[192];
+        put(inventory, 0, stone, 3);
+        clear_slot(inventory, MC777_INV_SLOT_OFFHAND);
+        player->player.abilities.instabuild = c->infinite;
+        event[4] = (unsigned char)c->event;
+        (void)snprintf(what, sizeof(what), "master case %zu (%s, event %d): fixture", i, c->block,
+            (int)c->event);
+        check(mc_local_player_apply_packet(player, MC777_CB_ENTITY_EVENT, event, sizeof(event),
+            &error) && mc_local_player_permission_level(player) == c->event - 24, what);
+        scene_open(f, 0.0F, 45.0F, 0, 63, 2, c->state, what);
+        Mc777GmHit hit;
+        memset(&hit, 0, sizeof(hit));
+        const bool picked = mc777_pl_pick_hit(inventory, &hit);
+        (void)snprintf(what, sizeof(what),
+            "master case %zu (%s, event %d): the crosshair is on the block", i, c->block,
+            (int)c->event);
+        check(picked && hit.pos.x == 0 && hit.pos.y == 63 && hit.pos.z == 2, what);
+        const bool own = c->result == USE_RESULT_SUCCESS_PREDICTED;
+        (void)snprintf(what, sizeof(what), "master case %zu (%s, event %d): a known result", i,
+            c->block, (int)c->event);
+        check(own || c->result == USE_RESULT_PASS, what);
+        if (own) successes++;
+        sent_count = 0U;
+        mc_error_clear(&error);
+        const int32_t swings = mc_local_player_swing_count(player);
+        inventory->carried_index = inventory->selected;
+        bool used = picked && mc777_inv_action_begin(inventory, capture, NULL, &error);
+        if (used) {
+            used = mc777_gm_start_use_item_at(inventory, &hit, &error);
+            used = mc777_inv_action_end(inventory, used, &error);
+        }
+        (void)snprintf(what, sizeof(what),
+            "master case %zu (%s, %s, event %d): one use_item_on and a swing", i, c->block,
+            c->infinite ? "infinite materials" : "survival", (int)c->event);
+        check(used && sent_count == 1U && sent[0].id == MC777_GM_SB_USE_ITEM_ON
+            && mc_local_player_swing_count(player) == swings + 1, what);
+        /* the block's own SUCCESS ends the click; a pass places the stone on the top face */
+        const int32_t above = mc_world_get_block(f->world, 0, 64, 2);
+        const McItemStack *left = mc_inventory_item(inventory, 0);
+        (void)snprintf(what, sizeof(what), "master case %zu (%s, %s, event %d): %s", i, c->block,
+            c->infinite ? "infinite materials" : "survival", (int)c->event,
+            own ? "the block's own use, nothing placed" : "a pass, the stone is placed");
+        check(left != NULL && !mc_item_stack_is_empty(left) && left->item_id == stone
+            && (own ? (above == 0 && left->count == 3)
+                : (above == 1 && left->count == (c->infinite ? 3 : 2))), what);
+        (void)mc_world_set_block(f->world, 0, 64, 2, 0, &error);
+        scene_close(f, 0, 63, 2, c->state);
+        clear_slot(inventory, 0);
+    }
+    check(successes != 0 && successes != (int)(sizeof(master_cases) / sizeof(master_cases[0])),
+        "the cases hold both results");
+    /* GameMasterBlockItem against Mojang's ItemStack.useOn (master_place_cases):
+     * without the permission BlockItem.place fails, the packet is sent and
+     * nothing is placed; with it the item is a BlockItem, placed where the
+     * block's placement family is modelled (command blocks, the test
+     * instance block) and refused before sending where it is not
+     * (structure, jigsaw and test blocks) */
+    int fails = 0;
+    int placements = 0;
+    int turned = 0;
+    int refusals = 0;
+    for (size_t i = 0U; i < sizeof(master_place_cases) / sizeof(master_place_cases[0]); i++) {
+        const MasterPlaceCase *c = &master_place_cases[i];
+        char what[192];
+        const int32_t item = mc777_item_by_key(c->item);
+        (void)snprintf(what, sizeof(what), "master place case %zu (%s, event %d): fixture", i,
+            c->item, (int)c->event);
+        check(item > 0 && item < MC777_PL_ITEM_COUNT, what);
+        if (item <= 0 || item >= MC777_PL_ITEM_COUNT) continue;
+        put(inventory, 0, item, 3);
+        clear_slot(inventory, MC777_INV_SLOT_OFFHAND);
+        player->player.abilities.instabuild = c->infinite;
+        event[4] = (unsigned char)c->event;
+        check(mc_local_player_apply_packet(player, MC777_CB_ENTITY_EVENT, event, sizeof(event),
+            &error) && mc_local_player_permission_level(player) == c->event - 24, what);
+        scene_open(f, c->yaw, c->pitch, c->x, c->y, c->z, 1, what);
+        Mc777GmHit hit;
+        memset(&hit, 0, sizeof(hit));
+        const bool picked = mc777_pl_pick_hit(inventory, &hit);
+        (void)snprintf(what, sizeof(what),
+            "master place case %zu (%s, event %d): the crosshair is on the top of the stone", i,
+            c->item, (int)c->event);
+        check(picked && hit.pos.x == c->x && hit.pos.y == c->y && hit.pos.z == c->z
+            && hit.direction == MC777_DIRECTION_UP, what);
+        sent_count = 0U;
+        mc_error_clear(&error);
+        const int32_t swings = mc_local_player_swing_count(player);
+        inventory->carried_index = inventory->selected;
+        bool used = picked && mc777_inv_action_begin(inventory, capture, NULL, &error);
+        if (used) {
+            used = mc777_gm_start_use_item_at(inventory, &hit, &error);
+            used = mc777_inv_action_end(inventory, used, &error);
+        }
+        const int32_t above = mc_world_get_block(f->world, c->x, c->y + 1, c->z);
+        const McItemStack *left = mc_inventory_item(inventory, 0);
+        const bool kept = left != NULL && !mc_item_stack_is_empty(left) && left->item_id == item
+            && left->count == 3;
+        const int32_t block = (int32_t)mc777_gen_place_item_block[item];
+        const bool modelled = block >= 0 && block < MC777_PL_BLOCK_COUNT
+            && mc777_gen_place_block_family[block] != MC777_PL_FAM_UNSUPPORTED;
+        if (c->result == USE_RESULT_FAIL) {
+            (void)snprintf(what, sizeof(what),
+                "master place case %zu (%s, %s, event %d): a fail, the packet is sent, no swing, "
+                "nothing placed", i, c->item, c->infinite ? "infinite materials" : "survival",
+                (int)c->event);
+            check(used && sent_count == 1U && sent[0].id == MC777_GM_SB_USE_ITEM_ON
+                && mc_local_player_swing_count(player) == swings && above == 0 && kept
+                && c->placed == 0, what);
+            fails++;
+        } else if (c->result == USE_RESULT_SUCCESS_PREDICTED && modelled) {
+            (void)snprintf(what, sizeof(what),
+                "master place case %zu (%s, event %d): placed as state %d with a swing", i,
+                c->item, (int)c->event, (int)c->placed);
+            check(used && sent_count == 1U && sent[0].id == MC777_GM_SB_USE_ITEM_ON
+                && mc_local_player_swing_count(player) == swings + 1 && above == c->placed
+                && c->placed != 0 && c->infinite && kept, what);
+            if (block >= 0 && c->placed != (int32_t)mc777_gen_place_block_default[block]) turned++;
+            placements++;
+        } else if (c->result == USE_RESULT_SUCCESS_PREDICTED) {
+            (void)snprintf(what, sizeof(what),
+                "master place case %zu (%s, event %d): a family that is not modelled is refused "
+                "before sending", i, c->item, (int)c->event);
+            check(!used && error.code == MC_ERROR_INVALID_STATE && sent_count == 0U
+                && mc_local_player_swing_count(player) == swings && above == 0 && kept, what);
+            refusals++;
+        } else {
+            (void)snprintf(what, sizeof(what), "master place case %zu (%s): a known result", i,
+                c->item);
+            check(false, what);
+        }
+        mc_error_clear(&error);
+        (void)mc_world_set_block(f->world, c->x, c->y + 1, c->z, 0, &error);
+        scene_close(f, c->x, c->y, c->z, 1);
+        clear_slot(inventory, 0);
+    }
+    check(fails != 0 && placements != 0 && turned != 0,
+        "the place cases hold a fail, a placement and a placement that is not the default state");
+    printf("INFO medium gamemode game master block items: %d fail, %d placed, %d refused "
+        "(placement family not modelled)\n", fails, placements, refusals);
+    event[4] = 24U;
+    check(mc_local_player_apply_packet(player, MC777_CB_ENTITY_EVENT, event, sizeof(event), &error)
+        && mc_local_player_permission_level(player) == 0, "back to no permissions");
+    player->player.abilities.instabuild = false;
+    player->player.abilities.may_build = may_build;
+    mc_error_clear(&error);
 }
 
 static void test_click(Fixture *f)
@@ -1824,6 +9294,18 @@ int main(void)
     run_behaviour("swap offhand and drop", test_swap_and_drop);
     run_behaviour("use and release (hand order)", test_use_hands);
     run_behaviour("thrown items", test_use_throwables);
+    run_behaviour("outlines of blocks with an offset", test_offset_outlines);
+    run_behaviour("Item.getPlayerPOVHitResult", test_pov_rays);
+    run_behaviour("item use overrides", test_use_overrides);
+    run_behaviour("refused item uses", test_use_refusals);
+    run_behaviour("item use on a block", test_use_on);
+    run_behaviour("buckets and bottles", test_fluid_uses);
+    run_behaviour("buckets on every block", test_fluid_sweep);
+    run_behaviour("spawn eggs", test_spawn_eggs);
+    run_behaviour("boats", test_boats);
+    run_behaviour("lily pads and frogspawn", test_pads);
+    run_behaviour("consumables, equipment stacks and entity event 9", test_consume);
+    run_behaviour("command, structure, jigsaw and test blocks", test_master_blocks);
     run_behaviour("firework and tick keys", test_firework_and_tick_keys);
     run_behaviour("container click", test_click);
     run_behaviour("creative slots", test_creative);

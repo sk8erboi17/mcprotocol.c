@@ -1052,7 +1052,7 @@ static void t10_test_inventory_and_use(void)
     CHECK(key != NULL && strcmp(key, "minecraft:riptide") == 0);
     T10Bytes dimensions = {{0}, 0U};
     t10_put_string(&dimensions, "minecraft:dimension_type");
-    t10_put_varint(&dimensions, 3);
+    t10_put_varint(&dimensions, 5);
     t10_put_string(&dimensions, "minecraft:overworld");
     t10_put_u8(&dimensions, 0U);
     t10_put_string(&dimensions, "minecraft:the_nether");
@@ -1061,16 +1061,73 @@ static void t10_test_inventory_and_use(void)
     t10_put_u8(&dimensions, 1U);
     /* {min_y: 0, height: 128, has_skylight: 0b} */
     t10_put_hex(&dimensions, "0a0300056d696e5f79000000000300066865696768740000008001000c6861735f736b796c6967687400" "00");
+    t10_put_string(&dimensions, "custom:steam");
+    t10_put_u8(&dimensions, 1U);
+    /* {min_y: 0, height: 128, attributes: {"minecraft:gameplay/water_evaporates": 1b}} */
+    t10_put_hex(&dimensions, "0a0300056d696e5f7900000000030006686569676874000000800a000a617474726962757465730100236d696e6563726166743a67616d65706c61792f77617465725f657661706f7261746573010000");
+    t10_put_string(&dimensions, "custom:odd");
+    t10_put_u8(&dimensions, 1U);
+    /* the same attribute written as a compound (a modifier), not a boolean */
+    t10_put_hex(&dimensions, "0a0300056d696e5f7900000000030006686569676874000000800a000a617474726962757465730a00236d696e6563726166743a67616d65706c61792f77617465725f657661706f72617465730800086d6f64696669657200086f76657272696465000000");
     mc777_session_handle_packet(session, MC_STATE_CONFIGURATION, 7,
         dimensions.bytes, dimensions.size);
     int32_t min_y = 0, height = 0;
-    bool fast_lava = false, sky = false;
-    mc777_session_dimension_bounds(session, 0, &min_y, &height, &fast_lava, &sky);
-    CHECK(min_y == -64 && height == 384 && sky);
-    mc777_session_dimension_bounds(session, 1, &min_y, &height, &fast_lava, &sky);
-    CHECK(min_y == 0 && height == 256 && fast_lava && !sky);
-    mc777_session_dimension_bounds(session, 2, &min_y, &height, &fast_lava, &sky);
-    CHECK(min_y == 0 && height == 128 && !fast_lava && !sky);
+    bool fast_lava = false, sky = false, evaporates = true, unknown = true;
+    mc777_session_dimension_bounds(session, 0, &min_y, &height, &fast_lava, &sky,
+        &evaporates, &unknown);
+    CHECK(min_y == -64 && height == 384 && sky && !evaporates && !unknown);
+    mc777_session_dimension_bounds(session, 1, &min_y, &height, &fast_lava, &sky,
+        &evaporates, &unknown);
+    CHECK(min_y == 0 && height == 256 && fast_lava && !sky && evaporates && !unknown);
+    mc777_session_dimension_bounds(session, 2, &min_y, &height, &fast_lava, &sky,
+        &evaporates, &unknown);
+    CHECK(min_y == 0 && height == 128 && !fast_lava && !sky && !evaporates && !unknown);
+    /* EnvironmentAttributes.WATER_EVAPORATES of the dimension type */
+    mc777_session_dimension_bounds(session, 3, &min_y, &height, &fast_lava, &sky,
+        &evaporates, &unknown);
+    CHECK(min_y == 0 && height == 128 && evaporates && !unknown);
+    mc777_session_dimension_bounds(session, 4, &min_y, &height, &fast_lava, &sky,
+        &evaporates, &unknown);
+    CHECK(min_y == 0 && height == 128 && unknown);
+    /* a biome that names the attribute makes it depend on the position */
+    T10Bytes biomes = {{0}, 0U};
+    t10_put_string(&biomes, "minecraft:worldgen/biome");
+    t10_put_varint(&biomes, 1);
+    t10_put_string(&biomes, "custom:hot");
+    t10_put_u8(&biomes, 1U);
+    t10_put_hex(&biomes, "0a0a000a617474726962757465730100236d696e6563726166743a67616d65706c61792f77617465725f657661706f7261746573010000");
+    mc777_session_handle_packet(session, MC_STATE_CONFIGURATION, 7, biomes.bytes, biomes.size);
+    mc777_session_dimension_bounds(session, 0, &min_y, &height, &fast_lava, &sky,
+        &evaporates, &unknown);
+    CHECK(!evaporates && unknown);
+    mc777_session_dimension_bounds(session, 3, &min_y, &height, &fast_lava, &sky,
+        &evaporates, &unknown);
+    CHECK(evaporates && unknown);
+    /* Difficulty of the client level: handleLogin makes its level data with
+     * Difficulty.NORMAL, change_difficulty sets it, handleRespawn hands
+     * levelData.getDifficulty() to the level of the next dimension, and the
+     * next login starts from NORMAL again */
+    T10Bytes play = {{0}, 0U};
+    t10_login_packet(&play, 77, 0, "minecraft:overworld", 0);
+    mc777_session_handle_packet(session, MC_STATE_PLAY, 50, play.bytes, play.size);
+    CHECK(!session->failed && session->world->min_y == -64
+        && session->world->difficulty == (uint8_t)MC777_DIFFICULTY_NORMAL);
+    play.size = 0U;
+    t10_put_varint(&play, 0);                      /* Difficulty.PEACEFUL */
+    t10_put_u8(&play, 0U);                         /* not locked */
+    mc777_session_handle_packet(session, MC_STATE_PLAY, 10, play.bytes, play.size);
+    CHECK(!session->failed
+        && session->world->difficulty == (uint8_t)MC777_DIFFICULTY_PEACEFUL);
+    play.size = 0U;
+    t10_spawn_info(&play, 1, "minecraft:the_nether", 0);
+    t10_put_u8(&play, 0U);
+    mc777_session_handle_packet(session, MC_STATE_PLAY, 84, play.bytes, play.size);
+    CHECK(!session->failed && session->world->min_y == 0 && session->world->height == 256
+        && session->world->difficulty == (uint8_t)MC777_DIFFICULTY_PEACEFUL);
+    t10_login_packet(&play, 77, 0, "minecraft:overworld", 0);
+    mc777_session_handle_packet(session, MC_STATE_PLAY, 50, play.bytes, play.size);
+    CHECK(!session->failed && session->world->min_y == -64
+        && session->world->difficulty == (uint8_t)MC777_DIFFICULTY_NORMAL);
     mc_session_destroy(session);
     puts("ok inventory and use");
 }

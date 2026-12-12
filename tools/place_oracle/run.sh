@@ -2,10 +2,12 @@
 # O1 oracle of the MEDIUM block placement and use on a block: regenerates
 # tests/fixtures/world/place.trace by running Mojang's 26.3 code
 # (MultiPlayerGameMode.performUseItemOn, BlockItem.place, getStateForPlacement) over a matrix of
-# block items, faces, hit locations, rotations and surroundings.
+# block items, faces, hit locations, rotations and surroundings, and
+# tests/fixtures/world/break.trace (MultiPlayerGameMode.destroyBlock with the neighbours that
+# change) beside it.
 #
-#   tools/place_oracle/run.sh            regenerate the fixture
-#   tools/place_oracle/run.sh --check    regenerate twice and compare with the committed file
+#   tools/place_oracle/run.sh            regenerate the fixtures
+#   tools/place_oracle/run.sh --check    regenerate twice and compare with the committed files
 #
 # Needs Java 25+ and the 26.3 client classpath (never committed): either the
 # classpath in MC_REF_CLASSPATH (or a file holding it) or the reference
@@ -34,6 +36,7 @@ else
     REF_CLASSPATH=$CLASSPATH_SOURCE
 fi
 FIXTURE="$ROOT/tests/fixtures/world/place.trace"
+BREAK_FIXTURE="$ROOT/tests/fixtures/world/break.trace"
 BUILD=$(mktemp -d "${TMPDIR:-/tmp}/mc777-place-oracle.XXXXXX")
 trap 'rm -rf "$BUILD"' EXIT HUP INT TERM
 
@@ -49,14 +52,19 @@ run() {
 }
 
 if [ "${1:-}" = "--check" ]; then
-    run "$BUILD/one.trace"
-    run "$BUILD/two.trace"
-    cmp -s "$BUILD/one.trace" "$BUILD/two.trace" || { echo "FAIL oracle is not deterministic" >&2; exit 1; }
-    cmp -s "$BUILD/one.trace" "$FIXTURE" || { echo "FAIL $FIXTURE differs from the oracle" >&2; exit 1; }
-    echo "place oracle: fixture is up to date"
+    mkdir "$BUILD/one" "$BUILD/two"
+    run "$BUILD/one/place.trace"
+    run "$BUILD/two/place.trace"
+    cmp -s "$BUILD/one/place.trace" "$BUILD/two/place.trace" && cmp -s "$BUILD/one/break.trace" "$BUILD/two/break.trace" \
+        || { echo "FAIL oracle is not deterministic" >&2; exit 1; }
+    cmp -s "$BUILD/one/place.trace" "$FIXTURE" || { echo "FAIL $FIXTURE differs from the oracle" >&2; exit 1; }
+    cmp -s "$BUILD/one/break.trace" "$BREAK_FIXTURE" || { echo "FAIL $BREAK_FIXTURE differs from the oracle" >&2; exit 1; }
+    echo "place oracle: fixtures are up to date"
     exit 0
 fi
-mkdir -p "$(dirname "$FIXTURE")"
-run "$BUILD/place.trace"
-cp "$BUILD/place.trace" "$FIXTURE"
+mkdir -p "$(dirname "$FIXTURE")" "$BUILD/out"
+run "$BUILD/out/place.trace"
+cp "$BUILD/out/place.trace" "$FIXTURE"
+cp "$BUILD/out/break.trace" "$BREAK_FIXTURE"
 echo "wrote $FIXTURE"
+echo "wrote $BREAK_FIXTURE"

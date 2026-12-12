@@ -157,6 +157,192 @@ static void give_tool(Fixture *f)
     mc_item_stack_clear(&stack);
 }
 
+/* the first state of a block, or the first whose LIT is `lit` when that is not -1 */
+static int32_t first_state(const char *name, int32_t lit)
+{
+    for (int32_t sid = 1; sid < MC777_BLOCK_STATE_COUNT; sid++) {
+        const Mc777BlockPhys *phys = mc777_block_phys(sid);
+        if (phys != NULL && strcmp(mc777_gen_block_names[phys->block_id], name) == 0
+            && (lit < 0 || mc777_pl_get(sid, MC777_PN_LIT) == lit)) {
+            return sid;
+        }
+    }
+    return -1;
+}
+
+/* a block_update packet for one position and state */
+static bool block_update(Fixture *f, int32_t x, int32_t y, int32_t z, int32_t state)
+{
+    McError error;
+    mc_error_clear(&error);
+    McPacket packet;
+    unsigned char storage[16];
+    mc_packet_init(&packet, storage, sizeof(storage));
+    return mc_packet_i64(&packet, mc777_block_pos_as_long((Mc777BlockPos){x, y, z}))
+        && mc_packet_varint(&packet, state)
+        && mc_local_player_apply_packet(f->player, 8, storage, packet.length, &error);
+}
+
+static bool tick_at(Fixture *f, bool attack, float pitch)
+{
+    McPlayerInput input;
+    memset(&input, 0, sizeof(input));
+    mc_error_clear(&last_error);
+    input.pitch = pitch;
+    input.attack = attack;
+    return mc_local_player_tick(f->player, &input, capture, NULL, &last_error);
+}
+
+/* a stick with a DataComponents.TOOL patch that breaks `block_id` at once: one rule, speed 1000 */
+static void give_fast_tool(Fixture *f, uint32_t block_id)
+{
+    unsigned char patch[32];
+    size_t n = 0U;
+    patch[n++] = 0x01;                 /* one component added */
+    patch[n++] = 0x00;                 /* none removed */
+    patch[n++] = 0x1c;                 /* DataComponents.TOOL */
+    patch[n++] = 0x01;                 /* one rule */
+    patch[n++] = 0x02;                 /* a holder set of one block */
+    if (block_id >= 0x80U) patch[n++] = (unsigned char)(0x80U | (block_id & 0x7FU));
+    patch[n++] = (unsigned char)(block_id >= 0x80U ? block_id >> 7 : block_id);
+    patch[n++] = 0x01;                 /* speed: 1000.0F */
+    patch[n++] = 0x44; patch[n++] = 0x7a; patch[n++] = 0x00; patch[n++] = 0x00;
+    patch[n++] = 0x01; patch[n++] = 0x01;      /* correct_for_drops: true */
+    patch[n++] = 0x3f; patch[n++] = 0x80; patch[n++] = 0x00; patch[n++] = 0x00;   /* default speed 1.0F */
+    patch[n++] = 0x01;                 /* damage per block */
+    patch[n++] = 0x01;                 /* can_destroy_blocks_in_creative */
+    McItemStack stack;
+    McError error;
+    mc_error_clear(&error);
+    mc_item_stack_init(&stack);
+    check(block_id < 0x4000U && mc_item_stack_set(&stack, mc777_item_by_key("minecraft:stick"), 1, patch, n, &error)
+        && mc777_inv_set_item(f->inventory, 0, &stack, &error), "fast tool stack");
+    mc_item_stack_clear(&stack);
+}
+
+/* BlockState.attack, the first step of a survival startDestroyBlock: RedStoneOreBlock.interact
+ * lights the ore on the client level, inside the prediction of the START packet */
+static void test_ore_attack(void)
+{
+    Fixture f;
+    McError error;
+    mc_error_clear(&error);
+    const int32_t ore = first_state("minecraft:redstone_ore", MC777_PV_FALSE);
+    const int32_t lit = first_state("minecraft:redstone_ore", MC777_PV_TRUE);
+    const int32_t deep = first_state("minecraft:deepslate_redstone_ore", MC777_PV_FALSE);
+    const int32_t lamp = first_state("minecraft:redstone_lamp", MC777_PV_FALSE);
+    const int32_t furnace = first_state("minecraft:furnace", MC777_PV_FALSE);
+    check(ore > 0 && lit > 0 && deep > 0 && lamp > 0 && mc777_pl_lit(ore) == lit && mc777_pl_lit(lit) == -1
+        && mc777_pl_lit(1) == -1 && mc777_pl_lit(lamp) > 0, "the states");
+    check((mc777_wi_block_flags(mc777_block_phys(ore)) & MC777_WI_FLAG_ATTACK_LIGHTS) != 0U
+        && (mc777_wi_block_flags(mc777_block_phys(deep)) & MC777_WI_FLAG_ATTACK_LIGHTS) != 0U
+        && (mc777_wi_block_flags(mc777_block_phys(lamp)) & MC777_WI_FLAG_ATTACK_LIGHTS) == 0U
+        && (mc777_wi_block_flags(mc777_block_phys(1)) & MC777_WI_FLAG_ATTACK_LIGHTS) == 0U,
+        "the two redstone ores light up when hit, a lamp and stone do not");
+    check(!mc777_wi_destroy_unmodelled(mc777_block_phys(ore)), "and their break is predicted");
+    const unsigned char ack_one[] = {1};
+    for (int pass = 0; pass < 2; pass++) {
+        check(fixture_open(&f, false), "fixture");
+        check(mc_world_set_block(f.world, 0, 64, 0, ore, &error), "ore");
+        check(tick(&f, false) && tick(&f, false), "settling ticks");
+        sent_count = 0U;
+        check(tick(&f, true), "attack");
+        const SentPacket *start = nth_sent(41, 0U);
+        check(count_sent(41) == 1U && start != NULL && start->data[0] == 0 && start->data[10] == 1,
+            "START_DESTROY_BLOCK with sequence 1");
+        check(mc_world_get_block(f.world, 0, 64, 0) == lit && mc_world_is_predicting_block(f.world, 0, 64, 0),
+            "the ore is lit in that prediction");
+        McBreakState state;
+        check(mc_inventory_break_state(f.inventory, &state) && state.destroying, "and is being mined");
+        if (pass == 0) {
+            check(block_update(&f, 0, 64, 0, lit)
+                && mc_local_player_apply_packet(f.player, 4, ack_one, sizeof(ack_one), &error), "the server's update and ack");
+            check(mc_world_get_block(f.world, 0, 64, 0) == lit && !mc_world_is_predicting_block(f.world, 0, 64, 0),
+                "the server lit it too");
+        } else {
+            check(mc_local_player_apply_packet(f.player, 4, ack_one, sizeof(ack_one), &error), "the ack alone");
+            check(mc_world_get_block(f.world, 0, 64, 0) == ore && !mc_world_is_predicting_block(f.world, 0, 64, 0),
+                "a server that did not light it puts it back");
+        }
+        fixture_close(&f);
+    }
+    /* an ore that is lit already, and a lamp and a furnace (LIT, but not a RedStoneOreBlock):
+     * nothing changes. The lit furnace is a state the neighbour cascade knows, so only the
+     * block's class keeps it dark */
+    check(furnace > 0 && mc777_pl_lit(furnace) > 0 && mc777_pl_signature(mc777_pl_lit(furnace)) != 0U
+        && (mc777_wi_block_flags(mc777_block_phys(furnace)) & MC777_WI_FLAG_ATTACK_LIGHTS) == 0U,
+        "a furnace has a lit state the cascade could set");
+    const int32_t still[3] = {lit, lamp, furnace};
+    for (int i = 0; i < 3; i++) {
+        check(fixture_open(&f, false), "fixture");
+        check(mc_world_set_block(f.world, 0, 64, 0, still[i], &error), "the block");
+        check(tick(&f, false) && tick(&f, false), "settling ticks");
+        sent_count = 0U;
+        check(tick(&f, true) && count_sent(41) == 1U, "attack");
+        check(mc_world_get_block(f.world, 0, 64, 0) == still[i] && f.world->pred_count == 0U,
+            i == 0 ? "a lit ore stays as it is" : i == 1 ? "a lamp is not lit by a hit" : "a furnace is not lit by a hit");
+        fixture_close(&f);
+    }
+    /* creative: startDestroyBlock does not attack; the ore goes straight to air and a refused
+     * break puts the unlit ore back */
+    check(fixture_open(&f, true), "fixture");
+    check(mc_world_set_block(f.world, 0, 64, 0, ore, &error), "ore");
+    sent_count = 0U;
+    check(tick(&f, true) && count_sent(41) == 1U && mc_world_get_block(f.world, 0, 64, 0) == MC777_STATE_AIR
+        && f.world->pred_count == 1U, "creative breaks the ore at once");
+    check(mc_local_player_apply_packet(f.player, 4, ack_one, sizeof(ack_one), &error)
+        && mc_world_get_block(f.world, 0, 64, 0) == ore, "refused: the unlit ore is back");
+    fixture_close(&f);
+    /* a tool that breaks the ore at once: attack and destroyBlock in one prediction. What the
+     * prediction retains is the ore as the server knows it, unlit */
+    check(fixture_open(&f, false), "fixture");
+    check(mc_world_set_block(f.world, 0, 64, 0, ore, &error), "ore");
+    const Mc777BlockPhys *ore_phys = mc777_block_phys(ore);
+    check(ore_phys != NULL, "the ore has physics");
+    if (ore_phys == NULL) {
+        fixture_close(&f);
+        return;
+    }
+    give_fast_tool(&f, (uint32_t)ore_phys->block_id);
+    check(tick(&f, false) && tick(&f, false), "settling ticks");
+    sent_count = 0U;
+    check(tick(&f, true), "attack with the fast tool");
+    const SentPacket *instant = nth_sent(41, 0U);
+    check(count_sent(41) == 1U && instant != NULL && instant->data[0] == 0 && instant->data[10] == 1,
+        "one START_DESTROY_BLOCK, sequence 1");
+    check(mc_world_get_block(f.world, 0, 64, 0) == MC777_STATE_AIR && f.world->pred_count == 1U,
+        "the ore is broken at once");
+    check(mc_local_player_apply_packet(f.player, 4, ack_one, sizeof(ack_one), &error)
+        && mc_world_get_block(f.world, 0, 64, 0) == ore, "refused: back to the unlit ore, not the lit one");
+    fixture_close(&f);
+    /* state.attack runs only while destroyProgress is 0: an ore the crosshair moves onto from a
+     * block that was being mined is not lit; after a release it is */
+    check(fixture_open(&f, false), "fixture");
+    check(mc_world_set_block(f.world, 0, 64, 1, ore, &error), "ore beside the block under the player");
+    check(tick(&f, false) && tick(&f, false), "settling ticks");
+    check(tick(&f, true) && tick(&f, true) && tick(&f, true), "mining the stone under the player");
+    McBreakState mining;
+    check(mc_inventory_break_state(f.inventory, &mining) && mining.destroying && mining.progress > 0.0F,
+        "some progress on the stone");
+    sent_count = 0U;
+    check(tick_at(&f, true, 60.0F), "the crosshair moves onto the ore");
+    const SentPacket *abort_old = nth_sent(41, 0U);
+    const SentPacket *start_new = nth_sent(41, 1U);
+    /* ABORT_DESTROY_BLOCK is ordinal 2 in 26.3 (CHANGE_DESTROY_DIRECTION took 1); the position
+     * long of (0, 64, 1) ends in 0x10 0x40 */
+    check(count_sent(41) == 2U && abort_old != NULL && abort_old->data[0] == 2 && abort_old->data[8] == 0x40
+        && abort_old->data[7] == 0x00 && start_new != NULL
+        && start_new->data[0] == 0 && start_new->data[7] == 0x10 && start_new->data[8] == 0x40,
+        "ABORT for the stone, START for the ore");
+    check(mc_world_get_block(f.world, 0, 64, 1) == ore && f.world->pred_count == 0U,
+        "the ore taken over mid-mining is not lit");
+    check(tick_at(&f, false, 60.0F), "release");
+    sent_count = 0U;
+    check(tick_at(&f, true, 60.0F) && mc_world_get_block(f.world, 0, 64, 1) == lit,
+        "a fresh hit lights it");
+    fixture_close(&f);
+}
+
 static void test_tables(void)
 {
     const Mc777BlockPhys *stone = mc777_block_phys(1);
@@ -286,16 +472,34 @@ static void test_refusals(void)
     Fixture f;
     McError error;
     check(fixture_open(&f, true), "fixture");
-    /* TntBlock.playerWillDestroy is not modelled: the break is sent and not predicted, the
-     * server's block updates apply it */
-    const int32_t tnt = 3834; /* tnt: TntBlock.playerWillDestroy */
+    /* MovingPistonBlock.destroy removes the piston base, which is not modelled: destroyBlock
+     * predicts nothing for it and leaves it to the server's block updates. (The crosshair
+     * cannot pick the block: its outline is empty, so this is the function itself.) */
+    const int32_t moving = first_state("minecraft:moving_piston", -1);
     mc_error_clear(&error);
-    check(mc_world_set_block(f.world, 0, 64, 0, tnt, &error), "tnt");
+    check(moving > 0 && mc_world_set_block(f.world, 0, 64, 0, moving, &error), "a moving piston");
+    check(mc777_wi_destroy_unmodelled(mc777_block_phys(moving)) && !mc777_wi_destroy_unmodelled(mc777_block_phys(1)),
+        "the one class whose break is not modelled");
+    bool changed = true;
+    (void)mc777_wi_start_predicting(f.player);
+    check(mc777_wi_destroy_block(f.inventory, (Mc777BlockPos){0, 64, 0}, &changed, &error) && !changed,
+        "breaking an unsafe class is not refused");
+    f.world->predicting = false;
+    check(mc_world_get_block(f.world, 0, 64, 0) == moving && f.world->pred_count == 0U,
+        "nothing is predicted for an unmodelled class");
+    fixture_close(&f);
+    /* TntBlock.playerWillDestroy primes an unstable TNT on the server only: on a client the break
+     * is the plain one, and so is a door's, a bed's, a shulker box's (break.trace has them all) */
+    check(fixture_open(&f, true), "fixture");
+    const int32_t tnt = first_state("minecraft:tnt", -1);
+    check(tnt > 0 && mc_world_set_block(f.world, 0, 64, 0, tnt, &error), "tnt");
     sent_count = 0U;
-    check(tick(&f, true), "breaking an unsafe class is sent, not refused");
-    check(count_sent(41) == 1U, "the destroy packet is sent");
-    check(mc_world_get_block(f.world, 0, 64, 0) == tnt, "nothing is predicted for an unmodelled class");
-    /* a game master block (command block) needs permissions the player has not: refused */
+    check(tick(&f, true) && count_sent(41) == 1U, "breaking TNT is sent");
+    check(mc_world_get_block(f.world, 0, 64, 0) == MC777_STATE_AIR && mc_world_is_predicting_block(f.world, 0, 64, 0),
+        "and predicted like any block");
+    /* a game master block (command block): MultiPlayerGameMode.destroyBlock gives up unless
+     * Player.canUseGameMasterBlocks, which is instabuild with the permission level the server
+     * grants through entity events 24 to 28 (LocalPlayer.handleEntityEvent) */
     int32_t command = -1;
     for (int32_t sid = 1; sid < MC777_BLOCK_STATE_COUNT && command < 0; sid++) {
         const Mc777BlockPhys *phys = mc777_block_phys(sid);
@@ -304,13 +508,46 @@ static void test_refusals(void)
         }
     }
     fixture_close(&f);
+    /* survival: the block has no destroy time, START_DESTROY_BLOCK goes out and nothing breaks */
     check(fixture_open(&f, false), "survival fixture");
     check(command > 0 && mc_world_set_block(f.world, 0, 64, 0, command, &error), "command block");
+    check(tick(&f, false) && tick(&f, false), "settling ticks");
     sent_count = 0U;
-    check(!tick(&f, true) && last_error.code == MC_ERROR_INVALID_STATE,
-        "breaking a game master block is refused with MC_ERROR_INVALID_STATE");
-    check(count_sent(41) == 0U, "no packet before the refusal");
+    check(tick(&f, true), "survival: attacking a game master block is a tick like any other");
+    const SentPacket *start = nth_sent(41, 0U);
+    check(count_sent(41) == 1U && start != NULL && start->data[0] == 0,
+        "survival: START_DESTROY_BLOCK is sent");
+    for (int t = 0; t < 8; t++) check(tick(&f, true), "survival: the attack goes on");
+    check(mc_world_get_block(f.world, 0, 64, 0) == command, "survival: the command block stands");
     fixture_close(&f);
+    /* creative without the permission: the packet is sent, destroyBlock returns false */
+    check(fixture_open(&f, true), "creative fixture");
+    check(mc_world_set_block(f.world, 0, 64, 0, command, &error), "command block");
+    check(mc_local_player_permission_level(f.player) == 0, "no permission level before the server grants one");
+    sent_count = 0U;
+    check(tick(&f, true), "creative without permission: the tick succeeds");
+    start = nth_sent(41, 0U);
+    check(count_sent(41) == 1U && start != NULL && start->data[0] == 0,
+        "creative without permission: START_DESTROY_BLOCK is sent");
+    check(mc_world_get_block(f.world, 0, 64, 0) == command,
+        "creative without permission: nothing is predicted");
+    fixture_close(&f);
+    /* entity event 25 (moderator) is below COMMANDS_GAMEMASTER; 26 (game master) reaches it */
+    for (int level = 1; level <= 2; level++) {
+        check(fixture_open(&f, true), "creative fixture");
+        check(mc_world_set_block(f.world, 0, 64, 0, command, &error), "command block");
+        const uint32_t id = (uint32_t)f.player->entity.id;
+        const unsigned char event[5] = {(unsigned char)(id >> 24), (unsigned char)(id >> 16),
+            (unsigned char)(id >> 8), (unsigned char)id, (unsigned char)(24 + level)};
+        check(mc_local_player_apply_packet(f.player, 34, event, sizeof(event), &error)
+            && mc_local_player_permission_level(f.player) == level, "entity event sets the permission level");
+        sent_count = 0U;
+        check(tick(&f, true) && count_sent(41) == 1U, "creative with a permission level: the packet is sent");
+        check(mc_world_get_block(f.world, 0, 64, 0) == (level >= 2 ? MC777_STATE_AIR : command),
+            level >= 2 ? "game master: the command block is broken at once"
+                : "moderator: the command block stands");
+        fixture_close(&f);
+    }
 }
 
 /* ---- O1 oracle: tests/fixtures/world/destroy.trace (tools/world_oracle) ----
@@ -349,7 +586,7 @@ static void test_oracle_progress(void)
             char *hex = strchr(line + 5, ' ');
             if (hex == NULL) { tool_count--; continue; }
             *hex++ = '\0';
-            snprintf(tool->name, sizeof(tool->name), "%s", line + 5);
+            snprintf(tool->name, sizeof(tool->name), "%.31s", line + 5);
             const size_t length = strcspn(hex, "\r\n");
             tool->patch = NULL;
             tool->size = 0U;
@@ -422,6 +659,7 @@ int main(void)
     test_progress();
     test_creative_break_and_prediction();
     test_survival_break();
+    test_ore_attack();
     test_refusals();
     test_oracle_progress();
     if (failures != 0) {

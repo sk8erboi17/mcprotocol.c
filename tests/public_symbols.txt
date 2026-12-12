@@ -35,6 +35,7 @@ mc_client_run
 mc_client_select_hotbar_slot
 mc_client_send
 mc_client_send_batch
+mc_client_send_brand
 mc_client_send_client_information
 mc_client_send_command
 mc_client_send_entity_action
@@ -44,10 +45,12 @@ mc_client_send_player_input
 mc_client_send_player_position
 mc_client_set_automatic_replies
 mc_client_set_backend
+mc_client_set_brand
 mc_client_set_compression
 mc_client_set_local_address
 mc_client_set_creative_slot
 mc_client_set_creative_slot_damage
+mc_client_set_encryption_handler
 mc_client_set_read_timeout
 mc_client_set_state
 mc_client_set_stream_transforms
@@ -212,6 +215,8 @@ mc_local_player_set_mouse_buttons
 mc_local_player_clear_mouse_buttons
 mc_local_player_swing_count
 mc_local_player_state
+mc_local_player_vehicle
+mc_local_player_permission_level
 mc_local_player_vitals
 mc_local_player_tick
 mc_local_player_tick_move

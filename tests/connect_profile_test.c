@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static const McUuid PROFILE_ID = {{
@@ -25,6 +26,12 @@ typedef struct ServerObservation {
     bool login_start;
     bool login_acknowledged;
     bool settings;
+    /* ClientHandshakePacketListenerImpl.handleLoginFinished: the brand and
+     * the options are the first two CONFIGURATION packets, in that order */
+    const char *expected_brand;
+    int configuration_packets;
+    int brand_at;
+    int settings_at;
     bool configuration_finished;
     bool known_packs_echoed;
     bool keep_alive_echoed;
@@ -113,21 +120,40 @@ static void observe_serverbound(void *userdata, McState state, int32_t packet_id
         observation->login_acknowledged = payload_size == 0U;
         observation->valid = observation->login_acknowledged;
     } else if (state == MC_STATE_CONFIGURATION
+            && strcmp(name, "custom_payload") == 0) {
+        /* ServerboundCustomPayloadPacket(BrandPayload): the channel, then
+         * the brand as a string */
+        McReader reader;
+        McBytes channel = {0};
+        McBytes brand = {0};
+        mc_reader_init_mode(&reader, payload, payload_size,
+            MC_DECODE_STRICT, NULL);
+        observation->brand_at = ++observation->configuration_packets;
+        observation->valid = mc_reader_string_bounded(&reader, 64U, &channel)
+            && bytes_equal(channel, "minecraft:brand")
+            && mc_reader_string_bounded(&reader, 64U, &brand)
+            && bytes_equal(brand, observation->expected_brand)
+            && mc_reader_finish(&reader);
+    } else if (state == MC_STATE_CONFIGURATION
             && strcmp(name, "settings") == 0) {
         observation->settings = true;
+        observation->settings_at = ++observation->configuration_packets;
         observation->valid = decode_settings(payload, payload_size);
     } else if (state == MC_STATE_CONFIGURATION
             && strcmp(name, "finish_configuration") == 0) {
+        observation->configuration_packets++;
         observation->configuration_finished = payload_size == 0U;
         observation->valid = observation->configuration_finished;
     } else if (state == MC_STATE_CONFIGURATION
             && strcmp(name, "keep_alive") == 0) {
+        observation->configuration_packets++;
         /* A configuration keepalive is echoed byte for byte, as in PLAY. */
         observation->keep_alive_echoed = payload_size == sizeof(KEEP_ALIVE)
             && memcmp(payload, KEEP_ALIVE, sizeof(KEEP_ALIVE)) == 0;
         observation->valid = observation->keep_alive_echoed;
     } else if (state == MC_STATE_CONFIGURATION
             && strcmp(name, "select_known_packs") == 0) {
+        observation->configuration_packets++;
         /* 776+ echoes the concrete pack list instead of an empty selection. */
         observation->known_packs_echoed = payload_size == sizeof(KNOWN_PACKS)
             && memcmp(payload, KNOWN_PACKS, sizeof(KNOWN_PACKS)) == 0;
@@ -234,6 +260,183 @@ static int observe_bound_peer(int listener)
     return valid ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+/* ---- a frame split across TCP segments ---- */
+
+static uint64_t now_ms(void)
+{
+    struct timespec value;
+    assert(clock_gettime(CLOCK_MONOTONIC, &value) == 0);
+    return (uint64_t)value.tv_sec * UINT64_C(1000) + (uint64_t)value.tv_nsec / UINT64_C(1000000);
+}
+
+static void sleep_ms(unsigned int milliseconds)
+{
+    struct timespec wait = {
+        .tv_sec = (time_t)(milliseconds / 1000U),
+        .tv_nsec = (long)(milliseconds % 1000U) * 1000000L
+    };
+    while (nanosleep(&wait, &wait) != 0) {
+    }
+}
+
+/* The server of check_split_frame: a PLAY keep_alive in two parts, then the
+ * start of a frame that never ends, in three parts. Each part after the very
+ * first goes out when the client asks for it, so the test sets the pace. */
+static int serve_split_frame(int listener)
+{
+    const int peer = accept(listener, NULL, NULL);
+    if (peer < 0) return EXIT_FAILURE;
+    unsigned char frame[16];
+    unsigned char buffer[256];
+    const int32_t id = mc_packet_id(777, MC_STATE_PLAY, MC_PACKET_CLIENTBOUND, "keep_alive");
+    if (id < 0 || id > 0x7f) return EXIT_FAILURE;
+    frame[0] = (unsigned char)(1U + sizeof(KEEP_ALIVE));
+    frame[1] = (unsigned char)id;
+    memcpy(frame + 2, KEEP_ALIVE, sizeof(KEEP_ALIVE));
+    const size_t size = 2U + sizeof(KEEP_ALIVE);
+    /* the handshake mc_client_open sends */
+    bool ok = recv(peer, buffer, sizeof(buffer), 0) > 0;
+    ok = ok && send(peer, frame, 4U, 0) == 4;
+    /* the client's next packet asks for the rest */
+    ok = ok && recv(peer, buffer, sizeof(buffer), 0) > 0;
+    ok = ok && send(peer, frame + 4, size - 4U, 0) == (ssize_t)(size - 4U);
+    /* the following ones for the parts of the frame without an end, the
+     * second of them 300 ms after it was asked for */
+    ok = ok && recv(peer, buffer, sizeof(buffer), 0) > 0;
+    ok = ok && send(peer, frame, 3U, 0) == 3;
+    ok = ok && recv(peer, buffer, sizeof(buffer), 0) > 0;
+    sleep_ms(300U);
+    ok = ok && send(peer, frame + 3, 1U, 0) == 1;
+    ok = ok && recv(peer, buffer, sizeof(buffer), 0) > 0;
+    ok = ok && send(peer, frame + 4, 1U, 0) == 1;
+    /* the client ends the connection when its read timeout has passed */
+    ssize_t received = 1;
+    while (ok && received > 0) {
+        received = recv(peer, buffer, sizeof(buffer), 0);
+    }
+    (void)close(peer);
+    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+typedef struct {
+    int keep_alives;
+    bool intact;
+} SplitObservation;
+
+static void observe_split(void *userdata, McState state, int32_t packet_id,
+    const unsigned char *payload, size_t payload_size)
+{
+    SplitObservation *observation = userdata;
+    if (state == MC_STATE_PLAY && packet_id == mc_packet_id(777, MC_STATE_PLAY,
+            MC_PACKET_CLIENTBOUND, "keep_alive")) {
+        observation->keep_alives++;
+        observation->intact = payload_size == sizeof(KEEP_ALIVE)
+            && memcmp(payload, KEEP_ALIVE, sizeof(KEEP_ALIVE)) == 0;
+    }
+}
+
+/* mc_client_poll keeps its timeout when a packet arrives in pieces: the bytes
+ * that are there stay buffered and a later poll hands over the whole packet.
+ * A frame that gets no new byte for the read timeout ends the connection. */
+static void check_split_frame(void)
+{
+    uint16_t port = 0U;
+    const int listener = create_bind_listener(&port);
+    assert(listener >= 0 && port != 0U);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        const int result = serve_split_frame(listener);
+        (void)close(listener);
+        _exit(result);
+    }
+    char error[256] = {0};
+    SplitObservation observation = {0};
+    const McCallbacks callbacks = {.on_packet = observe_split};
+    McClient *client = mc_client_create(777, &callbacks, &observation, error, sizeof(error));
+    assert(client != NULL);
+    /* no reply of its own to the keep_alive: the test sends what the server waits for */
+    assert(mc_client_set_automatic_replies(client, 0U, error, sizeof(error)) == 0);
+    assert(mc_client_open(client, "127.0.0.1", port, MC_STATE_LOGIN, error, sizeof(error)) == 0);
+    assert(mc_client_set_state(client, MC_STATE_PLAY, error, sizeof(error)) == 0);
+    /* the first bytes of the frame are there */
+    assert(mc_client_wait(client, 5000U, error, sizeof(error)) == 1);
+    /* polls without a timeout come back at once, each of them */
+    const uint64_t start = now_ms();
+    uint64_t worst = 0U;
+    while (now_ms() - start < 300U) {
+        const uint64_t before = now_ms();
+        assert(mc_client_poll(client, 0U, error, sizeof(error)) == 0);
+        const uint64_t taken = now_ms() - before;
+        if (taken > worst) worst = taken;
+        sleep_ms(10U);
+    }
+    assert(worst < 250U);
+    assert(observation.keep_alives == 0);
+    /* a timeout is the longest the call takes */
+    uint64_t before = now_ms();
+    assert(mc_client_poll(client, 100U, error, sizeof(error)) == 0);
+    uint64_t taken = now_ms() - before;
+    assert(taken >= 90U && taken < 400U);
+    /* The rest arrives while the caller is away for longer than the read
+     * timeout: what is there is read before the timeout counts, so the packet
+     * is whole and the connection lives. */
+    assert(mc_client_set_read_timeout(client, 300U, error, sizeof(error)) == 0);
+    assert(mc_client_send_named(client, "keep_alive", KEEP_ALIVE, sizeof(KEEP_ALIVE),
+        error, sizeof(error)) == 0);
+    sleep_ms(700U);
+    assert(mc_client_poll(client, 0U, error, sizeof(error)) == 1);
+    assert(observation.keep_alives == 1 && observation.intact);
+    /* An idle connection is not a frame held in part: with nothing buffered
+     * the read timeout (300 ms here) does not run. */
+    before = now_ms();
+    assert(mc_client_poll(client, 600U, error, sizeof(error)) == 0);
+    taken = now_ms() - before;
+    assert(taken >= 550U && taken < 900U);
+    assert(mc_client_state(client) == MC_STATE_PLAY);
+    /* the start of a frame: the bytes are taken and the poll still ends at
+     * its timeout, not earlier, not later */
+    assert(mc_client_set_read_timeout(client, 5000U, error, sizeof(error)) == 0);
+    assert(mc_client_send_named(client, "keep_alive", KEEP_ALIVE, sizeof(KEEP_ALIVE),
+        error, sizeof(error)) == 0);
+    assert(mc_client_wait(client, 5000U, error, sizeof(error)) == 1);
+    before = now_ms();
+    assert(mc_client_poll(client, 600U, error, sizeof(error)) == 0);
+    taken = now_ms() - before;
+    assert(taken >= 550U && taken < 900U);
+    /* one more byte 300 ms into a poll: its timeout counts from its start */
+    assert(mc_client_send_named(client, "keep_alive", KEEP_ALIVE, sizeof(KEEP_ALIVE),
+        error, sizeof(error)) == 0);
+    before = now_ms();
+    assert(mc_client_poll(client, 700U, error, sizeof(error)) == 0);
+    taken = now_ms() - before;
+    assert(taken >= 650U && taken < 950U);
+    /* A last byte, long after the first ones, and then nothing. The read
+     * timeout counts from the last byte: half a second later the frame is
+     * still waited for... */
+    assert(mc_client_send_named(client, "keep_alive", KEEP_ALIVE, sizeof(KEEP_ALIVE),
+        error, sizeof(error)) == 0);
+    assert(mc_client_wait(client, 5000U, error, sizeof(error)) == 1);
+    assert(mc_client_set_read_timeout(client, 1000U, error, sizeof(error)) == 0);
+    before = now_ms();
+    assert(mc_client_poll(client, 500U, error, sizeof(error)) == 0);
+    assert(mc_client_state(client) == MC_STATE_PLAY);
+    /* ...and a second after it the connection is closed, in the middle of a
+     * poll that would wait longer */
+    const int result = mc_client_poll(client, 5000U, error, sizeof(error));
+    taken = now_ms() - before;
+    assert(result == -1);
+    assert(taken >= 950U && taken < 1400U);
+    assert(strstr(error, "Timeout") != NULL);
+    assert(mc_client_state(client) == MC_STATE_DISCONNECTED);
+    assert(observation.keep_alives == 1);
+    mc_client_destroy(client);
+    (void)close(listener);
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
+}
+
 static void check_local_address(void)
 {
     uint16_t port = 0U;
@@ -301,7 +504,8 @@ static bool send_position(McClient *peer, int32_t teleport_id, double x,
  * against the previous absolute position. */
 static int run_server_777(McServer *server)
 {
-    ServerObservation observation = {.protocol = 777, .valid = true};
+    ServerObservation observation = {.protocol = 777, .valid = true,
+        .expected_brand = "a brand of 64 bytes, the longest one the client lets itself set."};
     const McCallbacks callbacks = {.on_packet = observe_serverbound};
     McClient *peer = NULL;
     McHandshake handshake = {0};
@@ -333,6 +537,7 @@ static int run_server_777(McServer *server)
         || poll_until(peer, &observation.configuration_finished,
             error, sizeof(error)) != 0
         || !observation.settings
+        || observation.brand_at != 1 || observation.settings_at != 2
         || mc_client_set_state(peer, MC_STATE_PLAY, error, sizeof(error)) != 0
         || !send_position(peer, 7, 3.5, 90.0F, 0, error, sizeof(error))) {
         fprintf(stderr, "777 profile server failed: %s\n", error);
@@ -373,7 +578,8 @@ static int run_server_777(McServer *server)
 
 static int run_server(McServer *server)
 {
-    ServerObservation observation = {.protocol = 776, .valid = true};
+    ServerObservation observation = {.protocol = 776, .valid = true,
+        .expected_brand = MC_CLIENT_DEFAULT_BRAND};
     const McCallbacks callbacks = {.on_packet = observe_serverbound};
     McClient *peer = NULL;
     McHandshake handshake = {0};
@@ -409,6 +615,7 @@ static int run_server(McServer *server)
         || poll_until(peer, &observation.settings, error, sizeof(error)) != 0
         || poll_until(peer, &observation.configuration_finished,
             error, sizeof(error)) != 0
+        || observation.brand_at != 1 || observation.settings_at != 2
         || !observation.valid) {
         fprintf(stderr, "profile server configuration failed: %s\n", error);
         mc_client_destroy(peer);
@@ -547,6 +754,17 @@ int main(void)
     }
     McClient *client_777 = mc_client_create(777, NULL, NULL, error, sizeof(error));
     assert(client_777 != NULL);
+    /* mc_client_set_brand: 1..MC_CLIENT_BRAND_MAX bytes, NULL for the default */
+    assert(mc_client_set_brand(NULL, "x") == -1);
+    assert(mc_client_set_brand(client_777, "") == -1);
+    assert(mc_client_set_brand(client_777,
+        "a brand of 65 bytes, one more than the client lets itself set....") == -1);
+    assert(mc_client_set_brand(client_777, "x") == 0);
+    assert(mc_client_set_brand(client_777, NULL) == 0);
+    assert(mc_client_set_brand(client_777,
+        "a brand of 64 bytes, the longest one the client lets itself set.") == 0);
+    /* not connected: nothing to send the brand on */
+    assert(mc_client_send_brand(client_777, error, sizeof(error)) == -1);
     assert(mc_client_connect_profile(client_777, "127.0.0.1", port_777,
         "ProfileClient", &PROFILE_ID, &information, error, sizeof(error)) == 0);
     assert(mc_client_state(client_777) == MC_STATE_PLAY);
@@ -560,7 +778,8 @@ int main(void)
     assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
 
     check_local_address();
+    check_split_frame();
 
-    puts("PASS explicit profile connect (776, 777), status nonce and local source bind");
+    puts("PASS explicit profile connect (776, 777), status nonce, local source bind and split frames");
     return EXIT_SUCCESS;
 }

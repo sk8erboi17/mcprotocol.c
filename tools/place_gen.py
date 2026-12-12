@@ -80,7 +80,8 @@ def generate(data: dict) -> str:
     emit("};")
     emit("")
     emit("/* block registry id: first state id, default state id, MC777_PL_BF_* flags, family,")
-    emit(" * first property, property count */")
+    emit(" * first property, property count, and what the family needs of the block: the support set of an")
+    emit(" * on_support block, the connection group of a fence, bars or wall block */")
     emit("static const uint16_t mc777_gen_place_block_first[MC777_PL_BLOCK_COUNT] = {")
     emit(rows([f"{b[0]}U" for b in blocks], 14))
     emit("};")
@@ -98,6 +99,9 @@ def generate(data: dict) -> str:
     emit("};")
     emit("static const uint8_t mc777_gen_place_block_prop_count[MC777_PL_BLOCK_COUNT] = {")
     emit(rows([f"{b[5]}U" for b in blocks], 24))
+    emit("};")
+    emit("static const uint8_t mc777_gen_place_block_aux[MC777_PL_BLOCK_COUNT] = {")
+    emit(rows([f"{b[7]}U" for b in blocks], 24))
     emit("};")
     emit("")
     emit("/* properties: name index, value count, stride in the state id, first value name in prop_values */")
@@ -145,25 +149,78 @@ def generate(data: dict) -> str:
         emit("};")
         emit("")
 
+    # sets of block states: the sorted states where membership toggles, starting outside the set
+    support = data["support_sets"]
+    groups = data["connect_groups"]
+    all_sets = [data["connect_exception"]] + support + [side for group in groups for side in group]
+    for bounds in all_sets:
+        if bounds != sorted(set(bounds)) or (bounds and (bounds[0] < 0 or bounds[-1] >= STATE_COUNT)):
+            fail("a state set is not a sorted list of states")
+    if any(len(group) != 4 for group in groups) or len(data["connect_hashes"]) != len(groups):
+        fail("a connection group has four sides and four hashes")
+    first = [0]
+    for bounds in all_sets:
+        first.append(first[-1] + len(bounds))
+    emit("/* sets of block states: set s is the states of set_bounds[set_first[s] .. set_first[s + 1]), the")
+    emit(" * sorted states where membership toggles, starting outside the set. Set 0: the states")
+    emit(" * Block.isExceptionForConnection names. Then the states a block of the on_support family")
+    emit(" * survives on (BlockState.canSurvive reads the block below alone), one set per block_aux. Then")
+    emit(" * four sets per connection group, for the sides north, south, west, east: the neighbour")
+    emit(" * states a fence, bars or wall block connects to besides a sturdy face. */")
+    emit(f"#define MC777_PL_SET_COUNT {len(all_sets)}")
+    emit("#define MC777_PL_SET_CONNECT_EXCEPTION 0U")
+    emit("#define MC777_PL_SET_SUPPORT_FIRST 1U")
+    emit(f"#define MC777_PL_SET_CONNECT_FIRST {1 + len(support)}U")
+    emit(f"#define MC777_PL_CONNECT_GROUP_COUNT {len(groups)}")
+    emit("static const uint16_t mc777_gen_place_set_first[MC777_PL_SET_COUNT + 1] = {")
+    emit(rows([f"{v}U" for v in first], 14))
+    emit("};")
+    emit(f"static const uint16_t mc777_gen_place_set_bounds[{first[-1]}] = {{")
+    emit(rows([f"{v}U" for bounds in all_sets for v in bounds], 14))
+    emit("};")
+    emit("/* FNV-1a over the connection of every state (one byte each), per group and side, as Mojang's")
+    emit(" * updateShape answered at extraction time: the tests check the C rule against it */")
+    emit("static const uint32_t mc777_gen_place_connect_hash[MC777_PL_CONNECT_GROUP_COUNT][4] = {")
+    emit(",\n".join("    {" + ", ".join(f"{h}U" for h in entry) + "}" for entry in data["connect_hashes"]))
+    emit("};")
+    emit("")
+    wall = data["wall_results"]
+    if any(len(entry) != 16 for entry in wall) or len(wall) > 255:
+        fail("a wall class has 16 results")
+    emit("/* WallBlock.updateShape(level, state, topPos, topNeighbour, north, east, south, west): the wall")
+    emit(" * for each class of the state above (wall_above) and connection mask (north 1, east 2, south 4,")
+    emit(" * west 8). Bits 0-1 north, 2-3 east, 4-5 south, 6-7 west: 0 none, 1 low, 2 tall; bit 8: up. */")
+    emit(f"#define MC777_PL_WALL_CLASS_COUNT {len(wall)}")
+    emit("static const uint16_t mc777_gen_place_wall_result[MC777_PL_WALL_CLASS_COUNT][16] = {")
+    emit(",\n".join("    {" + ", ".join(f"{v}U" for v in entry) + "}" for entry in wall))
+    emit("};")
+    run_table("wall_above", "what a wall reads of the state above it: its class in wall_result", "wall_above_runs",
+              "uint8_t")
     run_table("use", "client side result of useWithoutItem and useItemOn with an empty hand (MC777_PL_USE_*)",
               "use_runs", "uint16_t")
     run_table("signature", "signature of the state as a placed block (0: not measured)", "signature_runs", "uint16_t")
     react = data["reaction_rows"]
+    bitsets = data["reaction_bitsets"]
     words = data["reaction_words"]
+    if any(len(entry) != words for entry in bitsets):
+        fail("a reaction bitset has reaction_words words")
     emit(f"#define MC777_PL_SIGNATURE_COUNT {data['reaction_signatures']}")
     emit(f"#define MC777_PL_REACT_WORDS {words}")
-    emit(f"#define MC777_PL_REACT_ROWS {len(react)}")
+    emit(f"#define MC777_PL_REACT_ROWS {len(bitsets)}")
     emit("/* neighbour reaction rows: 1 + row of the (neighbour block, direction from the neighbour to the placed")
     emit(" * block) pair in react_bits, 0 when the neighbour never changes. Bit s - 1 of a row: placing a block of")
-    emit(" * signature s there changes the world around the neighbour. */")
+    emit(" * signature s there changes the world around the neighbour. Blocks that react alike share a row; a")
+    emit(" * fence, bars or wall block has none: what it does is computed. */")
     index = [0] * (len(blocks) * 6)
-    for row, entry in enumerate(react):
-        index[entry[0] * 6 + entry[1]] = row + 1
+    for entry in react:
+        if not 0 <= entry[2] < len(bitsets):
+            fail("a reaction row names a bitset that does not exist")
+        index[entry[0] * 6 + entry[1]] = entry[2] + 1
     emit("static const uint16_t mc777_gen_place_react_index[MC777_PL_BLOCK_COUNT * 6] = {")
     emit(rows([f"{v}U" for v in index], 24))
     emit("};")
     emit("static const uint64_t mc777_gen_place_react_bits[MC777_PL_REACT_ROWS][MC777_PL_REACT_WORDS] = {")
-    emit(",\n".join("    {" + ", ".join(f"{w}ULL" for w in entry[2:]) + "}" for entry in react))
+    emit(",\n".join("    {" + ", ".join(f"{w}ULL" for w in entry) + "}" for entry in bitsets))
     emit("};")
     emit("")
     return "\n".join(out) + "\n"

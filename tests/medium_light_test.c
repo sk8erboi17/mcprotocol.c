@@ -2765,7 +2765,233 @@ static void lt_unhex(LtBuffer *buffer, const char *hex)
     }
 }
 
+/* ---- the sky light sources of a chunk ---- */
+
+/* ChunkSkyLightSources.findLowestSourceY as Mojang writes it: every block of
+ * the column, one edge at a time, nothing remembered between two blocks. */
+static int32_t lt_reference_lowest(const Mc777LightEngine *level,
+    const Mc777LightColumn *column, const Mc777WorldSection *sections, int32_t top_index,
+    int32_t x, int32_t z)
+{
+    int32_t top_y = mc777_light_to_block(level->min_section + top_index + 1);
+    int32_t bottom_y = top_y - 1;
+    const Mc777BlockLight *top = mc777_light_props(level, MC777_STATE_AIR);
+    for (int32_t index = top_index; index >= 0; index--) {
+        if (column->non_empty[index] == 0U) {
+            top = mc777_light_props(level, MC777_STATE_AIR);
+            top_y = mc777_light_to_block(level->min_section + index);
+            bottom_y = top_y - 1;
+            continue;
+        }
+        for (int32_t y = 15; y >= 0; y--) {
+            const Mc777BlockLight *bottom = mc777_light_props(level,
+                mc777_world_states_get(&sections[index].states,
+                    (uint32_t)((y << 8) | (z << 4) | x)));
+            if (mc777_light_edge_occluded(level, top, bottom)) return top_y;
+            top = bottom;
+            top_y = bottom_y;
+            bottom_y--;
+        }
+    }
+    return level->min_y - 1;
+}
+
+/* the sources mc777_light_source_fill gives for the sections of a world column against the reference;
+ * the number of columns compared, -1 when one differs */
+static int lt_compare_sources(const McWorld *world, int32_t chunk_x, int32_t chunk_z,
+    int32_t *sources_out)
+{
+    const Mc777LightEngine *level = world->light;
+    const Mc777WorldColumn *stored = mc777_world_column_find(world, chunk_x, chunk_z);
+    if (stored == NULL || stored->sections == NULL) return -1;
+    Mc777LightColumn *column = calloc(1U, sizeof(*column) + (size_t)level->section_count);
+    if (column == NULL) abort();
+    int32_t top_index = -1;
+    for (int32_t index = 0; index < level->section_count; index++) {
+        column->non_empty[index] = stored->sections[index].non_empty_block_count != 0 ? 1U : 0U;
+        if (column->non_empty[index] != 0U) top_index = index;
+    }
+    int compared = 0;
+    if (!mc777_light_source_fill(level, column, stored->sections)) compared = -1;
+    for (int32_t z = 0; compared >= 0 && z < 16; z++) {
+        for (int32_t x = 0; x < 16; x++) {
+            int32_t expected = level->min_y - 1;
+            if (top_index >= 0) {
+                expected = lt_reference_lowest(level, column, stored->sections, top_index, x, z);
+                if (expected < level->min_y - 1) expected = level->min_y - 1;
+            }
+            if (column->sources[x + z * 16] != expected) {
+                fprintf(stderr, "  sky light source of column %d %d: %d, Mojang's loop %d\n",
+                    (int)x, (int)z, (int)column->sources[x + z * 16], (int)expected);
+                compared = -1;
+                break;
+            }
+            compared++;
+        }
+    }
+    if (sources_out != NULL) memcpy(sources_out, column->sources, sizeof(column->sources));
+    free(column);
+    return compared;
+}
+
+/* Columns whose blocks repeat, change and repeat again, across sections with and without blocks:
+ * the scan works out the edge between two blocks of one state once, and must still give what the
+ * block-by-block loop gives. */
+static void lt_source_scan_checks(void)
+{
+    enum { AIR = 0, STONE = 1, GLASS = 661, LEAVES = 292, WATER = 89, TORCH = 4926,
+        SLAB_BOTTOM = 15180, SLAB_TOP = 15178, SLAB_DOUBLE = 15182, STAIRS = 5474,
+        STAIRS_TOP = 5524 };
+    static const struct { int x, z, y; int32_t state; } blocks[] = {
+        /* 0 0: a bottom slab on a bottom slab: open above the first, closed between the two */
+        { 0, 0, 70, SLAB_BOTTOM }, { 0, 0, 69, SLAB_BOTTOM },
+        /* 1 0: glass on glass on glass on stone: light goes through to the stone */
+        { 1, 0, 72, GLASS }, { 1, 0, 71, GLASS }, { 1, 0, 70, GLASS }, { 1, 0, 69, STONE },
+        /* 2 0: a top slab closes its own upper face */
+        { 2, 0, 70, SLAB_TOP }, { 2, 0, 69, SLAB_TOP },
+        /* 3 0: a bottom slab at the bottom of a section, a section without blocks (80..95),
+         * then two bottom slabs at the top of the next one */
+        { 3, 0, 96, SLAB_BOTTOM }, { 3, 0, 79, SLAB_BOTTOM }, { 3, 0, 78, SLAB_BOTTOM },
+        /* 4 0: glass over the empty section and under it */
+        { 4, 0, 97, GLASS }, { 4, 0, 96, GLASS }, { 4, 0, 79, GLASS }, { 4, 0, 78, GLASS },
+        { 4, 0, 77, STONE },
+        /* 5 0: leaves and water dampen */
+        { 5, 0, 75, LEAVES }, { 5, 0, 74, LEAVES },
+        { 6, 0, 75, WATER }, { 6, 0, 74, WATER }, { 6, 0, 73, WATER },
+        /* 7 0: a bottom slab over air: its lower face is closed */
+        { 7, 0, 75, SLAB_BOTTOM }, { 7, 0, 73, SLAB_BOTTOM },
+        /* 8 0: a top slab over a bottom slab leaves the edge open, the next one down is closed */
+        { 8, 0, 100, GLASS }, { 8, 0, 76, GLASS }, { 8, 0, 75, GLASS }, { 8, 0, 74, TORCH },
+        { 8, 0, 73, TORCH }, { 8, 0, 72, GLASS }, { 8, 0, 71, GLASS }, { 8, 0, 69, SLAB_BOTTOM },
+        { 8, 0, 68, SLAB_BOTTOM },
+        /* 9 0: stairs, in both halves */
+        { 9, 0, 71, STAIRS_TOP }, { 9, 0, 70, STAIRS_TOP }, { 10, 0, 71, STAIRS }, { 10, 0, 70, STAIRS },
+        /* 11 0: glass down to the bottom of the world: no source at all */
+        { 11, 0, 66, GLASS }, { 11, 0, 65, GLASS },
+        /* 12 0: a double slab is a full block */
+        { 12, 0, 70, SLAB_DOUBLE },
+        /* 13 0: the same pair twice with another state between */
+        { 13, 0, 78, GLASS }, { 13, 0, 77, GLASS }, { 13, 0, 76, TORCH }, { 13, 0, 75, GLASS },
+        { 13, 0, 74, GLASS }, { 13, 0, 73, SLAB_BOTTOM }, { 13, 0, 72, SLAB_BOTTOM },
+    };
+    McError error;
+    memset(&error, 0, sizeof(error));
+    McWorld *world = mc_world_create(-64, 384, &error);
+    check(world != NULL, "a world for the sky light sources");
+    if (world == NULL) return;
+    for (size_t i = 0U; i < sizeof(blocks) / sizeof(blocks[0]); i++) {
+        check(mc_world_set_block(world, blocks[i].x, blocks[i].y, blocks[i].z, blocks[i].state,
+            &error), "a block of the sky light source columns");
+    }
+    int32_t sources[256];
+    check(lt_compare_sources(world, 0, 0, sources) == 256,
+        "the sky light sources of repeating columns are those of Mojang's loop");
+    /* worked out by hand from ChunkSkyLightSources.isEdgeOccluded */
+    check(sources[0] == 70, "two bottom slabs: the source is the upper one");
+    check(sources[1] == 70, "glass on stone: the source is the glass over the stone");
+    check(sources[2] == 71, "a top slab: the source is the air over it");
+    check(sources[3] == 79, "past an empty section: the upper one of the two slabs");
+    check(sources[4] == 78, "glass past an empty section: the glass over the stone");
+    check(sources[5] == 76 && sources[6] == 76, "leaves and water: the air over them");
+    check(sources[7] == 75, "a bottom slab over air: the slab");
+    check(sources[8] == 69, "glass, torches, glass, two bottom slabs: the upper slab");
+    check(sources[11] == -65, "glass only: no source");
+    check(sources[12] == 71, "a double slab: the air over it");
+    check(sources[13] == 73, "the same pair twice: the upper slab");
+    check(sources[14] == -65 && sources[255] == -65, "an empty column: no source");
+    mc_world_destroy(world);
+}
+
 /* ---- scenario replay ---- */
+
+static int lt_shared_chunks = 0;
+
+/* A session's world reads the sections of a chunk packet once and the light engine works on those
+ * (LevelChunk.replaceWithPacketData, then the light of that chunk). The result must be the one of an
+ * engine that reads the packet itself: the same sky light sources, the same light. */
+static void lt_check_shared_sections(const Mc777LightEngine *reference, const unsigned char *body,
+    size_t size, const char *what)
+{
+    McError error;
+    memset(&error, 0, sizeof(error));
+    McWorld *shared = mc_world_create(reference->min_y, reference->height, &error);
+    McWorld *apart = mc_world_create(reference->min_y, reference->height, &error);
+    check(shared != NULL && apart != NULL, what);
+    if (shared == NULL || apart == NULL) {
+        mc_world_destroy(shared);
+        mc_world_destroy(apart);
+        return;
+    }
+    check(mc_world_set_sky_light(shared, reference->has_sky, &error)
+        && mc_world_set_sky_light(apart, reference->has_sky, &error), what);
+    /* the session's way: the world, then the light engine on the world's sections */
+    check(mc777_world_apply_packet(shared, MC777_WORLD_PKT_LEVEL_CHUNK, body, size, &error)
+        && error.code == MC_ERROR_NONE, what);
+    check(shared->chunks->fresh_payload == NULL && shared->light->packet_world == NULL,
+        "the sections are offered only while the packet is handled");
+    /* the same two steps with the offer taken away: the engine decodes the packet itself */
+    McError local;
+    McReader reader;
+    mc_reader_init_mode(&reader, body, size, MC_DECODE_VANILLA_COMPAT, &local);
+    check(mc777_world_handle_level_chunk(apart, &reader, &error), what);
+    const int32_t chunk_x = apart->chunks->fresh_x, chunk_z = apart->chunks->fresh_z;
+    const int32_t count = apart->chunks->section_count;
+    const Mc777WorldColumn *stored = mc777_world_column_find(apart, chunk_x, chunk_z);
+    if (stored != NULL) {
+        check(mc777_world_fresh_sections(apart, body, chunk_x, chunk_z, count) == stored->sections
+            && stored->sections != NULL, "the world offers the sections it has just read");
+        /* a loaded column beside it, so that the other chunk is one the world holds */
+        check(mc_world_set_block(apart, (chunk_x + 1) * 16, reference->min_y, chunk_z * 16, 1, &error)
+            && mc777_world_column_find(apart, chunk_x + 1, chunk_z) != NULL, what);
+        check(mc777_world_fresh_sections(apart, body + 1, chunk_x, chunk_z, count) == NULL
+            && mc777_world_fresh_sections(apart, body, chunk_x + 1, chunk_z, count) == NULL
+            && mc777_world_fresh_sections(apart, body, chunk_x, chunk_z - 1, count) == NULL
+            && mc777_world_fresh_sections(apart, body, chunk_x, chunk_z, count + 1) == NULL
+            && mc777_world_fresh_sections(shared, body, chunk_x, chunk_z, count) == NULL,
+            "and only for that packet, chunk, height and world");
+    }
+    apart->chunks->fresh_payload = NULL;
+    check(mc777_light_apply_packet(apart, MC777_INV_CB_LEVEL_CHUNK_WITH_LIGHT, body, size, &error)
+        && error.code == MC_ERROR_NONE, what);
+    if (stored != NULL) {
+        check(lt_compare_sources(apart, chunk_x, chunk_z, NULL) == 256,
+            "the sky light sources of the chunk are those of Mojang's loop");
+    }
+    const Mc777LightColumn *a = mc777_light_column(shared->light, chunk_x, chunk_z);
+    const Mc777LightColumn *b = mc777_light_column(apart->light, chunk_x, chunk_z);
+    check((a == NULL) == (b == NULL) && (stored == NULL) == (a == NULL), what);
+    if (a != NULL && b != NULL) {
+        check(memcmp(a->sources, b->sources, sizeof(a->sources)) == 0
+            && memcmp(a->non_empty, b->non_empty, (size_t)count) == 0,
+            "the sky light sources of the shared sections are those of the packet");
+        const Mc777LightColumn *c = mc777_light_column(reference, chunk_x, chunk_z);
+        if (c != NULL && reference->section_count == count) {
+            check(memcmp(a->sources, c->sources, sizeof(a->sources)) == 0
+                && memcmp(a->non_empty, c->non_empty, (size_t)count) == 0,
+                "and those of the engine the trace runs");
+        }
+        lt_shared_chunks++;
+    }
+    for (int pass = 0; pass < 4; pass++) {
+        check(mc_world_light_update(shared, &error) && mc_world_light_update(apart, &error), what);
+    }
+    bool same = true;
+    for (int32_t y = reference->min_y; same && y < reference->min_y + reference->height; y += 3) {
+        for (int32_t z = 0; same && z < 16; z += 5) {
+            for (int32_t x = 0; same && x < 16; x += 5) {
+                int32_t sky_a = -1, block_a = -1, sky_b = -1, block_b = -1;
+                const bool got_a = mc_world_light(shared, chunk_x * 16 + x, y, chunk_z * 16 + z, &sky_a, &block_a);
+                const bool got_b = mc_world_light(apart, chunk_x * 16 + x, y, chunk_z * 16 + z, &sky_b, &block_b);
+                same = got_a == got_b && sky_a == sky_b && block_a == block_b
+                    && mc_world_get_block(shared, chunk_x * 16 + x, y, chunk_z * 16 + z)
+                        == mc_world_get_block(apart, chunk_x * 16 + x, y, chunk_z * 16 + z);
+            }
+        }
+    }
+    check(same, "the light and the blocks of the two worlds are the same");
+    mc_world_destroy(shared);
+    mc_world_destroy(apart);
+}
 
 static Mc777LightEngine *lt_engine_new(bool arena, int32_t min_y, int32_t height, bool sky,
     bool real_table)
@@ -2859,6 +3085,7 @@ static void lt_run(const char *name, const LtOp *ops, bool real_table)
             check(lt_load_chunk(hex.data, hex.size), what);
             check(mc777_light_engine_apply_packet(engine, MC777_INV_CB_LEVEL_CHUNK_WITH_LIGHT,
                 hex.data, hex.size, &error), what);
+            lt_check_shared_sections(engine, hex.data, hex.size, what);
             break;
         case LT_LIGHT:
             check(mc777_light_engine_apply_packet(engine, MC777_INV_CB_LIGHT_UPDATE, hex.data,
@@ -3280,6 +3507,8 @@ int main(void)
 {
     light_data_checks();
     light_engine_checks();
+    lt_source_scan_checks();
+    check(lt_shared_chunks >= 1, "chunk packets were lit from the sections the world had read");
     if (failures != 0) return 1;
     printf("PASS medium light\n");
     return 0;

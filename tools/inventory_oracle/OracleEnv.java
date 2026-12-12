@@ -377,9 +377,15 @@ final class OracleEnv {
             return this.chunkSource;
         }
 
+        // ClientLevel.getEntities for the oracles that need an entity search; null: unsupported
+        LevelEntityGetter<Entity> entityGetter;
+
         @Override
         protected LevelEntityGetter<Entity> getEntities() {
-            throw new UnsupportedOperationException("getEntities");
+            if (this.entityGetter == null) {
+                throw new UnsupportedOperationException("getEntities");
+            }
+            return this.entityGetter;
         }
 
         @Override
@@ -417,9 +423,18 @@ final class OracleEnv {
             throw new UnsupportedOperationException("clockManager");
         }
 
+        private EnvironmentAttributeSystem attributes;
+
+        /* ClientLevel's dimension and biome layers (addStaticLayers). Its
+         * clock and weather layers are left out: they need a ClockManager,
+         * and no attribute the oracles read (gameplay/water_evaporates) is
+         * on a vanilla timeline or in WeatherAttributes. */
         @Override
         public EnvironmentAttributeSystem environmentAttributes() {
-            throw new UnsupportedOperationException("environmentAttributes");
+            if (this.attributes == null) {
+                this.attributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
+            }
+            return this.attributes;
         }
 
         @Override
@@ -528,6 +543,21 @@ final class OracleEnv {
 
         void clientSideCloseContainer() {
             this.closeContainer();
+        }
+
+        /* LocalPlayer.getViewYRot: the body yaw. LivingEntity's is yHeadRot,
+         * which its constructor draws at random. */
+        @Override
+        public float getViewYRot(final float a) {
+            return this.getYRot(a);
+        }
+
+        // LocalPlayer.permissions: what entity events 24 to 28 set
+        net.minecraft.server.permissions.PermissionSet permissions = net.minecraft.server.permissions.PermissionSet.NO_PERMISSIONS;
+
+        @Override
+        public net.minecraft.server.permissions.PermissionSet permissions() {
+            return this.permissions;
         }
 
         // LocalPlayer keeps its own using-item state (the entity flags are server data)

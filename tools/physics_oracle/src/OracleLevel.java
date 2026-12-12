@@ -103,6 +103,15 @@ final class OracleLevel extends Level {
         this.entities.add(entity);
     }
 
+    /**
+     * ClientLevel.sendPacketToServer hands the packet to the connection; Level's own throws. A
+     * client-side entity that reports to the server while it ticks (AbstractBoat.tick sends its
+     * paddle state) needs it; the oracles read the state the packet carries from the entity.
+     */
+    @Override
+    public void sendPacketToServer(final net.minecraft.network.protocol.Packet<?> packet) {
+    }
+
     void clearEntities() {
         this.entities.clear();
     }
@@ -126,6 +135,20 @@ final class OracleLevel extends Level {
     @Override
     public OracleChunkSource getChunkSource() {
         return this.chunkSource;
+    }
+
+    /** called for every block change of the level, in the order Level.setBlock starts them (the
+     *  place oracle records the order). Every successful setBlock counts, whatever its flags: a
+     *  client level's prediction handler retains the old state of each one, also of those that
+     *  send no update to the renderer (UPDATE_INVISIBLE, or no UPDATE_CLIENTS). */
+    public java.util.function.BiConsumer<BlockPos, BlockState> blockUpdateHook;
+
+    @Override
+    public boolean setBlock(final BlockPos pos, final BlockState state, final int updateFlags, final int updateLimit) {
+        if (this.blockUpdateHook != null && !this.isOutsideBuildHeight(pos) && this.getBlockState(pos) != state) {
+            this.blockUpdateHook.accept(pos.immutable(), state);
+        }
+        return super.setBlock(pos, state, updateFlags, updateLimit);
     }
 
     @Override

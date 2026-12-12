@@ -31,7 +31,7 @@ FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 	-fsanitize=fuzzer,address,undefined -DMC_FUZZ_LIBFUZZER
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
 	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
-	medium_entity medium_remote \
+	medium_entity medium_remote medium_vehicle \
 	medium_place medium_state
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 # These tests `#include "api.c"` to reach its static internals. Each one is a
@@ -39,7 +39,7 @@ MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 # symbol twice.
 MEDIUM_INTERNAL_TESTS = medium_math medium_world medium_move \
 	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
-	medium_entity medium_remote \
+	medium_entity medium_remote medium_vehicle \
 	medium_place
 MEDIUM_INTERNAL_BINARIES = \
 	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INTERNAL_TESTS)))
@@ -55,13 +55,14 @@ MEDIUM_INVENTORY_TEST_BINARIES = \
 MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	tests/medium_light_trace_test
 
+.PHONY: auth test-auth
 .PHONY: all clean high-fonts shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-session test-session-transfer test-session-wire session-oracle-check \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics live-equip render-compare \
-	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check remote-oracle-check live-entity live-remote live-place place-oracle-check live-state state-oracle-check live-join-remote \
+	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check remote-oracle-check vehicle-oracle-check live-entity live-remote live-place place-oracle-check live-state state-oracle-check live-join-remote \
 	fuzz-build fuzz-smoke check high high-data test-high
 
 all: libmcprotocol.a
@@ -374,6 +375,10 @@ entity-oracle-check:
 # Same for the remote entity oracle (tests/fixtures/world/remote.trace).
 remote-oracle-check:
 	sh tools/remote_oracle/run.sh --check
+
+# Same for the vehicle oracle (tests/fixtures/world/vehicle.trace).
+vehicle-oracle-check:
+	sh tools/vehicle_oracle/run.sh --check
 # Live check of block placement and use on a block against a local vanilla
 # 26.3 server (tools/live/place_live.c). Own port and work directory. Not part
 # of `test`.
@@ -543,6 +548,32 @@ tests/connect_profile_test: tests/connect_profile_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/connect_profile_test.c api.c -lz -o $@
 
+# Online-mode accounts (auth/mc_auth.c): an optional module on OpenSSL 3
+# (libcrypto) and libcurl, outside `all` and `test` so the two-file library
+# keeps building with zlib alone. AUTH_CPPFLAGS/AUTH_LIBS default to
+# pkg-config; on macOS without it, point them at Homebrew's openssl@3.
+AUTH_PKG_CFLAGS := $(shell pkg-config --cflags libcrypto libcurl 2>/dev/null)
+AUTH_PKG_LIBS := $(shell pkg-config --libs libcrypto libcurl 2>/dev/null)
+AUTH_BREW_OPENSSL := $(shell brew --prefix openssl@3 2>/dev/null)
+AUTH_CPPFLAGS ?= $(if $(AUTH_PKG_LIBS),$(AUTH_PKG_CFLAGS),$(if $(AUTH_BREW_OPENSSL),-I$(AUTH_BREW_OPENSSL)/include))
+AUTH_LIBS ?= $(if $(AUTH_PKG_LIBS),$(AUTH_PKG_LIBS),$(if $(AUTH_BREW_OPENSSL),-L$(AUTH_BREW_OPENSSL)/lib) -lcrypto -lcurl)
+
+tests/auth_test: tests/auth_test.c auth/mc_auth.c auth/mc_auth.h api.c api.h
+	$(CC) $(CPPFLAGS) $(AUTH_CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
+		-I. tests/auth_test.c auth/mc_auth.c api.c -lz -lm $(AUTH_LIBS) -o $@
+
+test-auth: tests/auth_test
+	./tests/auth_test
+
+# Signs a Microsoft account in (device code) and joins an online-mode server
+# headless: tools/auth/mc_login.c.
+build/mc_login: tools/auth/mc_login.c auth/mc_auth.c auth/mc_auth.h api.c api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(AUTH_CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) \
+		-I. tools/auth/mc_login.c auth/mc_auth.c api.c -lz -lm $(AUTH_LIBS) -o $@
+
+auth: build/mc_login
+
 tests/session_test: tests/session_test.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. tests/session_test.c api.c -lz -o $@
@@ -694,6 +725,7 @@ clean:
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/item_component_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test tests/session_test \
+		tests/auth_test build/mc_login \
 		tests/session_transfer_test tests/session_wire_test \
 		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
 		tests/medium_fp_contract_test tests/medium_fp_contract_fast_test \

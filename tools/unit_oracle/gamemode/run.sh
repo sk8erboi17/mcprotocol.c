@@ -9,6 +9,17 @@
 #   use_classes  the declaring class of Item.use per item
 #   throws       ItemStack.use of thrown items on a client-side player: the
 #                stack left, the cooldown, the component patch bytes
+#   uses         ItemStack.use of the other modelled Item.use overrides
+#                (firework rocket, fishing rod, empty map, food on a stick,
+#                knowledge book): the result, the stack left, the cooldown
+#   fluids       BucketItem.use and BottleItem.use, case by case and over
+#                every block state
+#   eggs         SpawnEggItem.use and useOn
+#   boats        BoatItem.use
+#   pads         PlaceOnWaterBlockItem.use
+#   consume      Consumable.onConsume at once and after entity event 9,
+#                equipment swaps from a stack, LivingEntity.addEffect chains
+#   masters      the own use of the GameMasterBlocks by permission level
 #
 # Needs Java 25+ and the 26.3 client classpath (client.jar + libraries),
 # which is never committed. MC_REF_CLASSPATH is either the classpath itself

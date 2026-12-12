@@ -68,15 +68,20 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 public final class ExtractWorld {
     private static final int EXPECTED_STATE_COUNT = 35723;
 
-    /* Blocks whose client side attack/destroy/playerWillDestroy changes the world
-     * and is not modelled in C (RedStoneOreBlock.attack lights the ore,
-     * CreakingHeartBlock.playerWillDestroy touches its block entity,
-     * MovingPistonBlock.destroy removes the piston base). */
+    /* Blocks whose break on a client level changes another block in a way that is not
+     * modelled in C: MovingPistonBlock.destroy removes the piston base.
+     * The playerWillDestroy overrides of fire, hives, double plants, doors, shulker boxes,
+     * tripwire and TNT act on the server only; a decorated pot is cracked and then replaced
+     * like any block; a creaking heart's touches its protector entity, not a block. For all of
+     * them MultiPlayerGameMode.destroyBlock on a client is the plain Level.setBlock
+     * (tests/fixtures/world/break.trace runs it for each). */
     private static final String[] UNSAFE_CLASSES = {
-        "RedStoneOreBlock", "CreakingHeartBlock", "MovingPistonBlock",
-        /* playerWillDestroy overrides that change other blocks or entities */
-        "AbstractBedBlock", "BaseFireBlock", "BeehiveBlock", "DecoratedPotBlock",
-        "DoublePlantBlock", "DoorBlock", "ShulkerBoxBlock", "TripWireBlock", "TntBlock"
+        "MovingPistonBlock"
+    };
+
+    /* RedStoneOreBlock.attack lights the ore, on a client level too (flag 8) */
+    private static final String[] ATTACK_LIGHTS_CLASSES = {
+        "RedStoneOreBlock"
     };
 
     private static final int Q = 8;                  /* x and z of the measured state */
@@ -317,7 +322,8 @@ public final class ExtractWorld {
             }
             int flags = (requires ? 1 : 0)
                 | (block instanceof GameMasterBlock ? 2 : 0)
-                | (inClassChain(block.getClass(), UNSAFE_CLASSES) ? 4 : 0);
+                | (inClassChain(block.getClass(), UNSAFE_CLASSES) ? 4 : 0)
+                | (inClassChain(block.getClass(), ATTACK_LIGHTS_CLASSES) ? 8 : 0);
             sb.append(first ? "    " : ",\n    ").append('[').append(num(hardness)).append(',').append(flags).append(']');
             first = false;
         }

@@ -115,12 +115,26 @@ Compile it with:
 cc -std=c11 client.c -L. -lmcprotocol -lz -o client
 ```
 
+`mc_client_poll` processes at most one packet and its timeout bounds the
+whole call: the bytes that have arrived are buffered, and a packet that is
+not whole yet (a frame split across TCP segments, which is what the chunk
+bursts of a remote server look like) is completed by a later poll instead
+of being waited for. A poll with timeout 0 never waits for the network, so
+a loop of ticks or frames can drain what is whole and go on. A frame that
+gets no new byte for the read timeout (`mc_client_set_read_timeout`, 30
+seconds by default) ends the connection.
+
 Keep-alive, teleport, player-loaded and chunk-batch acknowledgements are
 automatic by default. Teleport IDs are echoed exactly as vanilla does,
 including the negative IDs that server plugins use for silent client-only
 corrections. During modern CONFIGURATION, `mc_client_connect` also
-sends conservative Client Information defaults; older PLAY clients can send
-their desired values with `mc_client_send_client_information`. A raw
+sends the client's brand and conservative Client Information defaults, in
+the order Mojang's client uses right after `login_acknowledged`; older PLAY
+clients can send them with `mc_client_send_brand` and
+`mc_client_send_client_information`. The brand is `MC_CLIENT_DEFAULT_BRAND`
+(`"mcprotocol.c"`; Mojang's client says `"vanilla"`) unless
+`mc_client_set_brand` changed it before the connect. Proxies and antibot
+plugins commonly refuse a client that never announces a brand. A raw
 application can disable all or selected replies before connecting:
 
 ```c
@@ -588,9 +602,65 @@ with `mc_client_set_stream_transforms`.
 
 Minecraft online-mode uses AES-CFB8 over the complete framed TCP stream. The
 transform callbacks operate in place on exactly those bytes, so an application
-can use OpenSSL, CommonCrypto or another audited provider. Microsoft OAuth,
-session-server HTTP and private credentials intentionally remain outside this
-dependency-free library.
+can use OpenSSL, CommonCrypto or another audited provider. `api.c` itself
+stays free of dependencies: it holds no cryptography, no HTTP and no
+credentials. What it offers is the hook: with
+`mc_client_set_encryption_handler`, `mc_client_connect` (and a session's
+connect and transfers) hands the server's Encryption Request to the
+application's handler, sends the answer it returns, installs the stream
+transforms it returns and goes on with the login, with the account's profile
+UUID in Login Start.
+
+### Online-mode accounts (optional module)
+
+`auth/mc_auth.c` implements that handler and the account behind it, as a
+separate module on OpenSSL 3 or newer (libcrypto) and libcurl. It is not part of
+`make all` or `make test`:
+
+```sh
+make auth        # build/mc_login
+make test-auth   # tests/auth_test: key exchange, cipher, server hash, token files
+```
+
+The sign-in is Microsoft's device code flow followed by Xbox Live, XSTS,
+`login_with_xbox` and the profile request; the session join is the
+`session/minecraft/join` request with the hash of the server id, the shared
+secret and the server's public key. Two things have to come from the person
+who runs it, and the module does not replace them:
+
+- an application (client) id of your own: an app registration in Microsoft
+  Entra for personal accounts (the `consumers` tenant) with public client
+  flows allowed, approved by Mojang for the Minecraft services through
+  <https://aka.ms/mce-reviewappid>. Another program's id is not to be used;
+- the sign-in itself, in a browser, with the account that owns the game.
+
+```sh
+export MC_AUTH_CLIENT_ID=<your application id>
+build/mc_login signin                 # prints the code and the address to open
+build/mc_login join play.example.org  # logs in to an online-mode server
+build/mc_login handshake 127.0.0.1    # no account: checks the key exchange only
+```
+
+The account (refresh token, Minecraft token, profile) is kept in
+`~/.config/mcprotocol/account.json` with mode 0600; tokens are never printed.
+In an application:
+
+```c
+McAuthAccount account;
+mc_auth_load(&account, path, error, sizeof(error));
+mc_auth_refresh(client_id, &account, error, sizeof(error));   /* when expired */
+McAuthLogin *login = mc_auth_login_create(&account, error, sizeof(error));
+mc_auth_login_attach(login, client, error, sizeof(error));    /* before connecting */
+/* for a session: mc_auth_login_attach(login, mc_session_client(session), ...) */
+```
+
+Checked: `tests/auth_test` runs the whole login against a local server of
+this library for every supported protocol with a stand-in for the session
+server (`mc_auth_set_transport`), and `mc_login handshake` against a vanilla
+26.3 server with `online-mode=true` gets as far as the server's encrypted
+answer to an unverified user, which proves the RSA exchange and the cipher in
+both directions. A sign-in with a real account has not been run by the
+project's checks: it needs the two things above.
 
 ## Raw server
 
@@ -872,27 +942,121 @@ screen buttons; `_select_hotbar`, `_swap_offhand`, `_drop`, `_use_item`,
 
 `mc_inventory_use_item` (and the use key of `mc_local_player_tick`) models
 the use key with nothing targeted for these items:
-- food, drinks and other consumables that take time;
-- equippables of a single item that swap into their slot;
+- food, drinks and other consumables. One that takes time goes in use and
+  is finished when the server says so (entity event 9,
+  `LivingEntity.completeUsingItem`): the client then runs
+  `Consumable.onConsume` itself (the food and saturation of
+  `FoodData.eat`, the effects of a suspicious stew and of an ominous
+  bottle with `MobEffectInstance.update` and its hidden effects, one item
+  less outside creative mode), the `use_remainder` (the bowl or the bottle
+  in an emptied hand) and the `use_cooldown`. If the hand holds another
+  stack by then the use is released instead, as in vanilla. One without a
+  duration (`consume_seconds` 0) does all of that at once;
+- equippables that swap into their slot, alone or from a stack (one item
+  goes on, what was worn goes to the inventory, or is dropped with a hand
+  swing when there is no room);
 - shields and other `blocks_attacks` items, and `kinetic_weapon` items;
 - bows, crossbows, tridents and the spyglass;
-- filled buckets;
+- buckets and glass bottles, with `BucketItem.use` and `BottleItem.use`:
+  the item's own ray from the eye, the water or lava set in the level (or
+  the block made waterlogged on the server only, as Mojang does), a source,
+  powder snow or a waterlogged block taken, and the filled result handed
+  out as `ItemUtils.createFilledResult` does (the hand, else
+  `Inventory.add`, else a drop with its swing; creative keeps the stack);
+  the server's acknowledgement puts the level back unless it confirms;
 - thrown items (snowballs, eggs, ender pearls, bottles o' enchanting,
   splash and lingering potions, wind charges);
-- firework rockets while gliding.
+- firework rockets while gliding;
+- fishing rods, empty maps, written and writable books (a success that
+  changes nothing on the client: the hook and the filled map are the
+  server's, the book screens are the application's), the carrot and warped
+  fungus on a stick (a pass on the
+  client), and knowledge books (one is consumed; without recipes the use
+  then fails and the off hand is tried);
+- the eye of ender (a pass when looking at an end portal frame, else the
+  item goes in use until the key is released; the eye entity is the
+  server's) and goat horns (the item goes in use for the instrument's
+  duration and its cooldown starts; a horn without an instrument fails);
+- spawn eggs, with `SpawnEggItem.use` and `useOn`: a pass when the egg's
+  own ray from the eye (water and lava sources count) misses, a fail
+  without an entity type that can spawn (the stack's `entity_data` type,
+  the enabled features, and a type that is not allowed in peaceful on a
+  peaceful level), else the client's success that changes nothing (the mob
+  is the server's) with the stack's `use_cooldown`. The level's difficulty
+  is tracked for this: `NORMAL` after a login, set by `change_difficulty`,
+  kept by a respawn into another dimension;
+- boats and rafts, with `BoatItem.use`: a pass when the ray (any fluid
+  counts) misses or a pickable tracked entity's box, grown by its pick
+  radius, holds the eye; a fail when the boat's box (1.375 wide, 0.5625
+  high, at the hit location) collides with a block, with the player's own
+  box, with a tracked entity that can be collided with or pushed, or with
+  the world border; else a success that changes nothing (the boat is the
+  server's);
+- lily pads and frogspawn, with `PlaceOnWaterBlockItem.use`: the block goes
+  above the block the ray ends at (sources count). As in Mojang's code a ray
+  that misses is a fail and not a pass, and a player that may not build
+  places all the same. What supports the block is the server's
+  `supports_lily_pad` and `supports_frogspawn` block and fluid tags
+  (`update_tags`); the level gets the block, one item is consumed, and the
+  server's acknowledgement puts the level back unless it confirms. A click
+  on a block passes on to this use, as `useOn` does.
 
 Any other `Item.use` is refused with `MC_ERROR_INVALID_STATE` before a
-packet leaves. These wait for the next sub-project, block and entity
-targeting (the raycast):
-- the empty bucket and glass bottles;
-- empty maps, the eye of ender, the fishing rod, and the carrot and warped
-  fungus on a stick;
-- goat horns, and writable, written and knowledge books;
-- spawn eggs, boats and rafts, lily pads and frogspawn;
-- bundles;
-- instant consumables (`consume_seconds` 0) and equippables of more than
-  one item;
-- a riptide trident out of water.
+packet leaves:
+- a bucket where the result is not modelled: a block without `mayBuild`
+  (the stack's adventure predicates), a change next to a block that may
+  react to it (the reaction table of the placement section; a state it does
+  not measure, such as fences, walls, panes, signs and chests, counts as
+  reacting), water into a candle or campfire (their `placeLiquid` changes
+  the block on the client), and a level whose `water_evaporates` attribute
+  comes from a biome or a timeline instead of the dimension;
+- a boat onto a happy ghast that is not pushable (it stands in a climbable
+  block): whether the two collide is a state of the ghast the library does
+  not track;
+- a lily pad or frogspawn with a `use_remainder` outside creative mode,
+  with a `block_state`, `block_entity_data`, `consumable` or block
+  transformer component, or next to a block that reacts to it (a kelp plant
+  under it grows a head of a random age);
+- bundles (the use that drops their contents);
+- a riptide trident out of water;
+- a goat horn whose instrument is a registry entry of another data pack
+  (the registry data is not kept; the vanilla horns are known).
+
+The server's entity events for the local player are applied
+(`entity_status`): 9 finishes the item in use as described above, 55
+swaps the two hands, 22 and 23 set the reduced debug info flag, and 24 to
+28 set the permission level `mc_local_player_permission_level` returns (0
+none to 4 owner; 0 again after every login).
+
+`mc_local_player_swing_count` counts the hand swings the client predicts
+(`InteractionResult.SUCCESS`): attacks and mining, entity interactions,
+dropped items, thrown items, equipment swaps, the instant uses above, placed
+blocks and a block's own use (chest, door, lever: the generated table of
+block uses records whether Mojang's result swings on the client or leaves
+the swing to the server).
+
+Checks for buckets and bottles (`tests/medium_gamemode_test.c`, tables
+generated from Mojang's classes by `tools/unit_oracle/gamemode`): 62 scenes
+compare the result, the three block states, every inventory slot, the
+swings, the cooldown and the rollback on the server's acknowledgement; a
+sweep uses a water bucket, a lava bucket and an empty bucket on 1894 block
+states and an empty bucket on water over 1286 floors, and every use is
+either exactly Mojang's or refused before anything is sent (water bucket
+1850 exact and 44 refused, lava bucket 1786 and 108, empty bucket 1611 and
+283, floors 1222 and 64; no mismatch).
+
+Checks for spawn eggs, boats and lily pads (same test, same generator): 31
+egg scenes for `use` and `useOn` over the difficulties, the entity type of
+all 88 eggs and the peaceful rule of all 161 entity types; 48 boat scenes
+(entities in the box, beside it, above it and around the eye, a vine under
+them, a scaffolding, the world border) and all 22 boat items; 26 lily pad
+and frogspawn scenes, each run again on a level without tags. Three checks
+are read from Mojang's code and not measured: a disabled feature set, a
+spectator in the boat's box, and the refused happy ghast. Of 50 single
+faults injected into this code the tests detect 49; the last one cannot
+change a result (a spectator is neither pushable nor solid). The level's
+difficulty across login, `change_difficulty` and respawn is checked in
+`tests/medium_local_player_test.c`.
 
 A menu opens when the server sends `open_screen`. MEDIUM does not aim at
 blocks or entities yet, so the application sends the `use_item_on` on a
@@ -1020,6 +1184,9 @@ operations. MEDIUM matches it only when C does the same:
 
 MEDIUM calls no libm function: `api.c` and `api.h` with `-lz` stay the
 whole build. `Mth.sin` and `Mth.cos` use Mojang's 65,536-entry table.
+`make test-exports` fails when the object file imports a math-library
+function (a stray `fmodf` links on macOS, where the system library carries
+libm, and breaks the Linux build).
 
 `java.lang.Math.sin` and `Math.cos` are not exactly specified, and the
 client's JVM (HotSpot) runs them through a platform stub. MEDIUM reproduces
@@ -1049,18 +1216,58 @@ roll it back (`mc_world_is_predicting_block`, `mc_inventory_break_state`).
 It needs the player's `McInventory`. Without one an attack key makes the tick
 fail with `MC_ERROR_INVALID_STATE`.
 
-Not replicated, and refused with `MC_ERROR_INVALID_STATE` before any packet
-is sent: a break whose neighbour updates depend on state MEDIUM does not
-model (redstone ore, creaking heart, moving piston, beds, fire, beehives,
-decorated pots, double plants, doors, shulker boxes, tripwire, TNT, and
-blocks whose break the table marks neighbour sensitive), game master blocks,
-adventure mode with a `can_break` component, items with `attack_range`,
-piercing weapons, and a `tool` component that cannot be decoded. Entities
-are handled by the next section. `Item.isEnabled` and the swing animation are
-not modelled, and a refusal at STOP time after START was sent leaves the
-server mid-break.
+`MultiPlayerGameMode.destroyBlock` sets the block to its fluid's block with
+`Level.setBlock(pos, state, 11)`, and on a client level that runs the
+neighbours' `updateShape` too. The prediction holds those changes with the
+broken block, in the level's order: a fence, bars, pane or wall beside it
+lets go, the wall under it loses or gains its post, a stair that made a
+corner with it is straight again, a fence gate that stood in a wall is out
+of it. All of them wait for the same acknowledgement and go back together
+when the server refuses. A block that would pop off (a torch on the broken
+block) stays until the server's update removes it, as on a vanilla client
+(`Block.updateOrDestroy` leaves it alone there).
+
+The first hit attacks the block (`BlockState.attack`) in the same prediction
+that starts the mining: a redstone ore lights up, as `RedStoneOreBlock` sets
+`lit` on a client level too. Vanilla attacks only while `destroyProgress` is
+0, so an ore the crosshair moves onto from a block that was being mined is
+not lit, and neither is one a creative player breaks. A block whose
+`playerWillDestroy` works on the server only is predicted like any other:
+doors, double plants and beds lose the half that was hit (the other half
+stays until the server's update), TNT, fire, beehives, decorated pots,
+shulker boxes, tripwire and a creaking heart turn into air.
+
+Sent without being predicted (the block stays as it is until the server's
+block updates arrive, so digging never sticks): a moving piston
+(`MovingPistonBlock.destroy` removes the piston base), redstone wire (it
+reaches the wires diagonally over and under it), and a break or an attack
+beside a neighbour that reacts in a way MEDIUM does not model (redstone
+wire, fire, vines, tripwire, and any other state the generated reaction
+table says may change or did not measure). A
+command, structure or jigsaw block
+(`GameMasterBlock`) is broken only by a creative player whose permission
+level is 2 or more (`Player.canUseGameMasterBlocks`); otherwise the break
+is sent and nothing is predicted, as in vanilla.
+
+Refused with `MC_ERROR_INVALID_STATE` before any packet is sent: adventure
+mode with a `can_break` component, a held item with a `piercing_weapon` or
+`minimum_attack_charge` component, and a `tool` component that cannot be
+decoded. Entities are handled by the next section. `Item.isEnabled` and the
+swing animation are not modelled, and a refusal at STOP time after START was
+sent leaves the server mid-break.
 Checks: the oracle trace compares destroy progress bit for bit with Mojang's
-code; `make live-world` breaks blocks on a local vanilla server. No O2
+code; a second trace (`tests/fixtures/world/break.trace`, 2626 breaks and
+274 attacks) runs `MultiPlayerGameMode.destroyBlock` and `BlockState.attack`
+on Mojang's client level over fences, walls, stairs, gates, the other
+blocks of the placement scenes and the blocks with a `playerWillDestroy` or
+`attack` of their own (doors, beds, double plants, TNT, fire, hives, pots,
+shulker boxes, tripwire, redstone ore, creaking heart, dragon egg, note
+block) in three game modes. It records every block the level sets, also
+those that send the renderer nothing, and `tests/medium_place_test.c`
+requires every case to be exactly Mojang's blocks in Mojang's order or not
+predicted at all (2223 exact, 324 of them with several block changes, 677
+left to the server, 0 mismatches; 21 of the 31 attacks that light an ore
+are predicted); `make live-world` breaks blocks on a local vanilla server. No O2
 (real client) recording exists for breaking: the recorder needs a desktop
 session.
 
@@ -1075,9 +1282,9 @@ applied from `set_entity_data`. `move_entity_*`, `entity_position_sync` and
 of three steps, living entities the stepped handler (steps per
 `EntityType.updateInterval`, the `VecDelta` path of the packet, rotation
 lerp), shulkers and other types the no-op handler. `set_equipment`,
-`set_passengers`, `update_attributes` (scale), `player_info_update/remove`
-and `set_player_team` are applied; the team collision rule decides whether an
-entity pushes the player.
+`set_passengers`, `rotate_head`, `update_attributes` (scale),
+`player_info_update/remove` and `set_player_team` are applied; the team
+collision rule decides whether an entity pushes the player.
 
 `mc_local_player_pick_entity` returns the entity under the crosshair the way
 `LocalPlayer.pick` does: the block clip bounds the search, then
@@ -1110,15 +1317,15 @@ zombie nautilus), a saddled mount (the saddle slot is read from
 (an interaction that changes passengers, the held item, other than the
 shrink, or the player's vehicle, or needs more than the oracle level).
 
-Not modelled: pushing by boats, minecarts and other non-living entities
-(only living entities push the player here); the interpolation of display
+Not modelled: pushing by minecarts and other non-living entities that are
+not boats (living entities and boats push the player here); the interpolation of display
 entities, experience orbs, minecarts and fishing hooks (they snap to the
 packet's position); more than 32 steps in one move packet (the earliest are
 dropped); the client tick rate (always 1.0); scale attribute modifiers (only
 the base value); marker armor stands and the trapdoor-over-ladder rule for
-climbable blocks; mob AI, damage and knockback prediction; vehicles and
-riding; and the swing animation itself (`mc_local_player_swing_count` counts
-swings, there is no arm animation state).
+climbable blocks; mob AI, damage and knockback prediction; and the swing
+animation itself (`mc_local_player_swing_count` counts swings, there is no
+arm animation state). Riding has its own section below.
 
 Checks: `tests/fixtures/world/entity.trace` is produced by
 `tools/entity_oracle` from Mojang's code (80 hit tests, 264 interpolation
@@ -1129,6 +1336,64 @@ aims at, attacks (fist, iron sword, weak second hit, kill), uses and gets
 pushed by NoAI villagers, and checks the server's health and log. No O2
 (real client) recording exists for entities: the recorder needs a desktop
 session.
+### Vehicles and riding (MEDIUM)
+
+`set_passengers` puts the local player on a vehicle the way
+`ClientPacketListener.handleSetEntityPassengersPacket` does: `Entity.startRiding`
+with its refusals, the seat order, the yaw of a boat taken on boarding, the
+head direction of a horse (`AbstractHorse.addPassenger`).
+`mc_local_player_vehicle` tells which entity carries the player. A rider's
+tick runs from its vehicle (`Entity.rideTick`): no movement of its own, then
+`Entity.positionRider` puts it on the seat, which is the passenger attachment
+point of the vehicle's type (all 161 types, read from Mojang's code) minus
+the player's own vehicle attachment. Each tick the client reports its
+rotation (`move_player_rot`) instead of a position.
+
+A boat or raft whose first passenger is the local player is simulated by the
+client, as in `AbstractBoat`: its status (in water, under water, under
+flowing water, on land, in air), buoyancy, the friction of the blocks under
+it, `controlBoat` from the movement keys of `McPlayerInput`, collisions
+(`canVehicleCollide`: other boats, shulkers and pushable entities), the
+bounce on slime, and the rider's rotation limit of 105 degrees either side
+of the bow. Per tick it sends `paddle_boat`, then the rotation,
+then `vehicle_move`, in vanilla's order; a clientbound `vehicle_move` snaps
+the boat and is answered. `McPlayerInput.yaw` stays the camera's wish while
+riding a boat: read the yaw back with `mc_local_player_state` before the next
+tick, because the boat limits it and turns the rider along. While a paddle
+key is held the hands are busy (`LocalPlayer.handsBusy`): attack and use
+clicks do nothing. A boat nobody steers is the server's: it follows the
+packets, stands still in between, and pushes a player who stands beside it
+(`AbstractBoat.push`).
+
+When the vehicle is removed the rider stops riding and falls from rest; the
+teleport of a vehicle that was just removed moves the player
+(`removedPlayerVehicleId`). A `player_position` teleport does not move a
+rider and is still confirmed.
+
+Not modelled: steering a living mount (saddled horse, pig, strider, camel,
+happy ghast, nautilus: the player sits on it and reports its rotation and
+keys, but the client does not move the mount); seat changes that come from a
+mount's animation state (a rearing horse, a sitting camel, a walking strider,
+a slime's size) and the rotation a minecart with experimental movement gives
+its rider; passengers other than the local player are not moved to their
+seats (they keep following the server's packets); the body rotation of the
+rider. Dismounting is the server's decision: the sneak key goes out in
+`player_input` as always.
+
+Checks: `tests/fixtures/world/vehicle.trace` is produced by
+`tools/vehicle_oracle` from Mojang's code (`AbstractBoat.tick` with the
+player aboard, `Entity.rideTick`, start and stop riding, the push of a
+player on foot) and replayed bit for bit by `tests/medium_vehicle_test.c`:
+boats and rafts falling, landing, on ice, slime, honey and soul sand, in
+still and flowing water, under water, against walls, slabs, a pig and
+another boat, with one and two riders, removed in the air and on land, seven
+passive rides (minecart, pig, horse, strider, chest minecart, donkey, armor
+stand), and the passenger attachment points of every entity type. The same
+test checks the packets of whole client ticks (order, paddle flags,
+`vehicle_move` contents) and the authority rules of `entity_position_sync`,
+`vehicle_move` and `teleport_entity`. `tests/session_transfer_test.c` checks
+that a level rebuilt by a new login still carries its player in a boat.
+
 ### Block placement and use on a block (MEDIUM)
 
 Setting `McPlayerInput.use` (or a use click) now runs
@@ -1146,46 +1411,94 @@ the item is consumed in survival, and `block_changed_ack` or a block update
 confirms or rolls it back. A `FAIL` result ends the tick's use but still
 sends the packet, as vanilla does.
 
+A command, structure, jigsaw or test block (`GameMasterBlock`) takes the
+click itself for a creative player whose permission level is 2 or more: the
+packet is sent, the hand swings and the item in the hand is not placed (the
+edit screen vanilla opens is the application's). For any other player the
+click passes on to the item, as in vanilla. The items of these blocks
+(`GameMasterBlockItem`) fail for a player without that permission: the
+packet is sent and nothing is placed. With it they are placed like any
+block item, where the block's placement is modelled (command blocks and
+the test instance block; placing a structure, jigsaw or test block is still
+refused).
+
 Placement families: plain blocks, pillars (logs, bone block, hay, basalt),
 slabs (top, bottom, merging into a double slab), stairs (facing, half, shape
 from the neighbours), face attached blocks (lever, buttons, grindstone),
 horizontally facing blocks (furnaces, loom, stonecutter, carved pumpkin,
-glazed terracotta), wall torches and standing torches (also soul, redstone
-and copper torches). Toggling a door, trapdoor or fence gate is predicted
+glazed terracotta), blocks that face the look direction (dispenser, dropper,
+piston, sticky piston, barrel and command blocks away from it, the observer
+along it: `BlockPlaceContext.getNearestLookingDirection`), wall torches and
+standing torches (also soul, redstone and copper torches), fences, bars and
+glass panes (each side connects to the neighbour there), walls (the sides,
+low or tall under a block that covers them, and the post), and the blocks
+that only need the right block below them: saplings, flowers, short grass
+and the other plants whose `canSurvive` is `VegetationBlock`'s, wool
+carpets and pressure plates. Toggling a door, trapdoor or fence gate is predicted
 including the partner half of a door.
+
+A placement also changes the neighbours whose `updateShape` gives them
+another state, as `Level.setBlock` does on a client level: a fence, bars or
+wall block beside the new block connects to it or lets go, a wall under it
+grows tall sides or loses its post, and the walls under that one follow; a
+stair beside the new block takes its corner shape or loses it
+(`StairBlock.getStairsShape`), and a fence gate with a wall on the axis it
+spans is lowered into it (`IN_WALL`).
+Every one of those blocks is part of the prediction: it waits for the same
+acknowledgement and goes back with it when the server refuses. The side
+rule (`FenceBlock.connectsTo`, `IronBarsBlock.attachsTo`,
+`WallBlock.connectsTo`) is checked for every block state and side against
+what Mojang's `updateShape` answered at extraction time.
 
 Refused with `MC_ERROR_INVALID_STATE` before any packet is sent:
 
-- placement of every block outside those families: doors, beds, fences, walls,
-  panes, rails, redstone components, double high plants, signs, banners,
-  heads, chests and other block entities, fluids, buckets, lily pad, frog
-  spawn, anything the generated table marks `NOT_VANILLA`;
-- a placement or toggle whose changed block makes a neighbour react
-  (`updateShape` or `neighborChanged`): the generated reaction table is
+- placement of every block outside those families: doors, beds, fence
+  gates, trapdoors, rails, redstone components, double high plants, crops
+  and mushrooms (their survival reads the light), signs, banners,
+  heads, chests and other block entities, anything the generated table
+  marks `NOT_VANILLA` (a lily pad or frogspawn is not placed by its click
+  on a block: that click passes and the item's own use places it, see the
+  gamemode region above);
+- a placement or toggle whose changed block makes a neighbour other than
+  a fence, bars, wall, stairs or fence gate block react (redstone wire,
+  fire, vines, a chest joining): the generated reaction table is
   sampled (5 states per reactive block over 4 backgrounds), and an unmeasured
-  state is refused as well;
+  state is refused as well; so is a bucket or a toggled door beside a fence,
+  bars or wall block that would change with it;
 - using a block that has its own use (chest, furnace menu, button, lever,
   bed, cake, ...) with a non-empty item in a hand, unless the table knows the
   result is a plain toggle with an empty hand;
 - items with a `useOn` override that is not a block item: bone meal, flint
-  and steel, fire charge, spawn eggs, boats and minecarts, buckets, bottles,
-  hoes, axes, shovels (the `BLOCK_TRANSFORMER` component), dyes, sign and
-  armor stand items, game master blocks, ender eye and end crystal;
-- stacks with a `BLOCK_STATE`, `BLOCK_ENTITY_DATA` or `CONSUMABLE` component;
+  and steel, fire charge, minecarts, bottles on a
+  block, hoes, axes, shovels (the `BLOCK_TRANSFORMER` component), dyes, sign and
+  armor stand items and end crystal (the eye of ender
+  is modelled: a pass on any block but an end portal frame without its eye,
+  where the client answers with a success and the server sets the eye; so
+  are spawn eggs: a fail without an entity type that can spawn, else the
+  client's success, and the mob or the spawner's new entity is the
+  server's);
+- stacks with a `BLOCK_STATE`, `BLOCK_ENTITY_DATA` or `CONSUMABLE` component,
+  and a block with a `use_remainder` outside creative mode (the remainder is
+  handed out through the inventory);
 - adventure mode with a `can_place_on` component.
 
-The refused `Item.use` list of the gamemode region (item use in the air:
-buckets, bottles, eye of ender, fishing rod, goat horn, books, spawn eggs,
-boats, lily pad, frog spawn, bundles and instant consumables) is unchanged in
-this phase: it is still refused, none of it was made replicable.
+A successful placement, spawn egg or eye of ender on a frame starts the
+stack's `use_cooldown`, as `ItemStack.useOn` does after an item success.
+
+The `Item.use` half of these items (the use that follows a pass of the
+block step, or a click on nothing) is described with the gamemode region
+above: the eye of ender, goat horn, written book, buckets, glass bottles,
+boats, spawn eggs, lily pads, frogspawn, writable books and instant
+consumables are modelled there; bundles are still refused.
 
 Not modelled: block entity data, mobs other than boats, shulkers, happy
 ghasts and players as obstacles, entities under the crosshair (not
-targeted), the swing animation and sounds. Checks: the oracle trace
-(`tests/fixtures/world/place.trace`, 2751 cases) is compared by
+targeted) and sounds. Checks: the oracle trace
+(`tests/fixtures/world/place.trace`, 3893 cases) is compared by
 `tests/medium_place_test.c`: every case is either exactly equal to Mojang's
-`performUseItemOn` result or refused (1744 exact, 1002 refused, 5 skipped for
-a Mojang exception, 0 mismatches); `make live-place` places and uses blocks
+`performUseItemOn` result, swing included, or refused (2946 exact, 939
+refused, 8 skipped for a Mojang exception, 0 mismatches), and where several
+blocks change the changes come in Mojang's order; `make live-place` places and uses blocks
 on a local vanilla server (port 25570) and checks the server console for
 `moved wrongly`, exceptions and kicks. No O2 (real client) recording exists
 for placement: the recorder needs a desktop session.
@@ -1266,6 +1579,88 @@ the live run: the LOW `entity_equipment` decoder fails on a filled map in
 another player's hand, so an observer bot is disconnected by the entity
 layer; the bot therefore disconnects the observer before the map scenario.
 
+### What is still missing
+
+MEDIUM does not port everything the vanilla 26.3 client does. Whatever is
+on this list is either refused with `MC_ERROR_INVALID_STATE` before a packet
+leaves, or sent without a client-side prediction so that the server's own
+updates decide. Neither gives a wrong prediction; the sections above have the
+details and the counts.
+
+Use of an item on a block:
+
+- Axes, hoes and shovels. In 26.3 they work through the `block_transformer`
+  component (stripping a log, scraping or unwaxing copper, making a path,
+  tilling): none of it is ported, and with one of these tools in the hand a
+  right click on any block without a use of its own is refused, not only the
+  ones that would transform.
+- A block item that also carries a `block_transformer` component and cannot
+  be placed answers with the failure; vanilla tries the transformer first.
+- Bone meal, flint and steel, fire charge, lead, dyes, minecarts, bottles on
+  a block, sign and armor stand items, end crystals.
+- Stacks with a `block_state`, `block_entity_data` or `consumable` component,
+  a `use_remainder` outside creative mode, adventure mode with
+  `can_place_on`.
+
+Block placement:
+
+- Doors, beds, fence gates, trapdoors, rails, double high plants, crops,
+  mushrooms, signs, banners, heads, candles, chests and every other block
+  with a block entity; the structure, jigsaw and test blocks when the player
+  may place them.
+- Redstone: there is no signal evaluation (`hasNeighborSignal`), so nothing
+  whose placed state reads power is placed, and redstone wire, repeaters,
+  comparators and most redstone torch placements are refused.
+- A placement, toggle or bucket beside a neighbour that reacts in a way the
+  engine does not compute: redstone wire, fire, vines, tripwire, a chest
+  that joins. Fences, bars, walls, stairs and fence gates are computed. Of
+  the 3893 recorded clicks 939 are refused for one of these reasons.
+- A block with its own use (chest, furnace, button, lever, bed, cake)
+  clicked with an item in a hand, unless the result is a plain toggle.
+
+Block breaking:
+
+- A moving piston, redstone wire, and a break or first hit beside a
+  neighbour whose reaction is not computed are sent without a prediction:
+  677 of the 2900 recorded cases (2626 breaks and 274 first hits), 10 of
+  the 31 hits that light a redstone ore among them.
+- Adventure mode with `can_break`, and a held item with a `piercing_weapon`
+  or `minimum_attack_charge` component, are refused.
+
+Items, entities and vehicles:
+
+- Bundles, a riptide trident out of water, a lily pad or frogspawn next to
+  a block that reacts to it or with a `use_remainder`.
+- Steering a living mount (horse, pig, strider, camel, happy ghast,
+  nautilus): the player sits on it and reports keys and rotation, the mount
+  is not moved. Passengers other than the local player are not put on their
+  seats.
+- Entities under the crosshair are not targeted by a use on a block, mobs
+  other than boats, shulkers, happy ghasts and players are not obstacles for
+  a placement, and sounds are not produced.
+
+LOW level:
+
+- On protocol 776 and later the reply to `select_known_packs` repeats the
+  server's list. Vanilla answers with the packs it has itself (`minecraft`
+  `core` and the built-in feature packs, at its own version), so against a
+  server that lists any other pack the reply differs from vanilla's.
+  Protocols 766 to 775 answer with an empty selection.
+
+HIGH client (`render.m`), known defects that are open:
+
+- Entities of the previous world stay on screen after a server switch (a new
+  login without a remove for each entity): the tables of remote players and
+  of entity models are not cleared at login or at a respawn into another
+  dimension, while the entity flags are, so invisible armor stands of the old
+  world show up as visible ones. The engine below drops them correctly.
+- Core shaders shipped in a server resource pack are not run. A pack that
+  crops or animates glyphs in its text shader (a strip of frames per glyph)
+  shows the whole strip.
+- The client does not sign in with a Microsoft account: the online-mode
+  module (`auth/mc_auth.c`) is not called from it.
+- Capes, elytra, armor and held item rendering as listed in the HIGH section.
+
 ### Regenerating data and traces
 
 Nothing from Minecraft is committed, neither jars nor decompiled code. The
@@ -1290,8 +1685,9 @@ tools read a reference tree next to the checkout,
 | Entity data (`schema/derived/777-entity.json` and the `MC_GENERATED_ENTITY` region of `api.c`: flags, pick radius, dimensions, baby data, interaction table) | `tools/entity_extractor/run.sh`, then `python3 tools/entity_gen.py --api-source api.c` | `make generate-check` |
 | Entity oracle (`tests/fixtures/world/entity.trace`, `mcworld 1`: hit tests, stepped interpolation, attack strength, push, team rules, interaction codes) | `tools/entity_oracle/run.sh`; `--check` runs it twice and compares | `make test-medium` (`tests/medium_entity_test.c`); `make entity-oracle-check` needs Java |
 | Live entity check | `make live-entity` (local vanilla server, port 25571) | — |
-| Placement data (`schema/derived/777-place.json` and the `GENERATED-777-PLACE` region of `api.c`: families, properties, item classes, use results, neighbour reaction masks) | `tools/place_extractor/run.sh` (several minutes) | `make generate-check` |
-| Placement oracle (`tests/fixtures/world/place.trace`, `mcworld 1` kind `place`) | `tools/place_oracle/run.sh`; `make place-oracle-check` runs it twice and compares (needs Java) | `make test-medium` (`tests/medium_place_test.c`) |
+| Vehicle oracle (`tests/fixtures/world/vehicle.trace`: boats with the player aboard, riding, passenger attachment points) | `tools/vehicle_oracle/run.sh`; `--check` runs it twice and compares with the committed file (`make vehicle-oracle-check`) | `make test-medium` (`tests/medium_vehicle_test.c` replays it) |
+| Placement data (`schema/derived/777-place.json` and the `GENERATED-777-PLACE` region of `api.c`: families, properties, item classes, use results, neighbour reaction masks, support and connection sets, wall shapes) | `tools/place_extractor/run.sh` (several minutes) | `make generate-check` |
+| Placement and break oracle (`tests/fixtures/world/place.trace`, `mcworld 1` kind `place`; `tests/fixtures/world/break.trace`, kind `break`) | `tools/place_oracle/run.sh` writes both; `make place-oracle-check` runs it twice and compares (needs Java) | `make test-medium` (`tests/medium_place_test.c`) |
 | Live placement check | `make live-place` (local vanilla server, port 25570) | — |
 | State oracle (`tests/fixtures/state/*.trace`, `mcstate 1`: chat, tab list, scoreboard, teams, boss bars, advancements, recipes, stats, maps, commands) | `tools/state_oracle/run.sh`; `make state-oracle-check` compares (needs Java) | `make test-medium` (`tests/medium_state_test.c`) |
 | Live state check | `make live-state` (local vanilla server, port 25572, two bots) | — |
