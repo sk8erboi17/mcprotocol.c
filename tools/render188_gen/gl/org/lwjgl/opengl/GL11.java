@@ -19,6 +19,8 @@ public final class GL11 {
     /** One primitive of four corners, after the modelview and the texture matrix. */
     public static final class Quad {
         public int texture, blendSrc, blendDst, depthFunc;
+        public int face;                              /* glCullFace */
+        public float alpha;                           /* what glAlphaFunc drops, -1 without the test */
         public boolean blend, lightmap, overlay, depthMask, cull, textured, colorMask;
         public float lightU, lightV;
         public final float[][] pos = new float[4][], uv = new float[4][], color = new float[4][];
@@ -131,13 +133,13 @@ public final class GL11 {
     public static void glEnable(int cap) { if (cap == 3553) tex2d[unit] = true; else on[cap] = true; }
     public static void glDisable(int cap) { if (cap == 3553) tex2d[unit] = false; else on[cap] = false; }
     public static boolean glIsEnabled(int cap) { return cap == 3553 ? tex2d[unit] : on[cap]; }
-    public static void glAlphaFunc(int f, float r) { }
+    public static void glAlphaFunc(int f, float r) { alpha = r; }
     public static void glBlendFunc(int s, int d) { src = s; dst = d; }
     static void separate(int s, int d) { src = s; dst = d; }
     public static void glDepthFunc(int f) { depthFunc = f; }
     public static void glDepthMask(boolean b) { depthMask = b; }
     public static void glColorMask(boolean r, boolean g, boolean b, boolean a) { colorMask = r; }
-    public static void glCullFace(int f) { }
+    public static void glCullFace(int f) { face = f; }
     public static void glPolygonOffset(float a, float b) { }
     public static void glLogicOp(int op) { }
     public static void glFogi(int a, int b) { }
@@ -219,9 +221,13 @@ public final class GL11 {
 
     private static void submit(Prim p) { if (recording != null) recording.add(p); else draw(p); }
 
+    private static int face = 1029;
+    private static float alpha = 0.1f;
+
     private static void draw(Prim p) {
         if (listener == null) return;
         if (p.mode == 7) for (int i = 0; i + 3 < p.pos.length; i += 4) quad(p, i, i + 1, i + 2, i + 3);
+        else if (p.mode == 6 && p.pos.length == 5) { quad(p, 0, 1, 2, 3); quad(p, 0, 3, 4, 4); }
         else if (p.mode == 5 && p.pos.length % 2 == 0) for (int i = 0; i + 3 < p.pos.length; i += 2) quad(p, i, i + 1, i + 3, i + 2);
     }
 
@@ -242,6 +248,8 @@ public final class GL11 {
         q.depthMask = depthMask;
         q.colorMask = colorMask;
         q.cull = on[2884];
+        q.face = face;
+        q.alpha = on[3008] ? alpha : -1;
         q.lights = p.light != null;
         for (int i = 0; i < 4; i++) {
             int k = at[i];

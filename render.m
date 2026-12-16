@@ -31358,6 +31358,26 @@ static double r1_random_double(uint64_t *seed)
     return (double)(high + r1_random_next(seed, 27)) * 0x1.0p-53;
 }
 
+static float r1_random_float(uint64_t *seed) { return (float)r1_random_next(seed, 24) / 16777216.0f; }
+
+/* MathHelper.wrapAngleTo180_float */
+static float r1_wrap(float a)
+{
+    a = fmodf(a, 360.0f);
+    if (a >= 180.0f) a -= 360.0f;
+    if (a < -180.0f) a += 360.0f;
+    return a;
+}
+
+/* MathHelper.wrapAngleTo180_double */
+static double r1_wrap_double(double a)
+{
+    a = fmod(a, 360.0);
+    if (a >= 180.0) a -= 360.0;
+    if (a < -180.0) a += 360.0;
+    return a;
+}
+
 static int r1_random_int(uint64_t *seed, int bound)
 {
     int32_t bits, value;
@@ -33336,7 +33356,7 @@ typedef struct {
     float x, y, z, u, v;
     uint8_t rgba[4];
     uint8_t blk, sky;        /* light, 0..255 for 0..15; not used when the draw is unlit */
-    uint8_t overlay, pad;    /* RendererLivingEntity.setBrightness: 0 none, 1 hurt, 2.. white flash */
+    uint8_t overlay, pad;    /* RendererLivingEntity.setBrightness: 0 none, 1 hurt, above it white, (overlay - 1) / 255 of it */
 } R1Vert;
 
 enum { R1P_PLAIN, R1P_BLEND, R1P_ADD, R1P_CRUMBLE, R1P_INVERT, R1P_DEPTH, R1P_DARKEN, R1P_GLINT, R1P_COUNT,     /* blend state; DARKEN is (0, 1 - src), GLINT (src, 1) */
@@ -33344,11 +33364,15 @@ enum { R1P_PLAIN, R1P_BLEND, R1P_ADD, R1P_CRUMBLE, R1P_INVERT, R1P_DEPTH, R1P_DA
 enum { R1Z_NONE, R1Z_TEST, R1Z_WRITE, R1Z_CLEAR, R1Z_EQUAL, R1Z_COUNT };                   /* depth */
 enum { R1V_WORLD, R1V_HAND, R1V_GUI, R1V_COUNT };                                          /* projection */
 enum { R1F_NONE, R1F_WORLD, R1F_SKY };                                                     /* fog */
-enum { R1X_ATLAS, R1X_RAIN, R1X_SNOW, R1X_CLOUDS, R1X_OVERLAY, R1X_GLINT, R1X_COUNT };                 /* texture: the others repeat */
+/* texture: the others repeat, and from GLINT on they go through the texture matrix */
+enum { R1X_ATLAS, R1X_RAIN, R1X_SNOW, R1X_CLOUDS, R1X_OVERLAY, R1X_GLINT, R1X_CHARGE, R1X_AURA, R1X_BEAM, R1X_HEAL, R1X_COUNT };
+static const char *const R1X_FILE[R1X_COUNT] = {NULL, "textures/environment/rain.png", "textures/environment/snow.png", "textures/environment/clouds.png", "textures/misc/underwater.png",
+    "textures/misc/enchanted_item_glint.png", "textures/entity/creeper/creeper_armor.png", "textures/entity/wither/wither_armor.png", "textures/entity/guardian_beam.png", "textures/entity/endercrystal/endercrystal_beam.png"};
+enum { R1C_NONE, R1C_BACK, R1C_FRONT };                                                    /* glCullFace */
 
 typedef struct {
-    uint8_t blend, depth, view, fog, tex;
-    bool lit, cull, bias;
+    uint8_t blend, depth, view, fog, tex, cull;
+    bool lit, bias;
     float cutoff;            /* alphaFunc(GREATER, cutoff) */
     size_t first, count;     /* vertices, quads */
 } R1Cmd;
@@ -33552,13 +33576,23 @@ static void r1b_face(R1Batch *b, const float p[4][3], const float uv[4][2], cons
         r1m_apply(&b->m, p[i][0], p[i][1], p[i][2], o);
         v[i].x = o[0]; v[i].y = o[1]; v[i].z = o[2];
         if (b->tex != NULL && uv != NULL) r1_atlas_uv(b->tex, (uv[i][0] - wrap) / b->tw, uv[i][1] / b->th, &v[i].u, &v[i].v);
-        else if (b->st.tex == R1X_GLINT && uv != NULL) { v[i].u = uv[i][0] / b->tw; v[i].v = uv[i][1] / b->th; }
+        else if (b->st.tex >= R1X_GLINT && uv != NULL) { v[i].u = uv[i][0] / b->tw; v[i].v = uv[i][1] / b->th; }
         else if (b->st.tex != R1X_ATLAS && uv != NULL) { v[i].u = uv[i][0]; v[i].v = uv[i][1]; }
         else hm_white_uv(b->mesher, &v[i].u, &v[i].v);
-        if (b->st.tex == R1X_GLINT) { r1m_apply(&b->texm, v[i].u, v[i].v, 0.0f, o); v[i].u = o[0]; v[i].v = o[1]; }
+        if (b->st.tex >= R1X_GLINT) { r1m_apply(&b->texm, v[i].u, v[i].v, 0.0f, o); v[i].u = o[0]; v[i].v = o[1]; }
         /* OpenGL clamps the colour, not the light: two lights make a tinted surface brighter than its tint */
         for (int k = 0; k < 3; k++) { float c = (float)v[i].rgba[k] * l + 0.5f; v[i].rgba[k] = c > 255.0f ? 255 : (uint8_t)c; }
     }
+}
+
+/* the colour of one corner of the last quad */
+static void r1b_tint(R1Batch *b, int i, uint8_t r, uint8_t g, uint8_t bl, uint8_t a)
+{
+    R1Vert *v;
+
+    if (b->n < 4U) return;
+    v = &b->v[b->n - 4U + (size_t)i];
+    v->rgba[0] = r; v->rgba[1] = g; v->rgba[2] = bl; v->rgba[3] = a;
 }
 
 /* ModelBox with its TexturedQuads, at a scale of 1/16 */
@@ -33839,8 +33873,8 @@ static void r1b_stars(R1Batch *b)
         for (int i = 0; i < 1500; i++) {
             double v[3], size, l;
 
-            for (int k = 0; k < 3; k++) v[k] = (double)((float)r1_random_next(&rnd, 24) / 16777216.0f * 2.0f - 1.0f);
-            size = (double)(0.15f + (float)r1_random_next(&rnd, 24) / 16777216.0f * 0.1f);
+            for (int k = 0; k < 3; k++) v[k] = (double)(r1_random_float(&rnd) * 2.0f - 1.0f);
+            size = (double)(0.15f + r1_random_float(&rnd) * 0.1f);
             l = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
             if (!(l < 1.0 && l > 0.01)) continue;
             l = 1.0 / sqrt(l);
@@ -34975,7 +35009,7 @@ enum { R1E_PARTS = 80 };
 typedef struct {
     const R188Skeleton *sk;
     float at[R1E_PARTS][3], rot[R1E_PARTS][3];
-    uint8_t show[R1E_PARTS];
+    uint8_t show[R1E_PARTS], roll[R1E_PARTS];       /* roll: ModelRenderer.renderWithRotation, which turns z last */
     float sneak;             /* how far ModelBiped.render moves a sneaking body */
     float grow, hat;         /* every box larger; the box of the head higher (ModelZombieVillager as armour) */
 } R1Pose;
@@ -34995,6 +35029,7 @@ static void r1e_pose(R1Pose *p, const char *name)
         memcpy(p->at[i], q->at, sizeof(p->at[i]));
         memcpy(p->rot[i], q->rot, sizeof(p->rot[i]));
         p->show[i] = q->show;
+        p->roll[i] = 0;
     }
 }
 
@@ -35038,7 +35073,12 @@ static void r1e_draw_part(R1Batch *b, const R1Pose *p, int i)
 
     if (!p->show[i]) return;
     r1b_push(b);
-    r1e_joint(b, p->at[i], p->rot[i]);
+    if (p->roll[i]) {
+        const float turn[3] = {p->rot[i][0], p->rot[i][1], 0.0f};
+
+        r1e_joint(b, p->at[i], turn);
+        if (p->rot[i][2] != 0.0f) r1m_rotate(&b->m, p->rot[i][2] * (180.0f / (float)M_PI), 0, 0, 1);
+    } else r1e_joint(b, p->at[i], p->rot[i]);
     b->tw = (float)q->tw;
     b->th = (float)q->th;
     for (int k = 0; k < q->nbox; k++) {
@@ -35102,13 +35142,17 @@ typedef struct {
     int bed;                 /* 1 + BlockBed.FACING of the bed the player sleeps in, 0 out of bed, -1 when it is gone */
     bool flip;               /* Dinnerbone and Grumm hang upside down */
     bool mate;               /* an invisible player that its team sees */
-    float chase[2][3];       /* where the cape hangs: before and after the last tick */
-    bool has_chase;
+    Mc188EntityPose pose;    /* what it animates on its own: wings, tails, the cape; posed when there is one */
+    bool posed;
+    double trail[MC188_DRAGON_TRAIL][2];     /* where a dragon was, for its neck and its tail */
+    Mc188EntityState mark;   /* whom a guardian aims at, who holds a fishing rod, the crystal that heals a dragon */
+    bool marked;
+    bool watcher;            /* a player in spectator mode: only its head shows */
+    bool ears;               /* deadmau5 */
+    float walked[2], bob[2]; /* distanceWalkedModified and cameraYaw before and after the tick, which lift the cape: the others' client never walks them */
+    float spirit;            /* DataWatcher 18 of a wolf, its health */
     int age;                 /* ticks of EntityItem.age */
     float knock;             /* getDamage of a boat or a cart that was hit */
-    float anim;              /* what the client would animate on its own: wing beat of the dragon, tentacles of the
-                              * squid, spines of the guardian (1 out), where the side heads of the wither look */
-    float tail;              /* the same for the tail of the guardian */
 } R1Ent;
 
 typedef struct {
@@ -35116,11 +35160,15 @@ typedef struct {
     bool riding, sneak, bow;
     int held;                /* heldItemRight: 0 empty, 1 something, 3 blocking */
     double eye[3];           /* from the eyes of the mob to the viewer's (the eye of the guardian) */
+    bool blind;              /* the guardian aims at something that is not there */
 } R1Anim;
 
 static float r1_rad(float deg) { return deg / (180.0f / (float)M_PI); }
 
 static float r1_lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+/* one of the amounts of Mc188EntityPose between two ticks, as the floats they are */
+static float r1e_at(const R1Ent *e, int i, float t) { return r1_lerp((float)e->pose.before[i], (float)e->pose.now[i], t); }
 
 /* RendererLivingEntity.interpolateRotation */
 static float r1_lerp_angle(float a, float b, float t)
@@ -35247,8 +35295,16 @@ static void r1e_enderman(R1Pose *p, bool carry, bool scream)
     if (scream) p->at[head][1] -= 5.0f;
 }
 
-/* setRotationAngles of the other mobs */
-static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R1Ent *e)
+/* EntityWolf.getShakeAngle */
+static float r1e_shake(const R1Ent *e, float t, float late)
+{
+    const float pi = (float)M_PI, w = r1_clampf((r1e_at(e, 1, t) + late) / 1.8f, 0.0f, 1.0f);
+
+    return r1_sin(w * pi) * r1_sin(w * pi * 11.0f) * 0.15f * pi;
+}
+
+/* setLivingAnimations and setRotationAngles of the other mobs */
+static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R1Ent *e, float t)
 {
     const float pi = (float)M_PI, walk = r1_cos(a->limb * 0.6662f) * 1.4f * a->amount, back = r1_cos(a->limb * 0.6662f + pi) * 1.4f * a->amount;
     int i;
@@ -35258,10 +35314,25 @@ static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R
     if (strcmp(kind, "quadruped") == 0) {
         R1_HEAD("head");
         R1_SET("leg1", 0, walk); R1_SET("leg2", 0, back); R1_SET("leg3", 0, back); R1_SET("leg4", 0, walk);
+        if (e->s.type == 91) {
+            /* EntitySheep.getHeadRotationPointY, getHeadRotationAngleX: it bends to the grass, chews and rises */
+            const int eat = e->pose.ticks[0];
+            const float down = eat <= 0 ? 0.0f : eat >= 4 && eat <= 36 ? 1.0f : eat < 4 ? ((float)eat - t) / 4.0f : -((float)(eat - 40) - t) / 4.0f;
+
+            i = r1e_part(p, "head");
+            if (i >= 0) {
+                p->at[i][1] = 6.0f + down * 9.0f;
+                p->rot[i][0] = eat > 4 && eat <= 36 ? (float)(M_PI / 5.0) + 0.21991149f * r1_sin(((float)(eat - 4) - t) / 32.0f * 28.7f) : eat > 0 ? (float)(M_PI / 5.0) : r1_rad(e->s.pitch);
+            }
+        }
     } else if (strcmp(kind, "chicken") == 0) {
         R1_HEAD("head"); R1_HEAD("bill"); R1_HEAD("chin");
         R1_SET("rightLeg", 0, walk); R1_SET("leftLeg", 0, back);
-        R1_SET("rightWing", 2, e->s.on_ground ? 0.0f : (r1_sin(a->age * 1.5f) + 1.0f)); R1_SET("leftWing", 2, e->s.on_ground ? 0.0f : -(r1_sin(a->age * 1.5f) + 1.0f));
+        {
+            const float flap = (r1_sin(r1e_at(e, 0, t)) + 1.0f) * r1e_at(e, 1, t);        /* RenderChicken.handleRotationFloat */
+
+            R1_SET("rightWing", 2, flap); R1_SET("leftWing", 2, -flap);
+        }
     } else if (strcmp(kind, "spider") == 0) {
         static const float rest_z[4] = {1.0f, 0.74f, 0.74f, 1.0f}, rest_y[4] = {2.0f, 1.0f, -1.0f, -2.0f};
         static const double phase[4] = {0.0, M_PI, M_PI / 2.0, M_PI * 3.0 / 2.0};
@@ -35291,11 +35362,16 @@ static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R
         }
     } else if (strcmp(kind, "golem") == 0) {
         /* func_78172_a: a triangle wave */
-        float w = (fabsf(fmodf(a->limb, 13.0f) - 6.5f) - 3.25f) / 3.25f;
+        float w = (fabsf(fmodf(a->limb, 13.0f) - 6.5f) - 3.25f) / 3.25f, hit;
 
         R1_HEAD("ironGolemHead");
         R1_SET("ironGolemLeftLeg", 0, -1.5f * w * a->amount); R1_SET("ironGolemRightLeg", 0, 1.5f * w * a->amount);
-        R1_SET("ironGolemRightArm", 0, (-0.2f + 1.5f * w) * a->amount); R1_SET("ironGolemLeftArm", 0, (-0.2f - 1.5f * w) * a->amount);
+        if (e->pose.ticks[0] > 0) {
+            hit = -2.0f + 1.5f * ((fabsf(fmodf((float)e->pose.ticks[0] - t, 10.0f) - 5.0f) - 2.5f) / 2.5f);
+            R1_SET("ironGolemRightArm", 0, hit); R1_SET("ironGolemLeftArm", 0, hit);
+        } else if (e->pose.ticks[1] > 0) {
+            R1_SET("ironGolemRightArm", 0, -0.8f + 0.025f * ((fabsf(fmodf((float)e->pose.ticks[1], 70.0f) - 35.0f) - 17.5f) / 17.5f)); R1_SET("ironGolemLeftArm", 0, 0.0f);
+        } else { R1_SET("ironGolemRightArm", 0, (-0.2f + 1.5f * w) * a->amount); R1_SET("ironGolemLeftArm", 0, (-0.2f - 1.5f * w) * a->amount); }
     } else if (strcmp(kind, "snowman") == 0) {
         float y = r1_rad(a->yaw) * 0.25f, s = r1_sin(y), c = r1_cos(y);
 
@@ -35310,7 +35386,12 @@ static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R
         R1_HEAD("wolfHeadMain");
         R1_SET("wolfTail", 1, angry ? 0.0f : walk);
         /* EntityWolf.getTailRotation */
-        R1_SET("wolfTail", 0, angry ? 1.5393804f : (e->meta[16] & 4) != 0 ? (0.55f - (20.0f - ((e->has >> 18 & 1U) != 0U ? (float)e->meta[18] : 20.0f)) * 0.02f) * pi : (float)(M_PI / 5.0));
+        R1_SET("wolfTail", 0, angry ? 1.5393804f : (e->meta[16] & 4) != 0 ? (0.55f - (20.0f - e->spirit) * 0.02f) * pi : (float)(M_PI / 5.0));
+        R1_SET("wolfHeadMain", 2, r1e_at(e, 0, t) * 0.15f * pi + r1e_shake(e, t, 0.0f));
+        if (i >= 0) p->roll[i] = 1;
+        R1_SET("wolfTail", 2, r1e_shake(e, t, -0.2f));
+        if (i >= 0) p->roll[i] = 1;
+        R1_SET("wolfMane", 2, r1e_shake(e, t, -0.08f)); R1_SET("wolfBody", 2, r1e_shake(e, t, -0.16f));
         if (sit) {
             static const struct { const char *part; float at[3], x; } pose[7] = {{"wolfMane", {-1, 16, -3}, 1.2566371f}, {"wolfBody", {0, 18, 0}, 0.7853982f},
                 {"wolfTail", {-1, 21, 6}, 99.0f}, {"wolfLeg1", {-2.5f, 22, 2}, 4.712389f}, {"wolfLeg2", {0.5f, 22, 2}, 4.712389f},
@@ -35376,41 +35457,54 @@ static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R
         }
     } else if (strcmp(kind, "rabbit") == 0) {
         static const char *const face[4] = {"rabbitNose", "rabbitHead", "rabbitRightEar", "rabbitLeftEar"};
+        const float late = a->age - (float)e->s.ticks_existed, far = e->pose.ticks[1] == 0 ? 0.0f : ((float)e->pose.ticks[0] + late) / (float)e->pose.ticks[1], hop = r1_sin(far * pi), rad = (float)(M_PI / 180.0);
 
         for (int k = 0; k < 4; k++) { R1_SET(face[k], 0, a->pitch * (float)(M_PI / 180.0)); R1_SET(face[k], 1, a->yaw * (float)(M_PI / 180.0) + (k == 2 ? -0.2617994f : k == 3 ? 0.2617994f : 0.0f)); }
-        R1_SET("rabbitLeftThigh", 0, -21.0f * (float)(M_PI / 180.0)); R1_SET("rabbitRightThigh", 0, -21.0f * (float)(M_PI / 180.0));
-        R1_SET("rabbitLeftFoot", 0, 0.0f); R1_SET("rabbitRightFoot", 0, 0.0f);
-        R1_SET("rabbitLeftArm", 0, -11.0f * (float)(M_PI / 180.0)); R1_SET("rabbitRightArm", 0, -11.0f * (float)(M_PI / 180.0));
+        R1_SET("rabbitLeftThigh", 0, (hop * 50.0f - 21.0f) * rad); R1_SET("rabbitRightThigh", 0, (hop * 50.0f - 21.0f) * rad);
+        R1_SET("rabbitLeftFoot", 0, hop * 50.0f * rad); R1_SET("rabbitRightFoot", 0, hop * 50.0f * rad);
+        R1_SET("rabbitLeftArm", 0, (hop * -40.0f - 11.0f) * rad); R1_SET("rabbitRightArm", 0, (hop * -40.0f - 11.0f) * rad);
     } else if (strcmp(kind, "squid") == 0) {
         for (int k = 0; k < 8; k++) {
-            char t[20];
+            char arm[20];
 
-            snprintf(t, sizeof(t), "squidTentacles%d", k);
-            R1_SET(t, 0, e->anim);
+            snprintf(arm, sizeof(arm), "squidTentacles%d", k);
+            R1_SET(arm, 0, r1e_at(e, 3, t));
+        }
+    } else if (strcmp(kind, "slime") == 0 && e->s.type == 62) {
+        const float up = fmaxf(r1e_at(e, 0, t), 0.0f);
+
+        /* ModelMagmaCube.setLivingAnimations: its slices come apart */
+        for (int k = 0; k < 8; k++) {
+            char slice[12];
+
+            snprintf(slice, sizeof(slice), "segments%d", k);
+            i = r1e_part(p, slice);
+            if (i >= 0) p->at[i][1] = (float)-(4 - k) * up * 1.7f;
         }
     } else if (strcmp(kind, "guardian") == 0) {
         static const float turn[12][3] = {{1.75f, 0, 0}, {0.25f, 0, 0}, {0, 0, 0.25f}, {0, 0, 1.75f}, {0.5f, 0.25f, 0}, {0.5f, 1.75f, 0}, {0.5f, 1.25f, 0}, {0.5f, 0.75f, 0}, {1.25f, 0, 0}, {0.75f, 0, 0}, {0, 0, 0.75f}, {0, 0, 1.25f}};
         static const int8_t at[12][3] = {{0, -8, 8}, {0, -8, -8}, {8, -8, 0}, {-8, -8, 0}, {-8, 0, -8}, {8, 0, -8}, {8, 0, 8}, {-8, 0, 8}, {0, 8, 8}, {0, 8, -8}, {8, 8, 0}, {-8, 8, 0}};
         static const float tail[3][3] = {{0, 0, 0}, {-1.5f, 0.5f, 14}, {0.5f, 0.5f, 6}};
-        double n = sqrt(a->eye[0] * a->eye[0] + a->eye[2] * a->eye[2]);
+        const double n = sqrt(a->eye[0] * a->eye[0] + a->eye[2] * a->eye[2]);
+        const float late = a->age - (float)e->s.ticks_existed, swim = r1_sin(r1e_at(e, 0, late)), in = (1.0f - r1e_at(e, 1, late)) * 0.55f;
 
         R1_HEAD("guardianBody");
         for (int k = 0; k < 12; k++) {
-            char t[20];
-            float out = 1.0f + r1_cos(a->age * 1.5f + (float)k) * 0.01f - (1.0f - e->anim) * 0.55f;
+            char spike[20];
+            float out = 1.0f + r1_cos(a->age * 1.5f + (float)k) * 0.01f - in;
 
-            snprintf(t, sizeof(t), "guardianSpines%d", k);
-            i = r1e_part(p, t);
+            snprintf(spike, sizeof(spike), "guardianSpines%d", k);
+            i = r1e_part(p, spike);
             if (i < 0) continue;
             for (int c = 0; c < 3; c++) { p->rot[i][c] = pi * turn[k][c]; p->at[i][c] = (float)at[k][c] * out + (c == 1 ? 16.0f : 0.0f); }
         }
         i = r1e_part(p, "guardianEye");
-        if (i >= 0) {
+        if (i >= 0) p->at[i][2] = -8.25f;
+        if (i >= 0 && !a->blind) {
             float look = -e->s.prev_head_yaw * (float)(M_PI / 180.0) - pi, flat = -r1_cos(-e->s.prev_pitch * (float)(M_PI / 180.0));
             /* its view times the direction of the viewer, a quarter turn on */
             double side = n < 1.0e-4 ? 0.0 : (double)(r1_sin(look) * flat) * (-a->eye[2] / n) + (double)(r1_cos(look) * flat) * (a->eye[0] / n);
 
-            p->at[i][2] = -8.25f;
             p->at[i][1] = a->eye[1] > 0.0 ? 0.0f : 1.0f;
             p->at[i][0] = sqrtf((float)fabs(side)) * 2.0f * (side > 0.0 ? 1.0f : side < 0.0 ? -1.0f : 0.0f);
         }
@@ -35418,7 +35512,7 @@ static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R
             i = r1e_part(p, k == 1 ? "guardianTail1" : "guardianTail2");
             if (i >= 0) memcpy(p->at[i], tail[k], sizeof(p->at[i]));
         }
-        R1_SET("guardianTail0", 1, r1_sin(e->tail) * pi * 0.05f); R1_SET("guardianTail1", 1, r1_sin(e->tail) * pi * 0.1f); R1_SET("guardianTail2", 1, r1_sin(e->tail) * pi * 0.15f);
+        R1_SET("guardianTail0", 1, swim * pi * 0.05f); R1_SET("guardianTail1", 1, swim * pi * 0.1f); R1_SET("guardianTail2", 1, swim * pi * 0.15f);
     } else if (strcmp(kind, "wither") == 0) {
         float c = r1_cos(a->age * 0.1f), lean = (0.065f + 0.05f * c) * pi;
 
@@ -35426,8 +35520,8 @@ static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R
         i = r1e_part(p, "field_82905_a2");
         if (i >= 0) { p->at[i][0] = -2.0f; p->at[i][1] = 6.9f + r1_cos(lean) * 10.0f; p->at[i][2] = -0.5f + r1_sin(lean) * 10.0f; p->rot[i][0] = (0.265f + 0.1f * c) * pi; }
         R1_HEAD("field_82904_b0");
-        R1_SET("field_82904_b1", 1, r1_rad(e->anim - e->s.body_yaw)); R1_SET("field_82904_b2", 1, r1_rad(e->anim - e->s.body_yaw));
-        R1_SET("field_82904_b1", 0, 0.0f); R1_SET("field_82904_b2", 0, 0.0f);
+        R1_SET("field_82904_b1", 1, r1_rad((float)e->pose.now[2] - e->s.body_yaw)); R1_SET("field_82904_b2", 1, r1_rad((float)e->pose.now[3] - e->s.body_yaw));
+        R1_SET("field_82904_b1", 0, r1_rad((float)e->pose.now[0])); R1_SET("field_82904_b2", 0, r1_rad((float)e->pose.now[1]));
     } else if (strcmp(kind, "blaze") == 0) {
         float w = a->age * pi * -0.1f;
 
@@ -35449,10 +35543,10 @@ static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R
         }
     } else if (strcmp(kind, "ghast") == 0) {
         for (int k = 0; k < 9; k++) {
-            char t[16];
+            char arm[16];
 
-            snprintf(t, sizeof(t), "tentacles%d", k);
-            R1_SET(t, 0, 0.2f * r1_sin(a->age * 0.3f + (float)k) + 0.4f);
+            snprintf(arm, sizeof(arm), "tentacles%d", k);
+            R1_SET(arm, 0, 0.2f * r1_sin(a->age * 0.3f + (float)k) + 0.4f);
         }
     } else if (strcmp(kind, "silverfish") == 0 || strcmp(kind, "endermite") == 0) {
         bool mite = kind[0] == 'e';
@@ -35460,11 +35554,11 @@ static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R
         static const int8_t wing[3] = {2, 4, 1};
 
         for (int k = 0; k < 7; k++) {
-            char t[32];
+            char ring[32];
             float w = a->age * 0.9f + (float)k * 0.15f * pi;
 
-            snprintf(t, sizeof(t), mite ? "field_178713_d%d" : "silverfishBodyParts%d", k);
-            i = r1e_part(p, t);
+            snprintf(ring, sizeof(ring), mite ? "field_178713_d%d" : "silverfishBodyParts%d", k);
+            i = r1e_part(p, ring);
             if (i < 0) continue;
             p->rot[i][1] = r1_cos(w) * pi * (mite ? 0.01f : 0.05f) * (float)(1 + abs(k - 2));
             p->at[i][0] = r1_sin(w) * pi * (mite ? 0.1f : 0.2f) * (float)abs(k - 2);
@@ -35527,6 +35621,7 @@ typedef struct {
     float view_yaw, view_pitch;
     float partial;
     int ticks;
+    int64_t time;            /* World.getTotalWorldTime */
     const R1Ent *all;        /* to find vehicles */
     size_t count;
     int boxes;               /* entities drawn as a plain box this frame */
@@ -36000,8 +36095,8 @@ static void r1e_place(R1Pose *p, const char *part, float y, float z, float x_rot
     p->rot[i][1] = y_rot;
 }
 
-/* ModelHorse.setLivingAnimations and render; eating, rearing and neighing go from 0 to 1 without the steps between */
-static void r1e_horse(R1Batch *b, R1Pose *p, const R1Anim *a, const R1Ent *e, bool young, bool ridden)
+/* ModelHorse.setLivingAnimations and render */
+static void r1e_horse(R1Batch *b, R1Pose *p, const R1Anim *a, const R1Ent *e, bool young, bool ridden, float t)
 {
     static const char *const saddle[12] = {"horseSaddleBottom", "horseSaddleFront", "horseSaddleBack", "horseLeftSaddleRope", "horseLeftSaddleMetal", "horseRightSaddleRope", "horseRightSaddleMetal",
         "horseFaceRopes", "horseLeftFaceMetal", "horseRightFaceMetal", "horseLeftRein", "horseRightRein"};
@@ -36009,8 +36104,8 @@ static void r1e_horse(R1Batch *b, R1Pose *p, const R1Anim *a, const R1Ent *e, bo
     static const char *const legs[4][3] = {{"backLeftLeg", "backLeftShin", "backLeftHoof"}, {"backRightLeg", "backRightShin", "backRightHoof"}, {"frontLeftLeg", "frontLeftShin", "frontLeftHoof"}, {"frontRightLeg", "frontRightShin", "frontRightHoof"}};
     const float pi = (float)M_PI, sixty = (float)(-M_PI / 3.0), keep = 999.0f;
     int flags = e->meta[16], type = e->meta[19], i;
-    float eat = (flags & 32) != 0 ? 1.0f : 0.0f, rear = (flags & 64) != 0 ? 1.0f : 0.0f, down = 1.0f - rear, most = rear > eat ? rear : eat, mouth = (flags & 128) != 0 ? 1.0f : 0.0f;
-    float turn = r1_clampf(a->yaw, -20.0f, 20.0f) / (180.0f / pi), nod = r1_rad(a->pitch), stride = r1_cos(a->limb * 0.6662f + pi), step = stride * 0.8f * a->amount;
+    const float eat = r1e_at(e, 0, t), rear = r1e_at(e, 1, t), down = 1.0f - rear, most = rear > eat ? rear : eat, mouth = r1e_at(e, 2, t), graze = (float)e->pose.before[0];
+    float turn = r1_clampf(r1_lerp_angle(e->s.prev_head_yaw, e->s.head_yaw, t) - r1_lerp_angle(e->s.prev_body_yaw, e->s.body_yaw, t), -20.0f, 20.0f) / (180.0f / pi), nod = r1_rad(a->pitch), stride = r1_cos(a->limb * 0.6662f + pi), step = stride * 0.8f * a->amount;
     float hx, hy, hpy, hpz, paw = r1_cos(a->age * 0.6f + pi), lift = (float)(M_PI / 12.0) * rear, tail = -1.3089f + a->amount * 1.5f, body = rear * r1_rad(-45.0f), fore[2], saddle_y = rear * 0.5f + down * 2.0f, saddle_z = rear * 11.0f + down * 2.0f;
     bool tacked = (flags & 4) != 0, mule = type == 1 || type == 2;
 
@@ -36049,8 +36144,8 @@ static void r1e_horse(R1Batch *b, R1Pose *p, const R1Anim *a, const R1Ent *e, bo
         i = r1e_part(p, "muleRightChest");
         if (i >= 0) r1e_place(p, "muleLeftChest", p->at[i][1], p->at[i][2], step / 5.0f, p->rot[r1e_part(p, "muleLeftChest")][1]);
     }
-    if (tail > 0.0f) tail = 0.0f;
-    for (int k = 0; k < 3; k++) r1e_place(p, k == 0 ? "tailBase" : k == 1 ? "tailMiddle" : "tailTip", rear * 9.0f + down * 3.0f, k == 0 ? keep : p->at[r1e_part(p, "tailBase")][2], k == 2 ? -0.2618f + tail : tail, 0.0f);
+    if (tail > 0.0f || e->pose.ticks[0] != 0) tail = 0.0f;
+    for (int k = 0; k < 3; k++) r1e_place(p, k == 0 ? "tailBase" : k == 1 ? "tailMiddle" : "tailTip", rear * 9.0f + down * 3.0f, k == 0 ? keep : p->at[r1e_part(p, "tailBase")][2], k == 2 ? -0.2618f + tail : tail, e->pose.ticks[0] != 0 ? r1_cos(a->age * 0.7f) : 0.0f);
     for (int pass = 0; pass < 4; pass++) {
         /* 0 the saddle and the chests, 1 the legs, 2 the body, 3 the head */
         float size = young ? 0.5f : 1.0f, s = pass == 3 ? 0.5f + size * size * 0.5f : size;
@@ -36058,8 +36153,8 @@ static void r1e_horse(R1Batch *b, R1Pose *p, const R1Anim *a, const R1Ent *e, bo
         r1b_push(b);
         if (young && pass > 0) {
             r1m_scale(&b->m, s, pass == 1 ? 0.5f + size * 0.5f : s, s);
-            r1m_translate(&b->m, 0.0, pass == 1 ? (double)(0.95f * (1.0f - size)) : pass == 3 && eat > 0.0f ? (double)(0.9f * (1.0f - size) * eat + 1.35f * (1.0f - size) * (1.0f - eat)) : (double)(1.35f * (1.0f - size)),
-                pass == 3 && eat > 0.0f ? (double)(0.15f * (1.0f - size) * eat) : 0.0);
+            r1m_translate(&b->m, 0.0, pass == 1 ? (double)(0.95f * (1.0f - size)) : pass == 3 && graze > 0.0f ? (double)(0.9f * (1.0f - size) * graze + 1.35f * (1.0f - size) * (1.0f - graze)) : (double)(1.35f * (1.0f - size)),
+                pass == 3 && graze > 0.0f ? (double)(0.15f * (1.0f - size) * graze) : 0.0);
         }
         for (int k = 0; k < p->sk->nparts; k++) {
             const R188Part *q = &R188_PARTS[p->sk->part + k];
@@ -36079,50 +36174,236 @@ static void r1e_horse(R1Batch *b, R1Pose *p, const R1Anim *a, const R1Ent *e, bo
     }
 }
 
-/* ModelDragon.render; the positions of the last ticks (getMovementOffsets) are not kept: the neck and the tail are straight */
-static void r1e_dragon(R1Batch *b, R1Pose *p, float beat)
+/* EntityDragon.getMovementOffsets: its yaw and its height some ticks ago */
+static void r1e_trail(const R1Ent *e, int ago, float t, double out[2])
 {
-    const float pi = (float)M_PI;
-    float w = beat * pi * 2.0f, bob = (float)(sin((double)(w - 1.0f)) + 1.0), y = 20.0f, z = -12.0f, lean = 0.0f;
-    int spine = r1e_part(p, "spine"), head = r1e_part(p, "head"), body = r1e_part(p, "body");
-    const char *const limb[8] = {"wingTip", "rearLeg", "rearLegTip", "rearFoot", "frontLeg", "frontLegTip", "frontFoot", "jaw"};
-    float angle[8];
+    const double *a = e->trail[ago], *b = e->trail[ago + 1];
+    const float back = 1.0f - (e->health <= 0.0f ? 0.0f : t);
+
+    out[0] = a[0] + r1_wrap_double(b[0] - a[0]) * (double)back;
+    out[1] = a[1] + (b[1] - a[1]) * (double)back;
+}
+
+/* ModelDragon.updateRotations */
+static float r1e_turned(double d)
+{
+    while (d >= 180.0) d -= 360.0;
+    while (d < -180.0) d += 360.0;
+    return (float)d;
+}
+
+/* ModelDragon.render */
+static void r1e_dragon(R1Batch *b, R1Pose *p, const R1Ent *e, float t)
+{
+    static const char *const limb[8] = {"wingTip", "rearLeg", "rearLegTip", "rearFoot", "frontLeg", "frontLegTip", "frontFoot", "jaw"};
+    const float pi = (float)M_PI, w = r1e_at(e, 0, t) * pi * 2.0f;
+    const int spine = r1e_part(p, "spine"), head = r1e_part(p, "head"), body = r1e_part(p, "body");
+    const uint8_t cull = b->st.cull;
+    float bob = (float)(sin((double)(w - 1.0f)) + 1.0), at[3] = {0.0f, 20.0f, -12.0f}, lean = -(float)sin((double)w) * 0.0f, angle[8], bend, along;
+    double near[2], five[2], ten[2], o[2];
 
     if (spine < 0 || head < 0 || body < 0) return;
     bob = (bob * bob + bob * 2.0f) * 0.05f;
     r1b_push(b);
     r1m_translate(&b->m, 0.0, (double)(bob - 2.0f), -3.0);
     r1m_rotate(&b->m, bob * 2.0f, 1, 0, 0);
+    r1e_trail(e, 6, t, near);
+    r1e_trail(e, 5, t, five);
+    r1e_trail(e, 10, t, ten);
+    bend = r1e_turned(five[0] - ten[0]);
+    along = r1e_turned(five[0] + (double)(bend / 2.0f));
     angle[0] = -((float)(sin((double)(w + 2.0f)) + 0.5)) * 0.75f;
     angle[1] = 1.0f + bob * 0.1f; angle[2] = 0.5f + bob * 0.1f; angle[3] = 0.75f + bob * 0.1f;
     angle[4] = 1.3f + bob * 0.1f; angle[5] = -0.5f - bob * 0.1f; angle[6] = 0.75f + bob * 0.1f;
     angle[7] = (float)(sin((double)w) + 1.0) * 0.2f;
     for (int i = 0; i < 8; i++) { int k = r1e_part(p, limb[i]); if (k >= 0) p->rot[k][i == 0 ? 2 : 0] = angle[i]; }
     for (int i = 0; i < 17; i++) {
+        const bool tail = i >= 5;
+
         if (i == 5) {
-            p->at[head][0] = 0.0f; p->at[head][1] = y; p->at[head][2] = z;
-            p->rot[head][1] = p->rot[head][2] = 0.0f;
+            r1e_trail(e, 0, t, o);
+            memcpy(p->at[head], at, sizeof(at));
+            p->rot[head][1] = r1e_turned(o[0] - near[0]) * pi / 180.0f;
+            p->rot[head][2] = -r1e_turned(o[0] - (double)along) * pi / 180.0f;
             r1e_draw_part(b, p, head);
-            y = 10.0f;
-            z = 60.0f;
+            r1b_push(b);
+            r1m_translate(&b->m, 0.0, 1.0, 0.0);
+            r1m_rotate(&b->m, -bend * 1.5f, 0, 0, 1);
+            r1m_translate(&b->m, 0.0, -1.0, 0.0);
+            p->rot[body][2] = 0.0f;
+            r1e_draw_part(b, p, body);
+            for (int side = 0; side < 2; side++) {
+                const int part[3] = {r1e_part(p, "wing"), r1e_part(p, "frontLeg"), r1e_part(p, "rearLeg")};
+
+                b->st.cull = side == 0 ? R1C_BACK : R1C_FRONT;
+                if (part[0] >= 0) { p->rot[part[0]][0] = 0.125f - (float)cos((double)w) * 0.2f; p->rot[part[0]][1] = 0.25f; p->rot[part[0]][2] = (float)(sin((double)w) + 0.125) * 0.8f; }
+                for (int k = 0; k < 3; k++) if (part[k] >= 0) r1e_draw_part(b, p, part[k]);
+                r1m_scale(&b->m, -1.0f, 1.0f, 1.0f);
+            }
+            r1b_pop(b);
+            b->st.cull = cull;
+            at[0] = 0.0f; at[1] = 10.0f; at[2] = 60.0f;
+            r1e_trail(e, 11, t, near);
         }
-        if (i >= 5) lean = (float)((double)lean + sin((double)((float)(i - 5) * 0.45f + w)) * (double)0.05f);
-        p->rot[spine][0] = i < 5 ? (float)cos((double)((float)i * 0.45f + w)) * 0.15f : lean;
-        p->rot[spine][1] = i < 5 ? 0.0f : 180.0f * pi / 180.0f;
-        p->rot[spine][2] = 0.0f;
-        p->at[spine][0] = 0.0f; p->at[spine][1] = y; p->at[spine][2] = z;
-        y = (float)((double)y + sin((double)p->rot[spine][0]) * 10.0);
-        z = (float)((double)z - cos((double)p->rot[spine][1]) * cos((double)p->rot[spine][0]) * 10.0);
+        r1e_trail(e, tail ? 7 + i : 5 - i, t, o);
+        if (tail) lean = (float)((double)lean + sin((double)((float)(i - 5) * 0.45f + w)) * (double)0.05f);
+        p->rot[spine][0] = (tail ? lean : (float)cos((double)((float)i * 0.45f + w)) * 0.15f) + (float)(o[1] - near[1]) * pi / 180.0f * 1.5f * 5.0f;
+        p->rot[spine][1] = tail ? (r1e_turned(o[0] - near[0]) * 1.5f + 180.0f) * pi / 180.0f : r1e_turned(o[0] - near[0]) * pi / 180.0f * 1.5f;
+        p->rot[spine][2] = (tail ? r1e_turned(o[0] - (double)along) : -r1e_turned(o[0] - (double)along)) * pi / 180.0f * 1.5f;
+        memcpy(p->at[spine], at, sizeof(at));
+        at[1] = (float)((double)at[1] + sin((double)p->rot[spine][0]) * 10.0);
+        at[2] = (float)((double)at[2] - cos((double)p->rot[spine][1]) * cos((double)p->rot[spine][0]) * 10.0);
+        at[0] = (float)((double)at[0] - sin((double)p->rot[spine][1]) * cos((double)p->rot[spine][0]) * 10.0);
         r1e_draw_part(b, p, spine);
     }
-    r1e_draw_part(b, p, body);
-    for (int side = 0; side < 2; side++) {
-        int wing = r1e_part(p, "wing");
+    r1b_pop(b);
+}
 
-        if (wing >= 0) { p->rot[wing][0] = 0.125f - (float)cos((double)w) * 0.2f; p->rot[wing][1] = 0.25f; p->rot[wing][2] = (float)(sin((double)w) + 0.125) * 0.8f; r1e_draw_part(b, p, wing); }
-        for (int k = 0; k < 2; k++) { int leg = r1e_part(p, k == 0 ? "frontLeg" : "rearLeg"); if (leg >= 0) r1e_draw_part(b, p, leg); }
-        r1m_scale(&b->m, -1.0f, 1.0f, 1.0f);
+/* LayerEnderDragonDeath: the rays of light that come out of a dying dragon */
+static void r1e_rays(R1Batch *b, float far)
+{
+    const R1Cmd keep = b->st;
+    const float end = far > 0.8f ? (far - 0.8f) / 0.2f : 0.0f;
+    uint64_t rnd = (432ULL ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1U);
+
+    b->st.blend = R1P_ADD;
+    b->st.depth = R1Z_TEST;
+    b->st.cull = R1C_BACK;
+    b->st.cutoff = -1.0f;
+    b->lighting = false;
+    b->tex = NULL;
+    r1b_push(b);
+    r1m_translate(&b->m, 0.0, -1.0, -2.0);
+    for (int i = 0; (float)i < (far + far * far) / 2.0f * 60.0f; i++) {
+        float turn[6], tall, wide;
+
+        for (int k = 0; k < 6; k++) turn[k] = r1_random_float(&rnd) * 360.0f;
+        for (int k = 0; k < 6; k++) r1m_rotate(&b->m, turn[k] + (k == 5 ? far * 90.0f : 0.0f), k % 3 == 0, k % 3 == 1, k % 3 == 2);
+        tall = r1_random_float(&rnd) * 20.0f + 5.0f + end * 10.0f;
+        wide = r1_random_float(&rnd) * 2.0f + 1.0f + end * 2.0f;
+        {
+            const float tip[3] = {0, 0, 0}, side[3][3] = {{(float)(-0.866 * (double)wide), tall, -0.5f * wide}, {(float)(0.866 * (double)wide), tall, -0.5f * wide}, {0.0f, tall, wide}};
+            const uint8_t inner = (uint8_t)(int)(255.0f * (1.0f - end));
+            float p[2][4][3];
+
+            /* a fan of five corners */
+            memcpy(p[0][0], tip, sizeof(tip)); memcpy(p[0][1], side, sizeof(side));
+            memcpy(p[1][0], tip, sizeof(tip)); memcpy(p[1][1], side[2], sizeof(tip)); memcpy(p[1][2], side[0], sizeof(tip)); memcpy(p[1][3], side[0], sizeof(tip));
+            for (int k = 0; k < 2; k++) {
+                r1b_face(b, (const float (*)[3])p[k], NULL, NULL);
+                r1b_tint(b, 0, 255, 255, 255, inner);
+                for (int c = 1; c < 4; c++) r1b_tint(b, c, 255, 0, 255, 0);
+            }
+        }
     }
+    r1b_pop(b);
+    b->lighting = true;
+    b->st = keep;
+}
+
+/* EntityEnderCrystal.innerRotation: the client starts it anywhere below 100000, here its number picks */
+static int r1e_spin(const Mc188EntityState *s) { return s->ticks_existed + (int)((uint32_t)s->id * 0x9E3779B1U % 100000U); }
+
+/* RenderDragon.drawRechargeRay: from the crystal that heals it, an eight sided tube */
+static void r1e_recharge(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, double y, double z)
+{
+    const float t = sc->partial, spin = (float)r1e_spin(&e->mark) + t, deg = 180.0f / (float)M_PI, age = (float)e->s.ticks_existed + t;
+    const R1Cmd keep = b->st;
+    float bob = r1_sin(spin * 0.2f) / 2.0f + 0.5f, d[3], flat, length, ring[8][2], v0, v1;
+
+    bob = (bob * bob + bob) * 0.2f;
+    d[0] = (float)(e->mark.x - e->s.x - (e->s.prev_x - e->s.x) * (double)(1.0f - t));
+    d[1] = (float)((double)bob + e->mark.y - 1.0 - e->s.y - (e->s.prev_y - e->s.y) * (double)(1.0f - t));
+    d[2] = (float)(e->mark.z - e->s.z - (e->s.prev_z - e->s.z) * (double)(1.0f - t));
+    flat = sqrtf(d[0] * d[0] + d[2] * d[2]);
+    length = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    r1b_push(b);
+    r1m_translate(&b->m, (double)(float)x, (double)((float)y + 2.0f), (double)(float)z);
+    r1m_rotate(&b->m, (float)-atan2((double)d[2], (double)d[0]) * deg - 90.0f, 0, 1, 0);
+    r1m_rotate(&b->m, (float)-atan2((double)flat, (double)d[1]) * deg - 90.0f, 1, 0, 0);
+    v0 = 0.0f - age * 0.01f;
+    v1 = length / 32.0f - age * 0.01f;
+    b->lighting = false;
+    b->tex = NULL;
+    b->tw = b->th = 1.0f;
+    b->texm = R1MTX_IDENT;
+    b->st.tex = R1X_HEAL;
+    b->st.cull = R1C_NONE;
+    for (int i = 0; i < 8; i++) { ring[i][0] = r1_sin((float)i * (float)M_PI * 2.0f / 8.0f) * 0.75f; ring[i][1] = r1_cos((float)i * (float)M_PI * 2.0f / 8.0f) * 0.75f; }
+    for (int i = 0; i < 8; i++) {
+        const int n = (i + 1) & 7;
+        const float u = (float)i / 8.0f, w = (float)n / 8.0f;
+        const float p[4][3] = {{ring[i][0] * 0.2f, ring[i][1] * 0.2f, 0}, {ring[i][0], ring[i][1], length}, {ring[n][0], ring[n][1], length}, {ring[n][0] * 0.2f, ring[n][1] * 0.2f, 0}};
+        const float uv[4][2] = {{u, v1}, {u, v0}, {w, v0}, {w, v1}};
+
+        r1b_face(b, p, uv, NULL);
+        for (int c = 0; c < 4; c++) { const uint8_t g = c == 1 || c == 2 ? 255 : 0; r1b_tint(b, c, g, g, g, 255); }
+    }
+    b->lighting = true;
+    b->st = keep;
+    r1b_pop(b);
+}
+
+/* the entity another one looks at, from the world or the local player */
+static const Mc188EntityState *r1e_mark(const R1Scene *sc, const R1Ent *e)
+{
+    if (!e->marked) return NULL;
+    return sc->self != NULL && sc->self->s.id == e->mark.id ? &sc->self->s : &e->mark;
+}
+
+/* RenderGuardian.doRender: the beam, whose light stays on for the fire around a burning one */
+static void r1e_beam(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, double y, double z)
+{
+    const Mc188EntityState *to = r1e_mark(sc, e);
+    const double t = (double)sc->partial, wide[2] = {0.2, 0.2 * 1.41};
+    const R1Cmd keep = b->st;
+    float now = (float)sc->time + sc->partial, full = ((float)e->pose.ticks[0] + sc->partial) / ((e->meta[16] & 4) != 0 ? 60.0f : 80.0f), deg = 180.0f / (float)M_PI;
+    double d[3], length, spin, v0, v1, c[8][2], up = e->s.ticks_existed % 2 == 0 ? 0.5 : 0.0;
+
+    if (to == NULL) return;
+    d[0] = to->prev_x + (to->x - to->prev_x) * t - (e->s.prev_x + (e->s.x - e->s.prev_x) * t);
+    d[1] = (double)to->height * 0.5 + to->prev_y + (to->y - to->prev_y) * t - ((double)e->s.eye_height + e->s.prev_y + (e->s.y - e->s.prev_y) * t);
+    d[2] = to->prev_z + (to->z - to->prev_z) * t - (e->s.prev_z + (e->s.z - e->s.prev_z) * t);
+    length = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    for (int k = 0; k < 3; k++) d[k] = length < 1.0e-4 ? 0.0 : d[k] / length;
+    length += 1.0;
+    r1b_push(b);
+    r1m_translate(&b->m, (double)(float)x, (double)((float)y + e->s.eye_height), (double)(float)z);
+    r1m_rotate(&b->m, ((float)(M_PI / 2.0) + -(float)atan2(d[2], d[0])) * deg, 0, 1, 0);
+    r1m_rotate(&b->m, (float)acos(d[1]) * deg, 1, 0, 0);
+    spin = (double)now * 0.05 * (1.0 - 2.5);
+    for (int k = 0; k < 4; k++) {
+        static const double flat[4] = {M_PI, 0.0, M_PI / 2.0, M_PI * 3.0 / 2.0}, cap[4] = {M_PI * 3.0 / 4.0, M_PI / 4.0, M_PI * 7.0 / 4.0, M_PI * 5.0 / 4.0};
+
+        c[k][0] = cos(spin + flat[k]) * wide[0]; c[k][1] = sin(spin + flat[k]) * wide[0];
+        c[4 + k][0] = cos(spin + cap[k]) * wide[1]; c[4 + k][1] = sin(spin + cap[k]) * wide[1];
+    }
+    v0 = (double)(-1.0f + fmodf(now * 0.5f, 1.0f));
+    v1 = length * (0.5 / wide[0]) + v0;
+    b->lighting = false;
+    b->tex = NULL;
+    b->tw = b->th = 1.0f;
+    b->texm = R1MTX_IDENT;
+    b->st.tex = R1X_BEAM;
+    b->st.cull = R1C_NONE;
+    b->sky = b->blk = 255;
+    b->rgba[0] = (uint8_t)(64 + (int)(full * full * 240.0f)); b->rgba[1] = (uint8_t)(32 + (int)(full * full * 192.0f)); b->rgba[2] = (uint8_t)(128 - (int)(full * full * 64.0f)); b->rgba[3] = 255;
+    for (int k = 0; k < 2; k++) {
+        const double *l = c[k * 2], *r = c[k * 2 + 1];
+        const float p[4][3] = {{(float)l[0], (float)length, (float)l[1]}, {(float)l[0], 0, (float)l[1]}, {(float)r[0], 0, (float)r[1]}, {(float)r[0], (float)length, (float)r[1]}};
+        const float uv[4][2] = {{0.4999f, (float)v1}, {0.4999f, (float)v0}, {0, (float)v0}, {0, (float)v1}};
+
+        r1b_face(b, p, uv, NULL);
+    }
+    {
+        const float p[4][3] = {{(float)c[4][0], (float)length, (float)c[4][1]}, {(float)c[5][0], (float)length, (float)c[5][1]}, {(float)c[6][0], (float)length, (float)c[6][1]}, {(float)c[7][0], (float)length, (float)c[7][1]}};
+        const float uv[4][2] = {{0.5f, (float)(up + 0.5)}, {1, (float)(up + 0.5)}, {1, (float)up}, {0.5f, (float)up}};
+
+        r1b_face(b, p, uv, NULL);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+    b->lighting = true;
+    b->st = keep;
     r1b_pop(b);
 }
 
@@ -36151,8 +36432,11 @@ static void r1e_glint(R1Batch *b, const R1Pose *p, R1Young young, float age)
     b->lighting = lighting;
 }
 
-static void r1e_armor(R1Batch *b, const R1Ent *e, const R1Anim *a, bool zombie, R1Young young, float t)
+/* true when the last piece shines: LayerArmorBase.renderGlint leaves its colour behind */
+static bool r1e_armor(R1Batch *b, const R1Ent *e, const R1Anim *a, bool zombie, R1Young young, float t)
 {
+    bool tinted = false;
+
     for (int slot = 4; slot >= 1; slot--) {
         const R1Stack *s = &e->gear[slot];
         const R188Item *it = s->id < 0 ? NULL : r1i_item(s->id);
@@ -36190,16 +36474,18 @@ static void r1e_armor(R1Batch *b, const R1Ent *e, const R1Anim *a, bool zombie, 
             if (!b->tex->missing) r1e_draw(b, &p, young);
         }
         if (s->glint) r1e_glint(b, &p, young, (float)e->s.ticks_existed + t);
+        tinted = s->glint;
     }
+    return tinted;
 }
 
-/* LayerHeldItem and LayerCustomHead on a biped pose */
-static void r1e_worn(R1Batch *b, const R1Ent *e, const R1Pose *p, bool child, bool sneak)
+/* LayerHeldItem and LayerCustomHead on a biped pose: what is in the hand or what is on the head */
+static void r1e_worn(R1Batch *b, const R1Ent *e, const R1Pose *p, bool child, bool sneak, bool top)
 {
     const R1Stack *h = &e->gear[0], *hat = &e->gear[4];
     int arm = r1e_part(p, "bipedRightArm"), head = r1e_part(p, "bipedHead");
 
-    if (h->id >= 0 && arm >= 0) {
+    if (!top && h->id >= 0 && arm >= 0) {
         const R188Item *it = r1i_item(h->id);
         const char *instead = NULL;
 
@@ -36227,7 +36513,7 @@ static void r1e_worn(R1Batch *b, const R1Ent *e, const R1Pose *p, bool child, bo
         r1i_draw(b, h, R1D_THIRD, instead);
         r1b_pop(b);
     }
-    if (hat->id >= 0 && head >= 0) {
+    if (top && hat->id >= 0 && head >= 0) {
         const R188Item *it = r1i_item(hat->id);
         bool villager = e->s.kind == MC188_ENTITY_MOB && e->s.type == 54 && e->meta[13] == 1;
 
@@ -36257,35 +36543,34 @@ static void r1e_worn(R1Batch *b, const R1Ent *e, const R1Pose *p, bool child, bo
 /* LayerCape */
 static void r1e_cape(R1Batch *b, const R1Ent *e, const R1Pose *p, float t)
 {
-    double d[3], s, c, lift, fwd, side;
-    float body = r1_lerp(e->s.prev_body_yaw, e->s.body_yaw, t);
+    const double now[3] = {e->s.x, e->s.y, e->s.z}, was[3] = {e->s.prev_x, e->s.prev_y, e->s.prev_z};
+    double d[3], s, c;
+    float body = r1_lerp(e->s.prev_body_yaw, e->s.body_yaw, t), lift, fwd, side;
     int i = r1e_part(p, "bipedCape");
 
     if (e->cape[0] == '\0' || i < 0) return;
     r1b_texture(b, e->cape, 64.0f, 32.0f);
     if (b->tex->missing) return;
-    for (int k = 0; k < 3; k++) {
-        double prev = k == 0 ? e->s.prev_x : k == 1 ? e->s.prev_y : e->s.prev_z, now = k == 0 ? e->s.x : k == 1 ? e->s.y : e->s.z;
-
-        d[k] = e->has_chase ? (double)r1_lerp(e->chase[0][k], e->chase[1][k], t) - (prev + (now - prev) * (double)t) : 0.0;
-    }
+    for (int k = 0; k < 3; k++) d[k] = e->posed ? e->pose.before[k] + (e->pose.now[k] - e->pose.before[k]) * (double)t - (was[k] + (now[k] - was[k]) * (double)t) : 0.0;
     s = (double)r1_sin(body * (float)M_PI / 180.0f);
     c = (double)-r1_cos(body * (float)M_PI / 180.0f);
-    lift = (double)r1_clampf((float)d[1] * 10.0f, -6.0f, 32.0f);
-    fwd = (d[0] * s + d[2] * c) * 100.0;
-    side = (d[0] * c - d[2] * s) * 100.0;
-    if (fwd < 0.0) fwd = 0.0;
-    if (e->s.sneaking) lift += 25.0;
+    lift = r1_clampf((float)d[1] * 10.0f, -6.0f, 32.0f);
+    fwd = (float)(d[0] * s + d[2] * c) * 100.0f;
+    side = (float)(d[0] * c - d[2] * s) * 100.0f;
+    if (fwd < 0.0f) fwd = 0.0f;
+    lift += r1_sin(r1_lerp(e->walked[0], e->walked[1], t) * 6.0f) * 32.0f * r1_lerp(e->bob[0], e->bob[1], t);
+    if (e->s.sneaking) lift += 25.0f;
     r1b_push(b);
     r1m_translate(&b->m, 0.0, 0.0, 0.125);
-    r1m_rotate(&b->m, 6.0f + (float)fwd / 2.0f + (float)lift, 1, 0, 0);
-    r1m_rotate(&b->m, (float)side / 2.0f, 0, 0, 1);
-    r1m_rotate(&b->m, -(float)side / 2.0f, 0, 1, 0);
+    r1m_rotate(&b->m, 6.0f + fwd / 2.0f + lift, 1, 0, 0);
+    r1m_rotate(&b->m, side / 2.0f, 0, 0, 1);
+    r1m_rotate(&b->m, -side / 2.0f, 0, 1, 0);
     r1m_rotate(&b->m, 180.0f, 0, 1, 0);
     {
         R1Pose q = *p;
 
         q.show[i] = 1;
+        q.at[i][1] = e->s.sneaking ? 2.0f : 0.0f;
         r1e_draw_part(b, &q, i);
     }
     r1b_pop(b);
@@ -36298,8 +36583,156 @@ static void r1e_mushroom(R1Batch *b)
     r1e_block(b, 40 << 4, 1.0f);
 }
 
-/* LayerHeldBlock, LayerMooshroomMushroom, LayerSnowmanHead, LayerSaddle, LayerHeldItemWitch */
-static void r1e_layers(R1Batch *b, const R1Ent *e, const R1Mob *mob, const R1Pose *p, bool child)
+/* LayerCreeperCharge and LayerWitherAura: the model again, larger, in a picture that slides over it */
+static void r1e_charge(R1Batch *b, const R1Pose *p, const R1Ent *e, bool wither, float age)
+{
+    const R1Cmd keep = b->st;
+    R1Pose q = *p;
+
+    q.grow = wither ? 0.5f : 2.0f;
+    b->st.blend = R1P_ADD;
+    b->st.depth = e->s.invisible ? R1Z_TEST : R1Z_WRITE;
+    b->st.tex = wither ? R1X_AURA : R1X_CHARGE;
+    b->lighting = false;
+    b->tex = NULL;
+    b->texm = R1MTX_IDENT;
+    r1m_translate(&b->texm, (double)(wither ? r1_cos(age * 0.02f) * 3.0f : age * 0.01f), (double)(age * 0.01f), 0.0);
+    r1b_color(b, 0.5f, 0.5f, 0.5f, 1.0f);
+    r1e_draw(b, &q, R1Y_NONE);
+    r1b_color(b, 1, 1, 1, 1);
+    b->lighting = true;
+    b->st = keep;
+}
+
+/* the model of RenderArrow, from its tip */
+static void r1e_arrow(R1Batch *b, float yaw, float pitch, float shake)
+{
+    static const float n0[3] = {1, 0, 0}, n1[3] = {-1, 0, 0}, n2[3] = {0, 0, 1};
+    static const float a0[4][3] = {{-7, -2, -2}, {-7, -2, 2}, {-7, 2, 2}, {-7, 2, -2}}, a1[4][3] = {{-7, 2, -2}, {-7, 2, 2}, {-7, -2, 2}, {-7, -2, -2}};
+    static const float a2[4][3] = {{-8, -2, 0}, {8, -2, 0}, {8, 2, 0}, {-8, 2, 0}}, u0[4][2] = {{0, 5}, {5, 5}, {5, 10}, {0, 10}}, u2[4][2] = {{0, 0}, {16, 0}, {16, 5}, {0, 5}};
+
+    r1b_texture(b, "entity/arrow", 32.0f, 32.0f);
+    r1m_rotate(&b->m, yaw - 90.0f, 0, 1, 0);
+    r1m_rotate(&b->m, pitch, 0, 0, 1);
+    if (shake > 0.0f) r1m_rotate(&b->m, -r1_sin(shake * 3.0f) * shake, 0, 0, 1);
+    r1m_rotate(&b->m, 45.0f, 1, 0, 0);
+    r1m_scale(&b->m, 0.05625f, 0.05625f, 0.05625f);
+    r1m_translate(&b->m, -4.0, 0.0, 0.0);
+    r1b_face(b, a0, u0, n0);
+    r1b_face(b, a1, u0, n1);
+    for (int i = 0; i < 4; i++) { r1m_rotate(&b->m, 90.0f, 1, 0, 0); r1b_face(b, a2, u2, n2); }
+}
+
+/* LayerArrow: the arrows stuck in a player, in places that its number picks. ModelPlayer makes new limbs and keeps the
+ * old ones in its list, where they never move. */
+static void r1e_quills(R1Batch *b, const R1Ent *e, const R1Pose *p)
+{
+    static const char *const wide[16] = {"bipedHead", "bipedHeadwear", "bipedBody", "bipedRightArm", "", "bipedRightLeg", "", "bipedDeadmau5Head", "bipedCape", "bipedLeftArm", "bipedLeftArmwear", "bipedRightArmwear",
+        "bipedLeftLeg", "bipedLeftLegwear", "bipedRightLegwear", "bipedBodyWear"};
+    static const char *const slim[17] = {"bipedHead", "bipedHeadwear", "bipedBody", "", "", "bipedRightLeg", "", "bipedDeadmau5Head", "bipedCape", "bipedLeftArm", "bipedRightArm", "bipedLeftArmwear", "bipedRightArmwear",
+        "bipedLeftLeg", "bipedLeftLegwear", "bipedRightLegwear", "bipedBodyWear"};
+    static const float still[3][9] = {{-5, 2, 0, -3, -2, -2, 4, 12, 4}, {5, 2, 0, -1, -2, -2, 4, 12, 4}, {1.9f, 12, 0, -2, 0, -2, 4, 12, 4}};        /* ModelBiped: where the limb hangs, its box */
+    uint64_t rnd = ((uint64_t)(int64_t)e->s.id ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1U);
+
+    b->lighting = false;
+    for (int n = 0; n < e->meta[9]; n++) {
+        const int which = r1_random_int(&rnd, e->slim ? 17 : 16), i = r1e_part(p, e->slim ? slim[which] : wide[which]);
+        const float *old = still[which == 3 ? 0 : which == 4 ? 1 : 2];
+        float box[6], at[3];
+
+        (void)r1_random_int(&rnd, 1);        /* one box each */
+        r1b_push(b);
+        if (i < 0) {
+            static const float none[3] = {0, 0, 0};
+
+            memcpy(box, old + 3, sizeof(box));
+            r1e_joint(b, old, none);
+        } else {
+            const R188Box *x = &R188_MODEL_BOXES[R188_PARTS[p->sk->part + i].box];
+            const float raw[6] = {x->x, x->y, x->z, (float)x->w, (float)x->h, (float)x->d};
+            const bool cape = which == 8;
+
+            memcpy(box, raw, sizeof(box));
+            if (cape && e->s.sneaking) r1m_translate(&b->m, 0.0, 0.125, 0.0);
+            else if (!cape && which != 7 && p->show[i]) r1e_joint(b, p->at[i], p->rot[i]);
+        }
+        for (int k = 0; k < 3; k++) at[k] = r1_random_float(&rnd);
+        r1m_translate(&b->m, (double)((box[0] + box[3] * at[0]) / 16.0f), (double)((box[1] + box[4] * at[1]) / 16.0f), (double)((box[2] + box[5] * at[2]) / 16.0f));
+        for (int k = 0; k < 3; k++) at[k] = -(at[k] * 2.0f - 1.0f);
+        r1e_arrow(b, (float)(atan2((double)at[0], (double)at[2]) * 180.0 / (double)(float)M_PI), (float)(atan2((double)at[1], (double)sqrtf(at[0] * at[0] + at[2] * at[2])) * 180.0 / (double)(float)M_PI), 0.0f);
+        r1b_pop(b);
+    }
+    /* RenderHelper.enableStandardItemLighting sets the lights again, now from where the body stands: what comes after is lit by them */
+    r1b_lights(b, &b->m);
+}
+
+/* LayerDeadmau5Head: the ears */
+static void r1e_ears(R1Batch *b, const R1Ent *e, const R1Pose *p, const char *skin, float t)
+{
+    const float yaw = r1_lerp(e->s.prev_yaw, e->s.yaw, t) - r1_lerp(e->s.prev_body_yaw, e->s.body_yaw, t), pitch = r1_lerp(e->s.prev_pitch, e->s.pitch, t);
+    const int i = r1e_part(p, "bipedDeadmau5Head"), head = r1e_part(p, "bipedHead");
+    R1Pose q = *p;
+
+    if (i < 0 || head < 0) return;
+    q.show[i] = 1;
+    memcpy(q.rot[i], p->rot[head], sizeof(q.rot[i]));
+    q.at[i][0] = q.at[i][1] = 0.0f;
+    q.at[i][2] = p->at[head][2];
+    r1b_texture(b, skin, 64.0f, 64.0f);
+    for (int side = 0; side < 2; side++) {
+        r1b_push(b);
+        r1m_rotate(&b->m, yaw, 0, 1, 0);
+        r1m_rotate(&b->m, pitch, 1, 0, 0);
+        r1m_translate(&b->m, (double)(0.375f * (float)(side * 2 - 1)), 0.0, 0.0);
+        r1m_translate(&b->m, 0.0, -0.375, 0.0);
+        r1m_rotate(&b->m, -pitch, 1, 0, 0);
+        r1m_rotate(&b->m, -yaw, 0, 1, 0);
+        r1m_scale(&b->m, 1.3333334f, 1.3333334f, 1.3333334f);
+        r1e_draw_part(b, &q, i);
+        r1b_pop(b);
+    }
+}
+
+/* LayeredTexture: the pictures of a name made of several, "a+b+c", one over the other */
+static void r1_layered(HMesher *m, const char *name)
+{
+    char part[96];
+    uint8_t *out = NULL;
+    int w = 0, h = 0;
+
+    for (int i = 0; i < m->nsprites; i++) if (strcmp(m->sprites[i].name, name) == 0) return;
+    for (const char *at = name; at != NULL; at = strchr(at, '+') != NULL ? strchr(at, '+') + 1 : NULL) {
+        char rel[128];
+        size_t n = 0;
+        uint8_t *data;
+        HImage img = {0};
+
+        snprintf(part, sizeof(part), "%.*s", (int)strcspn(at, "+"), at);
+        snprintf(rel, sizeof(rel), "textures/%s.png", part);
+        data = read_asset(m, rel, &n);
+        if (data == NULL || hpng_decode(data, n, &img) != 0) { free(data); break; }
+        free(data);
+        if (out == NULL) {
+            w = img.width; h = img.height;
+            out = calloc((size_t)w * (size_t)h, 4);
+            if (out == NULL) { himage_free(&img); break; }
+        }
+        for (int y = 0; y < h && y < img.height; y++) for (int x = 0; x < w && x < img.width; x++) {
+            const uint8_t *from = img.rgba + ((size_t)y * (size_t)img.width + (size_t)x) * 4U;
+            uint8_t *to = out + ((size_t)y * (size_t)w + (size_t)x) * 4U;
+            const uint32_t a = from[3], rest = (uint32_t)to[3] * (255U - a) / 255U, all = a + rest;
+
+            for (int k = 0; k < 3 && all > 0U; k++) to[k] = (uint8_t)((from[k] * a + to[k] * rest + all / 2U) / all);
+            to[3] = (uint8_t)all;
+        }
+        himage_free(&img);
+    }
+    if (out != NULL) (void)sprite_add(m, name, out, w, h);
+    free(out);
+}
+
+/* LayerHeldBlock, LayerMooshroomMushroom, LayerSnowmanHead, LayerSaddle, LayerHeldItemWitch, LayerIronGolemFlower */
+static void r1e_layers(R1Batch *b, const R1Scene *sc, const R1Ent *e, const R1Mob *mob, const R1Pose *p, bool child)
 {
     bool hidden = e->s.invisible;
     uint8_t hurt = e->s.hurt_time > 0 || e->s.death_time > 0;
@@ -36358,6 +36791,20 @@ static void r1e_layers(R1Batch *b, const R1Ent *e, const R1Mob *mob, const R1Pos
         r1b_texture(b, "entity/pig/pig_saddle", 64.0f, 32.0f);
         r1e_draw(b, &q, child ? R1Y_PIG : R1Y_NONE);
     }
+    if (mob->type == 99 && e->pose.ticks[1] != 0) {
+        const int arm = r1e_part(p, "ironGolemRightArm");
+
+        r1b_push(b);
+        r1m_rotate(&b->m, 5.0f + 180.0f * (arm >= 0 ? p->rot[arm][0] : 0.0f) / (float)M_PI, 1, 0, 0);
+        r1m_rotate(&b->m, 90.0f, 1, 0, 0);
+        r1m_translate(&b->m, -0.9375, -0.625, -0.9375);
+        r1m_scale(&b->m, 0.5f, -0.5f, 0.5f);
+        b->sky = sc->own_sky;
+        b->blk = sc->own_blk;
+        r1m_rotate(&b->m, 90.0f, 0, 1, 0);
+        r1e_block(b, 38 << 4, 1.0f);
+        r1b_pop(b);
+    }
     if (mob->type == 66 && e->gear[0].id >= 0) {
         int nose = r1e_part(p, "villagerNose");
 
@@ -36391,8 +36838,8 @@ static bool r1e_child(const R1Ent *e)
 /* EntityLivingBase.isInvisibleToPlayer, for an invisible one: whoever sees it all the same sees a ghost */
 static bool r1e_ghost(const R1Scene *sc, const R1Ent *e) { return e->s.invisible && (sc->spectator || e->mate); }
 
-/* the names RendererLivingEntity.rotateCorpse turns over, without their colours */
-static bool r1e_hangs(const char *name)
+/* EnumChatFormatting.getTextWithoutFormattingCodes of a name, against another */
+static bool r1e_called(const char *name, const char *what)
 {
     char plain[16];
     size_t n = 0;
@@ -36402,8 +36849,11 @@ static bool r1e_hangs(const char *name)
         plain[n++] = *name;
     }
     plain[n] = '\0';
-    return strcmp(plain, "Dinnerbone") == 0 || strcmp(plain, "Grumm") == 0;
+    return strcmp(plain, what) == 0;
 }
+
+/* the names RendererLivingEntity.rotateCorpse turns over */
+static bool r1e_hangs(const char *name) { return r1e_called(name, "Dinnerbone") || r1e_called(name, "Grumm"); }
 
 /* RendererLivingEntity.doRender */
 static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob, double x, double y, double z)
@@ -36411,10 +36861,11 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
     bool player = e->s.kind == MC188_ENTITY_PLAYER, stand = e->s.kind == MC188_ENTITY_OBJECT;
     bool child = r1e_child(e), ghost = mob->type != 63 && r1e_ghost(sc, e);
     bool biped = player || stand || strcmp(mob->kind, "zombie") == 0 || strcmp(mob->kind, "enderman") == 0, zombie = biped && !player && !stand && e->s.type != 58;
-    float t = sc->partial, body = r1_lerp_angle(e->s.prev_body_yaw, e->s.body_yaw, t), head = r1_lerp_angle(e->s.prev_head_yaw, e->s.head_yaw, t), scale = mob->scale;
+    float t = sc->partial, body = r1_lerp_angle(e->s.prev_body_yaw, e->s.body_yaw, t), head = r1_lerp_angle(e->s.prev_head_yaw, e->s.head_yaw, t), scale = mob->scale, wide = 1.0f, tall = 1.0f;
     const char *tex = player && e->skin[0] != '\0' ? e->skin : mob->texture, *model = player && e->slim ? "player_slim" : mob->model;
-    R1Anim a = {.age = (float)e->s.ticks_existed + t, .pitch = r1_lerp(e->s.prev_pitch, e->s.pitch, t), .sneak = player && e->s.sneaking};
-    bool hurt = e->s.hurt_time > 0 || e->s.death_time > 0, ridden = false, lying = player && e->bed > 0 && e->health > 0.0f;
+    R1Anim a = {.age = (float)e->s.ticks_existed + t, .pitch = r1_lerp(e->s.prev_pitch, e->s.pitch, t), .sneak = player && e->s.sneaking && !e->watcher};
+    bool hurt = e->s.hurt_time > 0 || (e->s.death_time > 0 && mob->type != 63), ridden = false, coat = true, lying = player && e->bed > 0 && e->health > 0.0f;
+    uint8_t flash = 0, over = 0;        /* what RendererLivingEntity.setBrightness mixes in, and into the layers that do not ask for it */
     R1Young young = R1Y_NONE;
     R1Pose p;
 
@@ -36423,18 +36874,20 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
     if (a.swing > 1.0f) a.swing = 1.0f;
     a.amount = fminf(r1_lerp(e->s.prev_limb_swing_amount, e->s.limb_swing_amount, t), 1.0f);
     a.limb = (e->s.limb_swing - e->s.limb_swing_amount * (1.0f - t)) * (child ? 3.0f : 1.0f);
+    a.yaw = head - body;
     if (e->s.vehicle_id >= 0) {
         a.riding = true;
         for (size_t i = 0; i < sc->count; i++) if (sc->all[i].s.id == e->s.vehicle_id && sc->all[i].s.max_health > 0.0f) {
             float d;
 
+            /* the head stays where it was against the vehicle, though the body goes a fifth further */
             body = r1_lerp_angle(sc->all[i].s.prev_body_yaw, sc->all[i].s.body_yaw, t);
-            d = r1_clampf(r1_lerp_angle(0.0f, head - body, 1.0f), -85.0f, 85.0f);
+            a.yaw = head - body;
+            d = r1_clampf(r1_wrap(a.yaw), -85.0f, 85.0f);
             body = head - d;
             if (d * d > 2500.0f) body += d * 0.2f;
         }
     }
-    a.yaw = r1_lerp_angle(0.0f, head - body, 1.0f);
     if (e->gear[0].id >= 0) {
         const R188Item *it = r1i_item(e->gear[0].id);
 
@@ -36457,15 +36910,20 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
         static const char *const fur[6] = {"brown", "white", "black", "white_splotched", "gold", "salt"};
         static char name[40];
 
-        snprintf(name, sizeof(name), "entity/rabbit/%s", e->meta[18] >= 0 && e->meta[18] < 6 ? fur[e->meta[18]] : e->meta[18] == 99 ? "caerbannog" : "brown");
+        snprintf(name, sizeof(name), "entity/rabbit/%s", r1e_called(e->name, "Toast") ? "toast" : e->meta[18] >= 0 && e->meta[18] < 6 ? fur[e->meta[18]] : e->meta[18] == 99 ? "caerbannog" : "brown");
         tex = name;
     }
     if (mob->type == 100) {
-        static const char *const coat[7] = {"white", "creamy", "chestnut", "brown", "black", "gray", "darkbrown"};
-        static char name[48];
+        /* EntityHorse.setHorseTexturePaths; a number it does not know leaves the horse without a picture, and out of sight */
+        static const char *const fur[7] = {"white", "creamy", "chestnut", "brown", "black", "gray", "darkbrown"}, *const mark[5] = {"", "white", "whitefield", "whitedots", "blackdots"}, *const plate[4] = {"", "iron", "gold", "diamond"};
+        static char name[160];
+        const int f = e->meta[20] & 255, m = e->meta[20] >> 8 & 255, k = e->meta[22];
 
-        if (e->meta[19] == 0) snprintf(name, sizeof(name), "entity/horse/horse_%s", coat[(e->meta[20] & 255) % 7]);
-        else snprintf(name, sizeof(name), "entity/horse/%s", e->meta[19] == 3 ? "horse_zombie" : e->meta[19] == 4 ? "horse_skeleton" : e->meta[19] == 2 ? "mule" : "donkey");
+        if (e->meta[19] == 0) {
+            coat = f < 7 && m < 5 && k >= 0 && k < 4;
+            snprintf(name, sizeof(name), "entity/horse/horse_%s%s%s%s%s", fur[f < 7 ? f : 0], coat && m > 0 ? "+entity/horse/horse_markings_" : "", coat ? mark[m] : "", coat && k > 0 ? "+entity/horse/armor/horse_armor_" : "", coat ? plate[k] : "");
+            r1_layered(b->mesher, name);
+        } else snprintf(name, sizeof(name), "entity/horse/%s", e->meta[19] == 3 ? "horse_zombie" : e->meta[19] == 4 ? "horse_skeleton" : e->meta[19] == 2 ? "mule" : "donkey");
         tex = name;
     }
     if (mob->type == 56 && (e->meta[16] & 1) != 0) tex = "entity/ghast/ghast_shooting";
@@ -36484,20 +36942,47 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
     if (mob->type == 120 && child) scale *= 0.5f;
     if (child) young = biped ? R1Y_BIPED : mob->type == 90 ? R1Y_PIG : mob->type == 91 ? R1Y_SHEEP : mob->type == 92 || mob->type == 96 ? R1Y_COW : mob->type == 98 ? R1Y_OCELOT : mob->type == 120 || mob->type == 100 ? R1Y_NONE : R1Y_SMALL;
     if (mob->type == 68) {
-        a.eye[0] = sc->was[0] - e->s.prev_x;          /* getPositionEyes(0) of both */
-        a.eye[1] = sc->was[1] + sc->eye - (e->s.prev_y + (double)(e->s.height * 0.5f));
-        a.eye[2] = sc->was[2] - e->s.prev_z;
+        const Mc188EntityState *to = e->meta[17] != 0 ? r1e_mark(sc, e) : NULL;
+
+        a.blind = e->meta[17] != 0 && to == NULL;
+        a.eye[0] = (to != NULL ? to->prev_x : sc->was[0]) - e->s.prev_x;          /* getPositionEyes(0) of both */
+        a.eye[1] = (to != NULL ? to->prev_y + (double)to->eye_height : sc->was[1] + sc->eye) - (e->s.prev_y + (double)(e->s.height * 0.5f));
+        a.eye[2] = (to != NULL ? to->prev_z : sc->was[2]) - e->s.prev_z;
     }
-    if (mob->type == 55 || mob->type == 62) scale = (float)(e->meta[16] > 0 ? e->meta[16] : 1);
+    if (mob->type == 55 || mob->type == 62) {
+        scale = (float)(e->meta[16] > 0 ? e->meta[16] : 1);
+        wide = 1.0f / (r1e_at(e, 0, t) / (scale * 0.5f + 1.0f) + 1.0f);
+        tall = 1.0f / wide;
+    }
+    if (mob->type == 50) {
+        /* RenderCreeper.preRenderCallback and getColorMultiplier */
+        const float lit = r1e_at(e, 0, t) / 28.0f, shake = 1.0f + r1_sin(lit * 100.0f) * lit * 0.01f;
+        float f = r1_clampf(lit, 0.0f, 1.0f);
+
+        f *= f;
+        f *= f;
+        wide = (1.0f + f * 0.4f) * shake;
+        tall = (1.0f + f * 0.1f) / shake;
+        if ((int)(lit * 10.0f) % 2 != 0) { const int white = (int)(lit * 0.2f * 255.0f); if (white > 0) flash = (uint8_t)(256 - (white > 255 ? 255 : white)); }
+    }
+    if (hurt && flash != 0) over = 1;
+    else over = flash;
+    if (hurt) flash = 1;
     b->st.cull = false;
     r1b_push(b);
-    r1m_translate(&b->m, x, y - (a.sneak && !e->local ? 0.125 : 0.0), z);
+    r1m_translate(&b->m, x, y - (player && e->s.sneaking && !e->local ? 0.125 : 0.0), z);
     /* rotateCorpse */
     if (mob->type == 94) r1m_translate(&b->m, 0.0, 0.5, 0.0);
     if (mob->type == 65) r1m_translate(&b->m, 0.0, (e->meta[16] & 1) != 0 ? (double)-0.1f : (double)(r1_cos(a.age * 0.3f) * 0.1f), 0.0);
     if (mob->type == 63) {
+        double o[3][2];
+
         /* RenderDragon.rotateCorpse */
-        r1m_rotate(&b->m, -r1_lerp_angle(e->s.prev_yaw, e->s.yaw, t), 0, 1, 0);
+        r1e_trail(e, 7, t, o[0]);
+        r1e_trail(e, 5, t, o[1]);
+        r1e_trail(e, 10, t, o[2]);
+        r1m_rotate(&b->m, -(float)o[0][0], 0, 1, 0);
+        r1m_rotate(&b->m, (float)(o[1][1] - o[2][1]) * 10.0f, 1, 0, 0);
         r1m_translate(&b->m, 0.0, 0.0, 1.0);
     } else if (lying) {
         /* RenderPlayer.renderLivingAt and rotateCorpse: the feet are 1.8 blocks from the pillow */
@@ -36510,11 +36995,14 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
         r1m_rotate(&b->m, 90.0f, 0, 0, 1);
         r1m_rotate(&b->m, 270.0f, 0, 1, 0);
     } else r1m_rotate(&b->m, 180.0f - body - (mob->type == 54 && e->meta[14] == 1 ? (float)(cos((double)e->s.ticks_existed * 3.25) * M_PI * 0.25) : 0.0f), 0, 1, 0);
-    if (mob->type == 94) r1m_translate(&b->m, 0.0, (double)-1.2f, 0.0);
-    else if (e->s.death_time > 0 && !stand && !lying) {
-        bool over = mob->type == 52 || mob->type == 59 || mob->type == 60 || mob->type == 67;
+    if (mob->type == 94) {
+        r1m_rotate(&b->m, r1e_at(e, 0, t), 1, 0, 0);
+        r1m_rotate(&b->m, r1e_at(e, 1, t), 0, 1, 0);
+        r1m_translate(&b->m, 0.0, (double)-1.2f, 0.0);
+    } else if (e->s.death_time > 0 && !stand && !lying && mob->type != 63) {
+        const bool flat = mob->type == 52 || mob->type == 59 || mob->type == 60 || mob->type == 67;
 
-        r1m_rotate(&b->m, fminf(sqrtf(((float)e->s.death_time + t - 1.0f) / 20.0f * 1.6f), 1.0f) * (over ? 180.0f : 90.0f), 0, 0, 1);
+        r1m_rotate(&b->m, fminf(sqrtf(((float)e->s.death_time + t - 1.0f) / 20.0f * 1.6f), 1.0f) * (flat ? 180.0f : 90.0f), 0, 0, 1);
     } else if (e->flip && !lying && !stand && mob->type != 63 && (!player || (e->has >> 10 & 1U) == 0U || (e->meta[10] & 1) != 0)) {
         r1m_translate(&b->m, 0.0, (double)(e->s.height + 0.1f), 0.0);
         r1m_rotate(&b->m, 180.0f, 0, 0, 1);
@@ -36526,16 +37014,15 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
     }
     r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
     if (player) scale = 0.9375f;
-    r1m_scale(&b->m, scale, scale, scale);
+    r1m_scale(&b->m, wide * scale, tall * scale, wide * scale);
     r1m_translate(&b->m, 0.0, -1.5078125, 0.0);
     if (mob->type == 56) r1m_translate(&b->m, 0.0, (double)0.6f, 0.0);
     r1e_pose(&p, model);
     if (biped) r1e_biped(&p, &a);
     if (zombie) r1e_zombie(&p, &a);
     if (strcmp(mob->kind, "enderman") == 0) r1e_enderman(&p, (e->meta[16] & 0xFFFF) != 0, e->meta[18] != 0);
-    if (!biped) r1e_mob_angles(&p, mob->kind, &a, e);
+    if (!biped) r1e_mob_angles(&p, mob->kind, &a, e, t);
     if (mob->type == 50) r1e_show(&p, "creeperArmor", false);
-    if (mob->type == 91) { int k = r1e_part(&p, "head"); if (k >= 0) p.rot[k][0] = r1_rad(e->s.pitch); }
     if (player) {
         static const char *const wear[6] = {"bipedBodyWear", "bipedLeftArmwear", "bipedRightArmwear", "bipedLeftLegwear", "bipedRightLegwear", "bipedHeadwear"};
         int parts = (e->has >> 10 & 1U) != 0U ? e->meta[10] : 127;
@@ -36543,19 +37030,48 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
         for (int i = 0; i < 6; i++) r1e_show(&p, wear[i], (parts >> (i + 1) & 1) != 0);
         r1e_show(&p, "bipedCape", false);
         r1e_show(&p, "bipedDeadmau5Head", false);
+        if (e->watcher) for (int i = 0; i < p.sk->nparts; i++) if (strncmp(R188_PARTS[p.sk->part + i].name, "bipedHead", 9) != 0) p.show[i] = 0;        /* RenderPlayer.setModelVisibilities */
+        if (e->watcher) { r1e_show(&p, "bipedHeadwear", true); p.sneak = e->s.sneaking ? 0.2f : 0.0f; }
     }
     if (stand) r1e_stand(&p, e, false);
-    if (!e->s.invisible || ghost || mob->type == 63) {           /* RenderDragon.renderModel asks nothing */
-        R1Cmd keep = b->st;
+    if (mob->type == 63) {
+        /* RenderDragon.renderModel, which asks nothing: one that dies falls apart along a picture of holes */
+        const R1Cmd keep = b->st;
+
+        b->overlay = flash;
+        if (e->s.death_time > 0) {
+            r1b_texture(b, "entity/enderdragon/dragon_exploding", 256.0f, 256.0f);
+            b->st.cutoff = (float)e->s.death_time / 200.0f;
+            r1e_dragon(b, &p, e, t);
+            b->st.cutoff = 0.1f;
+            b->st.depth = R1Z_EQUAL;
+        }
+        r1b_texture(b, tex, 256.0f, 256.0f);
+        r1e_dragon(b, &p, e, t);
+        if (e->s.hurt_time > 0) {
+            b->tex = NULL;
+            b->st.depth = R1Z_EQUAL;
+            b->st.blend = R1P_BLEND;
+            r1b_color(b, 1, 0, 0, 0.5f);
+            r1e_dragon(b, &p, e, t);
+            r1b_color(b, 1, 1, 1, 1);
+        }
+        b->st = keep;
+    } else if ((!e->s.invisible || ghost) && coat) {
+        const R1Cmd keep = b->st;
 
         r1b_texture(b, tex, 64.0f, 32.0f);
-        b->overlay = hurt ? 1 : 0;
-        if (ghost) { b->st.blend = R1P_BLEND; b->st.depth = R1Z_TEST; b->st.cutoff = 0.003921569f; r1b_color(b, 1, 1, 1, 0.15f); }
-        if (mob->type == 100) r1e_horse(b, &p, &a, e, child, ridden);
-        else if (mob->type == 63) r1e_dragon(b, &p, e->anim);
+        b->overlay = flash;
+        if (mob->type == 95 && e->pose.ticks[0] != 0) { const float dark = sc->bright * (0.75f + r1e_at(e, 1, t) / 2.0f * 0.25f); r1b_color(b, dark, dark, dark, 1.0f); }        /* RenderWolf.doRender: a wet one */
+        /* under the red of a hit only the picture says how clear it is */
+        if (ghost) { b->st.blend = R1P_BLEND; b->st.depth = R1Z_TEST; b->st.cutoff = 0.003921569f; r1b_color(b, 1, 1, 1, flash != 0 ? 1.0f : 0.15f); }
+        if (mob->type == 100) r1e_horse(b, &p, &a, e, child, ridden, t);
         else r1e_draw(b, &p, young);
-        if (ghost) { b->st = keep; r1b_color(b, 1, 1, 1, 1); }
+        b->st = keep;
+        r1b_color(b, 1, 1, 1, 1);
     }
+    if (e->watcher) { r1b_pop(b); b->st.cull = R1C_BACK; b->overlay = 0; return; }        /* it wears nothing */
+    b->overlay = flash;
     if (!e->s.invisible) {
         if (mob->type == 91 && (e->meta[16] & 16) == 0) {
             const float *f = R1_FLEECE[e->meta[16] & 15];
@@ -36563,9 +37079,16 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
 
             r1b_texture(b, "entity/sheep/sheep_fur", 64.0f, 32.0f);
             r1b_color(b, f[0], f[1], f[2], 1.0f);
+            if (strcmp(e->name, "jeb_") == 0) {
+                /* LayerSheepWool: every colour in turn, 25 ticks each */
+                const int at = e->s.ticks_existed / 25 + e->s.id;
+                const float *g = R1_FLEECE[(at + 1) % 16], far = ((float)(e->s.ticks_existed % 25) + t) / 25.0f;
+
+                f = R1_FLEECE[at % 16];
+                r1b_color(b, f[0] * (1.0f - far) + g[0] * far, f[1] * (1.0f - far) + g[1] * far, f[2] * (1.0f - far) + g[2] * far, 1.0f);
+            }
             r1e_pose(&wool, "sheep_wool");
-            r1e_mob_angles(&wool, "quadruped", &a, e);
-            { int k = r1e_part(&wool, "head"); if (k >= 0) wool.rot[k][0] = r1_rad(e->s.pitch); }
+            r1e_mob_angles(&wool, "quadruped", &a, e, t);
             r1e_draw(b, &wool, young);
             r1b_color(b, 1, 1, 1, 1);
         }
@@ -36576,7 +37099,10 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
             b->st.blend = R1P_PLAIN;
         }
     }
+    b->overlay = over;
+    if (mob->type == 50 && e->meta[17] == 1) r1e_charge(b, &p, e, false, a.age);
     b->overlay = 0;
+    if (mob->type == 64 && e->health <= e->s.max_health / 2.0f) r1e_charge(b, &p, e, true, a.age);
     if (mob->type == 52 || mob->type == 59 || mob->type == 58 || mob->type == 63) {
         /* LayerSpiderEyes, LayerEndermanEyes, LayerEnderDragonEyes */
         r1b_texture(b, mob->type == 58 ? "entity/enderman/enderman_eyes" : mob->type == 63 ? "entity/enderdragon/dragon_eyes" : "entity/spider_eyes", 64.0f, 32.0f);
@@ -36584,13 +37110,16 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
         b->st.depth = mob->type == 63 ? R1Z_EQUAL : e->s.invisible ? R1Z_TEST : R1Z_WRITE;
         b->sky = 0;                  /* setLightmapTextureCoords(61680, 0) */
         b->blk = 255;
-        if (mob->type == 63) r1e_dragon(b, &p, e->anim);
+        b->st.cutoff = -1.0f;
+        if (mob->type == 63) r1e_dragon(b, &p, e, t);
         else r1e_draw(b, &p, young);
+        b->st.cutoff = 0.1f;
         b->st.blend = R1P_PLAIN;
         b->st.depth = R1Z_WRITE;
         b->sky = sc->own_sky;        /* setLightmap: whoever burns no longer glows */
         b->blk = sc->own_blk;
     }
+    if (mob->type == 63 && e->s.death_time > 0) r1e_rays(b, ((float)e->s.death_time + t) / 200.0f);
     if (mob->type == 58 && (e->meta[16] & 0xFFF) != 0) { b->sky = sc->own_sky; b->blk = sc->own_blk; }
     if (!e->s.invisible) {
         if (mob->type == 95 && (e->meta[16] & 4) != 0) {
@@ -36604,12 +37133,23 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
             b->overlay = 0;
         }
     }
-    r1e_layers(b, e, mob, &p, child);
+    r1e_layers(b, sc, e, mob, &p, child);
     b->overlay = 0;
     if (biped && mob->type != 58) {
-        r1e_armor(b, e, &a, zombie, young, t);
-        r1e_worn(b, e, &p, child, a.sneak);
-        if (player && !e->s.invisible) r1e_cape(b, e, &p, t);
+        const bool tinted = r1e_armor(b, e, &a, zombie, young, t);
+
+        r1e_worn(b, e, &p, child, a.sneak, false);
+        if (player && e->meta[9] > 0) r1e_quills(b, e, &p);
+        if (player && !e->s.invisible && e->ears) {
+            /* the glint of the armour still colours them, unless an arrow or the item in the hand came between (RenderItem.preTransform) */
+            if (tinted && e->meta[9] <= 0 && e->gear[0].id < 0) r1b_color(b, 0.38f, 0.19f, 0.608f, 1.0f);
+            b->overlay = flash;
+            r1e_ears(b, e, &p, tex, t);
+            b->overlay = 0;
+            r1b_color(b, 1, 1, 1, 1);
+        }
+        if (player && !e->s.invisible && ((e->has >> 10 & 1U) == 0U || (e->meta[10] & 1) != 0)) r1e_cape(b, e, &p, t);
+        r1e_worn(b, e, &p, child, a.sneak, true);
     }
     r1b_pop(b);
     b->st.cull = true;
@@ -36825,7 +37365,7 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
                 if (i > 0) {
                     float d[3];
 
-                    for (int k = 0; k < 3; k++) d[k] = ((float)r1_random_next(&rnd, 24) / 16777216.0f * 2.0f - 1.0f) * 0.15f;
+                    for (int k = 0; k < 3; k++) d[k] = (r1_random_float(&rnd) * 2.0f - 1.0f) * 0.15f;
                     r1m_translate(&b->m, (double)d[0], (double)d[1], (double)d[2]);
                 }
                 r1m_scale(&b->m, 0.5f, 0.5f, 0.5f);
@@ -36898,7 +37438,8 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
         r1e_pose(&p, "ender_crystal");
         {
             /* ModelEnderCrystal.render: two frames and the cube turn inside each other */
-            float spin = ((float)e->s.ticks_existed + t) * 3.0f, bob = r1_sin(((float)e->s.ticks_existed + t) * 0.2f) / 2.0f + 0.5f;
+            const float age = (float)r1e_spin(&e->s) + t, spin = age * 3.0f;
+            float bob = r1_sin(age * 0.2f) / 2.0f + 0.5f;
             int glass = r1e_part(&p, "glass"), cube = r1e_part(&p, "cube"), base = r1e_part(&p, "base");
 
             if (base >= 0) r1e_draw_part(b, &p, base);
@@ -36914,23 +37455,10 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
             }
         }
         break;
-    case 60: {
-        static const float n0[3] = {1, 0, 0}, n1[3] = {-1, 0, 0}, n2[3] = {0, 0, 1};
-        static const float a0[4][3] = {{-7, -2, -2}, {-7, -2, 2}, {-7, 2, 2}, {-7, 2, -2}}, a1[4][3] = {{-7, 2, -2}, {-7, 2, 2}, {-7, -2, 2}, {-7, -2, -2}};
-        static const float a2[4][3] = {{-8, -2, 0}, {8, -2, 0}, {8, 2, 0}, {-8, 2, 0}}, u0[4][2] = {{0, 5}, {5, 5}, {5, 10}, {0, 10}}, u2[4][2] = {{0, 0}, {16, 0}, {16, 5}, {0, 5}};
-
-        r1b_texture(b, "entity/arrow", 32.0f, 32.0f);
+    case 60:
         r1m_translate(&b->m, x, y, z);
-        r1m_rotate(&b->m, yaw - 90.0f, 0, 1, 0);
-        r1m_rotate(&b->m, pitch, 0, 0, 1);
-        r1m_rotate(&b->m, 45.0f, 1, 0, 0);
-        r1m_scale(&b->m, 0.05625f, 0.05625f, 0.05625f);
-        r1m_translate(&b->m, -4.0, 0.0, 0.0);
-        r1b_face(b, a0, u0, n0);
-        r1b_face(b, a1, u0, n1);
-        for (int i = 0; i < 4; i++) { r1m_rotate(&b->m, 90.0f, 1, 0, 0); r1b_face(b, a2, u2, n2); }
+        r1e_arrow(b, yaw, pitch, 0.0f);
         break;
-    }
     case 63: case 64: case 66: case 90:
         r1m_translate(&b->m, x, y, z);
         if (type == 90) { r1b_texture(b, "particle/particles", 128.0f, 128.0f); r1e_billboard(b, sc, 0.5f, 8, 16, 16, 24); }
@@ -37161,11 +37689,13 @@ static void r1e_entity(R1Batch *b, R1Scene *sc, const R1Ent *e)
         r1e_name(b, sc, e, at[0], at[1], at[2]);
     } else if (e->s.kind != MC188_ENTITY_OBJECT || e->s.type != 70 || b->n > before) r1e_name(b, sc, e, x, y - (e->s.kind == MC188_ENTITY_PLAYER && e->s.sneaking && !e->local ? 0.125 : 0.0), z);
     if (e->s.kind == MC188_ENTITY_MOB && e->s.leash_id >= 0) r1e_leash(b, sc, e, x, y, z);
+    if (mob != NULL && mob->type == 68) r1e_beam(b, sc, e, x, y, z);
+    if (mob != NULL && mob->type == 63 && e->marked) r1e_recharge(b, sc, e, x, y, z);
     if (!e->s.invisible && shadow > 0.0f) r1e_shadow(b, sc, x, y, z, shadow, (float)((1.0 - (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / 256.0) * (double)opaque));
     b->st = plain;
     b->st.cull = false;
-    /* Entity.canRenderOnFire */
-    if (e->s.burning && !(e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 70)) r1e_fire(b, sc, x, y, z, e->s.width, e->s.height);
+    /* Entity.canRenderOnFire; doRenderShadowAndFire leaves out who only watches */
+    if (e->s.burning && !e->watcher && !(e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 70)) r1e_fire(b, sc, x, y, z, e->s.width, e->s.height);
 }
 
 /* The local player's view of the hand, ItemRenderer.renderItemInFirstPerson */
@@ -37704,7 +38234,7 @@ static void r1c_packet(R1Client *c, const R188View *view, int id, const uint8_t 
 
 /* ---- particles of a broken block: EffectRenderer.addBlockDestroyEffects, EntityDiggingFX ---- */
 
-static float r1c_float(R1Client *c) { return (float)r1_random_next(&c->random, 24) / 16777216.0f; }
+static float r1c_float(R1Client *c) { return r1_random_float(&c->random); }
 
 static R1Dust *r1c_dust(R1Client *c)
 {
@@ -39509,7 +40039,7 @@ static void r1_frame(R1Batch *b, const R1Frame *f, R1Out *out)
     int in = r1_inside(f->view, f->pos[0], eye, f->pos[2]), bx = (int)floor(f->pos[0]), by = (int)floor(f->pos[1]), bz = (int)floor(f->pos[2]);
     R1Mtx proj = r1_perspective(r1_fov(f, true, in), aspect), hand = r1_perspective(r1_fov(f, false, in), aspect), view = R1MTX_IDENT;
     R1Scene sc = {.view = f->view, .cam = {f->pos[0], f->pos[1], f->pos[2]}, .eye = (double)f->eye, .partial = t, .ticks = c->ticks, .all = f->ent, .count = f->nent,
-        .dimension = f->env.dimension, .self = f->self, .feet = {c->pos[0], c->pos[1], c->pos[2]}, .was = {c->prev[0], c->prev[1], c->prev[2]}, .pointed = f->pointed, .no_gui = f->hud.hide, .spectator = f->hud.info.game_mode == 3};
+        .dimension = f->env.dimension, .time = f->hud.info.world_age, .self = f->self, .feet = {c->pos[0], c->pos[1], c->pos[2]}, .was = {c->prev[0], c->prev[1], c->prev[2]}, .pointed = f->pointed, .no_gui = f->hud.hide, .spectator = f->hud.info.game_mode == 3};
     float gw = (float)b->gw, gh = (float)b->gh;
 
     (void)gw; (void)gh;
@@ -39612,17 +40142,20 @@ static int r1_cells(const R188Cache *c, R1Cell *out, int max)
     return n;
 }
 
-/* An entity of the world with what the renderer needs of it; chase carries the cape between ticks */
+/* An entity of the world with what the renderer needs of it */
 static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntityState *s, R1Ent *out)
 {
-    float chase[2][3];
-    bool keep = out->has_chase && out->s.id == s->id;
     Mc188Metadata md;
+    int32_t to;
 
-    memcpy(chase, out->chase, sizeof(chase));
     memset(out, 0, sizeof(*out));
     out->s = *s;
     out->health = s->max_health;
+    out->posed = mc188_world_entity_pose(w, s->id, &out->pose);
+    if (s->kind == MC188_ENTITY_MOB && s->type == 63) (void)mc188_world_dragon_trail(w, s->id, out->trail);
+    to = mc188_world_entity_target(w, s->id, &out->mark);
+    out->marked = to >= 0;
+    out->mark.id = to;
     for (int i = 0; i < 5; i++) r1i_stack(&out->gear[i], s->kind == MC188_ENTITY_PLAYER || s->kind == MC188_ENTITY_MOB || s->type == 78 ? mc188_world_entity_equipment(w, s->id, i) : NULL);
     for (int i = 0; i < 24; i++) if (mc188_world_entity_metadata(w, s->id, i, &md)) {
         out->has |= 1U << i;
@@ -39630,6 +40163,7 @@ static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntitySt
         else if (md.type == 3) { out->meta[i] = (int32_t)md.number; if (i == 6) out->health = md.number; }
         else if (md.type == 7 && i >= 11 && i <= 16) for (int k = 0; k < 3; k++) out->rot[i - 11][k] = md.numbers[k];
         if (md.type == 3 && i == 19) out->knock = md.number;
+        if (md.type == 3 && i == 18) out->spirit = md.number;
         if (md.type == 5 && md.item != NULL && (i == 10 || i == 8)) r1i_stack(&out->gear[0], md.item);
         if (md.type == 4 && i == 2 && md.string.size > 0U) snprintf(out->name, sizeof(out->name), "%.*s", (int)md.string.size, (const char *)md.string.data);
     }
@@ -39640,15 +40174,6 @@ static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntitySt
         out->tag = R1T_LIVING;
 
         if (mc188_world_entity_bed(w, s->id, at)) out->bed = r1_id(st = mc188_world_get_block(w, at[0], at[1], at[2])) == 26 ? 1 + (st & 3) : s->death_time > 0 || out->health <= 0.0f ? 0 : -1;
-    }
-    if (s->kind == MC188_ENTITY_MOB) {
-        float n = (float)s->ticks_existed, turn = fmodf(n * 0.13f + (float)s->id, 2.0f * (float)M_PI);
-
-        /* at the pace of one that floats along; the movement of the original is random */
-        if (s->type == 63) out->anim = n * 0.1f;
-        if (s->type == 94 && turn < (float)M_PI) out->anim = r1_sin(turn * turn / (float)M_PI) * (float)M_PI * 0.25f;
-        if (s->type == 68) { out->anim = (out->meta[16] & 2) != 0 ? 0.0f : 1.0f; out->tail = n * 0.125f + (float)s->id; }
-        if (s->type == 64) out->anim = s->body_yaw;
     }
     if (s->kind == MC188_ENTITY_MOB || s->kind == MC188_ENTITY_OBJECT) {
         /* canRenderName: a mob shows its custom name under the crosshair only (EntityLivingBase.
@@ -39690,6 +40215,8 @@ static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntitySt
                 || (strcmp(team->tag, "hideForOwnTeam") == 0 && mine == team) ? R1T_NEVER : R1T_ALWAYS;
             out->mate = team != NULL && team == mine && team->ghosts;
             out->flip = r1e_hangs(t->name);
+            out->watcher = t->mode == 3;
+            out->ears = strcmp(t->name, "deadmau5") == 0 && strncmp(t->skin, "entity/", 7) != 0;
             if (t->name[0] != '\0') {
                 /* RenderPlayer.renderOffsetLivingLabel */
                 const int at = r1c_objective(c, 2);
@@ -39699,31 +40226,10 @@ static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntitySt
                 if (at >= 0) snprintf(out->below, sizeof(out->below), "%d %s", points, c->objective[at].title);
             }
         }
-        /* EntityPlayer.updateCape */
-        for (int k = 0; k < 3; k++) {
-            float at = (float)(k == 0 ? s->x : k == 1 ? s->y : s->z), d;
-
-            out->chase[0][k] = out->chase[1][k] = at;
-            if (!keep) continue;
-            d = at - chase[1][k];
-            if (fabsf(d) > 10.0f) continue;
-            out->chase[0][k] = chase[1][k];
-            out->chase[1][k] = chase[1][k] + d * 0.25f;
-        }
-        out->has_chase = true;
     }
 }
 
 /* ---- the local player as an entity, skins, and the offline scene ---- */
-
-/* MathHelper.wrapAngleTo180_float */
-static float r1_wrap(float a)
-{
-    a = fmodf(a, 360.0f);
-    if (a >= 180.0f) a -= 360.0f;
-    if (a < -180.0f) a += 360.0f;
-    return a;
-}
 
 static void r1c_self(R1Client *c, const R1Tick *t, R1Ent *e)
 {
@@ -39743,8 +40249,11 @@ static void r1c_self(R1Client *c, const R1Tick *t, R1Ent *e)
         e->s.body_yaw = w.body_yaw; e->s.prev_body_yaw = w.prev_body_yaw;
         e->s.limb_swing = w.limb_swing;
         e->s.limb_swing_amount = w.limb_swing_amount; e->s.prev_limb_swing_amount = w.prev_limb_swing_amount;
-        for (int k = 0; k < 3; k++) { e->chase[0][k] = (float)w.prev_cape[k]; e->chase[1][k] = (float)w.cape[k]; }
-        e->has_chase = true;
+        memcpy(e->pose.before, w.prev_cape, sizeof(w.prev_cape));
+        memcpy(e->pose.now, w.cape, sizeof(w.cape));
+        e->posed = true;
+        e->walked[0] = w.prev_walked; e->walked[1] = w.walked;
+        e->bob[0] = w.prev_camera_yaw; e->bob[1] = w.camera_yaw;
     } else e->s.head_yaw = e->s.prev_head_yaw = e->s.body_yaw = e->s.prev_body_yaw = e->s.yaw;
     e->s.prev_swing_progress = c->prev_swing; e->s.swing_progress = c->swing;
     e->s.width = 0.6f; e->s.height = 1.8f;
@@ -39770,6 +40279,8 @@ static void r1c_self(R1Client *c, const R1Tick *t, R1Ent *e)
         snprintf(e->skin, sizeof(e->skin), "%s", tab->skin);
         snprintf(e->cape, sizeof(e->cape), "%s", tab->cape);
         e->slim = tab->slim;
+        e->watcher = tab->mode == 3;
+        e->ears = strcmp(tab->name, "deadmau5") == 0 && strncmp(tab->skin, "entity/", 7) != 0;
     } else if (e->skin[0] == '\0') snprintf(e->skin, sizeof(e->skin), "entity/steve");
 }
 
@@ -41691,8 +42202,8 @@ static NSString *high_client_id(void)
     R1Batch batch;
     R1Out out;
     R1Tick tick;
-    R1Ent *ent, *lastEnt, me;
-    size_t nent, capEnt, nlast;
+    R1Ent *ent, me;
+    size_t nent, capEnt;
     R1Cell *cell;
     int ncell;
     BOOL cellsDirty;
@@ -47294,7 +47805,7 @@ static const char *const kShader188 =
         if (c.a <= p.option.x) discard_fragment();
         /* RendererLivingEntity.setBrightness: the red of a hit, the white of a creeper or a primed TNT */
         if (in.flash == 1.0) c.rgb = mix(c.rgb, float3(1.0, 0.0, 0.0), 0.3);
-        else if (in.flash > 1.0) c.rgb = mix(c.rgb, float3(1.0), (in.flash - 2.0) / 253.0);
+        else if (in.flash > 1.0) c.rgb = mix(c.rgb, float3(1.0), (in.flash - 1.0) / 255.0);
         if (p.option.y != 0.0) c.rgb *= lightOf(lightmap, in.light);
         return float4(fogged(c.rgb, in.eye, p), c.a);
     }
@@ -47417,11 +47928,7 @@ static void v188_on_packet(void *userdata, McState state, int32_t id, const unsi
     repeat = [e->device newSamplerStateWithDescriptor:sd];
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
     smooth = [e->device newSamplerStateWithDescriptor:sd];      /* blur in the mcmeta of the glint */
-    picture[R1X_RAIN] = [self pictureNamed:"textures/environment/rain.png"];
-    picture[R1X_SNOW] = [self pictureNamed:"textures/environment/snow.png"];
-    picture[R1X_CLOUDS] = [self pictureNamed:"textures/environment/clouds.png"];
-    picture[R1X_OVERLAY] = [self pictureNamed:"textures/misc/underwater.png"];
-    picture[R1X_GLINT] = [self pictureNamed:"textures/misc/enchanted_item_glint.png"];
+    for (int i = R1X_ATLAS + 1; i < R1X_COUNT; i++) picture[i] = [self pictureNamed:R1X_FILE[i]];
     td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:ATLAS_SIZE height:ATLAS_SIZE mipmapped:NO];
     td.mipmapLevelCount = 5;
     td.storageMode = MTLStorageModePrivate;
@@ -47567,8 +48074,8 @@ static void v188_on_packet(void *userdata, McState state, int32_t id, const unsi
     }
     if (offline) { mc188_player_destroy(walker); walker = NULL; r1d_free(&demo); r188_scene_destroy(&scene); offline = NO; }
     r1c_free(&c);
-    free(batch.v); free(batch.cmd); free(ent); free(lastEnt); free(cell); free(revision);
-    batch.v = NULL; batch.cmd = NULL; ent = lastEnt = NULL; cell = NULL; revision = NULL;
+    free(batch.v); free(batch.cmd); free(ent); free(cell); free(revision);
+    batch.v = NULL; batch.cmd = NULL; ent = NULL; cell = NULL; revision = NULL;
     r188_mesher_destroy(r);
     r = NULL;
     free((void *)extra.zip.data);
@@ -47617,7 +48124,7 @@ static void v188_on_packet(void *userdata, McState state, int32_t id, const unsi
         if (level != mc188_session_level_revision(session)) {
             level = mc188_session_level_revision(session);
             [self forgetSections];
-            nent = nlast = 0;
+            nent = 0;
             c.ndust = 0;
         }
         mc188_player_state(p, &s);
@@ -47906,38 +48413,21 @@ static void v188_on_packet(void *userdata, McState state, int32_t id, const unsi
 
 - (void)readEntities
 {
-    size_t n = mc188_world_entity_count(v.world), at = 0;
-    R1Ent *swap = lastEnt;
+    const size_t n = mc188_world_entity_count(v.world);
 
+    nent = 0;
     if (n > capEnt) {
-        R1Ent *a = realloc(ent, n * 2U * sizeof(*a)), *b;
+        R1Ent *a = realloc(ent, n * 2U * sizeof(*a));
 
         if (a == NULL) return;
         ent = a;
-        b = realloc(lastEnt, n * 2U * sizeof(*b));
-        if (b == NULL) return;
-        lastEnt = swap = b;
         capEnt = n * 2U;
     }
-    lastEnt = ent;
-    nlast = nent;
-    ent = swap;
-    nent = 0;
     for (size_t i = 0; i < n; i++) {
         Mc188EntityState s;
         R1Ent *q = &ent[nent];
 
         if (!mc188_world_entity_at(v.world, i, &s) || s.is_dead) continue;
-        q->has_chase = false;
-        /* the list keeps its order: the same entity is at the same place or a little before it */
-        for (size_t k = 0; k < nlast; k++) {
-            size_t j = (at + k) % nlast;
-
-            if (lastEnt[j].s.id != s.id) continue;
-            memcpy(q, &lastEnt[j], sizeof(*q));
-            at = j + 1U;
-            break;
-        }
         r1_entity_read(&c, v.world, &s, q);
         nent++;
     }
@@ -48451,7 +48941,7 @@ static void v188_on_packet(void *userdata, McState state, int32_t id, const unsi
         if (q->tex != R1X_ATLAS && picture[q->tex] == nil) continue;
         [enc setRenderPipelineState:psBatch[q->blend]];
         [enc setDepthStencilState:depth[q->depth]];
-        [enc setCullMode:q->cull ? MTLCullModeBack : MTLCullModeNone];
+        [enc setCullMode:q->cull == R1C_BACK ? MTLCullModeBack : q->cull == R1C_FRONT ? MTLCullModeFront : MTLCullModeNone];
         if (q->bias) [enc setDepthBias:3.0f slopeScale:3.0f clamp:0.0f];       /* polygonOffset(-3, -3), reversed */
         [enc setFragmentTexture:q->tex == R1X_ATLAS ? atlas : picture[q->tex] atIndex:0];
         [enc setFragmentSamplerState:q->tex == R1X_ATLAS ? texel : q->tex == R1X_GLINT ? smooth : repeat atIndex:0];

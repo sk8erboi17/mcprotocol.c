@@ -21,6 +21,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import com.mojang.authlib.GameProfile;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.entity.AbstractClientPlayer;
 import net.minecraft.client.entity.EntityOtherPlayerMP;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.ItemRenderer;
@@ -93,9 +94,13 @@ public class FrameOracle188 {
             if (n == null) { ids.put(l.getResourcePath(), n = names.size() + 1000); names.add(l.getResourcePath()); }
             return n;
         }
-        /* the coat of a horse is made of layers: the first stands for it */
+        /* the coat of a horse is made of layers: their names, one after the other */
         @Override public boolean loadTexture(ResourceLocation l, ITextureObject t) {
-            if (t instanceof net.minecraft.client.renderer.texture.LayeredTexture) ids.put(l.getResourcePath(), id(new ResourceLocation(((net.minecraft.client.renderer.texture.LayeredTexture) t).layeredTextureNames.get(0))));
+            if (t instanceof net.minecraft.client.renderer.texture.LayeredTexture) {
+                String all = "";
+                for (String s : ((net.minecraft.client.renderer.texture.LayeredTexture) t).layeredTextureNames) if (s != null) all += (all.isEmpty() ? "" : "+") + s.replace("textures/", "").replace(".png", "");
+                ids.put(l.getResourcePath(), id(new ResourceLocation("textures/" + all + ".png")));
+            }
             return true;
         }
         @Override public void bindTexture(ResourceLocation l) { net.minecraft.client.renderer.GlStateManager.bindTexture(id(l)); }
@@ -128,9 +133,10 @@ public class FrameOracle188 {
         out.writeInt(quads.size());
         for (GL11.Quad q : quads) {
             out.writeInt(q.texture);
-            out.writeByte((q.blend ? 1 : 0) | (q.lightmap ? 2 : 0) | (q.overlay ? 4 : 0) | (q.depthMask ? 8 : 0) | (q.textured ? 16 : 0) | (q.colorMask ? 32 : 0) | (q.depthFunc == 514 ? 64 : 0) | (q.lights ? 128 : 0));
+            out.writeShort((q.cull ? q.face == 1028 ? 512 : 256 : 0) | (q.blend ? 1 : 0) | (q.lightmap ? 2 : 0) | (q.overlay ? 4 : 0) | (q.depthMask ? 8 : 0) | (q.textured ? 16 : 0) | (q.colorMask ? 32 : 0) | (q.depthFunc == 514 ? 64 : 0) | (q.lights ? 128 : 0));
             out.writeInt(q.blendSrc);
             out.writeInt(q.blendDst);
+            out.writeFloat(q.alpha);
             for (int k = 0; k < 4; k++) out.writeFloat(q.overlayColor[k]);
             for (int i = 0; i < 4; i++) {
                 for (int k = 0; k < 3; k++) out.writeFloat(q.pos[i][k]);
@@ -157,6 +163,7 @@ public class FrameOracle188 {
         e.prevRenderYawOffset = f(-180, 180);
         e.renderYawOffset = e.prevRenderYawOffset + f(-40, 40);
         e.rotationYawHead = e.renderYawOffset + f(-75, 75);
+        if (chance(6)) e.rotationYawHead += chance(2) ? 360 : -360;
         e.prevRotationYawHead = e.rotationYawHead + f(-20, 20);
         e.rotationPitch = f(-90, 90);
         e.prevRotationPitch = e.rotationPitch + f(-10, 10);
@@ -183,22 +190,167 @@ public class FrameOracle188 {
         case 54: watch(w, 12, (byte) (child ? 1 : 0)); watch(w, 13, (byte) rnd.nextInt(2)); break;
         case 57: watch(w, 12, (byte) (child ? 1 : 0)); break;
         case 55: case 62: watch(w, 16, (byte) (1 << rnd.nextInt(3))); break;
+        case 53: break;
         case 56: watch(w, 16, (byte) rnd.nextInt(2)); break;
         case 58: watch(w, 16, (short) (chance(2) ? 0 : 2)); watch(w, 18, (byte) rnd.nextInt(2)); break;
         case 90: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 16, (byte) rnd.nextInt(2)); break;
         case 91: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 16, (byte) (rnd.nextInt(16) | rnd.nextInt(2) << 4)); break;
         case 92: case 93: case 96: watch(w, 12, (byte) (child ? -1 : 0)); break;
-        case 95: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 16, (byte) new int[] {0, 1, 2, 4, 5}[rnd.nextInt(5)]); watch(w, 18, (float) (1 + rnd.nextInt(20))); watch(w, 20, (byte) rnd.nextInt(16)); break;
+        case 95: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 16, (byte) new int[] {0, 1, 2, 4, 5}[rnd.nextInt(5)]); watch(w, 18, f(0.5F, 20)); watch(w, 20, (byte) rnd.nextInt(16)); break;
         case 98: watch(w, 12, (byte) (child ? -1 : 0)); if (chance(2)) watch(w, 0, (byte) (chance(2) ? 2 : 8)); watch(w, 16, (byte) new int[] {0, 1, 4, 5}[rnd.nextInt(4)]); watch(w, 18, (byte) rnd.nextInt(4)); break;
-        case 100: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 16, rnd.nextInt(2) * 4 | rnd.nextInt(2) * 8); watch(w, 19, (byte) rnd.nextInt(5)); watch(w, 20, rnd.nextInt(7)); break;
+        case 100: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 16, rnd.nextInt(2) * 4 | rnd.nextInt(2) * 8); watch(w, 19, (byte) (chance(2) ? 0 : rnd.nextInt(5))); watch(w, 20, (chance(8) ? rnd.nextInt(9) : rnd.nextInt(7)) | (chance(8) ? rnd.nextInt(7) : rnd.nextInt(5)) << 8);
+            if (((net.minecraft.entity.passive.EntityHorse) e).getHorseType() == 0) watch(w, 22, chance(8) ? rnd.nextInt(6) : rnd.nextInt(4));
+            break;
         case 64: watch(w, 20, chance(2) ? 0 : rnd.nextInt(220)); break;
         case 65: watch(w, 16, (byte) rnd.nextInt(2)); break;
         case 68: watch(w, 16, chance(3) ? 4 : 0); break;
-        case 101: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 18, (byte) rnd.nextInt(6)); break;
+        case 101: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 18, (byte) (chance(7) ? 99 : rnd.nextInt(6))); break;
         case 120: watch(w, 12, (byte) (child ? -1 : 0)); watch(w, 16, rnd.nextInt(5)); break;
         default: break;
         }
     }
+
+    /** What a mob animates by itself on the client: the table of Mc188EntityPose. */
+    static double[] before = new double[4], now = new double[4];
+    static int[] ticks = new int[2];
+    static Entity target;
+
+    static void both(Class<?> c, Object e, int i, String old, String cur, float lo, float hi) throws Exception {
+        float a = f(lo, hi), b = f(lo, hi);
+        set(c, e, old, a);
+        set(c, e, cur, b);
+        before[i] = a;
+        now[i] = b;
+    }
+
+    static void drive(EntityLivingBase e, int type) throws Exception {
+        DataWatcher w = e.getDataWatcher();
+
+        before = new double[4];
+        now = new double[4];
+        ticks = new int[2];
+        target = null;
+        switch (type) {
+        case 50: {
+            int a = chance(3) ? 0 : rnd.nextInt(31), b = chance(3) ? 0 : rnd.nextInt(31);
+            set(net.minecraft.entity.monster.EntityCreeper.class, e, "lastActiveTime", a);
+            set(net.minecraft.entity.monster.EntityCreeper.class, e, "timeSinceIgnited", b);
+            before[0] = a;
+            now[0] = b;
+            watch(w, 17, (byte) (chance(3) ? 1 : 0));
+            break;
+        }
+        case 93: both(net.minecraft.entity.passive.EntityChicken.class, e, 0, "field_70888_h", "wingRotation", 0, 40); both(net.minecraft.entity.passive.EntityChicken.class, e, 1, "field_70884_g", "destPos", 0, 1); break;
+        case 55: case 62: both(net.minecraft.entity.monster.EntitySlime.class, e, 0, "prevSquishFactor", "squishFactor", -0.5F, 1); break;
+        case 95:
+            both(net.minecraft.entity.passive.EntityWolf.class, e, 0, "headRotationCourseOld", "headRotationCourse", 0, 1);
+            both(net.minecraft.entity.passive.EntityWolf.class, e, 1, "prevTimeWolfIsShaking", "timeWolfIsShaking", 0, chance(2) ? 2 : 0.0001F);
+            set(net.minecraft.entity.passive.EntityWolf.class, e, "isWet", (ticks[0] = rnd.nextInt(2)) != 0);
+            break;
+        case 100:
+            both(net.minecraft.entity.passive.EntityHorse.class, e, 0, "prevHeadLean", "headLean", 0, 1);
+            both(net.minecraft.entity.passive.EntityHorse.class, e, 1, "prevRearingAmount", "rearingAmount", 0, 1);
+            both(net.minecraft.entity.passive.EntityHorse.class, e, 2, "prevMouthOpenness", "mouthOpenness", 0, 1);
+            if (chance(3)) { set(net.minecraft.entity.passive.EntityHorse.class, e, "prevHeadLean", 0F); before[0] = 0; }
+            ((net.minecraft.entity.passive.EntityHorse) e).field_110278_bp = ticks[0] = chance(2) ? 0 : 1 + rnd.nextInt(8);
+            break;
+        case 94:
+            both(net.minecraft.entity.passive.EntitySquid.class, e, 0, "prevSquidPitch", "squidPitch", -180, 180);
+            both(net.minecraft.entity.passive.EntitySquid.class, e, 1, "prevSquidYaw", "squidYaw", -180, 180);
+            both(net.minecraft.entity.passive.EntitySquid.class, e, 3, "lastTentacleAngle", "tentacleAngle", 0, 0.8F);
+            break;
+        case 68:
+            both(net.minecraft.entity.monster.EntityGuardian.class, e, 0, "field_175484_c", "field_175482_b", 0, 6);
+            both(net.minecraft.entity.monster.EntityGuardian.class, e, 1, "field_175486_bm", "field_175485_bl", 0, 1);
+            if (chance(2)) { set(net.minecraft.entity.monster.EntityGuardian.class, e, "field_175479_bo", ticks[0] = rnd.nextInt(81)); break; }
+            watch(w, 17, 424242);
+            set(net.minecraft.entity.monster.EntityGuardian.class, e, "field_175479_bo", ticks[0] = rnd.nextInt(81));        /* the new target started it again */
+            if (chance(4)) break;                /* it is not there */
+            target = chance(2) ? new net.minecraft.entity.passive.EntityPig(client.world) : new net.minecraft.entity.passive.EntitySquid(client.world);
+            set(net.minecraft.entity.monster.EntityGuardian.class, e, "targetedEntity", target);
+            break;
+        case 64: {
+            float[] p = {f(-40, 40), f(-40, 40)}, y = {f(-400, 400), f(-400, 400)};
+            set(net.minecraft.entity.boss.EntityWither.class, e, "field_82220_d", p);
+            set(net.minecraft.entity.boss.EntityWither.class, e, "field_82221_e", y);
+            for (int i = 0; i < 2; i++) { before[i] = now[i] = p[i]; before[2 + i] = now[2 + i] = y[i]; }
+            if (chance(2)) e.setHealth(f(1, 300));
+            break;
+        }
+        case 63: {
+            net.minecraft.entity.boss.EntityDragon d = (net.minecraft.entity.boss.EntityDragon) e;
+            float bend = chance(4) ? 0 : 12, climb = chance(4) ? 0 : 1.5F;
+            double yaw = f(-180, 180), y = f(50, 80);
+
+            both(net.minecraft.entity.boss.EntityDragon.class, e, 0, "prevAnimTime", "animTime", 0, 4);
+            d.ringBufferIndex = rnd.nextInt(64);
+            for (int i = 0; i < 64; i++) {
+                double[] step = d.ringBuffer[d.ringBufferIndex - i & 63];
+                step[0] = net.minecraft.util.MathHelper.wrapAngleTo180_double(yaw += f(-bend, bend));
+                step[1] = y += f(-climb, climb);
+            }
+            d.hurtTime = chance(3) ? 1 + rnd.nextInt(9) : 0;
+            d.deathTime = 0;
+            if (chance(3)) { d.setHealth(0); d.deathTicks = 1 + rnd.nextInt(200); }
+            if (chance(2)) {
+                target = new net.minecraft.entity.item.EntityEnderCrystal(client.world);
+                target.ticksExisted = rnd.nextInt(2000);
+                ((net.minecraft.entity.item.EntityEnderCrystal) target).innerRotation = spin(target);
+                d.healingEnderCrystal = (net.minecraft.entity.item.EntityEnderCrystal) target;
+            }
+            break;
+        }
+        case 91: set(net.minecraft.entity.passive.EntitySheep.class, e, "sheepTimer", ticks[0] = chance(2) ? 0 : rnd.nextInt(41)); if (chance(6)) e.setCustomNameTag("jeb_"); break;
+        case 99:
+            set(net.minecraft.entity.monster.EntityIronGolem.class, e, "attackTimer", ticks[0] = chance(2) ? 0 : 1 + rnd.nextInt(10));
+            set(net.minecraft.entity.monster.EntityIronGolem.class, e, "holdRoseTick", ticks[1] = chance(2) ? 0 : 1 + rnd.nextInt(400));
+            break;
+        case 101:
+            set(net.minecraft.entity.passive.EntityRabbit.class, e, "field_175535_bn", ticks[1] = chance(3) ? 0 : 10);
+            set(net.minecraft.entity.passive.EntityRabbit.class, e, "field_175540_bm", ticks[0] = rnd.nextInt(ticks[1] + 1));
+            if (chance(6)) e.setCustomNameTag(chance(2) ? "Toast" : "\u00a7cToast");
+            break;
+        default: break;
+        }
+    }
+
+    /** The client starts the turn of a crystal at random: render.m takes it from its number. */
+    static int spin(Entity e) { return e.ticksExisted + (int) ((e.getEntityId() * 0x9E3779B1L & 0xFFFFFFFFL) % 100000); }
+
+    static void player(net.minecraft.entity.player.EntityPlayer p) throws Exception {
+        String[] axis = {"X", "Y", "Z"};
+        double[] at = {p.posX, p.posY, p.posZ};
+
+        before = new double[4];
+        now = new double[4];
+        ticks = new int[2];
+        target = null;
+        for (int i = 0; i < 3; i++) {
+            before[i] = at[i] + f(-3, 3);
+            now[i] = at[i] + f(-3, 3);
+            set(net.minecraft.entity.player.EntityPlayer.class, p, "prevChasingPos" + axis[i], before[i]);
+            set(net.minecraft.entity.player.EntityPlayer.class, p, "chasingPos" + axis[i], now[i]);
+        }
+    }
+
+    /** What one player leaves in the model that all of them share, and the next would show: the place of the ears, the pose under a spectator. */
+    static void forget() throws Exception {
+        Field f = RenderManager.class.getDeclaredField("skinMap");
+
+        f.setAccessible(true);
+        for (Object o : ((Map<?, ?>) f.get(mc.getRenderManager())).values()) {
+            net.minecraft.client.model.ModelPlayer m = ((net.minecraft.client.renderer.entity.RenderPlayer) o).getMainModel();
+            Field ear = net.minecraft.client.model.ModelPlayer.class.getDeclaredField("bipedDeadmau5Head");
+
+            ear.setAccessible(true);
+            net.minecraft.client.model.ModelRenderer r = (net.minecraft.client.model.ModelRenderer) ear.get(m);
+            r.rotateAngleX = r.rotateAngleY = r.rotateAngleZ = r.rotationPointX = r.rotationPointY = r.rotationPointZ = 0;
+            m.isSneak = m.aimedBow = false;
+            m.heldItemLeft = m.heldItemRight = 0;
+        }
+    }
+
+    static String picture(ResourceLocation l) { return l == null ? "" : l.getResourcePath().replace("textures/", "").replace(".png", ""); }
 
     /** 1 + BlockBed.FACING of the bed the next entity sleeps in. */
     static int bed;
@@ -216,9 +368,58 @@ public class FrameOracle188 {
 
         e.setPosition(p[0], p[1], p[2]);
         e.lastTickPosX = e.prevPosX = q[0]; e.lastTickPosY = e.prevPosY = q[1]; e.lastTickPosZ = e.prevPosZ = q[2];
+        if (target != null) {
+            double[] d = {p[0] + f(-12, 12), p[1] + f(-6, 6), p[2] + f(-12, 12)};
+            target.setPosition(d[0], d[1], d[2]);
+            target.lastTickPosX = target.prevPosX = d[0] + f(-0.4F, 0.4F); target.lastTickPosY = target.prevPosY = d[1] + f(-0.4F, 0.4F); target.lastTickPosZ = target.prevPosZ = d[2] + f(-0.4F, 0.4F);
+        }
+        if (kind == 0) { player((net.minecraft.entity.player.EntityPlayer) e); forget(); }
+        Entity vehicle = bed > 0 || chance(4) == false ? null : chance(3) ? new net.minecraft.entity.item.EntityBoat(client.world) : new net.minecraft.entity.passive.EntityPig(client.world);
+        if (vehicle instanceof EntityLivingBase) {
+            ((EntityLivingBase) vehicle).prevRenderYawOffset = e.prevRotationYawHead + f(-150, 150);
+            ((EntityLivingBase) vehicle).renderYawOffset = ((EntityLivingBase) vehicle).prevRenderYawOffset + f(-30, 30);
+        }
+        e.ridingEntity = vehicle;
+        e.riddenByEntity = chance(4) ? new net.minecraft.entity.passive.EntityPig(client.world) : null;
+        client.world.getWorldInfo().setWorldTotalTime(rnd.nextInt(chance(2) ? 1000 : 100000000));
         if (inWorld) place(e);
+        boolean watcher = e instanceof AbstractClientPlayer && ((AbstractClientPlayer) e).isSpectator();
+        String skin = e instanceof AbstractClientPlayer ? picture(((AbstractClientPlayer) e).getLocationSkin()) : "", cape = e instanceof AbstractClientPlayer ? picture(((AbstractClientPlayer) e).getLocationCape()) : "";
+        boolean ears = e instanceof AbstractClientPlayer && e.getName().equals("deadmau5") && ((AbstractClientPlayer) e).hasSkin();
         out.writeInt(1);
         out.writeUTF(label);
+        out.writeUTF(skin);
+        out.writeUTF(cape);
+        out.writeUTF(e.hasCustomName() ? e.getCustomNameTag() : "");
+        for (double v : before) out.writeDouble(v);
+        for (double v : now) out.writeDouble(v);
+        for (int v : ticks) out.writeInt(v);
+        float[] stride = new float[4];
+        if (kind == 0 && chance(2)) {
+            net.minecraft.entity.player.EntityPlayer who = (net.minecraft.entity.player.EntityPlayer) e;
+            who.prevDistanceWalkedModified = stride[0] = f(0, 300);
+            who.distanceWalkedModified = stride[1] = stride[0] + f(0, 0.3F);
+            who.prevCameraYaw = stride[2] = f(0, 0.1F);
+            who.cameraYaw = stride[3] = f(0, 0.1F);
+        }
+        for (float v : stride) out.writeFloat(v);
+        out.writeFloat(e.getMaxHealth());
+        out.writeFloat(type == 95 && kind == 1 ? e.getDataWatcher().getWatchableObjectFloat(18) : 0);
+        out.writeLong(client.world.getTotalWorldTime());
+        out.writeByte((target != null ? 1 : 0) | (vehicle != null ? 2 : 0) | (vehicle instanceof EntityLivingBase ? 4 : 0) | (watcher ? 8 : 0) | (ears ? 16 : 0) | (e.riddenByEntity != null ? 32 : 0));
+        {
+            Entity a = target != null ? target : e;
+            EntityLivingBase v = vehicle instanceof EntityLivingBase ? (EntityLivingBase) vehicle : e;
+            out.writeInt(a.getEntityId());
+            for (double d : new double[] {a.posX, a.posY, a.posZ, a.prevPosX, a.prevPosY, a.prevPosZ}) out.writeDouble(d);
+            out.writeFloat(a.height);
+            out.writeFloat(a.getEyeHeight());
+            out.writeInt(a.ticksExisted);
+            out.writeFloat(v.prevRenderYawOffset);
+            out.writeFloat(v.renderYawOffset);
+            for (int i = 0; i < 32; i++) for (int k = 0; k < 2; k++)
+                out.writeDouble(type == 63 && kind == 1 ? ((net.minecraft.entity.boss.EntityDragon) e).ringBuffer[((net.minecraft.entity.boss.EntityDragon) e).ringBufferIndex - i & 63][k] : 0);
+        }
         out.writeInt(e.getEntityId());
         out.writeInt(kind);
         out.writeInt(type);
@@ -231,7 +432,7 @@ public class FrameOracle188 {
         out.writeByte(slim ? 1 : 0);
         out.writeInt(e.ticksExisted);
         out.writeInt(e.hurtTime);
-        out.writeInt(e.deathTime);
+        out.writeInt(type == 63 && kind == 1 ? ((net.minecraft.entity.boss.EntityDragon) e).deathTicks : e.deathTime);
         out.writeInt(bed);
         out.writeFloat(e.getHealth());
         for (DataWatcher.WatchableObject o : e.getDataWatcher().getAllWatched()) {
@@ -250,6 +451,7 @@ public class FrameOracle188 {
             out.writeFloat(a == null ? 0 : a.getZ());
         }
         for (int i = 0; i < 5; i++) stack(e.getEquipmentInSlot(i));
+        out.writeFloat(e.getBrightness(t));
         start();
         if (inWorld) mc.getRenderManager().renderEntityStatic(e, t, false);
         else ((Render<Entity>) (Render) r).doRender(e, q[0] + (p[0] - q[0]) * t, q[1] + (p[1] - q[1]) * t, q[2] + (p[2] - q[2]) * t, e.prevRotationYaw + (e.rotationYaw - e.prevRotationYaw) * t, t);
@@ -380,7 +582,7 @@ public class FrameOracle188 {
             }
             break;
         case 50: e = new net.minecraft.entity.item.EntityTNTPrimed(w, x, y, z, null); age = rnd.nextInt(80); ((net.minecraft.entity.item.EntityTNTPrimed) e).fuse = 80 - age; break;
-        case 51: e = new net.minecraft.entity.item.EntityEnderCrystal(w); age = rnd.nextInt(500); ((net.minecraft.entity.item.EntityEnderCrystal) e).innerRotation = age; break;
+        case 51: e = new net.minecraft.entity.item.EntityEnderCrystal(w); age = rnd.nextInt(500); e.ticksExisted = age; ((net.minecraft.entity.item.EntityEnderCrystal) e).innerRotation = spin(e); break;
         case 60: e = new net.minecraft.entity.projectile.EntityArrow(w); break;
         case 61: e = new net.minecraft.entity.projectile.EntitySnowball(w); break;
         case 62: e = new net.minecraft.entity.projectile.EntityEgg(w); break;
@@ -598,6 +800,7 @@ public class FrameOracle188 {
         watch(e.getDataWatcher(), 0, (byte) flags);
         if (mob != null) {
             if (named) e.setCustomNameTag(NAMES[rnd.nextInt(NAMES.length)]);
+            named = e.hasCustomName();
             e.setAlwaysRenderNameTag(always);
             tagged = named;
             if (chance(2)) {
@@ -676,27 +879,33 @@ public class FrameOracle188 {
             renderers(textures, items);
             pose(e);
             mood(e, type);
-            if (type == 68) {
-                set(net.minecraft.entity.monster.EntityGuardian.class, e, "field_175482_b", 0F);
-                set(net.minecraft.entity.monster.EntityGuardian.class, e, "field_175484_c", 0F);
-                set(net.minecraft.entity.monster.EntityGuardian.class, e, "field_175485_bl", 1F);
-                set(net.minecraft.entity.monster.EntityGuardian.class, e, "field_175486_bm", 1F);
-            }
+            drive(e, type);
             if (type == 51 || type == 54 || type == 57) wear(e);
             if (type == 54 && chance(4)) watch(e.getDataWatcher(), 14, (byte) 1);
             if (type == 66 && chance(2)) e.setCurrentItemOrArmor(0, item(chance(2) ? 373 : 331, 0, 1));
-            if (type == 63) {
-                e.hurtTime = 0;
-                e.prevRotationYaw = e.rotationYaw;
-                for (double[] step : ((net.minecraft.entity.boss.EntityDragon) e).ringBuffer) step[0] = e.rotationYaw;
-            }
             try { entity(EntityList.getEntityString(e), 1, type, e, false, 0); }
             catch (Throwable t) { throw new IllegalStateException("mob " + type, t); }
         }
         for (int i = 0; i < cases * 8; i++) {
             UUID id = new UUID(rnd.nextLong(), rnd.nextLong());
-            EntityOtherPlayerMP p = new EntityOtherPlayerMP(client.world, new GameProfile(id, "p" + i));
+            GameProfile who = new GameProfile(id, chance(6) ? "deadmau5" : "p" + i);
+            EntityOtherPlayerMP p = new EntityOtherPlayerMP(client.world, who);
             int use = 0;
+
+            if (chance(2)) {
+                /* in the list of the players: a skin, a cape, a game mode */
+                net.minecraft.client.network.NetworkPlayerInfo info = new net.minecraft.client.network.NetworkPlayerInfo(who);
+                set(net.minecraft.client.network.NetworkPlayerInfo.class, info, "playerTexturesLoaded", true);
+                if (chance(2)) set(net.minecraft.client.network.NetworkPlayerInfo.class, info, "locationSkin", new ResourceLocation("textures/entity/zombie/zombie.png"));
+                if (chance(2)) set(net.minecraft.client.network.NetworkPlayerInfo.class, info, "locationCape", new ResourceLocation("textures/entity/creeper/creeper.png"));
+                set(net.minecraft.client.network.NetworkPlayerInfo.class, info, "gameType", chance(6) ? net.minecraft.world.WorldSettings.GameType.SPECTATOR : net.minecraft.world.WorldSettings.GameType.SURVIVAL);
+                Field f = net.minecraft.client.network.NetHandlerPlayClient.class.getDeclaredField("playerInfoMap");
+                f.setAccessible(true);
+                @SuppressWarnings("unchecked") Map<UUID, net.minecraft.client.network.NetworkPlayerInfo> all = (Map<UUID, net.minecraft.client.network.NetworkPlayerInfo>) f.get(client.net);
+                all.put(id, info);
+            }
+            p.setEntityId(1000 + rnd.nextInt(100000));
+            if (chance(5)) p.getDataWatcher().updateObject(9, (byte) (1 + rnd.nextInt(5)));
 
             pose(p);
             wear(p);
@@ -720,6 +929,7 @@ public class FrameOracle188 {
             net.minecraft.entity.item.EntityArmorStand a = new net.minecraft.entity.item.EntityArmorStand(client.world);
 
             pose(a);
+            drive(a, -1);
             a.hurtTime = a.deathTime = 0;
             wear(a);
             a.getDataWatcher().updateObject(10, (byte) (rnd.nextInt(16) & ~2));
