@@ -124115,10 +124115,73 @@ static const uint8_t mc47_light[256][3] = {
     [182] = {255, 0, MC47_TILE_NONE}, /* stone_slab2 */
 };
 
-/* Bit n of word n / 32: biome n is registered. */
-static const uint32_t mc47_biomes[8] = {
-    0xffffffffU, 0x000000ffU, 0x00000000U, 0x00000000U,
-    0x78a0107eU, 0x000000ffU, 0x00000000U, 0x00000000U
+/* By biome id: whether it is registered, BiomeGenBase.canSpawnLightningBolt (it
+ * rains there) and BiomeGenBase.temperature. */
+static const struct {
+    bool known, rain;
+    float temperature;
+} mc47_biomes[256] = {
+    [0] = {true, true, 0.5F}, /* Ocean */
+    [1] = {true, true, 0.8F}, /* Plains */
+    [2] = {true, false, 2.0F}, /* Desert */
+    [3] = {true, true, 0.2F}, /* Extreme Hills */
+    [4] = {true, true, 0.7F}, /* Forest */
+    [5] = {true, true, 0.25F}, /* Taiga */
+    [6] = {true, true, 0.8F}, /* Swampland */
+    [7] = {true, true, 0.5F}, /* River */
+    [8] = {true, false, 2.0F}, /* Hell */
+    [9] = {true, false, 0.5F}, /* The End */
+    [10] = {true, false, 0.0F}, /* FrozenOcean */
+    [11] = {true, false, 0.0F}, /* FrozenRiver */
+    [12] = {true, false, 0.0F}, /* Ice Plains */
+    [13] = {true, false, 0.0F}, /* Ice Mountains */
+    [14] = {true, true, 0.9F}, /* MushroomIsland */
+    [15] = {true, true, 0.9F}, /* MushroomIslandShore */
+    [16] = {true, true, 0.8F}, /* Beach */
+    [17] = {true, false, 2.0F}, /* DesertHills */
+    [18] = {true, true, 0.7F}, /* ForestHills */
+    [19] = {true, true, 0.25F}, /* TaigaHills */
+    [20] = {true, true, 0.2F}, /* Extreme Hills Edge */
+    [21] = {true, true, 0.95F}, /* Jungle */
+    [22] = {true, true, 0.95F}, /* JungleHills */
+    [23] = {true, true, 0.95F}, /* JungleEdge */
+    [24] = {true, true, 0.5F}, /* Deep Ocean */
+    [25] = {true, true, 0.2F}, /* Stone Beach */
+    [26] = {true, false, 0.05F}, /* Cold Beach */
+    [27] = {true, true, 0.6F}, /* Birch Forest */
+    [28] = {true, true, 0.6F}, /* Birch Forest Hills */
+    [29] = {true, true, 0.7F}, /* Roofed Forest */
+    [30] = {true, false, -0.5F}, /* Cold Taiga */
+    [31] = {true, false, -0.5F}, /* Cold Taiga Hills */
+    [32] = {true, true, 0.3F}, /* Mega Taiga */
+    [33] = {true, true, 0.3F}, /* Mega Taiga Hills */
+    [34] = {true, true, 0.2F}, /* Extreme Hills+ */
+    [35] = {true, false, 1.2F}, /* Savanna */
+    [36] = {true, false, 1.0F}, /* Savanna Plateau */
+    [37] = {true, false, 2.0F}, /* Mesa */
+    [38] = {true, false, 2.0F}, /* Mesa Plateau F */
+    [39] = {true, false, 2.0F}, /* Mesa Plateau */
+    [129] = {true, true, 0.8F}, /* Sunflower Plains */
+    [130] = {true, false, 2.0F}, /* Desert M */
+    [131] = {true, true, 0.2F}, /* Extreme Hills M */
+    [132] = {true, true, 0.7F}, /* Flower Forest */
+    [133] = {true, true, 0.25F}, /* Taiga M */
+    [134] = {true, true, 0.8F}, /* Swampland M */
+    [140] = {true, false, 0.0F}, /* Ice Plains Spikes */
+    [149] = {true, true, 0.95F}, /* Jungle M */
+    [151] = {true, true, 0.95F}, /* JungleEdge M */
+    [155] = {true, true, 0.6F}, /* Birch Forest M */
+    [156] = {true, true, 0.6F}, /* Birch Forest Hills M */
+    [157] = {true, true, 0.7F}, /* Roofed Forest M */
+    [158] = {true, false, -0.5F}, /* Cold Taiga M */
+    [160] = {true, true, 0.25F}, /* Mega Spruce Taiga */
+    [161] = {true, true, 0.25F}, /* Redwood Taiga Hills M */
+    [162] = {true, true, 0.2F}, /* Extreme Hills+ M */
+    [163] = {true, false, 1.1F}, /* Savanna M */
+    [164] = {true, false, 1.0F}, /* Savanna Plateau M */
+    [165] = {true, false, 2.0F}, /* Mesa (Bryce) */
+    [166] = {true, false, 2.0F}, /* Mesa Plateau F M */
+    [167] = {true, false, 2.0F}, /* Mesa Plateau M */
 };
 /* ===== MEDIUM GENERATED-47-LIGHT END ===== */
 
@@ -126225,6 +126288,7 @@ struct Mc188World {
     int64_t age, time;
     bool no_daylight_cycle;
     float rain, thunder; /* never interpolated: WorldClient.updateWeather is empty */
+    uint8_t temperature_noise[256]; /* BiomeGenBase.temperatureNoise */
     int32_t spawn_x, spawn_y, spawn_z;
     int64_t random; /* World.rand */
     int32_t view_distance;
@@ -128140,15 +128204,14 @@ static void mc47_player_sway(Mc188Player *p)
 }
 
 /* EntityPlayer.onUpdate: the point the cape follows */
-static void mc47_player_cape(Mc188Player *p)
+static void mc47_cape_follow(const Mc47Entity *e, double prev_cape[3], double cape[3])
 {
-    const double at[3] = {p->entity.x, p->entity.y, p->entity.z};
-    Mc47Figure *f = &p->figure;
+    const double at[3] = {e->x, e->y, e->z};
     for (int i = 0; i < 3; i++) {
-        const double gap = at[i] - f->cape[i];
-        f->prev_cape[i] = f->cape[i];
-        if (gap > 10.0 || gap < -10.0) f->prev_cape[i] = f->cape[i] = at[i];
-        f->cape[i] += gap * 0.25;
+        const double gap = at[i] - cape[i];
+        prev_cape[i] = cape[i];
+        if (gap > 10.0 || gap < -10.0) prev_cape[i] = cape[i] = at[i];
+        cape[i] += gap * 0.25;
     }
 }
 
@@ -128564,7 +128627,7 @@ static void mc47_player_tick(Mc188Player *p, const Mc188Input *input)
     f->body_yaw = mc47_turned_body(f->body_yaw, e->yaw, target);
     f->prev_body_yaw = mc47_near_angle(f->prev_body_yaw, f->body_yaw);
     p->prev_head_yaw = mc47_near_angle(p->prev_head_yaw, p->head_yaw);
-    mc47_player_cape(p);
+    mc47_cape_follow(&p->entity, p->figure.prev_cape, p->figure.cape);
 
     const double x = mc47_clamp(e->x, -2.9999999E7, 2.9999999E7);
     const double z = mc47_clamp(e->z, -2.9999999E7, 2.9999999E7);
@@ -128625,6 +128688,10 @@ static void mc47_default_player(Mc188Player *p);
 static void mc47_default_metadata(Mc188Player *p);
 static void mc47_remove_effect(Mc188Player *p, int32_t id);
 
+/* new NoiseGeneratorSimplex(new Random(seed)), which BiomeGenBase seeds with 1234;
+ * the second half of its permutation repeats the first. */
+static void mc47_noise_init(uint8_t perm[256], int64_t seed);
+
 Mc188World *mc188_world_create(McError *error)
 {
     mc_error_clear(error);
@@ -128644,6 +128711,7 @@ Mc188World *mc188_world_create(McError *error)
     }
     w->difficulty = 2;
     mc47_level_init(w);
+    mc47_noise_init(w->temperature_noise, 1234);
     for (int32_t id = 0; id < 256; id++) {
         for (int i = 0; i < 6; i++) w->bounds[id][i] = (double)mc47_blocks[id].bounds[i];
     }
@@ -128689,6 +128757,15 @@ bool mc188_world_set_chunk_loaded(Mc188World *world, int32_t chunk_x,
     if (world == NULL) return mc47_fail(error, MC_ERROR_INVALID_ARGUMENT);
     return mc47_set_chunk_loaded(world, chunk_x, chunk_z, loaded)
         || mc47_fail(error, MC_ERROR_OUT_OF_MEMORY);
+}
+
+bool mc188_world_set_chunk_biomes(Mc188World *world, int32_t chunk_x,
+    int32_t chunk_z, const uint8_t biomes[256])
+{
+    Mc47Chunk *c = world == NULL || biomes == NULL ? NULL : mc47_find_chunk(world, chunk_x, chunk_z);
+    if (c == NULL) return false;
+    memcpy(c->biomes, biomes, sizeof(c->biomes));
+    return true;
 }
 
 void mc188_world_set_border(Mc188World *world, double center_x,
@@ -130550,7 +130627,7 @@ int32_t mc188_world_biome(const Mc188World *world, int32_t x, int32_t z)
     const Mc47Chunk *c = mc47_read_chunk(world, x >> 4, z >> 4);
     const int32_t biome = c == NULL ? 255 : c->biomes[(z & 15) << 4 | (x & 15)];
     if (biome == 255) return unknown;
-    return (mc47_biomes[biome >> 5] >> (biome & 31) & 1U) != 0U ? biome : plains;
+    return mc47_biomes[biome].known ? biome : plains;
 }
 
 uint64_t mc188_world_section_revision(const Mc188World *world, int32_t section_x,
@@ -131600,7 +131677,13 @@ struct Mc47Ent {
     double accel_x, accel_y, accel_z;
     bool boat_driven;    /* !EntityBoat.isBoatEmpty */
     double boat_speed;   /* EntityBoat.speedMultiplier */
-    float rear, prev_rear;
+    float pose[2][4];    /* Mc188EntityPose: before and after the last tick */
+    int32_t pose_ticks[2];
+    float drive[2];      /* what moves them, per class */
+    bool landed;         /* EntitySlime.wasOnGround */
+    bool wet, shaking;   /* EntityWolf.isWet, isShaking */
+    int32_t gallop;      /* EntityHorse.gallopTime */
+    double cape[3], prev_cape[3]; /* EntityPlayer.chasingPosX..Z */
     bool marker;         /* EntityArmorStand.field_181028_bj */
     int32_t orb_color, orb_target_color;
     int32_t hang_x, hang_y, hang_z, hang_side; /* side -1 without a facing */
@@ -132719,7 +132802,8 @@ static bool mc47_attack(Mc188World *w, Mc47Entity *e, Mc47Hurt hurt, float amoun
 
 /* fall of the class: it goes on to the rider. On the client all that shows is an
  * enderman that teleports, or an item on a horse. Entities that ride each other
- * overflow the stack of the vanilla client; here their fall ends after left. */
+ * overflow the stack of the vanilla client; here their fall ends after left. A
+ * creeper swells when it lands. */
 static void mc47_fall(Mc188World *w, Mc47Entity *e, float distance, float multiplier, size_t left)
 {
     Mc47Entity *rider = e->rider;
@@ -132747,12 +132831,17 @@ static void mc47_fall(Mc188World *w, Mc47Entity *e, float distance, float multip
     if ((distance - 3.0F - less) * multiplier > 0.0F) {
         (void)mc47_attack(w, e, MC47_HURT_FALL, 1.0F, NULL);
     }
+    if (e->type == MC47_E_CREEPER) { /* timeSinceIgnited */
+        float *lit = &mc47_ent(e)->pose[1][0];
+        *lit = (float)mc777_java_f2i(*lit + distance * 1.5F);
+        if (*lit > 25.0F) *lit = 25.0F;
+    }
 }
 
 /* Block.onFallenUpon of the block an entity lands on */
 static void mc47_fallen_upon(Mc188World *w, Mc47Entity *e, int32_t below)
 {
-    if (e->rider == NULL || !(e->fall_distance > 0.0F)) return;
+    if ((e->rider == NULL && e->type != MC47_E_CREEPER) || !(e->fall_distance > 0.0F)) return;
     if (below >> 4 == MC47_ID_FARMLAND && !mc47_is_living(e)) return;
     const bool sneaking = e->player != NULL ? e->sneaking : mc47_flag(mc47_ent(e), 1);
     mc47_fall(w, e, e->fall_distance, below >> 4 == MC47_ID_SLIME && !sneaking ? 0.0F : 1.0F,
@@ -133048,6 +133137,82 @@ static void mc47_entity_boxes(Mc188World *w, Mc47Entity *e, const Mc188Aabb *mas
     }
 }
 
+/* NoiseGeneratorSimplex.func_151605_a over the permutation of mc47_noise_init */
+static double mc47_noise(const uint8_t perm[256], double x, double z)
+{
+    static const int8_t slopes[12][2] = {{1, 1}, {-1, 1}, {1, -1}, {-1, -1}, {1, 0}, {-1, 0},
+        {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {0, 1}, {0, -1}};
+    const double root = 1.7320508075688772, unskew = (3.0 - root) / 6.0; /* sqrt(3) */
+    const double skew = (x + z) * (0.5 * (root - 1.0));
+    const double a = x + skew, b = z + skew;
+    const int32_t i = a > 0.0 ? (int32_t)a : (int32_t)a - 1;
+    const int32_t j = b > 0.0 ? (int32_t)b : (int32_t)b - 1;
+    const double back = (double)(i + j) * unskew;
+    double dx[3], dz[3], sum = 0.0;
+    dx[0] = x - ((double)i - back);
+    dz[0] = z - ((double)j - back);
+    const int32_t along = dx[0] > dz[0];
+    dx[1] = dx[0] - (double)along + unskew;
+    dz[1] = dz[0] - (double)(1 - along) + unskew;
+    dx[2] = dx[0] - 1.0 + 2.0 * unskew;
+    dz[2] = dz[0] - 1.0 + 2.0 * unskew;
+    const int32_t step[3][2] = {{0, 0}, {along, 1 - along}, {1, 1}};
+    for (int k = 0; k < 3; k++) {
+        double reach = 0.5 - dx[k] * dx[k] - dz[k] * dz[k];
+        if (reach < 0.0) continue;
+        const int8_t *slope = slopes[perm[(i + step[k][0] + perm[(j + step[k][1]) & 255]) & 255] % 12];
+        reach *= reach;
+        sum += reach * reach * ((double)slope[0] * dx[k] + (double)slope[1] * dz[k]);
+    }
+    return 70.0 * sum;
+}
+
+/* BiomeGenBase.getFloatTemperature */
+static float mc47_temperature(const Mc188World *w, int32_t biome, int32_t x, int32_t y, int32_t z)
+{
+    const float base = mc47_biomes[biome].temperature;
+    if (y <= 64) return base;
+    const float noise = (float)(mc47_noise(w->temperature_noise, (double)x * 1.0 / 8.0,
+        (double)z * 1.0 / 8.0) * 4.0);
+    return base - (noise + (float)y - 64.0F) * 0.05F / 30.0F;
+}
+
+/* Material.blocksMovement or isLiquid */
+static bool mc47_stops_rain(int32_t state)
+{
+    switch (mc47_material(state)) {
+    case MC47_MAT_AIR: case MC47_MAT_FIRE: case MC47_MAT_PORTAL: case MC47_MAT_PLANTS:
+    case MC47_MAT_VINE: case MC47_MAT_CIRCUITS: case MC47_MAT_CARPET: case MC47_MAT_SNOW:
+    case MC47_MAT_WEB: return false;
+    default: return true;
+    }
+}
+
+/* World.canLightningStrike: it rains on this block */
+static bool mc47_rained_on(const Mc188World *w, double px, double py, double pz)
+{
+    if (!((double)w->rain > 0.2)) return false;
+    const int32_t x = mc47_floor(px), y = mc47_floor(py), z = mc47_floor(pz);
+    const Mc47Chunk *c = mc47_inside_world(x, z) ? mc47_read_chunk(w, x >> 4, z >> 4) : NULL;
+    if (c == NULL || c->empty || y < 0) return false;
+    if (w->lit && y < c->height[(z & 15) << 4 | (x & 15)]) return false; /* canSeeSky */
+    /* Chunk.getPrecipitationHeight; without light no heights are kept */
+    for (int32_t above = mc47_chunk_top(c) - 1; above >= y && above >= 0; above--) {
+        const int32_t state = mc47_chunk_state(c, x & 15, above, z & 15);
+        if (above > 0 && mc47_stops_rain(state)) return false;
+        if (!w->lit && mc47_opacity(state) > 0) return false;
+    }
+    const int32_t biome = mc188_world_biome(w, x, z);
+    return mc47_biomes[biome].rain && mc47_temperature(w, biome, x, y, z) > 0.15F;
+}
+
+/* Entity.isWet */
+static bool mc47_is_wet(const Mc188World *w, const Mc47Entity *e)
+{
+    return e->in_water || mc47_rained_on(w, e->x, e->y, e->z)
+        || mc47_rained_on(w, e->x, e->y + (double)e->height, e->z);
+}
+
 /* The end of Entity.moveEntity for everything but the local player. */
 static void mc47_entity_moved(Mc188World *w, Mc47Entity *e, const Mc47Moved *m)
 {
@@ -133103,11 +133268,20 @@ static void mc47_entity_moved(Mc188World *w, Mc47Entity *e, const Mc47Moved *m)
                 (void)mc47_random_float(&n->rand);
                 (void)mc47_random_float(&n->rand);
             }
+            if (e->type == MC47_E_HORSE && e->rider != NULL
+                && mc47_material(m->below) != MC47_MAT_WATER
+                && mc47_material(m->below) != MC47_MAT_LAVA) {
+                const int32_t breed = mc47_watch_int(n, 19); /* a horse breathes */
+                if (breed != 1 && breed != 2 && ++n->gallop > 5 && n->gallop % 3 == 0
+                    && breed == 0) {
+                    (void)mc47_random_int(&n->rand, 10);
+                }
+            }
         }
     }
     mc47_ent_block_collisions(w, n);
 
-    const bool wet = e->in_water;
+    const bool wet = mc47_is_wet(w, e);
     const int32_t resistance = e->type == MC47_E_PLAYER ? -20 : -1; /* -fireResistance */
     const Mc188Aabb inner = mc47_aabb_contract(e->box, 0.001, 0.001, 0.001);
     if (mc47_fire_in_box(w, &inner)) {
@@ -133309,6 +133483,20 @@ static int32_t mc47_talk_interval(const Mc47Ent *n)
     }
 }
 
+static void mc47_noise_init(uint8_t perm[256], int64_t seed)
+{
+    Mc47Random random;
+    mc47_random_seed(&random, seed);
+    for (int i = 0; i < 3; i++) (void)mc47_random_double(&random); /* offsets only the generator of terrain reads */
+    for (int i = 0; i < 256; i++) perm[i] = (uint8_t)i;
+    for (int i = 0; i < 256; i++) {
+        const int32_t k = mc47_random_int(&random, 256 - i) + i;
+        const uint8_t old = perm[i];
+        perm[i] = perm[k];
+        perm[k] = old;
+    }
+}
+
 /* EntityLivingBase.onEntityUpdate, with EntityLiving's and EntityWaterMob's */
 static void mc47_living_base_update(Mc188World *w, Mc47Ent *n)
 {
@@ -133363,8 +133551,9 @@ static void mc47_living_base_update(Mc188World *w, Mc47Ent *n)
     if (mc47_is(n, MC47_T_MOB) && mc47_entity_alive(e)
         && mc47_random_int(&n->rand, 1000) < n->living_sound_time++) {
         n->living_sound_time = -mc47_talk_interval(n);
+        if (e->type == MC47_E_HORSE) (void)mc47_random_int(&n->rand, 10); /* it would rear */
         if (e->type == MC47_E_GUARDIAN || e->type == MC47_E_ENDERMAN
-            || e->type == MC47_E_DRAGON) { /* its sound's pitch */
+            || e->type == MC47_E_DRAGON || e->type == MC47_E_HORSE) { /* its sound's pitch */
             (void)mc47_random_float(&n->rand);
             (void)mc47_random_float(&n->rand);
         }
@@ -133423,8 +133612,18 @@ static void mc47_guardian_update(Mc188World *w, Mc47Ent *n)
     Mc47Entity *e = &n->e;
     Mc47Random *rand = &n->rand;
     const bool moving = (mc47_watch_int(n, 16) & 2) != 0;
-    if (!e->in_water) (void)mc47_random_float(rand); /* the tail */
-    else if (moving) for (int i = 0; i < 6; i++) (void)mc47_random_double(rand);
+    float *tail = &n->pose[1][0], *spikes = &n->pose[1][1], *speed = &n->drive[0];
+    n->pose[0][0] = *tail;
+    if (!e->in_water) *speed = 2.0F;
+    else if (!moving) *speed += (0.125F - *speed) * 0.2F;
+    else if (*speed < 0.5F) *speed = 4.0F;
+    else *speed += (0.5F - *speed) * 0.1F;
+    *tail += *speed;
+    n->pose[0][1] = *spikes;
+    if (!e->in_water) *spikes = mc47_random_float(rand);
+    else if (moving) *spikes += (0.0F - *spikes) * 0.25F;
+    else *spikes += (1.0F - *spikes) * 0.06F;
+    if (e->in_water && moving) for (int i = 0; i < 6; i++) (void)mc47_random_double(rand);
     if (mc47_watch_int(n, 17) != 0) {
         const int32_t duration = (mc47_watch_int(n, 16) & 4) != 0 ? 60 : 80;
         if (n->age < duration) n->age++;
@@ -133515,6 +133714,80 @@ static void mc47_living_move(Mc188World *w, Mc47Ent *n)
     mc47_update_limbs(n);
 }
 
+/* EntityChicken.onLivingUpdate: pose 0 is wingRotation, 1 destPos */
+static void mc47_chicken_flap(Mc47Ent *n)
+{
+    Mc47Entity *e = &n->e;
+    float *turn = &n->pose[1][0], *spread = &n->pose[1][1], *speed = &n->drive[0];
+    n->pose[0][0] = *turn;
+    n->pose[0][1] = *spread;
+    *spread = (float)((double)*spread + (double)(e->on_ground ? -1 : 4) * 0.3);
+    *spread = *spread < 0.0F ? 0.0F : *spread > 1.0F ? 1.0F : *spread;
+    if (!e->on_ground && *speed < 1.0F) *speed = 1.0F;
+    *speed = (float)((double)*speed * 0.9);
+    if (!e->on_ground && e->motion_y < 0.0) e->motion_y *= 0.6;
+    *turn += *speed * 2.0F;
+}
+
+/* EntitySquid.onLivingUpdate: pose 0 is squidPitch, 1 squidYaw, 2 squidRotation,
+ * 3 tentacleAngle; drive 0 rotationVelocity, 1 field_70871_bB */
+static void mc47_squid_swim(Mc47Ent *n)
+{
+    Mc47Entity *e = &n->e;
+    float *pose = n->pose[1], *spin = &n->drive[1];
+    memcpy(n->pose[0], pose, sizeof(n->pose[0]));
+    pose[2] += n->drive[0];
+    /* the server says when the next stroke begins */
+    if ((double)pose[2] > MC47_PI * 2.0) pose[2] = (float)(MC47_PI * 2.0);
+    if (!e->in_water) {
+        pose[3] = mc777_java_absf(mc47_sin(pose[2])) * MC47_PI_F * 0.25F;
+        pose[0] = (float)((double)pose[0] + (double)(-90.0F - pose[0]) * 0.02);
+        return;
+    }
+    if (pose[2] < MC47_PI_F) {
+        const float stroke = pose[2] / MC47_PI_F;
+        pose[3] = mc47_sin(stroke * stroke * MC47_PI_F) * MC47_PI_F * 0.25F;
+        if ((double)stroke > 0.75) *spin = 1.0F;
+        else *spin *= 0.8F;
+    } else {
+        pose[3] = 0.0F;
+        *spin *= 0.99F;
+    }
+    const float flat = mc47_sqrt(e->motion_x * e->motion_x + e->motion_z * e->motion_z);
+    n->body_yaw += (-(float)mc777_mth_atan2(e->motion_x, e->motion_z) * 180.0F / MC47_PI_F
+        - n->body_yaw) * 0.1F;
+    e->yaw = n->body_yaw;
+    pose[1] = (float)((double)pose[1] + MC47_PI * (double)*spin * 1.5);
+    pose[0] += (-(float)mc777_mth_atan2((double)flat, e->motion_y) * 180.0F / MC47_PI_F
+        - pose[0]) * 0.1F;
+}
+
+/* EntityWither.onLivingUpdate: pose 0 and 1 are the pitch of the heads on its
+ * right and left, 2 and 3 their yaw */
+static void mc47_wither_heads(Mc188World *w, Mc47Ent *n)
+{
+    const Mc47Entity *e = &n->e;
+    memcpy(n->pose[0], n->pose[1], sizeof(n->pose[0]));
+    for (int i = 0; i < 2; i++) {
+        float *pitch = &n->pose[1][i], *yaw = &n->pose[1][2 + i];
+        const int32_t id = mc47_watch_int(n, 18 + i);
+        const Mc47Entity *t = id > 0 ? mc47_entity_by_id(w, id) : NULL;
+        if (t == NULL) {
+            *yaw = mc47_turn_toward(*yaw, n->body_yaw, 10.0F);
+            continue;
+        }
+        const float side = (n->body_yaw + (float)(180 * i)) / 180.0F * MC47_PI_F;
+        const double dx = t->x - (e->x + (double)mc47_cos(side) * 1.3);
+        const double dy = t->y + (double)mc47_eye_height(t) - (e->y + 2.2);
+        const double dz = t->z - (e->z + (double)mc47_sin(side) * 1.3);
+        const double flat = (double)mc47_sqrt(dx * dx + dz * dz);
+        *pitch = mc47_turn_toward(*pitch, (float)-(mc777_mth_atan2(dy, flat) * 180.0
+            / (double)MC47_PI_F), 40.0F);
+        *yaw = mc47_turn_toward(*yaw, (float)(mc777_mth_atan2(dz, dx) * 180.0
+            / (double)MC47_PI_F) - 90.0F, 10.0F);
+    }
+}
+
 /* EntityLivingBase.onLivingUpdate and what the classes add to it */
 static void mc47_living_update_ent(Mc188World *w, Mc47Ent *n)
 {
@@ -133539,6 +133812,12 @@ static void mc47_living_update_ent(Mc188World *w, Mc47Ent *n)
     case MC47_E_ENDERMAN: /* particles; an arrow reads the same Random to teleport it */
         for (int i = 0; i < 2 * 6; i++) (void)mc47_random_double(&n->rand);
         break;
+    case MC47_E_SHEEP: /* the grass it eats */
+        if (n->pose_ticks[0] > 0) n->pose_ticks[0]--;
+        break;
+    case MC47_E_HORSE: /* moveTail */
+        if (mc47_random_int(&n->rand, 200) == 0) n->pose_ticks[0] = 1;
+        break;
     default:
         break;
     }
@@ -133557,11 +133836,18 @@ static void mc47_living_update_ent(Mc188World *w, Mc47Ent *n)
     mc47_living_move(w, n);
 
     if (mc47_is(n, MC47_T_AGEABLE)) mc47_animal_update(n);
-    if (e->type == MC47_E_CHICKEN && !e->on_ground && e->motion_y < 0.0) e->motion_y *= 0.6;
-    if (e->type == MC47_E_SQUID && e->in_water) {
-        n->body_yaw += (-(float)mc777_mth_atan2(e->motion_x, e->motion_z) * 180.0F / MC47_PI_F
-            - n->body_yaw) * 0.1F;
-        e->yaw = n->body_yaw;
+    switch (e->type) {
+    case MC47_E_CHICKEN: mc47_chicken_flap(n); break;
+    case MC47_E_SQUID: mc47_squid_swim(n); break;
+    case MC47_E_WITHER: mc47_wither_heads(w, n); break;
+    case MC47_E_IRON_GOLEM: /* its blow, the rose it holds out */
+        for (int i = 0; i < 2; i++) if (n->pose_ticks[i] > 0) n->pose_ticks[i]--;
+        break;
+    case MC47_E_RABBIT: /* its jump */
+        if (n->pose_ticks[0] != n->pose_ticks[1]) n->pose_ticks[0]++;
+        else n->pose_ticks[0] = n->pose_ticks[1] = 0;
+        break;
+    default: break;
     }
 }
 
@@ -133781,6 +134067,7 @@ static void mc47_other_player_tick(Mc188World *w, Mc47Ent *n)
         n->sleep_timer = 0;
     }
     mc47_living_tick(w, n);
+    mc47_cape_follow(e, n->prev_cape, n->cape);
     const double x = mc47_clamp(e->x, -2.9999999E7, 2.9999999E7);
     const double z = mc47_clamp(e->z, -2.9999999E7, 2.9999999E7);
     if (x != e->x || z != e->z) mc47_set_position(e, x, e->y, z);
@@ -133795,17 +134082,81 @@ static void mc47_other_player_tick(Mc188World *w, Mc47Ent *n)
     }
 }
 
+/* EntityWolf.onUpdate: pose 0 is headRotationCourse, 1 timeWolfIsShaking */
+static void mc47_wolf_shake(const Mc188World *w, Mc47Ent *n)
+{
+    const Mc47Entity *e = &n->e;
+    float *now = n->pose[1], *before = n->pose[0];
+    before[0] = now[0];
+    now[0] += ((mc47_watch_int(n, 19) == 1 ? 1.0F : 0.0F) - now[0]) * 0.4F;
+    if (mc47_is_wet(w, e)) {
+        n->wet = true;
+        n->shaking = false;
+        now[1] = before[1] = 0.0F;
+    } else if (n->shaking) {
+        before[1] = now[1];
+        now[1] += 0.05F;
+        if (before[1] >= 2.0F) {
+            n->wet = n->shaking = false;
+            now[1] = before[1] = 0.0F;
+        }
+    }
+    n->pose_ticks[0] = n->wet;
+}
+
+/* One of EntityHorse's amounts on its way to 1 and back to 0 */
+static void mc47_horse_amount(float *amount, bool on, float rate)
+{
+    *amount += ((on ? 1.0F : 0.0F) - *amount) * rate + (on ? 0.05F : -0.05F);
+    if (on ? *amount > 1.0F : *amount < 0.0F) *amount = on ? 1.0F : 0.0F;
+}
+
+/* EntityHorse.onUpdate: pose 0 is headLean, 1 rearingAmount, 2 mouthOpenness;
+ * ticks 0 those since it began to wag its tail */
+static void mc47_horse_pose(Mc47Ent *n)
+{
+    float *now = n->pose[1], *before = n->pose[0];
+    const int32_t flags = mc47_watch_int(n, 16);
+    if (n->pose_ticks[0] > 0 && ++n->pose_ticks[0] > 8) n->pose_ticks[0] = 0;
+    memcpy(before, now, sizeof(n->pose[0]));
+    mc47_horse_amount(&now[0], (flags & 32) != 0, 0.4F);
+    if ((flags & 64) != 0) {
+        before[0] = now[0] = 0.0F;
+        mc47_horse_amount(&now[1], true, 0.4F);
+    } else {
+        now[1] += (0.8F * now[1] * now[1] * now[1] - now[1]) * 0.6F - 0.05F;
+        if (now[1] < 0.0F) now[1] = 0.0F;
+    }
+    mc47_horse_amount(&now[2], (flags & 128) != 0, 0.7F);
+}
+
 /* EntityBat.onUpdate, EntityHorse.onUpdate, EntityArmorStand.onUpdate and the
  * other classes over EntityLivingBase.onUpdate */
 static void mc47_mob_tick(Mc188World *w, Mc47Ent *n)
 {
     Mc47Entity *e = &n->e;
     if (e->type == MC47_E_SILVERFISH || e->type == MC47_E_ENDERMITE) n->body_yaw = e->yaw;
-    if (e->type == MC47_E_CREEPER && mc47_entity_alive(e) && mc47_watch_int(n, 18) != 0) {
-        n->watch[16].value.integer = 1; /* ignited */
+    float *now = n->pose[1], *before = n->pose[0];
+    if (e->type == MC47_E_CREEPER && mc47_entity_alive(e)) { /* timeSinceIgnited */
+        before[0] = now[0];
+        if (mc47_watch_int(n, 18) != 0) n->watch[16].value.integer = 1; /* ignited */
+        now[0] += (float)mc47_watch_int(n, 16);
+        now[0] = now[0] < 0.0F ? 0.0F : now[0] > 30.0F ? 30.0F : now[0];
+    }
+    const bool slime = e->type == MC47_E_SLIME || e->type == MC47_E_MAGMA_CUBE;
+    if (slime) { /* squishFactor, which is never between two ticks */
+        now[0] += (n->drive[0] - now[0]) * 0.5F;
+        before[0] = now[0];
     }
     mc47_living_tick(w, n);
+    if (slime) { /* squishAmount */
+        if (e->on_ground && !n->landed) n->drive[0] = -0.5F;
+        else if (!e->on_ground && n->landed) n->drive[0] = 1.0F;
+        n->landed = e->on_ground;
+        n->drive[0] *= e->type == MC47_E_SLIME ? 0.6F : 0.9F;
+    }
     switch (e->type) {
+    case MC47_E_WOLF: mc47_wolf_shake(w, n); break;
     case MC47_E_BAT:
         if ((mc47_watch_int(n, 16) & 1) != 0) {
             e->motion_x = e->motion_y = e->motion_z = 0.0;
@@ -133815,14 +134166,7 @@ static void mc47_mob_tick(Mc188World *w, Mc47Ent *n)
         }
         break;
     case MC47_E_HORSE:
-        n->prev_rear = n->rear;
-        if ((mc47_watch_int(n, 16) & 64) != 0) {
-            n->rear += (1.0F - n->rear) * 0.4F + 0.05F;
-            if (n->rear > 1.0F) n->rear = 1.0F;
-        } else {
-            n->rear += (0.8F * n->rear * n->rear * n->rear - n->rear) * 0.6F - 0.05F;
-            if (n->rear < 0.0F) n->rear = 0.0F;
-        }
+        mc47_horse_pose(n);
         break;
     case MC47_E_ARMOR_STAND: {
         const bool marker = (mc47_watch_int(n, 10) & 16) != 0;
@@ -134275,7 +134619,7 @@ static void mc47_arrow_tick(Mc188World *w, Mc47Ent *n)
     e->y += e->motion_y;
     e->z += e->motion_z;
     mc47_turn_along(e);
-    if (e->in_water) n->fire = 0;
+    if (mc47_is_wet(w, e)) n->fire = 0;
     const double drag = (double)(e->in_water ? 0.6F : 0.99F);
     mc47_scale_motion(e, drag, drag, drag);
     e->motion_y -= (double)0.05F;
@@ -134532,8 +134876,9 @@ static void mc47_place_rider(Mc47Entity *e)
         mc47_ent_set_position(rider, e->x + (double)(0.1F * s),
             e->y + (double)(e->height * 0.5F) + lift + 0.0, e->z - (double)(0.1F * c));
     } else {
-        if (!(n->prev_rear > 0.0F)) return;
-        const float back = 0.7F * n->prev_rear, up = 0.15F * n->prev_rear;
+        const float rear = n->pose[0][1];
+        if (!(rear > 0.0F)) return;
+        const float back = 0.7F * rear, up = 0.15F * rear;
         mc47_ent_set_position(rider, e->x + (double)(back * s),
             e->y + mc47_mounted_offset(e) + lift + (double)up, e->z - (double)(back * c));
     }
@@ -134969,6 +135314,12 @@ static Mc47Ent *mc47_ent_alloc(Mc188World *w, const Mc47Type *type, int32_t id, 
     n->e.height = 1.8F;
     mc47_set_position(&n->e, 0.0, 0.0, 0.0);
     mc47_random_seed(&n->rand, mc47_entity_seed(w->entity_state, id));
+    switch (type->type) { /* what the constructor of the class starts from */
+    case MC47_E_CHICKEN: n->drive[0] = 1.0F; break;
+    case MC47_E_SQUID: n->drive[0] = 1.0F / (mc47_random_float(&n->rand) + 1.0F) * 0.2F; break;
+    case MC47_E_GUARDIAN: n->pose[0][0] = n->pose[1][0] = mc47_random_float(&n->rand); break;
+    default: break;
+    }
     mc47_watch_defaults(n);
     return n;
 }
@@ -135403,10 +135754,25 @@ static void mc47_other_player_dies(Mc188World *w, Mc47Ent *n)
 /* handleStatusUpdate of the class, as far as the state shows it */
 static void mc47_status(Mc188World *w, Mc47Ent *n, int8_t status)
 {
-    if (n->e.type == MC47_E_MINECART && n->data == 3 && status == 10) n->fuse = 80; /* ignite */
+    const int32_t type = n->e.type;
+    if (type == MC47_E_MINECART && n->data == 3 && status == 10) n->fuse = 80; /* ignite */
     if (!mc47_is(n, MC47_T_LIVING)) return;
-    if (status == 9 && n->e.type == MC47_E_PLAYER) {
+    if (status == 9 && type == MC47_E_PLAYER) {
         mc47_finish_use(w, n);
+    } else if (status == 1 && type == MC47_E_RABBIT) { /* it jumps */
+        n->pose_ticks[0] = 0;
+        n->pose_ticks[1] = 10;
+    } else if (status == 4 && type == MC47_E_IRON_GOLEM) { /* it strikes */
+        n->pose_ticks[0] = 10;
+    } else if (status == 11 && type == MC47_E_IRON_GOLEM) { /* the rose */
+        n->pose_ticks[1] = 400;
+    } else if (status == 10 && type == MC47_E_SHEEP) { /* it grazes */
+        n->pose_ticks[0] = 40;
+    } else if (status == 8 && type == MC47_E_WOLF) {
+        n->shaking = true;
+        n->pose[1][1] = n->pose[0][1] = 0.0F;
+    } else if (status == 19 && type == MC47_E_SQUID) { /* another stroke */
+        n->pose[1][2] = 0.0F;
     } else if (status == 2) {
         n->limb_swing_amount = 1.5F;
         n->hurt_time = 10;
@@ -136431,6 +136797,64 @@ const Mc188ItemStack *mc188_world_entity_equipment(const Mc188World *world,
 {
     const Mc47Ent *n = slot < 0 || slot > 4 ? NULL : mc47_visible_entity(world, entity_id);
     return n == NULL || n->equipment[slot].id < 0 ? NULL : &n->equipment[slot];
+}
+
+bool mc188_world_entity_pose(const Mc188World *world, int32_t entity_id, Mc188EntityPose *pose)
+{
+    const Mc47Ent *n = pose == NULL ? NULL : mc47_visible_entity(world, entity_id);
+    if (n == NULL) return false;
+    memset(pose, 0, sizeof(*pose));
+    if (n->e.type == MC47_E_PLAYER) {
+        memcpy(pose->before, n->prev_cape, sizeof(n->prev_cape));
+        memcpy(pose->now, n->cape, sizeof(n->cape));
+        return true;
+    }
+    for (int i = 0; i < 4; i++) {
+        pose->before[i] = (double)n->pose[0][i];
+        pose->now[i] = (double)n->pose[1][i];
+    }
+    memcpy(pose->ticks, n->pose_ticks, sizeof(pose->ticks));
+    if (n->e.type == MC47_E_GUARDIAN) pose->ticks[0] = n->age;
+    if (n->dragon != NULL) {
+        pose->before[0] = (double)n->dragon->prev_anim_time;
+        pose->now[0] = (double)n->dragon->anim_time;
+    }
+    return true;
+}
+
+bool mc188_world_dragon_trail(const Mc188World *world, int32_t entity_id,
+    double trail[MC188_DRAGON_TRAIL][2])
+{
+    const Mc47Ent *n = trail == NULL ? NULL : mc47_visible_entity(world, entity_id);
+    if (n == NULL || n->dragon == NULL) return false;
+    for (int i = 0; i < MC188_DRAGON_TRAIL; i++) {
+        memcpy(trail[i], mc47_dragon_offset(n->dragon, i), sizeof(trail[i]));
+    }
+    return true;
+}
+
+int32_t mc188_world_entity_target(const Mc188World *world, int32_t entity_id,
+    Mc188EntityState *target)
+{
+    const Mc47Ent *n = mc47_visible_entity(world, entity_id);
+    if (n == NULL) return -1;
+    const Mc47Entity *other = NULL;
+    switch (n->e.type) {
+    case MC47_E_DRAGON:
+    case MC47_E_FISH_HOOK: other = n->other; break;
+    case MC47_E_GUARDIAN: /* getTargetedEntity */
+        if (mc47_watch_int(n, 17) == 0) break;
+        other = n->other != NULL ? n->other : mc47_entity_by_id(world, mc47_watch_int(n, 17));
+        if (other != NULL && !mc47_is_living(other)) other = NULL;
+        break;
+    default: break;
+    }
+    if (other == NULL) return -1;
+    if (target != NULL) {
+        if (other->player == NULL) mc47_entity_state(world, mc47_cent(other), target);
+        else memset(target, 0, sizeof(*target));
+    }
+    return mc47_entity_id(other);
 }
 
 bool mc188_world_entity_bed(const Mc188World *world, int32_t entity_id, int32_t bed[3])

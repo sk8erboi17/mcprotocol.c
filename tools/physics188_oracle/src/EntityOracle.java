@@ -5,13 +5,13 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.UUID;
-import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockAnvil;
 import net.minecraft.block.BlockChest;
@@ -26,13 +26,24 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityHanging;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.boss.EntityDragon;
+import net.minecraft.entity.boss.EntityWither;
 import net.minecraft.entity.effect.EntityLightningBolt;
 import net.minecraft.entity.item.EntityEnderCrystal;
 import net.minecraft.entity.item.EntityFireworkRocket;
 import net.minecraft.entity.item.EntityMinecartTNT;
 import net.minecraft.entity.item.EntityTNTPrimed;
+import net.minecraft.entity.monster.EntityCreeper;
+import net.minecraft.entity.monster.EntityGuardian;
+import net.minecraft.entity.monster.EntityIronGolem;
+import net.minecraft.entity.monster.EntitySlime;
+import net.minecraft.entity.passive.EntityChicken;
 import net.minecraft.entity.passive.EntityHorse;
+import net.minecraft.entity.passive.EntityRabbit;
+import net.minecraft.entity.passive.EntitySheep;
+import net.minecraft.entity.passive.EntitySquid;
+import net.minecraft.entity.passive.EntityWolf;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.projectile.EntityFishHook;
 import net.minecraft.init.Blocks;
 import net.minecraft.init.Items;
 import net.minecraft.item.Item;
@@ -49,6 +60,7 @@ import net.minecraft.tileentity.TileEntityPiston;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
+import net.minecraft.util.MovingObjectPosition;
 import net.minecraft.util.ReportedException;
 import net.minecraft.util.Rotations;
 import net.minecraft.world.WorldSettings;
@@ -96,6 +108,8 @@ public final class EntityOracle {
     private final Client188 client;
     private final int baseX, baseY, baseZ;
     private final int theme;
+    /** Where it can rain, or -1: the plains no packet named. */
+    private final int biome;
     private final Map<Entity, long[]> born = new IdentityHashMap<Entity, long[]>();
     private final Map<Entity, UUID> uuids = new IdentityHashMap<Entity, UUID>();
     private final Map<Entity, String> titles = new IdentityHashMap<Entity, String>();
@@ -105,6 +119,8 @@ public final class EntityOracle {
     private int nextGhost = 0x40000000;
 
     private static final Field RANDOM, NEXT_ID, BOAT_EMPTY, SLEEP_TIMER, IN_WEB, BOLT_STATE, BOLT_TIME;
+    private static final Field SQUID_SPEED;
+    private static final Field[] CHICKEN, SLIME, CREEPER, WOLF, HORSE, SQUID, GUARDIAN, WITHER, SHEEP, GOLEM, RABBIT;
     private static final Random MATH;
     private static final Map<String, Integer> THROWN = new TreeMap<String, Integer>();
 
@@ -117,6 +133,22 @@ public final class EntityOracle {
             IN_WEB = Client188.field(Entity.class, "isInWeb");
             BOLT_STATE = Client188.field(EntityLightningBolt.class, "lightningState");
             BOLT_TIME = Client188.field(EntityLightningBolt.class, "boltLivingTime");
+            SQUID_SPEED = Client188.field(EntitySquid.class, "rotationVelocity");
+            CHICKEN = fields(EntityChicken.class, "field_70888_h", "field_70884_g", "wingRotation", "destPos");
+            SLIME = fields(EntitySlime.class, "prevSquishFactor", "squishFactor");
+            CREEPER = fields(EntityCreeper.class, "lastActiveTime", "timeSinceIgnited");
+            WOLF = fields(EntityWolf.class, "headRotationCourseOld", "prevTimeWolfIsShaking", "headRotationCourse",
+                "timeWolfIsShaking", "isWet");
+            HORSE = fields(EntityHorse.class, "prevHeadLean", "prevRearingAmount", "prevMouthOpenness", "headLean",
+                "rearingAmount", "mouthOpenness", "field_110278_bp");
+            SQUID = fields(EntitySquid.class, "prevSquidPitch", "prevSquidYaw", "prevSquidRotation", "lastTentacleAngle",
+                "squidPitch", "squidYaw", "squidRotation", "tentacleAngle");
+            GUARDIAN = fields(EntityGuardian.class, "field_175484_c", "field_175486_bm", "field_175482_b", "field_175485_bl",
+                "field_175479_bo", "targetedEntity");
+            WITHER = fields(EntityWither.class, "field_82217_f", "field_82218_g", "field_82220_d", "field_82221_e");
+            SHEEP = fields(EntitySheep.class, "sheepTimer");
+            GOLEM = fields(EntityIronGolem.class, "attackTimer", "holdRoseTick");
+            RABBIT = fields(EntityRabbit.class, "field_175540_bm", "field_175535_bn");
             Math.random();
             MATH = (Random) Client188.field(Class.forName("java.lang.Math$RandomNumberGeneratorHolder"),
                 "randomNumberGenerator").get(null);
@@ -138,8 +170,10 @@ public final class EntityOracle {
         int[] far = {0, 0, 0, 0, 100, -100, 4096, -70000, 1234567, -8388608};
         baseX = far[random.nextInt(far.length)];
         baseZ = far[random.nextInt(far.length)];
-        int[] heights = {64, 64, 64, 64, 5, 1, 240, 250, 100, 15};
+        int[] heights = {64, 64, 64, 64, 5, 1, 240, 250, 93, 15}; /* about 94 the rain of the hills turns to snow */
         baseY = heights[random.nextInt(heights.length)];
+        int[] biomes = {1, 1, 4, 3, 3, 5, 5, 32, 34, 2, 12, 30, 9, 14};
+        this.biome = chance(0.4) ? biomes[random.nextInt(biomes.length)] : -1;
     }
 
     private static String bits(double value) {
@@ -278,6 +312,27 @@ public final class EntityOracle {
         out.println("B " + x + " " + y + " " + z + " " + state);
     }
 
+    /** What S21 says of a new chunk: its biomes. */
+    private void climate(int cx, int cz) {
+        Chunk chunk = client.world.getChunkFromChunkCoords(cx, cz);
+        if (biome < 0 || !chunk.isLoaded() || chunk.isEmpty()) {
+            return;
+        }
+        byte[] biomes = new byte[256];
+        Arrays.fill(biomes, (byte) biome);
+        chunk.setBiomeArray(biomes);
+        out.println("W " + cx + " " + cz + " " + biome);
+    }
+
+    /** S2B: the rain begins, ends, or gets stronger. */
+    private void weather() throws Exception {
+        PacketBuffer data = buffer();
+        int reason = new int[] {1, 2, 7, 7}[random.nextInt(4)];
+        data.writeByte(reason);
+        data.writeFloat(reason == 7 ? random.nextFloat() : 0.0F);
+        send(0x2B, data);
+    }
+
     private void buildWorld() {
         boolean holes = chance(0.15);
         for (int cx = (baseX >> 4) - 2; cx <= (baseX >> 4) + 2; cx++) {
@@ -287,6 +342,7 @@ public final class EntityOracle {
                     client.world.doPreChunk(cx, cz, true);
                 }
                 out.println("L " + cx + " " + cz + " " + (loaded ? 1 : 0));
+                climate(cx, cz);
             }
         }
         switch (random.nextInt(8)) {
@@ -447,6 +503,12 @@ public final class EntityOracle {
         } else if (e instanceof EntityLightningBolt) {
             own.nextLong();
             BOLT_TIME.setInt(e, own.nextInt(3) + 1);
+        } else if (e instanceof EntitySquid) {
+            SQUID_SPEED.setFloat(e, 1.0F / (own.nextFloat() + 1.0F) * 0.2F);
+        } else if (e instanceof EntityGuardian) {
+            float tail = own.nextFloat();
+            GUARDIAN[0].setFloat(e, tail);
+            GUARDIAN[2].setFloat(e, tail);
         }
     }
 
@@ -752,8 +814,10 @@ public final class EntityOracle {
             switch (w.getObjectType()) {
                 case 0: {
                     int value = chance(0.3) ? 0 : chance(0.5) ? 1 << random.nextInt(8) : random.nextInt(256);
-                    if (e instanceof net.minecraft.entity.monster.EntitySlime && index == 16) {
+                    if (e instanceof EntitySlime && index == 16) {
                         value = random.nextInt(8);
+                    } else if (e instanceof EntityWolf && index == 19 || e instanceof EntityCreeper && index == 16 && chance(0.5)) {
+                        value = random.nextInt(2);
                     }
                     data.writeByte(value);
                     break;
@@ -762,6 +826,8 @@ public final class EntityOracle {
                 case 2: {
                     int value = chance(0.3) ? 0 : chance(0.5) ? 1 << random.nextInt(8) : random.nextInt(100);
                     if (e instanceof net.minecraft.entity.monster.EntityGuardian && index == 17 && chance(0.8)) {
+                        value = chance(0.3) ? Client188.PLAYER_ID : anyId();
+                    } else if (e instanceof EntityWither && index != 20 && chance(0.8)) {
                         value = chance(0.3) ? Client188.PLAYER_ID : anyId();
                     } else if (e instanceof EntityHorse && index == 16) {
                         value = random.nextInt(256) & ~4 | (chance(0.8) ? 4 : 0);
@@ -835,6 +901,22 @@ public final class EntityOracle {
     }
 
     private static final int[] STATUSES = {2, 2, 2, 3, 3, 9, 9, 1, 4, 6, 7, 8, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+
+    /** One that its class answers to. */
+    private int ownStatus(Entity e, int other) {
+        if (e instanceof EntityWolf) {
+            return 8;
+        } else if (e instanceof EntitySquid) {
+            return 19;
+        } else if (e instanceof EntitySheep) {
+            return 10;
+        } else if (e instanceof EntityIronGolem) {
+            return chance(0.6) ? 4 : 11;
+        } else if (e instanceof EntityRabbit) {
+            return 1;
+        }
+        return other;
+    }
 
     /** Another player begins to eat, or finishes: S04 and S1C, or status 9. */
     private void eat() throws Exception {
@@ -965,10 +1047,16 @@ public final class EntityOracle {
                 send(0x13, data);
                 break;
             }
-            case 12: one(0x19, id, random.nextInt(256)); break;
+            case 12:
+                if (biome >= 0 && chance(0.5)) {
+                    weather();
+                } else {
+                    one(0x19, id, random.nextInt(256));
+                }
+                break;
             case 13: case 14: { /* S19 status */
                 int status = STATUSES[random.nextInt(STATUSES.length)];
-                one(0x1A, id, status);
+                one(0x1A, id, chance(0.6) ? ownStatus(entity(id), status) : status);
                 break;
             }
             case 15: case 16: { /* S04 */
@@ -1072,6 +1160,7 @@ public final class EntityOracle {
             client.world.doPreChunk(cx, cz, load);
             out.println("L " + cx + " " + cz + " " + (load ? 1 : 0));
         }
+        climate(cx, cz);
         if (client.world.getChunkFromChunkCoords(cx, cz).isLoaded()) {
             for (int i = 0; i < 256; i++) {
                 block(cx << 4 | i & 15, baseY - 1, cz << 4 | i >> 4, 16);
@@ -1163,6 +1252,96 @@ public final class EntityOracle {
         out.println(s);
     }
 
+    private static Field[] fields(Class<?> of, String... names) throws Exception {
+        Field[] all = new Field[names.length];
+        for (int i = 0; i < names.length; i++) {
+            all[i] = Client188.field(of, names[i]);
+        }
+        return all;
+    }
+
+    /** The first half of the fields goes before the tick, the other after it. */
+    private static void read(Entity e, double[] pose, int each, Field[] from) throws Exception {
+        for (int i = 0; i < 2 * each; i++) {
+            pose[i < each ? i : 4 + i - each] = ((Number) from[i].get(e)).doubleValue();
+        }
+    }
+
+    /**
+     * "p id" with Mc188EntityPose (before, now, ticks), the target (-1 for none) and the sum over the trail of a
+     * dragon: what the client animates by itself.
+     */
+    private void recordPose(Entity e) throws Exception {
+        double[] pose = new double[8];
+        int[] ticks = new int[2];
+        Entity target = null;
+        long trail = 0L;
+        if (e instanceof EntityPlayer) {
+            EntityPlayer p = (EntityPlayer) e;
+            pose = new double[] {p.prevChasingPosX, p.prevChasingPosY, p.prevChasingPosZ, 0.0,
+                p.chasingPosX, p.chasingPosY, p.chasingPosZ, 0.0};
+        } else if (e instanceof EntityChicken) {
+            read(e, pose, 2, CHICKEN);
+        } else if (e instanceof EntitySlime) {
+            read(e, pose, 1, SLIME);
+        } else if (e instanceof EntityCreeper) {
+            read(e, pose, 1, CREEPER);
+        } else if (e instanceof EntityWolf) {
+            read(e, pose, 2, WOLF);
+            ticks[0] = WOLF[4].getBoolean(e) ? 1 : 0;
+        } else if (e instanceof EntityHorse) {
+            read(e, pose, 3, HORSE);
+            ticks[0] = HORSE[6].getInt(e);
+        } else if (e instanceof EntitySquid) {
+            read(e, pose, 4, SQUID);
+        } else if (e instanceof EntityGuardian) {
+            read(e, pose, 2, GUARDIAN);
+            ticks[0] = GUARDIAN[4].getInt(e);
+            target = (Entity) GUARDIAN[5].get(e);
+            int id = e.getDataWatcher().getWatchableObjectInt(17);
+            if (id == 0) {
+                target = null;
+            } else if (target == null && client.world.getEntityByID(id) instanceof EntityLivingBase) {
+                target = client.world.getEntityByID(id);
+            }
+        } else if (e instanceof EntityWither) {
+            for (int i = 0; i < 4; i++) {
+                float[] heads = (float[]) WITHER[i].get(e);
+                for (int k = 0; k < 2; k++) {
+                    pose[2 * i + k] = heads[k];
+                }
+            }
+        } else if (e instanceof EntityDragon) {
+            EntityDragon d = (EntityDragon) e;
+            pose[0] = d.prevAnimTime;
+            pose[4] = d.animTime;
+            target = d.healingEnderCrystal;
+            for (int i = 0; i < 32; i++) {
+                double[] at = d.ringBuffer[d.ringBufferIndex - i & 63];
+                trail = (trail * 31L + Double.doubleToRawLongBits(at[0])) * 31L + Double.doubleToRawLongBits(at[1]);
+            }
+        } else if (e instanceof EntitySheep) {
+            ticks[0] = SHEEP[0].getInt(e);
+        } else if (e instanceof EntityIronGolem) {
+            ticks[0] = GOLEM[0].getInt(e);
+            ticks[1] = GOLEM[1].getInt(e);
+        } else if (e instanceof EntityRabbit) {
+            ticks[0] = RABBIT[0].getInt(e);
+            ticks[1] = RABBIT[1].getInt(e);
+        } else if (e instanceof EntityFishHook) {
+            target = ((EntityFishHook) e).angler;
+        } else {
+            return;
+        }
+        StringBuilder s = new StringBuilder("p ").append(e.getEntityId());
+        for (double value : pose) {
+            s.append(' ').append(value == 0.0 && 1.0 / value > 0.0 ? "0" : bits(value));
+        }
+        s.append(' ').append(ticks[0]).append(' ').append(ticks[1]);
+        s.append(' ').append(target == null ? -1 : target.getEntityId()).append(' ').append(Long.toHexString(trail));
+        out.println(s);
+    }
+
     private static String item(ItemStack stack) {
         if (stack == null) {
             return "-1";
@@ -1230,6 +1409,9 @@ public final class EntityOracle {
             }
             if ((all || random.nextInt(list.size()) == 0) && !hidden) {
                 recordMetadata(e);
+            }
+            if ((all || chance(0.3)) && !hidden) {
+                recordPose(e);
             }
         }
         double size = chance(0.8) ? 3.0 : 40.0;

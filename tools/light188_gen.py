@@ -43,13 +43,15 @@ def generate(data):
             out.append("    [%d] = {%d, %d, %s}, /* %s */" % (
                 (b["id"],) + row + (b["name"].split(":")[-1],)))
     out += ["};", ""]
-    biomes = [0] * 8
-    for biome in data["biomes"]:
-        biomes[biome >> 5] |= 1 << (biome & 31)
-    out.append("/* Bit n of word n / 32: biome n is registered. */")
-    out.append("static const uint32_t mc47_biomes[8] = {")
-    out.append("    " + ", ".join("0x%08xU" % w for w in biomes[:4]) + ",")
-    out.append("    " + ", ".join("0x%08xU" % w for w in biomes[4:]))
+    out.append("/* By biome id: whether it is registered, BiomeGenBase.canSpawnLightningBolt (it")
+    out.append(" * rains there) and BiomeGenBase.temperature. */")
+    out.append("static const struct {")
+    out.append("    bool known, rain;")
+    out.append("    float temperature;")
+    out.append("} mc47_biomes[256] = {")
+    for biome in sorted(data["biomes"], key=lambda b: b["id"]):
+        out.append("    [%d] = {true, %s, %sF}, /* %s */" % (
+            biome["id"], "true" if biome["rain"] else "false", biome["temperature"], biome["name"]))
     out += ["};", END]
     return "\n".join(out)
 

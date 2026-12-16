@@ -3894,6 +3894,10 @@ bool mc188_world_set_block(Mc188World *world, int32_t x, int32_t y, int32_t z,
 bool mc188_world_set_chunk_loaded(Mc188World *world, int32_t chunk_x,
     int32_t chunk_z, bool loaded, McError *error);
 void mc188_world_set_difficulty(Mc188World *world, int32_t difficulty);
+/* BiomeGenBase ids by z << 4 | x of a chunk no packet brought; false when it is
+ * not loaded. Rain reads them. */
+bool mc188_world_set_chunk_biomes(Mc188World *world, int32_t chunk_x,
+    int32_t chunk_z, const uint8_t biomes[256]);
 void mc188_world_set_border(Mc188World *world, double center_x,
     double center_z, double diameter);
 bool mc188_world_set_solid_entities(Mc188World *world, const Mc188Aabb *boxes,
@@ -4200,6 +4204,42 @@ bool mc188_world_entity_metadata(const Mc188World *world, int32_t entity_id,
  * when empty. */
 const Mc188ItemStack *mc188_world_entity_equipment(const Mc188World *world,
     int32_t entity_id, int32_t slot);
+/* What the client animates of an entity by itself, before and after the last
+ * tick (a renderer draws before + (now - before) * partial_tick), with the
+ * counters that go with it. By class, 0 where nothing is said:
+ *   player         the point its cape follows: x, y, z
+ *   chicken        the turn of its wings, how far they open
+ *   slime, magma cube   how much it is squeezed
+ *   creeper        ticks since it was lit, 0..30
+ *   wolf           how far it tilts its head, how long it has been shaking;
+ *                  ticks 0: its fur is wet
+ *   horse          how far its head is down, how far it rears, how open its
+ *                  mouth is; ticks 0: since it began to wag its tail, 0 when still
+ *   squid          pitch, yaw, the point of its stroke (0..2 pi), the angle of
+ *                  its tentacles
+ *   guardian       its tail, how far its spikes are out; ticks 0: of its beam
+ *   wither         pitch of the head on its right and on its left, their yaw
+ *   ender dragon   the beat of its wings
+ *   sheep          ticks 0: left of the grass it eats, from 40
+ *   iron golem     ticks 0: left of its blow, from 10; ticks 1: of the rose
+ *   rabbit         ticks 0: of its jump; ticks 1: how many it takes, 0 for none */
+typedef struct {
+    double before[4], now[4];
+    int32_t ticks[2];
+} Mc188EntityPose;
+
+bool mc188_world_entity_pose(const Mc188World *world, int32_t entity_id,
+    Mc188EntityPose *pose);
+/* EntityDragon.ringBuffer: the yaw and the height an ender dragon had as many
+ * of its ticks ago. Its neck and its tail follow them. */
+#define MC188_DRAGON_TRAIL 32
+bool mc188_world_dragon_trail(const Mc188World *world, int32_t entity_id,
+    double trail[MC188_DRAGON_TRAIL][2]);
+/* Whom a guardian aims its beam at, whose a fishing hook is, or the crystal
+ * that heals an ender dragon; -1 for none. target, which may be NULL, is its
+ * state, kept even once it has left the world; zeros for the local player. */
+int32_t mc188_world_entity_target(const Mc188World *world, int32_t entity_id,
+    Mc188EntityState *target);
 /* The bed another player sleeps in (S0A), or false. */
 bool mc188_world_entity_bed(const Mc188World *world, int32_t entity_id,
     int32_t bed[3]);

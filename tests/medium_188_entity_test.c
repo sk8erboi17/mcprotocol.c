@@ -54,7 +54,7 @@ typedef struct {
 static bool traces_rays;
 static long cases_cut;
 
-static long cases_run, cases_failed, ticks_run, entities_compared, picks, entity_hits;
+static long cases_run, cases_failed, ticks_run, entities_compared, poses_compared, picks, entity_hits;
 
 static double bits_double(uint64_t bits)
 {
@@ -320,6 +320,41 @@ static void check_entity(Replay *r, char *cursor)
     entities_compared++;
 }
 
+static void check_pose(Replay *r, char *cursor)
+{
+    static const char *const parts[8] = {"before[0]", "before[1]", "before[2]", "before[3]",
+        "now[0]", "now[1]", "now[2]", "now[3]"};
+    const int32_t id = (int32_t)next_int(&cursor);
+    Mc188EntityPose pose;
+    Mc188EntityState s;
+    memset(&pose, 0, sizeof(pose));
+    memset(&s, 0, sizeof(s));
+    if (!mc188_world_entity_pose(r->world, id, &pose) || !mc188_world_entity(r->world, id, &s)) {
+        fail(r, "an entity without a pose");
+        return;
+    }
+    (void)snprintf(subject, sizeof(subject), "pose of entity %d (kind %d, type %d, age %d)", (int)id,
+        (int)s.kind, (int)s.type, (int)s.ticks_existed);
+    for (int i = 0; i < 4; i++) expect_double(r, parts[i], pose.before[i], &cursor);
+    for (int i = 0; i < 4; i++) expect_double(r, parts[4 + i], pose.now[i], &cursor);
+    expect_int(r, "ticks[0]", pose.ticks[0], &cursor);
+    expect_int(r, "ticks[1]", pose.ticks[1], &cursor);
+    expect_int(r, "target", mc188_world_entity_target(r->world, id, NULL), &cursor);
+    double trail[MC188_DRAGON_TRAIL][2];
+    uint64_t sum = 0U;
+    if (mc188_world_dragon_trail(r->world, id, trail)) {
+        for (int i = 0; i < MC188_DRAGON_TRAIL; i++) {
+            for (int k = 0; k < 2; k++) {
+                uint64_t bits;
+                memcpy(&bits, &trail[i][k], sizeof(bits));
+                sum = sum * 31U + bits;
+            }
+        }
+    }
+    if (next_hex(&cursor) != sum) fail(r, "trail");
+    poses_compared++;
+}
+
 static size_t put_item(char *text, size_t size, const Mc188ItemStack *item)
 {
     const int length = item == NULL ? snprintf(text, size, "-1")
@@ -534,6 +569,11 @@ static void run_line(Replay *r, char *line)
         if (!mc188_world_set_chunk_loaded(r->world, x, z, next_int(&cursor) != 0, &error)) {
             fail(r, "set_chunk_loaded");
         }
+    } else if (strcmp(line, "W") == 0) {
+        const int32_t x = (int32_t)next_int(&cursor), z = (int32_t)next_int(&cursor);
+        uint8_t biomes[256];
+        memset(biomes, (int)next_int(&cursor), sizeof(biomes));
+        if (!mc188_world_set_chunk_biomes(r->world, x, z, biomes)) fail(r, "set_chunk_biomes");
     } else if (strcmp(line, "B") == 0) {
         const int32_t x = (int32_t)next_int(&cursor), y = (int32_t)next_int(&cursor);
         const int32_t z = (int32_t)next_int(&cursor);
@@ -587,6 +627,8 @@ static void run_line(Replay *r, char *line)
         check_entity(r, cursor);
     } else if (strcmp(line, "m") == 0) {
         check_metadata(r, cursor);
+    } else if (strcmp(line, "p") == 0) {
+        check_pose(r, cursor);
     } else if (strcmp(line, "Q") == 0) {
         check_box(r, cursor);
     } else if (strcmp(line, "G") == 0) {
@@ -693,9 +735,9 @@ int main(int argc, char **argv)
             "mc188_world_ray_trace is a stub\n", cases_cut);
     }
     printf("%s medium_188_entity_test: %ld of %ld cases, %ld ticks, %ld entity states, "
-        "%ld picks (%ld on entities)\n",
+        "%ld poses, %ld picks (%ld on entities)\n",
         ok && cases_failed == 0 ? "PASS" : "FAIL", cases_run - cases_failed, cases_run, ticks_run,
-        entities_compared, picks, entity_hits);
+        entities_compared, poses_compared, picks, entity_hits);
     return ok && cases_failed == 0 ? 0 : 1;
 }
 

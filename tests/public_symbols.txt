@@ -89,12 +89,15 @@ mc188_world_block_event
 mc188_world_border
 mc188_world_create
 mc188_world_destroy
+mc188_world_dragon_trail
 mc188_world_entity
 mc188_world_entity_at
 mc188_world_entity_bed
 mc188_world_entity_count
 mc188_world_entity_equipment
 mc188_world_entity_metadata
+mc188_world_entity_pose
+mc188_world_entity_target
 mc188_world_get_block
 mc188_world_info
 mc188_world_light
@@ -105,6 +108,7 @@ mc188_world_selection_box
 mc188_world_set_block
 mc188_world_set_border
 mc188_world_set_bounds_mode
+mc188_world_set_chunk_biomes
 mc188_world_set_chunk_loaded
 mc188_world_set_clock
 mc188_world_set_difficulty

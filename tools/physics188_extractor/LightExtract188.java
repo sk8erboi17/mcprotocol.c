@@ -39,13 +39,16 @@ public final class LightExtract188 {
             sb.append(lines.get(i)).append(i + 1 < lines.size() ? ",\n" : "\n");
         }
         sb.append("],\n\"biomes\":[");
-        String separator = "";
+        String separator = "\n";
         for (final BiomeGenBase biome : BiomeGenBase.getBiomeGenArray()) {
             if (biome == null) continue;
-            sb.append(separator).append(biome.biomeID);
-            separator = ",";
+            sb.append(separator).append(String.format(Locale.ROOT,
+                "{\"id\":%d,\"name\":\"%s\",\"temperature\":%s,\"rain\":%b,\"snow\":%b}",
+                biome.biomeID, biome.biomeName, Float.toString(biome.temperature),
+                biome.canSpawnLightningBolt(), biome.getEnableSnow()));
+            separator = ",\n";
         }
-        sb.append("]}\n");
+        sb.append("\n]}\n");
         Files.write(Paths.get(args[0]), sb.toString().getBytes(StandardCharsets.UTF_8));
         System.err.println("wrote " + lines.size() + " blocks to " + args[0]);
     }
