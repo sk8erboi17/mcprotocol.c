@@ -133124,7 +133124,8 @@ static void mc47_entity_boxes(Mc188World *w, Mc47Entity *e, const Mc188Aabb *mas
 {
     Mc47Entities *s = w->entity_state;
     const bool boat = e->type == MC47_E_BOAT;
-    const bool cart = e->player == NULL && mc47_is(mc47_ent(e), MC47_T_MINECART);
+    /* a boat or a frame about to be placed is a bare Mc47Entity, without a class */
+    const bool cart = !boat && e->type != MC47_E_ITEM_FRAME && e->player == NULL && mc47_is(mc47_ent(e), MC47_T_MINECART);
     if (s->boats == 0U && !boat && !cart) return;
     const Mc188Aabb near = mc47_aabb_expand(*mask, 0.25, 0.25, 0.25);
     mc47_entities_in_box(w, e, &near, &s->found);
