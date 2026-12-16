@@ -106,6 +106,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < R1_CELLS; i++) c->sky[i] = (uint8_t)be(1);
         for (int i = 0; i < R1_CELLS; i++) c->blk[i] = (uint8_t)be(1);
         for (int i = 0; i < R1N * R1N; i++) c->biome[i] = (uint8_t)be(1);
+        c->top = 15;
         c->npots = (int)be(4);
         for (int i = 0; i < c->npots; i++) { c->pots[i].cell = (int16_t)be(2); c->pots[i].item = (int16_t)be(2); c->pots[i].damage = (int16_t)be(2); }
         memset(c->mixed, 0xff, sizeof(c->mixed));

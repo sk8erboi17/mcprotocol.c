@@ -22,6 +22,8 @@ public final class GL11 {
         public boolean blend, lightmap, overlay, depthMask, cull, textured, colorMask;
         public float lightU, lightV;
         public final float[][] pos = new float[4][], uv = new float[4][], color = new float[4][];
+        public boolean lights;                        /* every corner brings its own */
+        public final float[][] light = new float[4][];
         public final float[] overlayColor = new float[4];
     }
 
@@ -29,7 +31,7 @@ public final class GL11 {
 
     public static Listener listener;
 
-    private static final class Prim { int mode; float[][] pos, uv, color; float[][] normal; }
+    private static final class Prim { int mode; float[][] pos, uv, color; float[][] normal, light; }
 
     private static final int MODELVIEW = 5888, PROJECTION = 5889, TEXTURE = 5890;
     private static int mode = MODELVIEW, unit, clientUnit;
@@ -47,9 +49,9 @@ public final class GL11 {
     private static List<Prim> recording;
     private static Prim immediate;
     private static final List<float[]> ipos = new ArrayList<float[]>(), iuv = new ArrayList<float[]>();
-    private static final ByteBuffer[] pointer = new ByteBuffer[4];      /* vertex, uv, colour, normal */
-    private static final int[] offset = new int[4], stride = new int[4];
-    private static final boolean[] array = new boolean[4];
+    private static final ByteBuffer[] pointer = new ByteBuffer[5];      /* vertex, uv, colour, normal, light */
+    private static final int[] offset = new int[5], stride = new int[5];
+    private static final boolean[] array = new boolean[5];
 
     private GL11() { }
 
@@ -167,12 +169,12 @@ public final class GL11 {
     static void clientActive(int u) { clientUnit = u; }
     static void lightCoord(float u, float v) { lightU = u; lightV = v; }
 
-    private static int slot(int cap) { return cap == 32884 ? 0 : cap == 32888 ? 1 : cap == 32886 ? 2 : 3; }
-    public static void glEnableClientState(int cap) { if (cap != 32888 || clientUnit == 0) array[slot(cap)] = true; }
-    public static void glDisableClientState(int cap) { if (cap != 32888 || clientUnit == 0) array[slot(cap)] = false; }
+    private static int slot(int cap) { return cap == 32884 ? 0 : cap == 32888 ? clientUnit == 0 ? 1 : 4 : cap == 32886 ? 2 : 3; }
+    public static void glEnableClientState(int cap) { array[slot(cap)] = true; }
+    public static void glDisableClientState(int cap) { array[slot(cap)] = false; }
     private static void point(int i, int s, ByteBuffer b) { pointer[i] = b; offset[i] = b.position(); stride[i] = s; }
     public static void glVertexPointer(int n, int type, int s, ByteBuffer b) { point(0, s, b); }
-    public static void glTexCoordPointer(int n, int type, int s, ByteBuffer b) { if (clientUnit == 0) point(1, s, b); }
+    public static void glTexCoordPointer(int n, int type, int s, ByteBuffer b) { point(clientUnit == 0 ? 1 : 4, s, b); }
     public static void glColorPointer(int n, int type, int s, ByteBuffer b) { point(2, s, b); }
     public static void glNormalPointer(int type, int s, ByteBuffer b) { point(3, s, b); }
 
@@ -183,6 +185,7 @@ public final class GL11 {
         if (array[1]) p.uv = new float[count][];
         if (array[2]) p.color = new float[count][];
         if (array[3]) p.normal = new float[count][];
+        if (array[4]) p.light = new float[count][];
         for (int i = 0; i < count; i++) {
             ByteBuffer b = pointer[0];
             int at = offset[0] + (first + i) * stride[0];
@@ -194,6 +197,7 @@ public final class GL11 {
                 p.color[i] = new float[] {(b.get(at) & 255) / 255f, (b.get(at + 1) & 255) / 255f, (b.get(at + 2) & 255) / 255f, (b.get(at + 3) & 255) / 255f};
             }
             if (array[3]) { b = pointer[3]; at = offset[3] + (first + i) * stride[3]; p.normal[i] = new float[] {b.get(at) / 127f, b.get(at + 1) / 127f, b.get(at + 2) / 127f}; }
+            if (array[4]) { b = pointer[4]; at = offset[4] + (first + i) * stride[4]; p.light[i] = new float[] {b.getShort(at), b.getShort(at + 2)}; }
         }
         submit(p);
     }
@@ -238,6 +242,7 @@ public final class GL11 {
         q.depthMask = depthMask;
         q.colorMask = colorMask;
         q.cull = on[2884];
+        q.lights = p.light != null;
         for (int i = 0; i < 4; i++) {
             int k = at[i];
             float[] v = p.pos[k], col = (p.color != null ? p.color[k] : color).clone();
@@ -255,6 +260,7 @@ public final class GL11 {
                 for (int j = 0; j < 3; j++) col[j] = Math.min(1, col[j] * Math.min(l, 1e9f));
             }
             q.color[i] = col;
+            q.light[i] = q.lights ? p.light[k] : new float[] {lightU, lightV};
         }
         listener.quad(q);
     }

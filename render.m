@@ -31503,7 +31503,7 @@ static bool r1_slab_top(int state) { return r1_half_slab(state) && (state & 8) !
 
 /* ids the code names */
 enum {
-    R1_GRASS = 2, R1_GLASS = 20, R1_PISTON_EXT = 36, R1_FIRE = 51, R1_CHEST = 54, R1_WIRE = 55, R1_FARMLAND = 60, R1_SIGN = 63,
+    R1_GRASS = 2, R1_GLASS = 20, R1_STICKY_PISTON = 29, R1_PISTON_HEAD = 34, R1_PISTON_EXT = 36, R1_FIRE = 51, R1_CHEST = 54, R1_WIRE = 55, R1_FARMLAND = 60, R1_SIGN = 63,
     R1_WALL_SIGN = 68, R1_SNOW_LAYER = 78, R1_SNOW = 80, R1_PORTAL = 90, R1_REPEATER = 93, R1_REPEATER_ON = 94, R1_STAINED_GLASS = 95,
     R1_PUMPKIN = 86, R1_MELON = 103, R1_PUMPKIN_STEM = 104, R1_END_PORTAL = 119, R1_ENDER_CHEST = 130, R1_HOOK = 131, R1_TRIPWIRE = 132,
     R1_WALL = 139, R1_FLOWER_POT = 140, R1_SKULL = 144, R1_TRAPPED_CHEST = 146, R1_COMPARATOR = 149, R1_COMPARATOR_ON = 150,
@@ -31605,6 +31605,8 @@ typedef struct {
     R188Pot pots[32];             /* TileEntityFlowerPot contents */
     int npots;
     int x0, y0, z0;
+    uint8_t top;                  /* the sky light above the world: 0 without a sky */
+    bool live;                    /* stands for World, not for the ChunkCache of a section */
 } R188Cache;
 
 /* BiomeGenBase.getFloatTemperature; the tint and the rain use different base temperatures for a mutated biome */
@@ -31679,14 +31681,15 @@ static uint32_t r1_blend(const R188Cache *c, int kind, int x, int y, int z)
     return (r / 9U & 255U) << 16 | (g / 9U & 255U) << 8 | (b / 9U & 255U);
 }
 
-/* ChunkCache.getLightForExt */
+/* ChunkCache.getLightForExt, and World.getLightFromNeighborsFor, which does not look below */
 static int r1_light_ext(const R188Cache *c, const uint8_t *map, int dflt, int x, int y, int z)
 {
     int best = 0, wy = c->y0 + y;
 
+    if (wy < 0 && c->live) return r1_light_ext(c, map, dflt, x, -c->y0, z);
     if (wy < 0 || wy >= 256) return dflt;
     if (!r1_is(c->st[RI(x, y, z)], R188_NEIGHBOR_LIGHT)) return map[RI(x, y, z)];
-    for (int d = 0; d < 6; d++) {
+    for (int d = c->live ? D_UP : D_DOWN; d < 6; d++) {
         int nx = x + DV[d][0], ny = y + DV[d][1], nz = z + DV[d][2], l;
 
         if (wy + DV[d][1] < 0 || wy + DV[d][1] >= 256) l = dflt;
@@ -31699,7 +31702,7 @@ static int r1_light_ext(const R188Cache *c, const uint8_t *map, int dflt, int x,
 
 static int r1_combined(const R188Cache *c, int x, int y, int z, int min_block)
 {
-    int sky = r1_light_ext(c, c->sky, 15, x, y, z), blk = r1_light_ext(c, c->blk, 0, x, y, z);
+    int sky = r1_light_ext(c, c->sky, c->top, x, y, z), blk = r1_light_ext(c, c->blk, 0, x, y, z);
 
     return sky << 20 | (blk < min_block ? min_block : blk) << 4;
 }
@@ -31729,6 +31732,8 @@ static R188Cache *r188_snapshot(const R188View *view, int sx, int sy, int sz, in
     c->y0 = sy * 16;
     c->z0 = sz * 16;
     c->npots = 0;
+    c->top = view->no_sky ? 0 : 15;
+    c->live = false;
     /* column by column: the world finds the chunk once */
     for (int z = -R1M; z < 16 + R1M; z++) for (int x = -R1M; x < 16 + R1M; x++) for (int y = -R1MY; y < 16 + R1MY; y++) {
         int st = r188_state(view, c->x0 + x, c->y0 + y, c->z0 + z);
@@ -32027,9 +32032,9 @@ static void r1_box(float b[6], float x0, float y0, float z0, float x1, float y1,
 }
 
 /* Block.setBlockBoundsBasedOnState: culling and the selection box read these */
-static void r1_bounds(const R188Cache *c, int x, int y, int z, float b[6])
+static void r1_bounds(const R188Cache *c, int st, int x, int y, int z, float b[6])
 {
-    int st = c->st[RI(x, y, z)], id = r1_id(st);
+    int id = r1_id(st);
     const R188Block *rb = r1_block(st);
     bool side[4], any = false;      /* north, east, south, west */
 
@@ -32081,15 +32086,15 @@ static bool r1_portal_edge(const R188Cache *c, int x, int y, int z, int dir)
     return c->st[RI(ax, y, az)] >> 4 == R1_PORTAL && c->st[RI(bx, y, bz)] >> 4 != R1_PORTAL;
 }
 
-static bool r1_side(const R188Cache *c, int x, int y, int z, int dir)
+static bool r1_side(const R188Cache *c, int st, int x, int y, int z, int dir)
 {
-    int st = c->st[RI(x, y, z)], nx = x + DV[dir][0], ny = y + DV[dir][1], nz = z + DV[dir][2];
+    int nx = x + DV[dir][0], ny = y + DV[dir][1], nz = z + DV[dir][2];
     int o = c->st[RI(nx, ny, nz)], id = r1_id(st), oid = r1_id(o);
     const R188Block *b = r1_block(st);
     float box[6];
 
     if (b->side == R188_SIDE_BLOCK && b->box[st & 15] == 0 && (b->flags & R188_OPAQUE) != 0U) return !r1_is(o, R188_OPAQUE);
-    r1_bounds(c, x, y, z, box);
+    r1_bounds(c, st, x, y, z, box);
     switch (b->side) {
     case R188_SIDE_BLOCK_ANVIL: case R188_SIDE_BLOCK_DRAGON_EGG: case R188_SIDE_BLOCK_FENCE: case R188_SIDE_BLOCK_FENCE_GATE:
     case R188_SIDE_BLOCK_HOPPER: case R188_SIDE_BLOCK_PISTON_EXTENSION:
@@ -32163,26 +32168,28 @@ static uint32_t r1_wire_color(int power)
 static uint32_t r1_tint_of(const R188Cache *c, const R188Block *b, int st, int x, int y, int z)
 {
     int column = (z + R1M) * R1N + x + R1M, wx = c->x0 + x, wy = c->y0 + y, wz = c->z0 + z;
+    const int here = c->st[RI(x, y, z)];         /* the state these methods look at: not st while st is on the move */
+    const bool mine = here >> 4 == st >> 4;
 
     switch (b->tint) {
     case R188_TINT_BLOCK_GRASS: return r1_blend(c, R1_BLEND_GRASS, x, y, z);
     case R188_TINT_BLOCK_TALL_GRASS: case R188_TINT_BLOCK_REED: return r1_grass_color(c->biome[column], wx, wy, wz);
     case R188_TINT_BLOCK_VINE: return r1_foliage_color(c->biome[column], wx, wy, wz);
     case R188_TINT_BLOCK_OLD_LEAF:
-        if ((st & 3) == 1) return 6396257U;      /* ColorizerFoliage.getFoliageColorPine */
-        if ((st & 3) == 2) return 8431445U;      /* getFoliageColorBirch */
+        if (mine && (here & 3) == 1) return 6396257U;      /* ColorizerFoliage.getFoliageColorPine */
+        if (mine && (here & 3) == 2) return 8431445U;      /* getFoliageColorBirch */
         return r1_blend(c, R1_BLEND_FOLIAGE, x, y, z);
     case R188_TINT_BLOCK_LEAVES: return r1_blend(c, R1_BLEND_FOLIAGE, x, y, z);
     case R188_TINT_BLOCK_LILY_PAD: return 2129968U;
     case R188_TINT_BLOCK_LIQUID: return b->material == R188_MAT_WATER ? r1_blend(c, R1_BLEND_WATER, x, y, z) : 0xFFFFFFU;
-    case R188_TINT_BLOCK_REDSTONE_WIRE: return r1_wire_color(st & 15);
+    case R188_TINT_BLOCK_REDSTONE_WIRE: return mine ? r1_wire_color(here & 15) : 0xFFFFFFU;
     case R188_TINT_BLOCK_STEM: {
-        uint32_t age = (uint32_t)(st & 7);
+        uint32_t age = (uint32_t)(here & 7);
 
-        return (age * 32U) << 16 | (255U - age * 8U) << 8 | age * 4U;
+        return !mine ? 0xFFFFFFU : (age * 32U) << 16 | (255U - age * 8U) << 8 | age * 4U;
     }
     case R188_TINT_BLOCK_DOUBLE_PLANT: {
-        int lower = (st & 8) != 0 ? c->st[RI(x, y - 1, z)] : st, kind = lower >> 4 == R1_DOUBLE_PLANT ? lower & 7 : 0;
+        int lower = (here & 8) != 0 ? c->st[RI(x, y - 1, z)] : here, kind = !mine ? 3 : lower >> 4 == R1_DOUBLE_PLANT ? lower & 7 : 0;
 
         /* EnumPlantType: grass 2, fern 3. An upper half alone keeps the variant of its own metadata, the sunflower. */
         return kind == 2 || kind == 3 ? r1_blend(c, R1_BLEND_GRASS, x, y, z) : 0xFFFFFFU;
@@ -32710,7 +32717,7 @@ static void r1_render_model(R188Cache *c, const R188Model *md, int st, int x, in
 
         if (md->start[pass] == md->start[pass + 1]) continue;
         if (pass < 6) {
-            if (check_sides && !r1_side(c, x, y, z, pass)) continue;
+            if (check_sides && !r1_side(c, st, x, y, z, pass)) continue;
             if (!ao) side_light = r1_mixed(c, x + DV[pass][0], y + DV[pass][1], z + DV[pass][2]);
         }
         for (int i = md->start[pass]; i < md->start[pass + 1]; i++) {
@@ -32857,7 +32864,7 @@ static void r1_render_fluid(R188Mesher *r, R188Cache *c, int st, int x, int y, i
     double wx = c->x0 + x, wy = c->y0 + y, wz = c->z0 + z;
     HVertex v[4];
 
-    for (int d = 0; d < 6; d++) { sides[d] = r1_side(c, x, y, z, d); any = any || sides[d]; }
+    for (int d = 0; d < 6; d++) { sides[d] = r1_side(c, st, x, y, z, d); any = any || sides[d]; }
     if (!any) return;
     h[0] = r1_fluid_height(c, x, y, z, mat);
     h[1] = r1_fluid_height(c, x, y, z + 1, mat);
@@ -33210,6 +33217,28 @@ static void r1_scene_lawn(R188Scene *s, bool tiles)
     s->yaw = 0.0f; s->pitch = 8.0f;
 }
 
+/* pistons half way: a block on each, a head with nothing, and some that pull back */
+static void r1_scene_pistons(R188Scene *s)
+{
+    static const int load[7] = {35 << 4 | 14, 79 << 4, 53 << 4 | 2, 85 << 4, 0, 2 << 4, 165 << 4};
+    McError err;
+
+    for (int i = 0; i < 7; i++) {
+        r1_put(s, i * 2 - 6, 64, 0, i % 2 == 0 ? 29 : 33, 1);
+        r1_put(s, i * 2 - 6, 65, 0, load[i] >> 4, load[i] & 15);
+        (void)mc188_world_block_event(s->world, i * 2 - 6, 64, 0, i % 2 == 0 ? 29 : 33, 0, 1, &err);
+    }
+    for (int t = 0; t < 4; t++) (void)mc188_world_tick(s->world, NULL, NULL, NULL, NULL, &err);
+    for (int i = 4; i < 7; i++) (void)mc188_world_block_event(s->world, i * 2 - 6, 64, 0, i % 2 == 0 ? 29 : 33, 1, 1, &err);
+    for (int i = 0; i < 4; i++) {       /* again from the start, for these */
+        for (int y = 64; y < 68; y++) r1_put(s, i * 2 - 6, y, 0, 0, 0);
+        r1_put(s, i * 2 - 6, 64, 0, i % 2 == 0 ? 29 : 33, 1);
+        r1_put(s, i * 2 - 6, 65, 0, load[i] >> 4, load[i] & 15);
+        (void)mc188_world_block_event(s->world, i * 2 - 6, 64, 0, i % 2 == 0 ? 29 : 33, 0, 1, &err);
+    }
+    (void)mc188_world_tick(s->world, NULL, NULL, NULL, NULL, &err);
+}
+
 static bool r188_scene_create(R188Scene *s, const char *name)
 {
     McError err;
@@ -33218,8 +33247,9 @@ static bool r188_scene_create(R188Scene *s, const char *name)
     s->world = mc188_world_create(&err);
     if (s->world == NULL) return false;
     for (int cz = -4; cz < 4; cz++) for (int cx = -4; cx < 4; cx++) (void)mc188_world_set_chunk_loaded(s->world, cx, cz, true, &err);
-    if (name == NULL || (strstr(name, "players") == NULL && strstr(name, "mobs") == NULL && strstr(name, "objects") == NULL)) r1_scene_blocks(s);
+    if (name == NULL || (strstr(name, "players") == NULL && strstr(name, "mobs") == NULL && strstr(name, "objects") == NULL && strstr(name, "pistons") == NULL)) r1_scene_blocks(s);
     else r1_scene_lawn(s, strstr(name, "objects") != NULL);
+    if (name != NULL && strstr(name, "pistons") != NULL) r1_scene_pistons(s);
     r1_scene_light(s, -48, 48, -48, 96, 48, 96);
     return true;
 }
@@ -35521,9 +35551,8 @@ static float r1_brightness(const R188View *v, double x, double y, double z, int 
     return (1.0f - d) / (d * 3.0f + 1.0f) * (1.0f - base) + base;
 }
 
-/* BlockModelRenderer.renderModelBrightness: a block in an item or an entity, its corner at the origin.
- * world: BlockModelRenderer.renderModel instead, with the shade of the faces and the tint of the place. */
-static void r1e_block(R1Batch *b, int state, float bright, const uint32_t *world)
+/* BlockModelRenderer.renderModelBrightness: a block in an item or an entity, its corner at the origin */
+static void r1e_block(R1Batch *b, int state, float bright)
 {
     const R188Baked *bk = b->r == NULL ? NULL : r188_baked(b->r, r1_id(state), r1_block(state)->meta[state & 15]);
     const R1Stack item = {.id = r1_id(state), .count = 1, .damage = state & 15};
@@ -35534,16 +35563,16 @@ static void r1e_block(R1Batch *b, int state, float bright, const uint32_t *world
     for (int i = 0; i < bk->alt[0].n; i++) {
         const R188Quad *q = &bk->alt[0].q[i];
         const float n[3] = {(float)DV[q->face][0], (float)DV[q->face][1], (float)DV[q->face][2]};
-        float p[4][3], light = world != NULL ? (float)q->shade / 255.0f : bright;
+        float p[4][3];
 
         for (int k = 0; k < 4; k++) for (int a = 0; a < 3; a++) p[k][a] = (float)q->p[k][a];
         b->texs = b->mesher->sprites[q->sprite];
         b->tex = &b->texs;
         b->tw = b->th = 16.0f;
-        for (int k = 0; k < 4; k++) keep[k] = k < 3 ? (uint8_t)((float)first[k] * light + 0.5f) : first[k];
+        for (int k = 0; k < 4; k++) keep[k] = k < 3 ? (uint8_t)((float)first[k] * bright + 0.5f) : first[k];
         memcpy(b->rgba, keep, 4);
         if (q->tint >= 0) {
-            uint32_t c = world != NULL ? *world : r1i_color(&item, 0);          /* Block.getRenderColor */
+            uint32_t c = r1i_color(&item, 0);          /* Block.getRenderColor */
 
             b->rgba[0] = (uint8_t)((c >> 16 & 255) * keep[0] / 255); b->rgba[1] = (uint8_t)((c >> 8 & 255) * keep[1] / 255); b->rgba[2] = (uint8_t)((c & 255) * keep[2] / 255);
         }
@@ -35552,21 +35581,109 @@ static void r1e_block(R1Batch *b, int state, float bright, const uint32_t *world
     memcpy(b->rgba, first, 4);
 }
 
-/* Block.colorMultiplier for a block on its way down. All leaves get the colour of the biome:
- * BlockOldLeaf looks for the wood type in the world, where there is none. */
-static uint32_t r1e_falling_tint(const R188View *v, int state, int x, int y, int z)
+/* The cells around one block, for what asks about a single one: its box, its cracks. */
+static R188Cache *r1_around(const R188View *v, int x, int y, int z)
 {
-    int tint = r1_block(state)->tint;
-    uint32_t sum[3] = {0};
+    static R188Cache c;
+    static bool ready;
 
-    if (tint != R188_TINT_BLOCK_GRASS && tint != R188_TINT_BLOCK_OLD_LEAF && tint != R188_TINT_BLOCK_LEAVES) return 0xFFFFFFU;
-    for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
-        int biome = r188_biome(v, x + dx, z + dz);
-        uint32_t c = tint == R188_TINT_BLOCK_GRASS ? r1_grass_color(biome, x + dx, y, z + dz) : r1_foliage_color(biome, x + dx, y, z + dz);
+    if (!ready) { memset(&c, 0, sizeof(c)); ready = true; }
+    c.x0 = x - 8; c.y0 = y - 8; c.z0 = z - 8;
+    c.npots = 0;
+    c.live = true;
+    c.top = v->no_sky ? 0 : 15;
+    for (int dy = -3; dy <= 3; dy++) for (int dz = -3; dz <= 3; dz++) {
+        for (int dx = -3; dx <= 3; dx++) {
+            int i = RI(8 + dx, 8 + dy, 8 + dz), st = r188_state(v, x + dx, y + dy, z + dz);
 
-        for (int k = 0; k < 3; k++) sum[k] += c >> (16 - 8 * k) & 255U;
+            c.st[i] = (uint16_t)(r1_id(st) == 0 ? 0 : st);
+            c.sky[i] = (uint8_t)r188_light(v, x + dx, y + dy < 0 ? 0 : y + dy, z + dz, true);
+            c.blk[i] = (uint8_t)r188_light(v, x + dx, y + dy < 0 ? 0 : y + dy, z + dz, false);
+            c.mixed[i] = -1;
+        }
+        for (int dx = -3; dx <= 3 && dy == 0; dx++) c.biome[(8 + dz + R1M) * R1N + 8 + dx + R1M] = (uint8_t)r188_biome(v, x + dx, z + dz);
     }
-    return sum[0] / 9U << 16 | sum[1] / 9U << 8 | sum[2] / 9U;
+    return &c;
+}
+
+typedef struct { R1Batch *b; double shift[3]; } R1Moving;
+
+static void r1_moving_quad(void *ctx, const R188Quad *q, const double at[3], const uint32_t rgb[4], const int light[4])
+{
+    R1Moving *k = ctx;
+    R1Batch *b = k->b;
+    size_t from = b->n;
+    float p[4][3];
+
+    for (int i = 0; i < 4; i++) for (int a = 0; a < 3; a++) p[i][a] = (float)q->p[i][a] + (float)(at[a] + k->shift[a]);
+    b->texs = b->mesher->sprites[q->sprite];
+    b->tex = &b->texs;
+    b->tw = b->th = 16.0f;
+    r1b_face(b, (const float (*)[3])p, q->uv, NULL);
+    for (size_t i = from; i < b->n; i++) {
+        R1Vert *v = &b->v[i];
+        int n = (int)(i & 3U);
+
+        for (int c = 0; c < 3; c++) v->rgba[c] = (uint8_t)(rgb[n] >> (16 - 8 * c));
+        v->sky = r1_light_byte(light[n] >> 16);
+        v->blk = r1_light_byte(light[n]);
+    }
+}
+
+/* TileEntityPistonRenderer: the model of the block with the light of the place it goes to, moved back along the piston.
+ * (8, 8, 8) of c is that place, rel where it is from the viewer. */
+static void r1_moving_block(R1Batch *b, R188Mesher *r, R188Cache *c, const Mc188MovingBlock *k, float partial, const double rel[3])
+{
+    const int cell = RI(8, 8, 8), world = c->st[cell];
+    const int to[3] = {k->x, k->y, k->z};
+    float progress = k->prev_progress + (k->progress - k->prev_progress) * (partial > 1.0f ? 1.0f : partial);
+    float back = k->extending ? progress - 1.0f : 1.0f - progress;
+    int state[2] = {k->state, -1}, shorten = -1, id = r1_id(k->state);
+
+    if (r1_block(k->state)->material == R188_MAT_AIR || progress >= 1.0f) return;
+    if (id == R1_PISTON_HEAD && progress < 0.5f) shorten = 1;
+    else if (k->head && !k->extending) {
+        state[0] = R1_PISTON_HEAD << 4 | (k->state & 7) | (id == R1_STICKY_PISTON ? 8 : 0);
+        state[1] = k->state;        /* the base stands still, and is not drawn extended */
+        shorten = progress >= 0.5f;
+    }
+    b->st = (R1Cmd){.blend = R1P_BLEND, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .lit = true, .cutoff = 0.1f};
+    b->lighting = false;
+    b->overlay = 0;
+    r1b_color(b, 1, 1, 1, 1);
+    for (int i = 0; i < 2 && state[i] >= 0; i++) {
+        R1Moving m = {.b = b};
+        const R188Model *md;
+        int index;
+
+        for (int a = 0; a < 3; a++) {
+            float at = (float)rel[a] - (float)to[a];
+
+            m.shift[a] = (double)(i == 0 ? at + back * (float)DV[k->side][a] : at);
+        }
+        c->st[cell] = (uint16_t)state[i];
+        /* stairs ask the world for themselves: what is there has no half, the exception is caught, they stay straight */
+        index = r1_is(state[i], R188_IS_STAIRS) ? r1_index(state[i]) : r1_actual(c, 8, 8, 8);
+        c->st[cell] = (uint16_t)world;
+        if (i == 0 && shorten >= 0) index = r1_with_bool(r1_id(state[i]), index, "short", shorten == 1);
+        md = r1_pick(r188_baked(r, r1_id(state[i]), index), k->x, k->y, k->z);
+        if (md != NULL && md->q != NULL) r1_render_model(c, md, state[i], 8, 8, 8, shorten >= 0, r1_moving_quad, &m);
+    }
+}
+
+/* RenderFallingBlock: BlockPos is that of the entity, which has no share in the model */
+static void r1_falling_block(R1Batch *b, R188Mesher *r, R188Cache *c, int state, const int at[3], double x, double y, double z)
+{
+    const R188Baked *bk = r188_baked(r, r1_id(state), r1_index(state));
+    R1Moving m = {b, {(double)((float)-at[0] - 0.5f), (double)-at[1], (double)((float)-at[2] - 0.5f)}};
+
+    if (r1_block(state)->render != 3 || c->st[RI(8, 8, 8)] == state || bk == NULL || bk->nalt == 0) return;
+    r1b_push(b);
+    r1m_translate(&b->m, x, y, z);
+    b->lighting = false;
+    r1_render_model(c, &bk->alt[0], state, 8, 8, 8, false, r1_moving_quad, &m);
+    b->lighting = true;
+    r1b_pop(b);
 }
 
 /* RenderTNTPrimed and RenderTntMinecart: white added to what is there. The vertices bring their own colour,
@@ -36158,7 +36275,7 @@ static void r1e_mushroom(R1Batch *b)
 {
     r1m_translate(&b->m, -0.5, -0.5, 0.5);
     r1m_rotate(&b->m, 90.0f, 0, 1, 0);
-    r1e_block(b, 40 << 4, 1.0f, NULL);
+    r1e_block(b, 40 << 4, 1.0f);
 }
 
 /* LayerHeldBlock, LayerMooshroomMushroom, LayerSnowmanHead, LayerSaddle, LayerHeldItemWitch */
@@ -36176,7 +36293,7 @@ static void r1e_layers(R1Batch *b, const R1Ent *e, const R1Mob *mob, const R1Pos
         r1m_translate(&b->m, 0.25, 0.1875, 0.25);
         r1m_scale(&b->m, -0.5f, -0.5f, 0.5f);
         r1m_rotate(&b->m, 90.0f, 0, 1, 0);
-        r1e_block(b, (e->meta[16] & 0xFFF) << 4 | (e->meta[16] >> 12 & 15), 1.0f, NULL);
+        r1e_block(b, (e->meta[16] & 0xFFF) << 4 | (e->meta[16] >> 12 & 15), 1.0f);
         r1b_pop(b);
     }
     if (mob->type == 96 && !child && !hidden && head >= 0) {
@@ -36573,7 +36690,7 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
             r1m_translate(&b->m, -0.5, (double)(off - 8) / 16.0, 0.5);
             r1m_rotate(&b->m, 90.0f, 0, 1, 0);
             if (tile >> 4 == R1_CHEST) r1e_chest(b, R1_CHEST, 0, false, 0.0f);
-            else r1e_block(b, tile, sc->bright, NULL);
+            else r1e_block(b, tile, sc->bright);
             r1b_pop(b);
         }
         r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
@@ -36596,7 +36713,7 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
         }
         r1m_translate(&b->m, -0.5, -0.5, 0.5);
         r1m_rotate(&b->m, 90.0f, 0, 1, 0);
-        r1e_block(b, 46 << 4, sc->bright, NULL);
+        r1e_block(b, 46 << 4, sc->bright);
         if ((80 - e->s.ticks_existed) / 5 % 2 == 0) r1e_flash(b);
         break;
     }
@@ -36661,15 +36778,9 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
     case 75: item = 384; break;
     case 76: item = 401; break;
     case 70: {
-        int st = (e->s.data & 0xFFF) << 4 | (e->s.data >> 12 & 15);
-        uint32_t tint;
+        const int at[3] = {(int)floor(e->s.x), (int)floor(e->s.y), (int)floor(e->s.z)};
 
-        if (r1_block(st)->render != 3) break;
-        r1m_translate(&b->m, x - 0.5, y, z - 0.5);
-        b->lighting = false;
-        tint = r1e_falling_tint(sc->view, st, (int)floor(x + sc->cam[0]), (int)floor(y + sc->cam[1]), (int)floor(z + sc->cam[2]));
-        r1e_block(b, st, 1.0f, &tint);
-        b->lighting = true;
+        if (b->r != NULL) r1_falling_block(b, b->r, r1_around(sc->view, at[0], at[1], at[2]), (e->s.data & 0xFFF) << 4 | (e->s.data >> 12 & 15), at, x, y, z);
         break;
     }
     case 71: {
@@ -38731,29 +38842,6 @@ static void r1_orient(R1Mtx *m, const R1Frame *f)
     r1m_translate(m, 0.0, (double)-f->eye, 0.0);
 }
 
-/* The cells around one block, for what asks about a single one: its box, its cracks. */
-static R188Cache *r1_around(const R188View *v, int x, int y, int z)
-{
-    static R188Cache c;
-    static bool ready;
-
-    if (!ready) { memset(&c, 0, sizeof(c)); ready = true; }
-    c.x0 = x - 8; c.y0 = y - 8; c.z0 = z - 8;
-    c.npots = 0;
-    for (int dy = -3; dy <= 3; dy++) for (int dz = -3; dz <= 3; dz++) {
-        for (int dx = -3; dx <= 3; dx++) {
-            int i = RI(8 + dx, 8 + dy, 8 + dz), st = r188_state(v, x + dx, y + dy, z + dz);
-
-            c.st[i] = (uint16_t)(r1_id(st) == 0 ? 0 : st);
-            c.sky[i] = (uint8_t)r188_light(v, x + dx, y + dy, z + dz, true);
-            c.blk[i] = (uint8_t)r188_light(v, x + dx, y + dy, z + dz, false);
-            c.mixed[i] = -1;
-        }
-        for (int dx = -3; dx <= 3 && dy == 0; dx++) c.biome[(8 + dz + R1M) * R1N + 8 + dx + R1M] = (uint8_t)r188_biome(v, x + dx, z + dz);
-    }
-    return &c;
-}
-
 /* A line of GL_LINES with a width in pixels, as a quad that faces the eye */
 static void r1b_line(R1Batch *b, const R1Mtx *eye, const R1Mtx *proj, int w, int h, float width, const float a[3], const float c[3])
 {
@@ -38794,7 +38882,7 @@ static void r1_selection(R1Batch *b, const R1Frame *f, const R1Mtx *eye, const R
     float box[6], p[8][3];
 
     if (c->st[RI(8, 8, 8)] == 0) return;
-    r1_bounds(c, 8, 8, 8, box);
+    r1_bounds(c, c->st[RI(8, 8, 8)], 8, 8, 8, box);
     for (int i = 0; i < 8; i++) for (int a = 0; a < 3; a++) {
         bool hi = (a == 0 ? i & 1 : a == 2 ? i & 2 : i & 4) != 0;
 
@@ -39045,6 +39133,26 @@ static void r1_block_entities(R1Batch *b, const R1Frame *f)
     }
 }
 
+/* the block entities of piston_extension */
+static void r1_moving_blocks(R1Batch *b, const R1Frame *f)
+{
+    Mc188MovingBlock few[64], *k = few;
+    size_t n = mc188_world_moving_blocks(f->view->world, few, 64U);
+
+    if (n > 64U) {
+        k = malloc(n * sizeof(*k));
+        if (k == NULL) return;
+        n = mc188_world_moving_blocks(f->view->world, k, n);
+    }
+    for (size_t i = 0; i < n; i++) {
+        const double rel[3] = {(double)k[i].x - f->pos[0], (double)k[i].y - f->pos[1], (double)k[i].z - f->pos[2]};
+
+        if ((rel[0] + 0.5) * (rel[0] + 0.5) + (rel[1] + 0.5) * (rel[1] + 0.5) + (rel[2] + 0.5) * (rel[2] + 0.5) >= 4096.0) continue;
+        r1_moving_block(b, f->r, r1_around(f->view, k[i].x, k[i].y, k[i].z), &k[i], f->env.partial, rel);
+    }
+    if (k != few) free(k);
+}
+
 /* ItemRenderer.renderOverlays */
 static void r1_overlays(R1Batch *b, const R1Frame *f, int in)
 {
@@ -39140,6 +39248,7 @@ static void r1_frame(R1Batch *b, const R1Frame *f, R1Out *out)
     }
     if ((f->third > 0 || c->mount.sleeping) && f->self != NULL) { r1e_entity(b, &sc, f->self); out->drawn++; }
     r1_block_entities(b, f);
+    r1_moving_blocks(b, f);
     b->lighting = false;
     b->overlay = 0;
     if (f->aimed && !f->hud.hide) r1_selection(b, f, &view, &proj);

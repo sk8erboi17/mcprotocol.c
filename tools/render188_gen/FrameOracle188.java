@@ -128,16 +128,15 @@ public class FrameOracle188 {
         out.writeInt(quads.size());
         for (GL11.Quad q : quads) {
             out.writeInt(q.texture);
-            out.writeByte((q.blend ? 1 : 0) | (q.lightmap ? 2 : 0) | (q.overlay ? 4 : 0) | (q.depthMask ? 8 : 0) | (q.textured ? 16 : 0) | (q.colorMask ? 32 : 0) | (q.depthFunc == 514 ? 64 : 0));
+            out.writeByte((q.blend ? 1 : 0) | (q.lightmap ? 2 : 0) | (q.overlay ? 4 : 0) | (q.depthMask ? 8 : 0) | (q.textured ? 16 : 0) | (q.colorMask ? 32 : 0) | (q.depthFunc == 514 ? 64 : 0) | (q.lights ? 128 : 0));
             out.writeInt(q.blendSrc);
             out.writeInt(q.blendDst);
-            out.writeFloat(q.lightU);
-            out.writeFloat(q.lightV);
             for (int k = 0; k < 4; k++) out.writeFloat(q.overlayColor[k]);
             for (int i = 0; i < 4; i++) {
                 for (int k = 0; k < 3; k++) out.writeFloat(q.pos[i][k]);
                 for (int k = 0; k < 2; k++) out.writeFloat(q.uv[i][k]);
                 for (int k = 0; k < 4; k++) out.writeFloat(q.color[i][k]);
+                for (int k = 0; k < 2; k++) out.writeFloat(q.light[i][k]);
             }
         }
         quads.clear();
@@ -478,6 +477,84 @@ public class FrameOracle188 {
         flush();
     }
 
+    static final List<net.minecraft.block.state.IBlockState> around = new ArrayList<net.minecraft.block.state.IBlockState>();
+    static final List<net.minecraft.block.state.IBlockState> falls = new ArrayList<net.minecraft.block.state.IBlockState>();
+    static final List<net.minecraft.block.state.IBlockState> pushed = new ArrayList<net.minecraft.block.state.IBlockState>();
+    static net.minecraft.client.renderer.tileentity.TileEntityPistonRenderer pistons;
+
+    /** A block on the move among random ones: the seven of every side around it go to the file too. */
+    static void piston() throws Exception {
+        net.minecraft.util.EnumFacing facing = net.minecraft.util.EnumFacing.getFront(rnd.nextInt(6));
+        net.minecraft.util.BlockPos at = new net.minecraft.util.BlockPos(3 + rnd.nextInt(10), 67 + rnd.nextInt(10), 3 + rnd.nextInt(10));
+        net.minecraft.world.chunk.Chunk chunk = client.world.getChunkFromBlockCoords(at);
+        net.minecraft.world.chunk.storage.ExtendedBlockStorage cells = new net.minecraft.world.chunk.storage.ExtendedBlockStorage(64, true);
+        net.minecraft.block.state.IBlockState state;
+        int kind = rnd.nextInt(6), density = rnd.nextInt(10);
+        boolean sticky = chance(2), extending = kind == 0 || kind > 1 && chance(2), falling = kind == 4;
+        double x = f(-20, 20), y = f(-20, 20), z = f(-20, 20);
+        float partial = rnd.nextFloat(), last = rnd.nextInt(3) / 2F, progress = Math.min(1, last + 0.5F);
+
+        if (chance(20)) last = progress;
+        if (kind == 0) state = net.minecraft.init.Blocks.piston_head.getStateFromMeta(facing.getIndex() | (sticky ? 8 : 0));
+        else if (kind == 1) state = (sticky ? net.minecraft.init.Blocks.sticky_piston : net.minecraft.init.Blocks.piston).getStateFromMeta(facing.getIndex());
+        else if (falling) state = falls.get(rnd.nextInt(falls.size()));
+        else state = pushed.get(rnd.nextInt(pushed.size()));
+        chunk.getBlockStorageArray()[4] = cells;
+        for (int i = 0; i < 256; i++) chunk.getBiomeArray()[i] = (byte) pickBiome();
+        for (int dy = -3; dy <= 3; dy++) for (int dz = -3; dz <= 3; dz++) for (int dx = -3; dx <= 3; dx++) {
+            net.minecraft.util.BlockPos p = at.add(dx, dy, dz);
+            cells.set(p.getX(), p.getY() & 15, p.getZ(), rnd.nextInt(10) >= density ? net.minecraft.init.Blocks.air.getDefaultState() : around.get(rnd.nextInt(around.size())));
+            cells.setExtSkylightValue(p.getX(), p.getY() & 15, p.getZ(), chance(3) ? 0 : rnd.nextInt(16));
+            cells.setExtBlocklightValue(p.getX(), p.getY() & 15, p.getZ(), chance(3) ? 0 : rnd.nextInt(16));
+        }
+        if (!falling) cells.set(at.getX(), at.getY() & 15, at.getZ(), net.minecraft.init.Blocks.piston_extension.getStateFromMeta(facing.getIndex() | (sticky ? 8 : 0)));
+        net.minecraft.tileentity.TileEntityPiston t = new net.minecraft.tileentity.TileEntityPiston(state, facing, extending, kind == 1);
+        t.setWorldObj(client.world);
+        t.setPos(at);
+        set(net.minecraft.tileentity.TileEntityPiston.class, t, "lastProgress", last);
+        set(net.minecraft.tileentity.TileEntityPiston.class, t, "progress", progress);
+        out.writeInt(5);
+        out.writeUTF(kind == 0 ? "piston head" : kind == 1 ? "piston pulling back" : falling ? "falling block" : "pushed block");
+        for (int v : new int[] {at.getX(), at.getY(), at.getZ(), net.minecraft.block.Block.BLOCK_STATE_IDS.get(state), facing.getIndex(), extending ? 1 : 0, kind == 1 ? 1 : falling ? 2 : 0}) out.writeInt(v);
+        for (float v : new float[] {last, progress, partial}) out.writeFloat(v);
+        for (double v : new double[] {x, y, z}) out.writeDouble(v);
+        for (int dy = -3; dy <= 3; dy++) for (int dz = -3; dz <= 3; dz++) for (int dx = -3; dx <= 3; dx++) {
+            net.minecraft.util.BlockPos p = at.add(dx, dy, dz);
+            out.writeShort(net.minecraft.block.Block.BLOCK_STATE_IDS.get(client.world.getBlockState(p)));
+            out.writeByte(cells.getExtSkylightValue(p.getX(), p.getY() & 15, p.getZ()));
+            out.writeByte(cells.getExtBlocklightValue(p.getX(), p.getY() & 15, p.getZ()));
+        }
+        for (int dz = -3; dz <= 3; dz++) for (int dx = -3; dx <= 3; dx++) out.writeByte(chunk.getBiomeArray()[(at.getZ() + dz) << 4 | at.getX() + dx]);
+        start();
+        if (falling) {
+            net.minecraft.entity.item.EntityFallingBlock e = new net.minecraft.entity.item.EntityFallingBlock(client.world, at.getX() + rnd.nextDouble(), at.getY() + rnd.nextDouble(), at.getZ() + rnd.nextDouble(), state);
+            mc.getRenderManager().getEntityRenderObject(e).doRender(e, x, y, z, 0, partial);
+        } else pistons.renderTileEntityAt(t, x, y, z, partial, -1);
+        flush();
+    }
+
+    static int pickBiome() {
+        int b = rnd.nextInt(40);
+        return net.minecraft.world.biome.BiomeGenBase.getBiome(b) == null ? 1 : net.minecraft.world.biome.BiomeGenBase.getBiome(b).biomeID;
+    }
+
+    static void pistons() throws Exception {
+        for (net.minecraft.block.state.IBlockState s : net.minecraft.block.Block.BLOCK_STATE_IDS) {
+            net.minecraft.block.Block b = s.getBlock();
+            if (b.hasTileEntity()) continue;
+            around.add(s);
+            if (b.getRenderType() == 3) falls.add(s);
+            if (b.getRenderType() == 3 && b.getMobilityFlag() == 0) pushed.add(s);
+        }
+        ((net.minecraft.block.BlockLeaves) net.minecraft.init.Blocks.leaves).setGraphicsLevel(true);
+        ((net.minecraft.block.BlockLeaves) net.minecraft.init.Blocks.leaves2).setGraphicsLevel(true);
+        net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher d = net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher.instance;
+        d.setWorld(client.world);
+        client.world.doPreChunk(0, 0, true);
+        pistons = new net.minecraft.client.renderer.tileentity.TileEntityPistonRenderer();
+        pistons.setRendererDispatcher(d);
+    }
+
     public static void main(String[] args) throws Exception {
         int cases = Integer.parseInt(args[4]);
         ByteArrayOutputStream skipped = new ByteArrayOutputStream();
@@ -592,12 +669,14 @@ public class FrameOracle188 {
         for (int i = 0; i < cases * 16; i++) hand(hand);
         for (int i = 0; i < cases * 40; i++) objects();
         for (int i = 0; i < cases * 16; i++) tiles();
+        pistons();
+        for (int i = 0; i < cases * 40; i++) piston();
         out.writeInt(0);
         out.writeInt(atlas.order.size());
         for (Oracle188.Sprite sp : atlas.order) out.writeUTF(sp.getIconName());
         out.writeInt(names.size());
         for (String n : names) out.writeUTF(n);
         out.close();
-        System.err.println("frame oracle: " + mobs.length * cases + " mobs, " + cases * 8 + " players, " + cases * 2 + " armour stands, " + cases * 16 + " hands, " + cases * 40 + " objects, " + cases * 16 + " block entities");
+        System.err.println("frame oracle: " + mobs.length * cases + " mobs, " + cases * 8 + " players, " + cases * 2 + " armour stands, " + cases * 16 + " hands, " + cases * 40 + " objects, " + cases * 16 + " block entities, " + cases * 40 + " moving blocks");
     }
 }

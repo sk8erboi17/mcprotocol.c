@@ -4,7 +4,7 @@
 #define RENDER_NO_METAL 1
 #include "../render.m"
 
-typedef struct { float p[4][3], uv[4][2], c[4][4]; int texture, flags, src, dst; float lu, lv, overlay[4]; bool done; } Want;
+typedef struct { float p[4][3], uv[4][2], c[4][4]; int texture, flags, src, dst; float light[4][2], overlay[4]; bool done; } Want;
 typedef struct { const R1Cmd *cmd; const R1Vert *v; bool done; } Got;
 typedef struct { char name[64]; long cases, bad, want, missing, extra; } Tally;
 
@@ -67,12 +67,13 @@ static Want *bequads(int *count)
     Want *w = calloc((size_t)n + 9U, sizeof(*w));
 
     for (int i = 0; i < n; i++) {
-        w[i].texture = (int)be(4); w[i].flags = (int)be(1) & 255; w[i].src = (int)be(4); w[i].dst = (int)be(4); w[i].lu = bef(); w[i].lv = bef();
+        w[i].texture = (int)be(4); w[i].flags = (int)be(1) & 255; w[i].src = (int)be(4); w[i].dst = (int)be(4);
         for (int k = 0; k < 4; k++) w[i].overlay[k] = bef();
         for (int v = 0; v < 4; v++) {
             for (int k = 0; k < 3; k++) w[i].p[v][k] = bef();
             for (int k = 0; k < 2; k++) w[i].uv[v][k] = bef();
             for (int k = 0; k < 4; k++) w[i].c[v][k] = bef();
+            for (int k = 0; k < 2; k++) w[i].light[v][k] = bef();
         }
     }
     for (int i = 0, all = n; i < all && n < all + 8; i++) n = split(w, i, n);
@@ -137,6 +138,11 @@ static int differs(HMesher *m, const Want *w, const Got *g, int turn, bool back)
     }
     for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) if (fabsf((float)g->v[(turn + i) & 3].rgba[k] - w->c[i][k] * 255.0f) > 3.0f) return 5;
     if (((w->flags & 4) != 0) != (g->v->overlay != 0)) return 4;
+    if ((w->flags & 128) != 0) for (int i = 0; i < 4; i++) {
+        const R1Vert *v = &g->v[(turn + i) & 3];
+
+        if (v->blk != r1_light_byte((int)w->light[i][0]) || v->sky != r1_light_byte((int)w->light[i][1])) return 2;
+    }
     if (((w->flags & 64) != 0) != (g->cmd->depth == R1Z_EQUAL)) return 3;
     if ((w->flags & 1) != 0) {
         int blend = w->src == 770 && w->dst == 771 ? R1P_BLEND : w->src == 1 && w->dst == 1 ? R1P_ADD : w->src == 768 && w->dst == 1 ? R1P_GLINT : -1;
@@ -149,7 +155,7 @@ static int differs(HMesher *m, const Want *w, const Got *g, int turn, bool back)
 
 static void compare(HMesher *m, const R1Batch *b, Want *w, int nw, const char *label)
 {
-    static const char *const why[10] = {"", "", "", "blend or depth state", "hurt overlay", "colour", "texture coordinates", "texture", "winding", "position"};
+    static const char *const why[10] = {"", "", "light", "blend or depth state", "hurt overlay", "colour", "texture coordinates", "texture", "winding", "position"};
     int n = 0, at = 0, bad = 0, missing = 0, reason[10] = {0};
     Got *g = calloc(b->n / 4U + 1U, sizeof(*g));
     Tally *t;
@@ -184,6 +190,7 @@ static void compare(HMesher *m, const R1Batch *b, Want *w, int nw, const char *l
                 w[i].flags, w[i].src, w[i].dst);
             if (best < 9) fprintf(stderr, "      mine colour %d %d %d %d uv %.5f %.5f blend %d depth %d overlay %d\n", g[where].v->rgba[0], g[where].v->rgba[1], g[where].v->rgba[2], g[where].v->rgba[3], (double)g[where].v->u, (double)g[where].v->v,
                 g[where].cmd->blend, g[where].cmd->depth, g[where].v->overlay);
+            if (best == 2) for (int v = 0; v < 4; v++) fprintf(stderr, "      light %.0f %.0f (%d %d), mine %d %d\n", (double)w[i].light[v][0], (double)w[i].light[v][1], r1_light_byte((int)w[i].light[v][0]), r1_light_byte((int)w[i].light[v][1]), g[where].v[v].blk, g[where].v[v].sky);
         }
     }
     t->missing += missing;
@@ -339,12 +346,44 @@ static void tile(R188Mesher *r, R1Batch *b, const char *only)
     free(label);
 }
 
+static void moving(R188Mesher *r, R1Batch *b, const char *only)
+{
+    char *label = bes();
+    Mc188MovingBlock k = {0};
+    static R188Cache c;
+    double rel[3];
+    float partial;
+    Want *w;
+    int n, what;
+
+    k.x = (int)be(4); k.y = (int)be(4); k.z = (int)be(4); k.state = (int)be(4); k.side = (int)be(4); k.extending = be(4) != 0; what = (int)be(4); k.head = what == 1;
+    k.prev_progress = bef(); k.progress = bef(); partial = bef();
+    for (int a = 0; a < 3; a++) rel[a] = bed();
+    c.x0 = k.x - 8; c.y0 = k.y - 8; c.z0 = k.z - 8;
+    c.live = true;
+    c.top = 15;
+    for (int y = 5; y <= 11; y++) for (int z = 5; z <= 11; z++) for (int x = 5; x <= 11; x++) {
+        int i = RI(x, y, z);
+
+        c.st[i] = (uint16_t)be(2); c.sky[i] = (uint8_t)be(1); c.blk[i] = (uint8_t)be(1);
+        c.mixed[i] = -1;
+    }
+    for (int z = 5; z <= 11; z++) for (int x = 5; x <= 11; x++) c.biome[(z + R1M) * R1N + x + R1M] = (uint8_t)be(1);
+    w = bequads(&n);
+    begin(r, b);
+    if (what == 2) { const int at[3] = {k.x, k.y, k.z}; r1_falling_block(b, r, &c, k.state, at, rel[0], rel[1], rel[2]); }
+    else r1_moving_block(b, r, &c, &k, partial, rel);
+    if (only == NULL || strstr(label, only) != NULL) compare(r->m, b, w, n, label);
+    free(w);
+    free(label);
+}
+
 static void skip(int what)
 {
     free(bes());
     if (what == 3) { in += 8 + 48 + 28 + 12; free(bes()); in += 4 + 96 + 17 + 4; }
-    else in += what == 1 ? 12 + 48 + 64 + 3 + 20 + 4 + 96 + 72 + 5 * 17 : what == 4 ? 20 : 17 + 32 + 8;
-    { int n = (int)be(4); in += (size_t)n * (1U + 12U + 24U + 4U * 36U); }
+    else in += what == 1 ? 12 + 48 + 64 + 3 + 20 + 4 + 96 + 72 + 5 * 17 : what == 4 ? 20 : what == 5 ? 28 + 12 + 24 + 343 * 4 + 49 : 17 + 32 + 8;
+    { int n = (int)be(4); in += (size_t)n * (1U + 12U + 16U + 4U * 44U); }
 }
 
 int main(int argc, char **argv)
@@ -375,6 +414,7 @@ int main(int argc, char **argv)
             else if (what == 1) entity(r, &b, only);
             else if (what == 2) hand(r, &b, only);
             else if (what == 3) object(r, &b, only);
+            else if (what == 5) moving(r, &b, only);
             else tile(r, &b, only);
         }
         if (pass == 1) break;
