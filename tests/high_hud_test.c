@@ -101,9 +101,35 @@ static void test_scale_and_layout(void)
         check_int(y, 240 - 39 - 2 * 9, "heart row 2 y");
         check_int(b.armor_y, 240 - 39 - 2 * 9 - 10, "armor above the top row");
     }
-    check_int(hud_armor_points("minecraft:diamond_chestplate"), 8, "diamond chestplate armor");
-    check_int(hud_armor_points("minecraft:leather_boots"), 1, "leather boots armor");
-    check_int(hud_armor_points("minecraft:stone"), 0, "stone armor");
+}
+
+static void test_armor_attribute(void)
+{
+    McError error;
+    McWorld *world = mc_world_create(-64, 384, &error);
+    McLocalPlayer *player = world ? mc_local_player_create(world, &error) : NULL;
+    McPlayerVitals v;
+    check(player != NULL, "HUD player");
+    if (player) {
+        mc_local_player_vitals(player, &v);
+        check_int(v.armor, 0, "no armor until the server grants it");
+        uint8_t bytes[64];
+        McPacket packet;
+        mc_packet_init(&packet, bytes, sizeof(bytes));
+        check(mc_packet_varint(&packet, 0) && mc_packet_varint(&packet, 1)
+            && mc_packet_varint(&packet, 1) && mc_packet_double(&packet, 2.9)
+            && mc_packet_varint(&packet, 1) && mc_packet_string(&packet, "test:gear")
+            && mc_packet_double(&packet, 5.0) && mc_packet_u8(&packet, 0)
+            && mc_local_player_apply_packet(player, 134, bytes, packet.length, &error),
+            "apply an armor update with a modifier");
+        mc_local_player_vitals(player, &v);
+        check_int(v.armor, 7, "armor rounds down as in LivingEntity");
+        check(mc_local_player_set_attribute_base(player, "minecraft:armor", 32.0), "armor overflow");
+        mc_local_player_vitals(player, &v);
+        check_int(v.armor, 30, "armor range");
+        mc_local_player_destroy(player);
+    }
+    if (world) mc_world_destroy(world);
 }
 
 static void test_screens(void)
@@ -382,7 +408,7 @@ static void test_profile_and_bow(HMesher *m)
     free(property);
     HItemMesh head = {0};
     Sprite skin = *get_sprite(m, "entity/player/wide/alex");
-    check(hud_item_mesh_variant(m, "minecraft:player_head", HC_GUI, &skin, -1, &head), "custom player head");
+    check(hud_item_mesh_variant(m, "minecraft:player_head", HC_GUI, &skin, -1, 0, &head), "custom player head");
     if (head.np) {
         const Quad *q = head.part[0].q;
         check(head.part[0].nq == 12, "head and outer skin layer");
@@ -397,9 +423,31 @@ static void test_profile_and_bow(HMesher *m)
         HItemRes res;
         char path[64];
         snprintf(path, sizeof(path), "item/%s", textures[i]);
-        check(hud_resolve_item(m, "minecraft:bow", HC_FP_RIGHT, ticks[i], &res)
-            && res.n == 1 && res.model[0] == model_get(m, path, 0), "bow selects the matching draw stage");
+        for (int ctx = HC_FP_RIGHT; ctx <= HC_TP_LEFT; ctx++)
+            check(hud_resolve_item(m, "minecraft:bow", ctx, ticks[i], 0, &res)
+                && res.n == 1 && res.model[0] == model_get(m, path, 0), "bow selects the matching draw stage");
     }
+    const char *models[] = {"crossbow_pulling_0", "crossbow_pulling_1", "crossbow_pulling_2",
+        "crossbow_arrow", "crossbow_firework"};
+    const int progress[] = {0, 15, 25, -1, -1};
+    for (int i = 0; i < 5; i++) {
+        HItemRes res;
+        char path[64];
+        snprintf(path, sizeof(path), "item/%s", models[i]);
+        check(hud_resolve_item(m, "minecraft:crossbow", HC_TP_LEFT, progress[i], i < 3 ? 0 : i - 2, &res)
+            && res.n == 1 && res.model[0] == model_get(m, path, 0), "crossbow draw stage and loaded model");
+    }
+    HItemMesh special;
+    check(hud_item_mesh(m, "minecraft:spyglass", HC_HEAD, &special) && special.np == 1 &&
+        special.part[0].disp[HD_HEAD].present && special.part[0].disp[HD_HEAD].rot[0] == 90.0f,
+        "spyglass uses the head display transform at the eye");
+    hud_mesh_free(&special);
+    check(hud_item_mesh_variant(m, "minecraft:shield", HC_TP_LEFT, NULL, 1, 0, &special) &&
+        special.np == 1 && special.part[0].nq == 12, "shield model in the off hand");
+    hud_mesh_free(&special);
+    check(hud_item_mesh_variant(m, "minecraft:trident", HC_TP_RIGHT, NULL, 1, 0, &special) &&
+        special.np == 1 && special.part[0].nq == 30, "special item in the main hand");
+    hud_mesh_free(&special);
 }
 
 static void test_boss_title(HMesher *m)
@@ -748,6 +796,7 @@ int main(void)
     HMesher *m;
 
     test_scale_and_layout();
+    test_armor_attribute();
     test_screens();
     test_hands();
     if (!find_assets_dir(assets, sizeof(assets))) {

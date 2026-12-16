@@ -672,6 +672,7 @@ static void test_mounted_item(void)
     check(add_entity(world, 12, MC777_TYPE_ARMOR_STAND, 8.5, 184.4375, 0.5), "hologram stand");
     unsigned char riders[] = {12, 1, 11};
     check(mc_world_apply_packet(world, 109, riders, sizeof(riders), &error), "mount item");
+    check(mc_world_entity_passenger_count(world, 12) == 1U, "stand has one rider");
     const unsigned char flags[] = {0, 1, 16};
     const double heights[] = {(double)1.975F, (double)0.9875F, 0};
     McEntityState item;
@@ -679,12 +680,18 @@ static void test_mounted_item(void)
         unsigned char data[] = {12, 15, 0, flags[i], 255};
         check(mc_world_apply_packet(world, 101, data, sizeof(data), &error), "stand dimensions");
         for (int j = 0; j < 20; j++) mc777_world_tick(world);
-        check(mc_world_entity_state(world, 11, &item) && item.y == 184.4375 + heights[i], "item stays at stand attachment");
+        check(mc_world_entity_state(world, 11, &item) && item.passenger && item.y == 184.4375 + heights[i], "item stays at stand attachment");
     }
     riders[1] = 0;
     check(mc_world_apply_packet(world, 109, riders, 2, &error), "dismount item");
     mc777_world_tick(world);
-    check(mc_world_entity_state(world, 11, &item) && item.y < 184.4375, "detached item falls");
+    check(mc_world_entity_state(world, 11, &item) && !item.passenger && item.y < 184.4375, "detached item falls");
+    check(!mc_world_entity_passenger_count(world, 12), "stand has no riders after dismount");
+    riders[1] = 1;
+    const unsigned char remove[] = {1, 11};
+    check(mc_world_apply_packet(world, 109, riders, sizeof(riders), &error) &&
+        mc_world_apply_packet(world, 78, remove, sizeof(remove), &error) &&
+        !mc_world_entity_passenger_count(world, 12), "rider despawn clears passenger count");
     mc_world_destroy(world);
 }
 
@@ -717,9 +724,99 @@ static void test_glowing_scale(void)
     mc_world_destroy(world);
 }
 
+static void test_display_carrier(void)
+{
+    Fixture f;
+    McError error = {0};
+    McEntityState bone, parent;
+    unsigned char data[96];
+    McPacket p;
+    const unsigned char mount[] = {7, 1, 8}, duration[] = {7, 10, 1, 3, 255};
+    if (!fixture_open(&f, false)) { check(false, "display: fixture"); return; }
+    check(add_entity(f.world, 8, MC777_TYPE_ITEM_DISPLAY, 0, 65, 0) &&
+          add_entity(f.world, 7, MC777_TYPE_BLOCK_DISPLAY, 0, 65, 0) &&
+          mc_world_apply_packet(f.world, 109, mount, sizeof(mount), &error) &&
+          mc_world_apply_packet(f.world, 101, duration, sizeof(duration), &error), "display: mounted bone");
+    mc_packet_init(&p, data, sizeof(data));
+    mc_packet_varint(&p, 7);
+    mc_packet_double(&p, 3); mc_packet_double(&p, 65); mc_packet_double(&p, 0);
+    for (int i = 0; i < 3; i++) mc_packet_double(&p, 0);
+    mc_packet_float(&p, 0); mc_packet_float(&p, 0);
+    mc_packet_i32(&p, 0); mc_packet_u8(&p, 0);
+    check(mc_world_apply_packet(f.world, 128, data, p.length, &error), "display: move carrier");
+    for (int step = 1; step <= 3; step++) {
+        mc777_world_tick(f.world);
+        check(mc_world_entity_state(f.world, 7, &parent) && parent.x == (double)step &&
+              parent.interpolating == (step < 3) && mc_world_entity_state(f.world, 8, &bone) &&
+              bone.passenger && bone.x == parent.x && bone.y == parent.y && bone.z == parent.z,
+              "display: bone follows interpolated origin");
+    }
+    const unsigned char remove[] = {1, 7};
+    check(mc_world_apply_packet(f.world, 78, remove, sizeof(remove), &error) &&
+          mc_world_entity_state(f.world, 8, &bone) && !bone.passenger &&
+          add_entity(f.world, 7, MC777_TYPE_ITEM_DISPLAY, 0, 65, 0) &&
+          mc_world_apply_packet(f.world, 128, data, p.length, &error) &&
+          mc_world_entity_state(f.world, 7, &parent) && parent.x == 3 && !parent.interpolating,
+          "display: a reused id has no previous interpolation duration");
+    fixture_close(&f);
+}
+
+static void test_camera(void)
+{
+    Fixture f;
+    McError error = {0};
+    McCameraView view;
+    unsigned char data[96];
+    McPacket p;
+    const unsigned char camera[] = {7}, missing[] = {8}, player[] = {42}, head[] = {7, 64};
+    const unsigned char remove_other[] = {1, 6}, remove_camera[] = {1, 7};
+    if (!fixture_open(&f, false)) { check(false, "camera: fixture"); return; }
+    f.player->entity.id = 42;
+    check(add_entity(f.world, 6, type_id("minecraft:pig"), 0, 65, 0), "camera: other entity");
+    check(add_entity(f.world, 7, MC777_TYPE_ARMOR_STAND, 32, 75.7225, 96), "camera: stand");
+    check(!mc_world_camera_view(f.world, 0, &view), "camera: player by default");
+    check(mc_local_player_apply_packet(f.player, 95, camera, sizeof(camera), &error) &&
+          mc_world_camera_view(f.world, 1, &view) && view.entity_id == 7 &&
+          view.eye_height == 1.7775F && view.y == 75.7225, "camera: standing eye height");
+    check(mc_local_player_apply_packet(f.player, 95, missing, sizeof(missing), &error) &&
+          mc_world_camera_view(f.world, 1, &view) && view.entity_id == 7, "camera: ignore unknown id");
+    mc_packet_init(&p, data, sizeof(data));
+    mc_packet_varint(&p, 7);
+    mc_packet_double(&p, 35); mc_packet_double(&p, 75.7225); mc_packet_double(&p, 96);
+    for (int i = 0; i < 3; i++) mc_packet_double(&p, 0);
+    mc_packet_float(&p, -60); mc_packet_float(&p, 12);
+    mc_packet_i32(&p, 0); mc_packet_u8(&p, 0);
+    check(mc_local_player_apply_packet(f.player, 128, data, p.length, &error) &&
+          mc_local_player_apply_packet(f.player, 85, head, sizeof(head), &error) &&
+          mc_local_player_apply_packet(f.player, 95, camera, sizeof(camera), &error), "camera: repeated bind during pan");
+    mc777_world_tick(f.world);
+    /* InterpolationData computes progress in float before the double position lerp. */
+    const double first_step = 3.0 * (double)(1.0F / 3.0F);
+    check(mc_world_camera_view(f.world, 0.5F, &view) && view.x == 32.0 + 0.5 * first_step &&
+          view.yaw == 15 && view.pitch == 2, "camera: partial tick uses head yaw, body pitch and feet");
+    check(mc_local_player_apply_packet(f.player, 78, remove_other, sizeof(remove_other), &error) &&
+          mc_world_camera_view(f.world, 1, &view) && view.entity_id == 7 && view.x == 32.0 + first_step,
+          "camera: survives compaction");
+    f.player->local.out = capture;
+    f.player->local.x_last = -123;
+    mc777_local_player_send_position(f.player);
+    check(sent_count == 0, "camera: no player position while detached");
+    check(mc_local_player_apply_packet(f.player, 95, player, sizeof(player), &error) &&
+          !mc_world_camera_view(f.world, 1, &view), "camera: restore to player");
+    mc777_local_player_send_position(f.player);
+    check(count_sent(MC777_SB_MOVE_PLAYER_POS) == 1, "camera: movement resumes");
+    check(mc_local_player_apply_packet(f.player, 95, camera, sizeof(camera), &error) &&
+          mc_local_player_apply_packet(f.player, 78, remove_camera, sizeof(remove_camera), &error) &&
+          add_entity(f.world, 7, MC777_TYPE_ARMOR_STAND, 0, 65, 0) &&
+          !mc_world_camera_view(f.world, 1, &view), "camera: removed camera id can be reused");
+    fixture_close(&f);
+}
+
 int main(void)
 {
     test_oracle_trace();
+    test_camera();
+    test_display_carrier();
     test_glowing_scale();
     test_mounted_item();
     test_kit_input();

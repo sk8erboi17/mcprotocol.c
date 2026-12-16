@@ -238,7 +238,7 @@ static void test_uv_and_atlas(void)
     }
     check(ok, "stone UVs stay inside the stone sprite and the atlas");
     atlas = hm_atlas(mesher, &w, &h, NULL);
-    check(w == 2048 && h == 2048, "atlas size");
+    check(w == ATLAS_SIZE && h == ATLAS_SIZE, "atlas size");
     {
         /* the stone sprite is grey, opaque and not the white placeholder */
         int px = (int)(u0 * (float)w) + 3, py = (int)(v0 * (float)h) + 3;
@@ -255,6 +255,42 @@ static void test_uv_and_atlas(void)
         "water texture is translucent");
     check(hm_sprite(mesher, "block/no_such_texture_xyz", &u0, &v0, &u1, &v1, &layer),
         "a missing texture gets the placeholder");
+}
+
+static void test_smooth_light(void)
+{
+    /* LightCoordsUtil.smoothBlend in 26.3, divided by 16 into light levels. */
+    static Cache c;
+    int center = CI(2, 3, 2);
+    const float p[3] = {1, 1, 1};
+    float sky, block, ao;
+    c.sky[center] = 12;
+    c.blk[center] = 4;
+    c.blk[CI(3, 3, 2)] = 8;
+    c.sky[CI(3, 3, 3)] = 6;
+    corner_light(mesher, &c, 2, 2, 2, D_UP, p, &sky, &block, &ao);
+    check(sky == 10.5f && block == 4.0f && ao == 1, "torch in tree shade inherits only sky");
+    memset(&c, 0, sizeof(c));
+    c.sky[center] = 2;
+    c.blk[center] = 1;
+    corner_light(mesher, &c, 2, 2, 2, D_UP, p, &sky, &block, &ao);
+    check(sky == 0.5f && block == 0.25f, "dark neighbors stay dark at level two");
+    c.blk[center] = 3;
+    corner_light(mesher, &c, 2, 2, 2, D_UP, p, &sky, &block, &ao);
+    check(sky == 2 && block == 3, "block light above two fills dark samples");
+
+    MElem element = {.to = {16, 16, 16}, .shade_dir = D_UP};
+    element.face[D_EAST].cull = -1;
+    Sprite sprite = {0};
+    Quad q = {0};
+    bake_sprite_face(&element, D_EAST, 0, 0, 0, &sprite, 0, &q);
+    check(q.dir == D_UP && q.cull == -1 && q.light_face == D_EAST + 1,
+        "an uncullable outer face samples across its normal despite a shade override");
+    element.to[0] = 8;
+    bake_sprite_face(&element, D_EAST, 0, 0, 0, &sprite, 0, &q);
+    check(!q.light_face, "an inset face samples its own block");
+    Model *grass = model_get(mesher, "block/short_grass", 0);
+    check(grass && grass->flat_light, "short grass inherits flat lighting from tinted_cross");
 }
 
 static void test_light(void)
@@ -723,6 +759,7 @@ int main(void)
     test_shapes();
     test_uv_and_atlas();
     test_light();
+    test_smooth_light();
     test_tint_and_fluid();
     test_glass();
     test_light_floor();

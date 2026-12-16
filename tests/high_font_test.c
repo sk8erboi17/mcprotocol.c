@@ -180,6 +180,20 @@ static void test_zip(void)
     }
 #undef W16
 #undef W32
+    McBytes pack = {zip, n};
+    HfZipIndex index = hf_zip_index(pack);
+    check(index.slots != NULL, "a pack has a directory index");
+    char *member = hf_zip_entry(pack, &index, name, &outn);
+    check(member && outn == sizeof(text) - 1U && !memcmp(member, text, outn), "indexed deflate member");
+    free(member);
+    check(!hf_zip_entry(pack, &index, "overlay/a/b.hex", &outn), "missing overlay entry");
+    check(!hf_zip_entry(pack, &index, "a/b.he", &outn), "prefix is not a match");
+    free(index.slots);
+    index = hf_zip_index((McBytes){zip, n - 1});
+    check(!index.slots, "truncated pack is not indexed");
+    member = hf_zip_entry(pack, &index, name, &outn);
+    check(member && outn == sizeof(text) - 1U && !memcmp(member, text, outn), "unindexed lookup");
+    free(member);
     out = hf_zip_hex(zip, n, &outn);
     check(out != NULL && outn == sizeof(text) - 1U && memcmp(out, text, outn) == 0, "a deflated .hex entry is read back");
     if (out != NULL) {
@@ -524,6 +538,28 @@ static void test_bake(HMesher *m, HFont *f)
     free(b.v);
 }
 
+static void test_bitmap_spacing(const char *assets)
+{
+    /* A fully opaque square with height -3 gives (int)(0.5 - 3) + 1 in
+     * the 26.3 BitmapProvider. The out-of-view glyph moves the pen back. */
+    const char json[] = "{\"type\":\"bitmap\",\"file\":\"minecraft:block/white_concrete.png\","
+        "\"chars\":[\"X\"],\"ascent\":-2000,\"height\":-3}";
+    HFont *font = hf_open(assets, "test_spacing", 0, 0);
+    HJson *def = hjson_parse(json, sizeof(json) - 1U);
+    if (font && def) {
+        hf_add_provider(font, def, -1, -1, 0);
+        check(font->nprov == 1 && !font->bitmap_pixels, "bitmap loading waits for a matching glyph");
+        const HFGlyph *g = hf_get(font, 'X');
+        check(g->kind == HFG_BITMAP && g->advance == -1 && g->up == 2007, "negative-height bitmap moves the pen back");
+        size_t used = font->bitmap_pixels;
+        check(used && hf_get(font, 'X') == g && font->bitmap_pixels == used, "repeated glyph shares the decoded bitmap");
+    } else {
+        check(false, "load bitmap spacing fixture");
+    }
+    hjson_free(def);
+    hf_close(font);
+}
+
 static void test_large_bitmap(HMesher *m)
 {
     uint8_t pixels[48 * 24 * 4] = {0};
@@ -601,6 +637,7 @@ int main(void)
     printf("high font: oracle comparison took %.0f ms\n", now_ms() - t0);
     test_include(assets);
     test_fallback(assets);
+    test_bitmap_spacing(assets);
     snprintf(path, sizeof(path), "%s/reports/blocks.json", assets);
     blocks = hb_load(path);
     check(blocks != NULL, "blocks.json loads");

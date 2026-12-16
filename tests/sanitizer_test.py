@@ -30,10 +30,19 @@ LINKED_TESTS = (
     "medium_trace_test",
     "medium_inventory_trace_test",
     "medium_light_trace_test",
+    "medium_188_test",
+    "medium_188_trace_test",
+    "medium_188_piston_test",
+    "medium_188_chunk_test",
+    "medium_188_player_test",
+    "medium_188_session_test",
+    "medium_188_entity_test",
+    "medium_188_inventory_test",
 )
 # MEDIUM tests that `#include "api.c"` for its static internals: each is one
 # translation unit, so api.c is not linked again.
 INTERNAL_TESTS = (
+    "medium_188_aim_test",
     "medium_math_test",
     "medium_world_test",
     "medium_move_test",

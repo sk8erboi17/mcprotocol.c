@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -993,7 +994,7 @@ static const int FACE_CORNER[6][4][3] = {
     {{1, 1, 1}, {1, 0, 1}, {1, 0, 0}, {1, 1, 0}}
 };
 
-#define ATLAS_SIZE 2048
+#define ATLAS_SIZE 4096
 #define ATLAS_CELLS (ATLAS_SIZE / 16)
 #define WORLD_MIN_Y (-64)
 #define WORLD_MAX_Y 320
@@ -1016,6 +1017,7 @@ typedef struct {
     float angle;
     int rescale;
     int shade_dir;
+    bool no_shade;       /* "shade": false, read by the 1.8.8 bake */
     MFace face[6];
 } MElem;
 
@@ -1025,9 +1027,9 @@ typedef struct {
 } MTex;
 
 /* display transforms of an item model (the "display" object) */
-enum { HD_GUI, HD_GROUND, HD_FIXED, HD_FP_RIGHT, HD_FP_LEFT, HD_TP_RIGHT, HD_TP_LEFT, HD_COUNT };
+enum { HD_GUI, HD_GROUND, HD_FIXED, HD_FP_RIGHT, HD_FP_LEFT, HD_TP_RIGHT, HD_TP_LEFT, HD_HEAD, HD_COUNT };
 static const char *const HD_NAME[HD_COUNT] = {
-    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand"
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand", "head"
 };
 
 typedef struct {
@@ -1043,6 +1045,7 @@ typedef struct {
     int nel;
     int generated;       /* inherits builtin/generated: the layerN textures are extruded */
     int gui_front;       /* gui_light "front" */
+    bool flat_light;     /* ambientocclusion=false, inherited from the parent */
     HDisp disp[HD_COUNT];
     int bad_parent;      /* a parent that is neither a file nor a builtin model */
     int builtin;         /* a builtin/ parent (generated, entity, missing): no elements */
@@ -1064,6 +1067,8 @@ typedef struct {
     int8_t dir;          /* direction that selects the face shade */
     int8_t tint;
     uint8_t layer;
+    uint8_t light_face;  /* 0 inside the block, otherwise boundary direction + 1 */
+    bool flat_light;
 } Quad;
 
 typedef struct {
@@ -1108,16 +1113,20 @@ typedef struct HMesher {
     int nsprites, capsprites;
     uint8_t *atlas;
     uint8_t cells[ATLAS_CELLS * ATLAS_CELLS];
-    unsigned version;
-    int used_height;
+    atomic_uint version;   /* the render thread checks for changes outside the mesher lock */
+    struct { int left, right; } dirty_rows[ATLAS_CELLS]; /* half-open tile spans, under lock */
     struct HAnim *anims; /* the animated sprites; the tick and the upload run under lock */
     int nanims, capanims;
     BakedState **states;
+    /* Only the render thread reads/writes this small shadow-receiver cache. */
+    struct { int state, solid; } shadowBlocks[128];
     HJson **bs_json;
     uint8_t *bs_loaded;
     uint32_t grass, foliage, dry_foliage;
     BakedState *au;      /* the state being baked: where the bake counts its problems */
     pthread_mutex_t lock;
+    uint8_t *(*extra)(void *ctx, const char *rel, size_t *size); /* files missing from root (1.8.8 only) */
+    void *extra_ctx;
 } HMesher;
 
 static char *str_dup(const char *s)
@@ -1137,9 +1146,11 @@ static const char *strip_ns(const char *s)
 static uint8_t *read_asset(const HMesher *m, const char *rel, size_t *size)
 {
     char path[1024];
+    uint8_t *data;
 
     snprintf(path, sizeof(path), "%s/minecraft/%s", m->root, rel);
-    return (uint8_t *)read_file(path, size);
+    data = (uint8_t *)read_file(path, size);
+    return data == NULL && m->extra != NULL ? m->extra(m->extra_ctx, rel, size) : data;
 }
 
 static HJson *load_json(const HMesher *m, const char *rel)
@@ -1155,6 +1166,17 @@ static HJson *load_json(const HMesher *m, const char *rel)
 }
 
 /* ---- atlas ---- */
+
+/* Mips are independent per 16x16 tile. Record a bounded span per row
+ * so that loading an effect never rebuilds unrelated rows of the atlas. */
+static void atlas_changed(HMesher *m, int cx, int cy, int cols, int rows)
+{
+    for (int y = cy; y < cy + rows; y++) {
+        if (!m->dirty_rows[y].right || cx < m->dirty_rows[y].left) m->dirty_rows[y].left = cx;
+        if (cx + cols > m->dirty_rows[y].right) m->dirty_rows[y].right = cx + cols;
+    }
+    m->version++;
+}
 
 static int atlas_place(HMesher *m, int cw, int ch, int *cx, int *cy)
 {
@@ -1239,8 +1261,7 @@ static Sprite *sprite_add(HMesher *m, const char *name, const uint8_t *rgba, int
     s->v0 = ((float)s->y + 0.03f) / (float)ATLAS_SIZE;
     s->u1 = ((float)(s->x + w) - 0.03f) / (float)ATLAS_SIZE;
     s->v1 = ((float)(s->y + h) - 0.03f) / (float)ATLAS_SIZE;
-    m->version++;
-    if (s->y + ch * 16 > m->used_height) m->used_height = s->y + ch * 16;
+    atlas_changed(m, cx, cy, cw, ch);
     return s;
 }
 
@@ -1291,7 +1312,9 @@ static void hatlas_tile_mips(const uint8_t *tile, uint8_t *out[5])
                 o[3] = (uint8_t)((sa + 2U) / 4U);
             }
         }
-        if (bin) {
+        /* Coverage correction only applies to cutouts. A solid sprite must
+         * stay opaque at every level, including the pixels of a distant skin. */
+        if (bin && solid < 256) {
             int target = (int)(cover * (float)n + 0.5f), i;
             float lo = 0.25f, hi = 16.0f, scale = 1.0f;
 
@@ -1306,7 +1329,7 @@ static void hatlas_tile_mips(const uint8_t *tile, uint8_t *out[5])
                 for (j = 0; j < n; j++) {
                     float v = (float)dst[(size_t)j * 4U + 3U] * scale;
 
-                    dst[(size_t)j * 4U + 3U] = (uint8_t)(v > 255.0f ? 255.0f : v);
+                    dst[(size_t)j * 4U + 3U] = (uint8_t)(v >= 255.0f ? 255.0f : v + 0.5f);
                 }
             }
         }
@@ -1793,6 +1816,7 @@ static int parse_elem(const HJson *je, MElem *e)
     e->shade_dir = so != NULL ? dir_from_name(so) : -1;
     read3(hjson_get(je, "from"), e->from);
     read3(hjson_get(je, "to"), e->to);
+    e->no_shade = hjson_get(je, "shade") != NULL && hjson_num(hjson_get(je, "shade"), 1.0) == 0.0;
     if (rot != NULL && hjson_get(rot, "axis") != NULL) {
         const char *ax = hjson_str(hjson_get(rot, "axis"), "y");
 
@@ -1825,6 +1849,27 @@ static int parse_elem(const HJson *je, MElem *e)
         mf->tint = (int)hjson_num(hjson_get(jf, "tintindex"), -1.0);
     }
     return 1;
+}
+
+static void model_display(const HJson *j, HDisp disp[HD_COUNT])
+{
+    const HJson *dj = hjson_get(j, "display");
+    int k;
+    for (k = 0; dj != NULL && k < HD_COUNT; k++) {
+        const HJson *e = hjson_get(dj, HD_NAME[k]);
+        int c;
+        if (e == NULL) continue;
+        disp[k].present = 1;
+        for (c = 0; c < 3; c++) {
+            disp[k].rot[c] = (float)hjson_num(hjson_at(hjson_get(e, "rotation"), (size_t)c), 0.0);
+            /* ItemTransform.Deserializer clamps translations in blocks.
+             * The mesh keeps model pixels until hud_display_point. */
+            float tr = (float)hjson_num(hjson_at(hjson_get(e, "translation"), (size_t)c), 0.0);
+            float sc = (float)hjson_num(hjson_at(hjson_get(e, "scale"), (size_t)c), 1.0);
+            disp[k].tr[c] = fmaxf(-80.0f, fminf(80.0f, tr));
+            disp[k].sc[c] = fmaxf(-4.0f, fminf(4.0f, sc));
+        }
+    }
 }
 
 static Model *model_get(HMesher *m, const char *id, int depth)
@@ -1883,29 +1928,16 @@ static Model *model_get(HMesher *m, const char *id, int depth)
         if (pm != NULL) {
             md->generated = md->generated || pm->generated;
             md->gui_front = pm->gui_front;
+            md->flat_light = pm->flat_light;
             memcpy(md->disp, pm->disp, sizeof(md->disp));
         }
     }
     if (hjson_get(j, "gui_light") != NULL) {
         md->gui_front = strcmp(hjson_str(hjson_get(j, "gui_light"), "side"), "front") == 0;
     }
-    {
-        const HJson *dj = hjson_get(j, "display");
-        int k;
-
-        for (k = 0; dj != NULL && k < HD_COUNT; k++) {
-            const HJson *e = hjson_get(dj, HD_NAME[k]);
-            int c;
-
-            if (e == NULL) continue;
-            md->disp[k].present = 1;
-            for (c = 0; c < 3; c++) {
-                md->disp[k].rot[c] = (float)hjson_num(hjson_at(hjson_get(e, "rotation"), (size_t)c), 0.0);
-                md->disp[k].tr[c] = (float)hjson_num(hjson_at(hjson_get(e, "translation"), (size_t)c), 0.0);
-                md->disp[k].sc[c] = (float)hjson_num(hjson_at(hjson_get(e, "scale"), (size_t)c), 1.0);
-            }
-        }
-    }
+    const HJson *ao = hjson_get(j, "ambientocclusion");
+    if (ao && ao->type == HJ_BOOL) md->flat_light = ao->num == 0;
+    model_display(j, md->disp);
     tex = hjson_get(j, "textures");
     if (tex != NULL && tex->type == HJ_OBJ) {
         for (i = 0; i < (int)tex->count; i++) {
@@ -2035,42 +2067,13 @@ static const char *resolve_tex(const Model *md, const char *t)
     return (t == NULL || t[0] == '#') ? NULL : t;
 }
 
-static int bake_face(HMesher *m, const Model *md, const MElem *e, int f, int xrot,
-    int yrot, int uvlock, Quad *q)
+static int bake_sprite_face(const MElem *e, int f, int xrot, int yrot, int uvlock,
+    const Sprite *sp, int force_translucent, Quad *q)
 {
     const MFace *mf = &e->face[f];
-    const char *texname = resolve_tex(md, mf->tex);
-    Sprite *sp;
-    float pos[4][3], uv[4], n[3];
+    float pos[4][3], uv[4], n[3], uvr[4][2];
+    int i, c, dir;
 
-    /* a face texture written without the '#' (the 26.3 heavy_core model does it) names
-     * a variable of the model when there is one: the game would draw a missing
-     * texture, a block with an obvious intent should not */
-    if (mf->tex != NULL && mf->tex[0] != '#' && strchr(mf->tex, '/') == NULL &&
-            model_tex(md, mf->tex) != NULL) {
-        texname = resolve_tex(md, model_tex(md, mf->tex));
-    }
-    float uvr[4][2];
-    int i, c, dir, force_translucent = 0;
-
-    if (!mf->present) return 0;
-    if (texname == NULL) {
-        /* a #variable nobody defines: the game draws the missing texture */
-        if (m->au != NULL) {
-            m->au->unresolved++;
-            if (m->au->bad_tex[0] == '\0') snprintf(m->au->bad_tex, sizeof(m->au->bad_tex), "%s", mf->tex);
-        }
-        texname = "missingno";
-    }
-    if (texname[0] == '!') { force_translucent = 1; texname++; }
-    sp = get_sprite(m, texname);
-    if (m->au != NULL) {
-        if (sp->missing || (sp == &m->sprites[0] && strcmp(strip_ns(texname), "white") != 0)) {
-            m->au->missing_tex++;
-            if (m->au->bad_tex[0] == '\0') snprintf(m->au->bad_tex, sizeof(m->au->bad_tex), "%s", texname);
-        }
-        if (sp->animated) m->au->animated++;
-    }
     for (i = 0; i < 4; i++) {
         for (c = 0; c < 3; c++) pos[i][c] = FACE_CORNER[f][i][c] ? e->to[c] : e->from[c];
     }
@@ -2114,8 +2117,55 @@ static int bake_face(HMesher *m, const Model *md, const MElem *e, int f, int xro
     }
     q->cull = (int8_t)(mf->cull >= 0 ? rotate_dir(mf->cull, xrot, yrot) : -1);
     q->dir = (int8_t)dir;
+    /* BlockModelLighter uses the geometric face to pick a light cell.
+     * cullface only decides visibility, and shade overrides only affect tint. */
+    int normal = nearest_dir(n), axis = AXIS_OF[normal];
+    float plane = q->p[0][axis];
+    bool boundary = (normal & 1) ? plane > 0.9999f : plane < 0.0001f;
+    for (i = 1; boundary && i < 4; i++) boundary = q->p[i][axis] == plane;
+    q->light_face = boundary ? (uint8_t)(normal + 1) : 0;
+    q->flat_light = false;
     q->tint = (int8_t)mf->tint;
     q->layer = (uint8_t)(force_translucent ? HM_TRANSLUCENT : sp->layer);
+    return 1;
+}
+
+static int bake_face(HMesher *m, const Model *md, const MElem *e, int f, int xrot,
+    int yrot, int uvlock, Quad *q)
+{
+    const MFace *mf = &e->face[f];
+    const char *texname = resolve_tex(md, mf->tex);
+    Sprite *sp;
+
+    /* a face texture written without the '#' (the 26.3 heavy_core model does it) names
+     * a variable of the model when there is one: the game would draw a missing
+     * texture, a block with an obvious intent should not */
+    if (mf->tex != NULL && mf->tex[0] != '#' && strchr(mf->tex, '/') == NULL &&
+            model_tex(md, mf->tex) != NULL) {
+        texname = resolve_tex(md, model_tex(md, mf->tex));
+    }
+    int force_translucent = 0;
+
+    if (!mf->present) return 0;
+    if (texname == NULL) {
+        /* a #variable nobody defines: the game draws the missing texture */
+        if (m->au != NULL) {
+            m->au->unresolved++;
+            if (m->au->bad_tex[0] == '\0') snprintf(m->au->bad_tex, sizeof(m->au->bad_tex), "%s", mf->tex);
+        }
+        texname = "missingno";
+    }
+    if (texname[0] == '!') { force_translucent = 1; texname++; }
+    sp = get_sprite(m, texname);
+    if (m->au != NULL) {
+        if (sp->missing || (sp == &m->sprites[0] && strcmp(strip_ns(texname), "white") != 0)) {
+            m->au->missing_tex++;
+            if (m->au->bad_tex[0] == '\0') snprintf(m->au->bad_tex, sizeof(m->au->bad_tex), "%s", texname);
+        }
+        if (sp->animated) m->au->animated++;
+    }
+    if (!bake_sprite_face(e, f, xrot, yrot, uvlock, sp, force_translucent, q)) return 0;
+    q->flat_light = md->flat_light;
     return 1;
 }
 
@@ -2898,19 +2948,25 @@ static void corner_light(HMesher *m, const Cache *c, int cx, int cy, int cz, int
     e2[t2] = s2;
     fx = cx + d[0]; fy = cy + d[1]; fz = cz + d[2];
     base = CI(fx, fy, fz);
-    if (c->st[base] < 0 || cell_opaque(m, c, base)) base = CI(cx, cy, cz);
+    if (c->st[base] < 0) base = CI(cx, cy, cz);
     idx[0] = CI(fx, fy, fz);
     idx[1] = CI(fx + e1[0], fy + e1[1], fz + e1[2]);
     idx[2] = CI(fx + e2[0], fy + e2[1], fz + e2[2]);
     idx[3] = CI(fx + e1[0] + e2[0], fy + e1[1] + e2[1], fz + e1[2] + e2[2]);
     for (i = 0; i < 4; i++) op[i] = cell_opaque(m, c, idx[i]);
     if (op[1] && op[2]) { idx[3] = idx[1]; op[3] = op[1]; }
+    /* LightCoordsUtil.smoothBlend. In a bright face a torch-lit sample
+     * with no sky inherits only sky. In deep shade zero is a real sample. */
+    bool fill = c->sky[base] > 2 || c->blk[base] > 2;
     for (i = 0; i < 4; i++) {
-        /* an opaque or not loaded cell has no light of its own: borrow the face's */
-        int use = (op[i] || c->st[idx[i]] < 0) ? base : idx[i];
-
-        ls += (float)c->sky[use];
-        lb += (float)c->blk[use];
+        int use = c->st[idx[i]] < 0 ? base : idx[i];
+        int sky_level = c->sky[use], block_level = c->blk[use];
+        if (fill && !sky_level) {
+            sky_level = c->sky[base];
+            if (!block_level) block_level = c->blk[base];
+        }
+        ls += (float)sky_level;
+        lb += (float)block_level;
         la += op[i] ? 0.2f : 1.0f;
     }
     *sky = ls / 4.0f;
@@ -3029,15 +3085,21 @@ static void emit_state_at(HMesher *m, HMesh *out, const Cache *c, BakedState *bs
                 }
             }
             tint_rgb(m, name, q->tint, st, tint);
+            int face = (int)q->light_face - 1;
+            int light = CI(cx, cy, cz);
+            if (face >= 0 && q->flat_light) {
+                int next = CI(cx + DV[face][0], cy + DV[face][1], cz + DV[face][2]);
+                if (c->st[next] >= 0) light = next;
+            }
             for (k = 0; k < 4; k++) {
                 float sky, blk, ao = 1.0f;
                 float shade = DIR_SHADE[q->dir];
 
-                if (q->cull >= 0) {
-                    corner_light(m, c, cx, cy, cz, q->cull, q->p[k], &sky, &blk, &ao);
+                if (face >= 0 && !q->flat_light) {
+                    corner_light(m, c, cx, cy, cz, face, q->p[k], &sky, &blk, &ao);
                 } else {
-                    sky = (float)c->sky[CI(cx, cy, cz)];
-                    blk = (float)c->blk[CI(cx, cy, cz)];
+                    sky = (float)c->sky[light];
+                    blk = (float)c->blk[light];
                 }
                 hv_set(&out->layer[q->layer], &vt[k], ox + (double)q->p[k][0],
                     oy + (double)q->p[k][1], oz + (double)q->p[k][2],
@@ -3392,6 +3454,7 @@ static HMesher *hm_create(const char *assets_root, const HBlocks *blocks)
 
     if (m == NULL) return NULL;
     pthread_mutex_init(&m->lock, NULL);
+    atomic_init(&m->version, 0U);
     m->root = str_dup(assets_root);
     m->blocks = blocks;
     ns = (size_t)hb_state_count(blocks);
@@ -3507,7 +3570,7 @@ static int pm_read_varint(const uint8_t **p, const uint8_t *end, int32_t *out);
 
 /* ClientboundAddEntityPacket: the entity id, the type, the position and the data field. Returns 0
  * when the payload is shorter than the fixed fields. */
-typedef struct { int32_t id, type, data; double pos[3]; McUuid uuid; } FbAdd;
+typedef struct { int32_t id, type, data; double pos[3]; McUuid uuid; uint8_t yaw, head_yaw; } FbAdd;
 
 static int fb_parse_add(const unsigned char *payload, size_t size, FbAdd *out)
 {
@@ -3537,6 +3600,8 @@ static int fb_parse_add(const unsigned char *payload, size_t size, FbAdd *out)
         if (first & 4U) { int32_t skip; if (!pm_read_varint(&p, end, &skip)) return 0; }
     }
     if ((size_t)(end - p) < 4U) return 0;
+    out->yaw = p[1];
+    out->head_yaw = p[2];
     p += 3;   /* xRot, yRot, yHeadRot */
     return pm_read_varint(&p, end, &out->data);
 }
@@ -4283,6 +4348,9 @@ static void hud_fill_gradient(float x0, float y0, float x1, float y1, uint32_t t
     hud_vert(x1, y0, 0.0f, u, v, top);
 }
 
+static bool hud_pack_blit(const char *name, float x, float y, float dw, float dh,
+    float u, float v, float du, float dv, uint32_t color);
+
 /* A texture of textures/ (name without ".png"), cut to the sub-rectangle
  * (sx, sy, sw, sh) in texels and drawn at (x, y) with size (dw, dh). */
 static void hud_blit_sub(const char *name, float x, float y, float dw, float dh, float sx,
@@ -4293,6 +4361,7 @@ static void hud_blit_sub(const char *name, float x, float y, float dw, float dh,
 
     if (s == NULL) return;
     w = (float)s->w; h = (float)s->h;
+    if (hud_pack_blit(name, x, y, dw, dh, sx/w, sy/h, sw/w, sh/h, argb)) return;
     du = s->u1 - s->u0; dv = s->v1 - s->v0;
     hud_quad(x, y, x + dw, y + dh, s->u0 + sx / w * du, s->v0 + sy / h * dv,
         s->u0 + (sx + sw) / w * du, s->v0 + (sy + sh) / h * dv, argb);
@@ -4304,6 +4373,7 @@ static void hud_sprite_at(const char *name, float x, float y)
     Sprite *s = get_sprite(hud_mesher, name);
 
     if (s == NULL) return;
+    if (hud_pack_blit(name, x, y, (float)s->w, (float)s->h, 0, 0, 1, 1, 0xFFFFFFFFU)) return;
     hud_quad(x, y, x + (float)s->w, y + (float)s->h, s->u0, s->v0, s->u1, s->v1, 0xFFFFFFFFU);
 }
 
@@ -4429,7 +4499,7 @@ static void hud_armor_pos(const HudBars *b, int index, int *x, int *y)
  * the missing glyph box. The pixels of a glyph go into a pool of 16x16 tiles of the HUD atlas
  * the first time it is drawn (FontTexture.add); the Metal side uploads the new tiles. */
 
-#define HF_NPROV 2048
+#define HF_NPROV 4096
 #define HF_NOV 24
 
 enum { HFP_SPACE = 1, HFP_BITMAP, HFP_UNIHEX };
@@ -4453,6 +4523,7 @@ typedef struct {
     float *sp_adv;
     int sp_n;
     HImage img;              /* bitmap: the texture, the grid of code points */
+    char *bitmap_path;
     int cell_w, cell_h, height, ascent;
     float scale;
     int *grid;
@@ -4483,7 +4554,7 @@ typedef struct HFont {
     char *root;
     HFProvider *prov;
     int capacity, definitions;
-    size_t bitmap_pixels;
+    size_t bitmap_pixels, *shared_pixels;
     HMesher *large_atlas;
     unsigned generation;
     int nprov;
@@ -4794,64 +4865,133 @@ static bool hf_stream_size(const uint8_t *src, size_t packed, size_t *length)
     return ok;
 }
 
-/* Read an exact ZIP member into memory. Pack entries are never extracted to disk. */
-static char *hf_zip_entry(McBytes zip, const char *path, size_t *size)
+/* A burst of item displays can request hundreds of paths, including misses
+ * in every overlay. Index names once while the renderer owns the immutable
+ * archive. Offsets point into its central directory, never into inflated data. */
+typedef struct {
+    uint32_t *slots;
+    unsigned mask;
+    size_t end;
+} HfZipIndex;
+
+static bool hf_zip_directory(McBytes zip, size_t *end, size_t *pos, unsigned *count)
 {
-    size_t n = zip.size, wanted = strlen(path);
-    const uint8_t *z = zip.data;
-    if (n < 22) return NULL;
-    size_t end = n - 22;
-    while (hf_le32(z + end) != 0x06054b50U || hf_le16(z + end + 20) != n - end - 22) {
-        if (end == 0 || n - end > 65557) return NULL;
-        end--;
+    if (zip.size < 22) return false;
+    size_t at = zip.size - 22;
+    while (hf_le32(zip.data + at) != 0x06054b50U || hf_le16(zip.data + at + 20) != zip.size - at - 22) {
+        if (at == 0 || zip.size - at >= 65557) return false;
+        at--;
     }
-    size_t pos = hf_le32(z + end + 16);
-    unsigned count = hf_le16(z + end + 10);
+    *end = at;
+    *pos = hf_le32(zip.data + at + 16);
+    *count = hf_le16(zip.data + at + 10);
+    return *pos <= at;
+}
+
+static const uint8_t *hf_zip_next(const uint8_t *z, size_t end, size_t *pos)
+{
+    if (end - *pos < 46 || hf_le32(z + *pos) != 0x02014b50U) return NULL;
+    const uint8_t *h = z + *pos;
+    size_t len = 46U + hf_le16(h + 28) + hf_le16(h + 30) + hf_le16(h + 32);
+    if (len > end - *pos) return NULL;
+    *pos += len;
+    return h;
+}
+
+static unsigned hf_path_hash(const uint8_t *name, size_t len)
+{
+    unsigned h = 2166136261U;
+    for (size_t i = 0; i < len; i++) h = (h ^ name[i]) * 16777619U;
+    return h;
+}
+
+static HfZipIndex hf_zip_index(McBytes zip)
+{
+    size_t end, pos;
+    unsigned count, cap = 2;
+    if (zip.size > UINT32_MAX || !hf_zip_directory(zip, &end, &pos, &count) || !count)
+        return (HfZipIndex){0};
+    while (cap < count * 2U) cap *= 2U;
+    uint32_t *slots = calloc(cap, sizeof(*slots));
+    if (!slots) return (HfZipIndex){0};
     for (unsigned i = 0; i < count; i++) {
-        if (pos > end || end - pos < 46 || hf_le32(z + pos) != 0x02014b50U) return NULL;
-        const uint8_t *h = z + pos;
-        unsigned len = hf_le16(h + 28);
-        pos += 46U + len + hf_le16(h + 30) + hf_le16(h + 32);
-        if (pos > end) return NULL;
-        if (len != wanted || memcmp(h + 46, path, len) != 0) continue;
-        size_t local = hf_le32(h + 42), packed = hf_le32(h + 20), length = hf_le32(h + 24);
-        if (local > end || end - local < 30 || hf_le32(z + local) != 0x04034b50U
-            || (hf_le16(h + 8) & 1U)) return NULL;
-        size_t data = local + 30U + hf_le16(z + local + 26) + hf_le16(z + local + 28);
-        if (data > end || packed > end - data) return NULL;
-        unsigned method = hf_le16(h + 10);
-        bool unknown = length == 0xffffff7fU && hf_le32(z + local + 14) == 0 &&
-            hf_le32(z + local + 22) == 0;
-        if (unknown) {
-            if (method == 0) length = packed;
-            else if (method != 8 || !hf_stream_size(z + data, packed, &length)) return NULL;
+        uint32_t offset = (uint32_t)pos;
+        const uint8_t *h = hf_zip_next(zip.data, end, &pos);
+        if (!h) goto fallback;
+        unsigned slot = hf_path_hash(h + 46, hf_le16(h + 28)) & (cap - 1);
+        for (unsigned probes = 0; slots[slot]; probes++) {
+            if (probes >= 128) goto fallback;
+            slot = (slot + 1) & (cap - 1);
         }
-        if (length > 8U * 1024U * 1024U) return NULL;
-        char *out = malloc(length + 1U);
-        if (!out) return NULL;
-        bool ok = false;
-        if (method == 0 && length == packed) { memcpy(out, z + data, length); ok = true; }
-        else if (method == 8) {
-            z_stream stream = {0};
-            stream.next_in = (Bytef *)(uintptr_t)(z + data);
-            stream.avail_in = (uInt)packed;
-            stream.next_out = (Bytef *)out;
-            stream.avail_out = (uInt)length + 1U;
-            if (inflateInit2(&stream, -MAX_WBITS) == Z_OK) {
-                ok = inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.total_out == length;
-                inflateEnd(&stream);
-            }
-        }
-        if (!ok || (!unknown && crc32(0, (const Bytef *)out, (uInt)length) != hf_le32(h + 16))) { free(out); return NULL; }
-        out[length] = 0;
-        *size = length;
-        return out;
+        slots[slot] = offset + 1;
     }
-    return NULL;
+    return (HfZipIndex){slots, cap - 1, end};
+fallback:
+    free(slots);
+    return (HfZipIndex){0};
+}
+
+/* Transient metadata reads and packs without an index use the same validated
+ * directory walk. Duplicate paths retain the first entry in archive order. */
+static char *hf_zip_entry(McBytes zip, const HfZipIndex *index, const char *path, size_t *size)
+{
+    size_t end, pos, wanted = strlen(path);
+    const uint8_t *z = zip.data, *h;
+    if (index && index->slots) {
+        end = index->end;
+        unsigned slot = hf_path_hash((const uint8_t *)path, wanted) & index->mask;
+        for (;;) {
+            if (!index->slots[slot]) return NULL;
+            h = z + (index->slots[slot] - 1);
+            if (hf_le16(h + 28) == wanted && memcmp(h + 46, path, wanted) == 0) break;
+            slot = (slot + 1) & index->mask;
+        }
+    } else {
+        unsigned count;
+        if (!hf_zip_directory(zip, &end, &pos, &count)) return NULL;
+        do {
+            if (!count--) return NULL;
+            h = hf_zip_next(z, end, &pos);
+            if (!h) return NULL;
+        } while (hf_le16(h + 28) != wanted || memcmp(h + 46, path, wanted) != 0);
+    }
+    size_t local = hf_le32(h + 42), packed = hf_le32(h + 20), length = hf_le32(h + 24);
+    if (local > end || end - local < 30 || hf_le32(z + local) != 0x04034b50U
+        || (hf_le16(h + 8) & 1U)) return NULL;
+    size_t data = local + 30U + hf_le16(z + local + 26) + hf_le16(z + local + 28);
+    if (data > end || packed > end - data) return NULL;
+    unsigned method = hf_le16(h + 10);
+    bool unknown = length == 0xffffff7fU && hf_le32(z + local + 14) == 0 &&
+        hf_le32(z + local + 22) == 0;
+    if (unknown) {
+        if (method == 0) length = packed;
+        else if (method != 8 || !hf_stream_size(z + data, packed, &length)) return NULL;
+    }
+    if (length > 8U * 1024U * 1024U) return NULL;
+    char *out = malloc(length + 1U);
+    if (!out) return NULL;
+    bool ok = false;
+    if (method == 0 && length == packed) { memcpy(out, z + data, length); ok = true; }
+    else if (method == 8) {
+        z_stream stream = {0};
+        stream.next_in = (Bytef *)(uintptr_t)(z + data);
+        stream.avail_in = (uInt)packed;
+        stream.next_out = (Bytef *)out;
+        stream.avail_out = (uInt)length + 1U;
+        if (inflateInit2(&stream, -MAX_WBITS) == Z_OK) {
+            ok = inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.total_out == length;
+            inflateEnd(&stream);
+        }
+    }
+    if (!ok || (!unknown && crc32(0, (const Bytef *)out, (uInt)length) != hf_le32(h + 16))) { free(out); return NULL; }
+    out[length] = 0;
+    *size = length;
+    return out;
 }
 
 /* The active archives are owned by the renderer. Layer zero is the installed game. */
 static McBytes hf_packs[32];
+static HfZipIndex hf_indexes[32];
 static int hf_pack_count;
 static unsigned hf_generation;
 static int hf_resource_path(char *out, size_t cap, const char *id, const char *folder, const char *ext)
@@ -4896,16 +5036,17 @@ static void hf_pack_overlays(HfOverlays *out, const HJson *meta)
 
 static char *hf_resource(const char *root, const char *path, int layer, size_t *n)
 {
+    if (layer > hf_pack_count) return NULL;
     if (layer > 0) {
         const HfOverlays *overlays = &hf_overlays[layer - 1];
         for (int i = overlays->count - 1; i >= 0; i--) {
             char full[640];
             int len = snprintf(full, sizeof(full), "%s/%s", overlays->dirs[i], path);
             if (len < 0 || (size_t)len >= sizeof(full)) continue;
-            char *member = hf_zip_entry(hf_packs[layer - 1], full, n);
+            char *member = hf_zip_entry(hf_packs[layer - 1], &hf_indexes[layer - 1], full, n);
             if (member) return member;
         }
-        return hf_zip_entry(hf_packs[layer - 1], path, n);
+        return hf_zip_entry(hf_packs[layer - 1], &hf_indexes[layer - 1], path, n);
     }
     char file[1200];
     int len = snprintf(file, sizeof(file), "%s/%s", root, path + 7);
@@ -4973,10 +5114,62 @@ static void hf_hud_load_layout(void)
     free(source);
 }
 
+/* BetterHud stores a layout id in the high bits of the glyph's y
+ * coordinate. Read the constants emitted for the selected text shader.
+ * The CPU and Metal paths both use GUI pixels here. */
+typedef struct {
+    float x, y, pivot_x, pivot_y, sx, sy, opacity;
+} HfBetterLayout;
+static HfBetterLayout hf_better[1024];
+static bool hf_better_enabled, hf_hide_level;
+
+static char *hud_pack_resource(const char *path, size_t *n);
+
+static void hf_better_load(void)
+{
+    size_t n = 0;
+    char *shader = hud_pack_resource("assets/minecraft/shaders/core/text.vsh", &n);
+    hf_better_enabled = shader && strstr(shader, "#define HEIGHT_BIT 13") &&
+        strstr(shader, "#define MAX_BIT 10") && strstr(shader, "#define ADD_OFFSET 4095") &&
+        strstr(shader, "#define DEFAULT_OFFSET 10");
+    hf_hide_level = hf_better_enabled && strstr(shader, "vec3 exp = vec3(128.0, 255.0, 32.0)");
+    if (!hf_better_enabled) { free(shader); return; }
+    for (int i = 0; i < 1024; i++) hf_better[i] = (HfBetterLayout){.sx=1, .sy=1, .opacity=1};
+    HfBetterLayout *a = NULL;
+    char *save = NULL;
+    for (char *line = strtok_r(shader, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        int id;
+        float value, pivot;
+        if (sscanf(line, " case %d:", &id) == 1) {
+            a = id >= 0 && id < 1024 ? &hf_better[id] : NULL;
+        } else if (a) {
+            if (!strncmp(line, "break;", 6)) a = NULL;
+            else if (sscanf(line, "xGui = ui.x * %f", &value) == 1 && fabsf(value) <= 1000) a->x = value/100;
+            else if (sscanf(line, "yGui = ui.y * %f", &value) == 1 && fabsf(value) <= 1000) a->y = value/100;
+            else if (sscanf(line, "opacity = %f", &value) == 1 && value >= 0 && value <= 1) a->opacity = value;
+            else if (sscanf(line, "pos.x = (pos.x - (%f)) * %f", &pivot, &value) == 2 &&
+                    fabsf(pivot) <= 8192 && fabsf(value) <= 32) { a->pivot_x = pivot; a->sx = value; }
+            else if (sscanf(line, "pos.y = (pos.y - (%f)) * %f", &pivot, &value) == 2 &&
+                    fabsf(pivot) <= 8192 && fabsf(value) <= 32) { a->pivot_y = pivot; a->sy = value; }
+        }
+    }
+    free(shader);
+}
+
 static void hf_hud_position(size_t start, int gw, int gh, int gui_scale)
 {
     for (size_t i = start; i < hud_batch->n; i++) {
         HudVert *v = &hud_batch->v[i];
+        if (hf_better_enabled && v->y >= 8388608.0f && v->y < 16777216.0f) {
+            int bits = (int)v->y >> 13;
+            const HfBetterLayout *a = &hf_better[bits - 1024];
+            float x = v->x - (float)gw * 0.5f;
+            float y = v->y - (float)((bits << 13) + 4095 + 10);
+            v->x = (x - a->pivot_x)*a->sx + a->pivot_x + a->x*(float)gw;
+            v->y = (y - a->pivot_y)*a->sy + a->pivot_y + a->y*(float)gh;
+            v->a = (uint8_t)roundf((float)v->a * a->opacity);
+            continue;
+        }
         float relative = roundf(v->y - (float)hf_hud_layout.offset);
         if (!(relative >= 100000 && relative < 512000)) continue;
         int id = (int)(relative / 1000);
@@ -5060,20 +5253,11 @@ static void hf_add_provider(HFont *f, const HJson *def, int fu, int fj, int dept
         const char *file = hjson_str(hjson_get(def, "file"), NULL);
         const HJson *chars = hjson_get(def, "chars");
         char rel[300];
-        size_t n = 0, r, c;
-        uint8_t *data;
+        size_t r, c;
         int cols = 0;
 
         if (file == NULL || chars == NULL || chars->type != HJ_ARR || chars->count == 0U) return;
         if (!hf_resource_path(rel, sizeof(rel), file, "textures", "")) return;
-        data = NULL;
-        for (int layer = hf_pack_count; layer >= 0 && !data; layer--)
-            data = (uint8_t *)hf_resource(f->root, rel, layer, &n);
-        if (!data) return;
-        uint64_t pixels = n >= 33 ? (uint64_t)be32(data + 16) * be32(data + 20) : 0;
-        if (!pixels || pixels > 16777216U - f->bitmap_pixels) { free(data); return; }
-        if (hpng_decode(data, n, &p->img) != 0) { free(data); return; }
-        free(data);
         p->kind = HFP_BITMAP;
         p->height = (int)hjson_num(hjson_get(def, "height"), 8.0);
         p->ascent = (int)hjson_num(hjson_get(def, "ascent"), 0.0);
@@ -5094,13 +5278,9 @@ static void hf_add_provider(HFont *f, const HJson *def, int fu, int fj, int dept
                 p->grid[r * (size_t)cols + c] = cp;
             }
         }
-        p->cell_w = p->img.width / cols;
-        p->cell_h = p->img.height / p->grows;
-        if (p->cell_w < 1 || p->cell_h < 1 || p->ascent > p->height) {
-            himage_free(&p->img); free(p->grid); memset(p, 0, sizeof(*p)); return;
+        if (p->ascent > p->height || !(p->bitmap_path = str_dup(rel))) {
+            free(p->grid); memset(p, 0, sizeof(*p)); return;
         }
-        f->bitmap_pixels += (size_t)pixels;
-        p->scale = (float)p->height / (float)p->cell_h;
         f->nprov++;
     } else if (strcmp(type, "unihex") == 0) {
         const char *file = hjson_str(hjson_get(def, "hex_file"), NULL);
@@ -5175,6 +5355,7 @@ static void hf_close(HFont *f)
         free(p->sp_cp);
         free(p->sp_adv);
         free(p->grid);
+        free(p->bitmap_path);
         free(p->hex_path);
         hf_hex_free(p->hex);
         if (p->kind == HFP_BITMAP) himage_free(&p->img);
@@ -5213,6 +5394,35 @@ static int hf_ceil_width(float advance)
     int w = (int)ceilf(advance);
 
     return w < 0 ? 0 : (w > 33 ? 33 : w);
+}
+
+/* A menu font can name thousands of separate panels. Spend the decoded
+ * pixel budget on glyphs that are actually requested, in provider order.
+ * Consuming the path also caches a failed lookup until the next reload. */
+static bool hf_ensure_bitmap(HFont *f, HFProvider *p)
+{
+    if (p->img.rgba) return true;
+    if (!p->bitmap_path) return false;
+    size_t n = 0;
+    uint8_t *data = NULL;
+    for (int layer = hf_pack_count; layer >= 0 && !data; layer--)
+        data = (uint8_t *)hf_resource(f->root, p->bitmap_path, layer, &n);
+    free(p->bitmap_path);
+    p->bitmap_path = NULL;
+    if (!data) return false;
+    uint64_t pixels = n >= 33 ? (uint64_t)be32(data + 16) * be32(data + 20) : 0;
+    bool ok = pixels && pixels <= 16777216U - f->bitmap_pixels &&
+        (!f->shared_pixels || pixels <= 64U*1024U*1024U - *f->shared_pixels) &&
+        hpng_decode(data, n, &p->img) == 0;
+    free(data);
+    if (!ok) return false;
+    p->cell_w = p->img.width / p->gcols;
+    p->cell_h = p->img.height / p->grows;
+    if (p->cell_w < 1 || p->cell_h < 1) { himage_free(&p->img); return false; }
+    f->bitmap_pixels += (size_t)pixels;
+    if (f->shared_pixels) *f->shared_pixels += (size_t)pixels;
+    p->scale = (float)p->height / (float)p->cell_h;
+    return true;
 }
 
 /* BitmapProvider.Definition.getActualGlyphWidth: the last column with an opaque texel, plus one. */
@@ -5262,6 +5472,7 @@ static HFGlyph *hf_make(HFont *f, int cp)
 
             for (slot = 0; slot < p->gcols * p->grows; slot++) {
                 if (p->grid[slot] == cp && cp != 0) {
+                    if (!hf_ensure_bitmap(f, p)) break;
                     int sx = (slot % p->gcols) * p->cell_w, sy = (slot / p->gcols) * p->cell_h;
                     int actual = hf_actual_width(p, sx, sy);
 
@@ -5509,8 +5720,7 @@ static int hf_pool_ensure(HMesher *m)
             hf_pool.ntiles = try_w[i] * try_h[i];
             hf_pool.dirty = malloc((size_t)hf_pool.ntiles * sizeof(int));
             if (hf_pool.dirty == NULL) { hf_pool.failed = 1; return 0; }
-            if ((hf_pool.cy + hf_pool.ch) * 16 > m->used_height) m->used_height = (hf_pool.cy + hf_pool.ch) * 16;
-            m->version++;
+            atlas_changed(m, hf_pool.cx, hf_pool.cy, hf_pool.cw, hf_pool.ch);
             hf_pool.ready = 1;
             return 1;
         }
@@ -5558,8 +5768,7 @@ static int hf_bake_large(HFont *font, HFGlyph *g, HMesher *m)
     g->v0 = ((float)oy + 0.01f) / ATLAS_SIZE; g->v1 = ((float)(oy + g->sh) - 0.01f) / ATLAS_SIZE;
     g->tile = -2 - cy * ATLAS_CELLS - cx;
     font->large_atlas = m;
-    if (oy + rows * 16 > m->used_height) m->used_height = oy + rows * 16;
-    m->version++;
+    atlas_changed(m, cx, cy, cols, rows);
     return 1;
 }
 
@@ -5717,7 +5926,7 @@ static HFont *hf_font(const char *id)
     if (!key) return NULL;
     HFont *font = hf_open(base->root, id, hf_opt_uniform, hf_opt_jp);
     hf_named[hf_named_count++] = (HfNamedFont){key, font};
-    if (font) hf_named_pixels += font->bitmap_pixels;
+    if (font) font->shared_pixels = &hf_named_pixels;
     return font;
 }
 
@@ -5837,6 +6046,40 @@ static void hf3_draw(const HF3Lines *left, const HF3Lines *right, int hudWidth, 
     }
 }
 
+static char *hud_pack_resource(const char *path, size_t *n)
+{
+    for (int l = hf_pack_count; l > 0; l--) {
+        char *data = hf_resource(NULL, path, l, n);
+        if (data) return data;
+    }
+    return NULL;
+}
+
+static HJson *hud_pack_json(const char *path)
+{
+    size_t n = 0;
+    char *data = hud_pack_resource(path, &n);
+    HJson *json = data && n <= 1024U*1024U ? hjson_parse(data, n) : NULL;
+    free(data);
+    return json;
+}
+
+static HJson *hud_pack_lang;
+static bool hud_discard_veil;
+
+static void hud_pack_reload(void)
+{
+    hjson_free(hud_pack_lang);
+    hud_pack_lang = hud_pack_json("assets/minecraft/lang/en_us.json");
+    /* Metal does not run GLSL. Recognize the container gradient discard in
+     * the selected gui.fsh overlay, leaving the vanilla fallback intact. */
+    size_t n = 0;
+    char *shader = hud_pack_resource("assets/minecraft/shaders/core/gui.fsh", &n);
+    hud_discard_veil = shader && strstr(shader, "color.a > 0.74 && color.a < 0.83") &&
+        strstr(shader, "abs(color.rgb - vec3(0.0627451))") && strstr(shader, "discard;");
+    free(shader);
+}
+
 /* ---- language file ---- */
 
 static HJson *hud_lang;
@@ -5844,6 +6087,8 @@ static int hud_lang_tried;
 
 static const char *hud_lang_get(const char *key)
 {
+    const char *packed = hjson_str(hjson_get(hud_pack_lang, key), NULL);
+    if (packed) return packed;
     if (!hud_lang_tried) {
         hud_lang_tried = 1;
         hud_lang = load_json(hud_mesher, "lang/en_us.json");
@@ -5983,14 +6228,19 @@ typedef struct {
     int np;
 } HItemMesh;
 
-enum { HC_GUI = 0, HC_GROUND, HC_FIXED, HC_FP_RIGHT, HC_FP_LEFT, HC_TP_RIGHT, HC_TP_LEFT, HC_COUNT };
+enum { HC_GUI = 0, HC_GROUND, HC_FIXED, HC_FP_RIGHT, HC_FP_LEFT, HC_TP_RIGHT, HC_TP_LEFT, HC_HEAD, HC_COUNT };
+
+enum { HUD_CHARGE_NONE, HUD_CHARGE_ARROW, HUD_CHARGE_ROCKET };
+enum { HUD_CROSSBOW_TICKS = 25 };
+enum { HUD_SHIELD = HH_DRAGON + 1, HUD_TRIDENT };
 
 typedef struct {
     Model *model[HUD_MAX_PARTS];
     uint32_t tint[HUD_MAX_PARTS][4];
     int n;
-    int head[HUD_MAX_PARTS];
+    int special[HUD_MAX_PARTS];
     int use_ticks;               /* -1 when the item is idle */
+    int charge;                  /* crossbow charge_type */
     HMat transform[HUD_MAX_PARTS];
 } HItemRes;
 
@@ -6060,7 +6310,7 @@ static int hud_when_has(const HJson *when, const char *want)
 }
 
 static const char *const HC_NAME[HC_COUNT] = {
-    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand"
+    "gui", "ground", "fixed", "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand", "head"
 };
 
 /* Evaluates one node of an items/NAME.json model tree for the default stack:
@@ -6101,11 +6351,15 @@ static void hud_resolve_node(HMesher *m, const HJson *node, int ctx, HItemRes *r
         const char *prop = strip_ns(hjson_str(hjson_get(node, "property"), ""));
         size_t i;
 
-        if (strcmp(prop, "display_context") == 0) {
+        const char *choice = NULL;
+        if (!strcmp(prop, "display_context")) choice = HC_NAME[ctx];
+        if (!strcmp(prop, "charge_type") && res->charge)
+            choice = res->charge == HUD_CHARGE_ROCKET ? "rocket" : "arrow";
+        if (choice) {
             for (i = 0; cases != NULL && i < cases->count; i++) {
                 const HJson *c = hjson_at(cases, i);
 
-                if (hud_when_has(hjson_get(c, "when"), HC_NAME[ctx])) {
+                if (hud_when_has(hjson_get(c, "when"), choice)) {
                     hud_resolve_node(m, hjson_get(c, "model"), ctx, res, depth + 1, &local);
                     return;
                 }
@@ -6121,8 +6375,12 @@ static void hud_resolve_node(HMesher *m, const HJson *node, int ctx, HItemRes *r
         const HJson *pick = NULL;
         double best = -1e30;
         const char *prop = strip_ns(hjson_str(hjson_get(node, "property"), ""));
-        double value = !strcmp(prop, "use_duration") && res->use_ticks >= 0 ?
-            (double)res->use_ticks * hjson_num(hjson_get(node, "scale"), 1.0) : 0.0;
+        double value = 0.0;
+        if (res->use_ticks >= 0) {
+            if (!strcmp(prop, "use_duration")) value = (double)res->use_ticks;
+            if (!strcmp(prop, "crossbow/pull")) value = (double)res->use_ticks / (double)HUD_CROSSBOW_TICKS;
+            value *= hjson_num(hjson_get(node, "scale"), 1.0);
+        }
         size_t i;
 
         for (i = 0; entries != NULL && i < entries->count; i++) {
@@ -6147,29 +6405,32 @@ static void hud_resolve_node(HMesher *m, const HJson *node, int ctx, HItemRes *r
             const char *st = strip_ns(hjson_str(hjson_get(sm, "type"), ""));
             const char *kind;
 
-            if (strcmp(st, "player_head") == 0) {
-                res->head[part] = HH_PLAYER;
+            if (!strcmp(st, "shield")) res->special[part] = HUD_SHIELD;
+            else if (!strcmp(st, "trident")) res->special[part] = HUD_TRIDENT;
+            else if (strcmp(st, "player_head") == 0) {
+                res->special[part] = HH_PLAYER;
             } else if (strcmp(st, "head") == 0) {
                 kind = hjson_str(hjson_get(sm, "kind"), "");
-                if (strcmp(kind, "skeleton") == 0) res->head[part] = HH_SKELETON;
-                else if (strcmp(kind, "wither_skeleton") == 0) res->head[part] = HH_WITHER;
-                else if (strcmp(kind, "zombie") == 0) res->head[part] = HH_ZOMBIE;
-                else if (strcmp(kind, "creeper") == 0) res->head[part] = HH_CREEPER;
-                else if (strcmp(kind, "piglin") == 0) res->head[part] = HH_PIGLIN;
-                else if (strcmp(kind, "dragon") == 0) res->head[part] = HH_DRAGON;
+                if (strcmp(kind, "skeleton") == 0) res->special[part] = HH_SKELETON;
+                else if (strcmp(kind, "wither_skeleton") == 0) res->special[part] = HH_WITHER;
+                else if (strcmp(kind, "zombie") == 0) res->special[part] = HH_ZOMBIE;
+                else if (strcmp(kind, "creeper") == 0) res->special[part] = HH_CREEPER;
+                else if (strcmp(kind, "piglin") == 0) res->special[part] = HH_PIGLIN;
+                else if (strcmp(kind, "dragon") == 0) res->special[part] = HH_DRAGON;
             }
         }
     }
     /* "empty" and bundle/selected_item draw nothing */
 }
 
-static int hud_resolve_item(HMesher *m, const char *name, int ctx, int use_ticks, HItemRes *res)
+static int hud_resolve_item(HMesher *m, const char *name, int ctx, int use_ticks, int charge, HItemRes *res)
 {
     char rel[200];
     HJson *j;
 
     memset(res, 0, sizeof(*res));
     res->use_ticks = use_ticks;
+    res->charge = charge;
     snprintf(rel, sizeof(rel), "items/%s.json", strip_ns(name));
     j = load_json(m, rel);
     if (j == NULL) return 0;
@@ -6304,7 +6565,7 @@ static int hud_bake_part(HMesher *m, Model *md, const uint32_t tint[4], HItemPar
         return part->nq > 0;
     }
     {
-        /* builtin/entity models (chest, shield, bed, banner...): the particle texture on a cube */
+        /* remaining builtin/entity models (chest, bed, banner...): the particle texture on a cube */
         const char *tn = resolve_tex(md, model_tex(md, "particle"));
         Sprite *sp;
 
@@ -6362,19 +6623,22 @@ static int hud_bake_head(HMesher *m, const Model *md, int kind, const Sprite *sk
     return part->nq > 0;
 }
 
+static int hud_bake_equipment(HMesher *m, const Model *md, int kind, HItemPart *part);
+
 /* Resolves and bakes the item model for a display context. */
-static int hud_item_mesh_variant(HMesher *m, const char *name, int ctx, const Sprite *skin, int use_ticks, HItemMesh *mesh)
+static int hud_item_mesh_variant(HMesher *m, const char *name, int ctx, const Sprite *skin, int use_ticks, int charge, HItemMesh *mesh)
 {
     HItemRes res;
     int i;
 
     memset(mesh, 0, sizeof(*mesh));
-    if (!hud_resolve_item(m, name, ctx, use_ticks, &res)) return 0;
+    if (!hud_resolve_item(m, name, ctx, use_ticks, charge, &res)) return 0;
     for (i = 0; i < res.n; i++) {
         HItemPart *part = &mesh->part[mesh->np];
-        int ok = res.head[i] != HH_NONE
-            ? hud_bake_head(m, res.model[i], res.head[i], res.head[i] == HH_PLAYER ? skin : NULL, part)
-            : hud_bake_part(m, res.model[i], res.tint[i], part);
+        int kind = res.special[i], ok;
+        if (kind == HUD_SHIELD || kind == HUD_TRIDENT) ok = hud_bake_equipment(m, res.model[i], kind, part);
+        else if (kind != HH_NONE) ok = hud_bake_head(m, res.model[i], kind, kind == HH_PLAYER ? skin : NULL, part);
+        else ok = hud_bake_part(m, res.model[i], res.tint[i], part);
         if (!ok) { free(part->q); continue; }
         /* The layer transform is in block units, before the display context's centering. */
         for (int j = 0; j < part->nq; j++) for (int k = 0; k < 4; k++) {
@@ -6389,7 +6653,7 @@ static int hud_item_mesh_variant(HMesher *m, const char *name, int ctx, const Sp
 
 static int hud_item_mesh(HMesher *m, const char *name, int ctx, HItemMesh *mesh)
 {
-    return hud_item_mesh_variant(m, name, ctx, NULL, -1, mesh);
+    return hud_item_mesh_variant(m, name, ctx, NULL, -1, 0, mesh);
 }
 
 /* ---- display transforms (ItemTransform + JOML rotationXYZ) ---- */
@@ -6535,6 +6799,22 @@ static const HItemMesh *hud_item_cached(HMesher *m, int item_id, int ctx)
     return e->state == 1 ? &e->mesh : NULL;
 }
 
+/* Item meshes are immutable after baking. Only the render thread publishes
+ * cache entries. A chunk worker can hold the atlas lock on any frame. */
+static const HItemMesh *hud_render_item(HMesher *m, int item, int ctx, int locked)
+{
+    if (item <= 0 || item >= HUD_ITEM_CACHE || ctx < 0 || ctx >= HC_COUNT) return NULL;
+    if (hud_cache[ctx]) {
+        const HudCacheEntry *e = &hud_cache[ctx][item];
+        if (e->state) return e->state == 1 ? &e->mesh : NULL;
+    }
+    if (!m) return NULL;
+    if (!locked) pthread_mutex_lock(&m->lock);
+    const HItemMesh *mesh = hud_item_cached(m, item, ctx);
+    if (!locked) pthread_mutex_unlock(&m->lock);
+    return mesh;
+}
+
 static uint8_t *hm_b64_decode(const char *s, size_t n, size_t *out_len);
 static Sprite *(*hud_fetch_skin)(HMesher *, const char *);
 
@@ -6602,19 +6882,66 @@ static void hud_head_clear(HudHead *head)
     *head = (HudHead){0};
 }
 
-/* Vanilla bow textures reach full draw at 18 ticks. Bound the cache over
- * the first second and evaluate the model file's thresholds at each tick. */
-static HItemMesh hud_bows[HC_COUNT][21];
+/* Keep use variants separate from idle meshes and from the opposite hand.
+ * Only the first second of a bow and the charge interval of a crossbow vary. */
+typedef struct {
+    HItemMesh bow[21], crossbow[HUD_CROSSBOW_TICKS + 1], loaded[2];
+    HItemMesh shield, trident, horn;
+} HudUseMeshes;
+
+static HudUseMeshes hud_use[HC_COUNT];
+
+static int hud_charge_type(const McItemStack *stack)
+{
+    McBytes component;
+    McReader reader;
+    int32_t count;
+    if (!mc_item_stack_component(stack, 51, &component)) return HUD_CHARGE_NONE;
+    mc_reader_init(&reader, component.data, component.size);
+    if (!mc_reader_varint(&reader, &count) || count <= 0) return HUD_CHARGE_NONE;
+    for (int32_t i = 0; i < count; i++) {
+        McItemStackView projectile;
+        if (!mc_reader_item_stack(&reader, 777, MC_ITEM_WIRE_FULL, &projectile)) break;
+        const char *key = mc_item_key(projectile.item_id);
+        if (key && !strcmp(key, "minecraft:firework_rocket")) return HUD_CHARGE_ROCKET;
+    }
+    return HUD_CHARGE_ARROW;
+}
+
+static const HItemMesh *hud_use_mesh(HMesher *m, const char *key, int ctx, int ticks, int charge, int locked)
+{
+    HudUseMeshes *cache = &hud_use[ctx];
+    HItemMesh *mesh = NULL;
+    if (!key || !m) return NULL;
+    if (charge == HUD_CHARGE_ARROW || charge == HUD_CHARGE_ROCKET) mesh = &cache->loaded[charge - 1];
+    else if (ticks < 0) return NULL;
+    else if (!strcmp(key, "minecraft:bow")) mesh = &cache->bow[ticks < 20 ? ticks : 20];
+    else if (!strcmp(key, "minecraft:crossbow"))
+        mesh = &cache->crossbow[ticks < HUD_CROSSBOW_TICKS ? ticks : HUD_CROSSBOW_TICKS];
+    else if (!strcmp(key, "minecraft:shield")) mesh = &cache->shield;
+    else if (!strcmp(key, "minecraft:trident")) mesh = &cache->trident;
+    else if (!strcmp(key, "minecraft:goat_horn")) mesh = &cache->horn;
+    if (!mesh || mesh->np) return mesh;
+    if (!locked) pthread_mutex_lock(&m->lock);
+    int ok = hud_item_mesh_variant(m, key, ctx, NULL, ticks, charge, mesh);
+    if (!locked) pthread_mutex_unlock(&m->lock);
+    return ok ? mesh : NULL;
+}
+
+static const HItemMesh *hud_pack_hand_mesh(const McItemStack *stack, int ctx);
+static void hud_pack_cache_clear(HMesher *atlas);
 
 static const HItemMesh *hud_stack_mesh(HMesher *m, int id, const McItemStack *stack, int ctx, int use_ticks)
 {
     const char *key = mc_item_key(id);
-    McBytes profile;
-    if (use_ticks >= 0 && key != NULL && !strcmp(key, "minecraft:bow")) {
-        int tick = use_ticks < 20 ? use_ticks : 20;
-        HItemMesh *mesh = &hud_bows[ctx][tick];
-        if (mesh->np || hud_item_mesh_variant(m, key, ctx, NULL, tick, mesh)) return mesh;
+    if (hf_pack_count && stack && stack->item_id == id && (ctx == HC_FP_RIGHT || ctx == HC_FP_LEFT)) {
+        const HItemMesh *model = hud_pack_hand_mesh(stack, ctx);
+        if (model) return model;
     }
+    McBytes profile;
+    int charge = stack && stack->item_id == id && key && !strcmp(key, "minecraft:crossbow") ? hud_charge_type(stack) : 0;
+    const HItemMesh *variant = hud_use_mesh(m, key, ctx, use_ticks, charge, 1);
+    if (variant) return variant;
     if (stack == NULL || stack->item_id != id || key == NULL || strcmp(key, "minecraft:player_head")
         || !mc_item_stack_component(stack, 72, &profile) || profile.size == 0 || profile.size > 65536U) {
         return hud_item_cached(m, id, ctx);
@@ -6637,18 +6964,25 @@ found:
     Sprite *sp = head->hash[0] && hud_fetch_skin ? hud_fetch_skin(m, head->hash) : NULL;
     if (sp != NULL) {
         Sprite stable = *sp; /* model baking can grow the atlas sprite array */
-        if (hud_item_mesh_variant(m, key, ctx, &stable, -1, &head->mesh[ctx])) return &head->mesh[ctx];
+        if (hud_item_mesh_variant(m, key, ctx, &stable, -1, 0, &head->mesh[ctx])) return &head->mesh[ctx];
     }
     return hud_item_cached(m, id, ctx);
 }
 
 static void hud_cache_free(void)
 {
+    hud_pack_cache_clear(NULL);
     int c, i;
 
     for (size_t k = 0; k < sizeof(hud_heads)/sizeof(*hud_heads); k++) hud_head_clear(&hud_heads[k]);
     for (c = 0; c < HC_COUNT; c++) {
-        for (i = 0; i <= 20; i++) hud_mesh_free(&hud_bows[c][i]);
+        HudUseMeshes *use = &hud_use[c];
+        for (i = 0; i <= 20; i++) hud_mesh_free(&use->bow[i]);
+        for (i = 0; i <= HUD_CROSSBOW_TICKS; i++) hud_mesh_free(&use->crossbow[i]);
+        for (i = 0; i < 2; i++) hud_mesh_free(&use->loaded[i]);
+        hud_mesh_free(&use->shield);
+        hud_mesh_free(&use->trident);
+        hud_mesh_free(&use->horn);
         if (hud_cache[c] == NULL) continue;
         for (i = 0; i < HUD_ITEM_CACHE; i++) hud_mesh_free(&hud_cache[c][i].mesh);
         free(hud_cache[c]);
@@ -6809,32 +7143,6 @@ static int hud_screen_hit(const HudScreenLayout *l, float gx, float gy)
     if (rx < 0.0f || ry < 0.0f || rx >= (float)l->w || ry >= (float)l->h) return MC_SLOT_CLICKED_OUTSIDE;
     return -1;
 }
-
-/* ---- armor points of the worn pieces (the armor attribute is not tracked) ---- */
-
-static int hud_armor_points(const char *item_key)
-{
-    static const struct { const char *prefix; int pts[4]; } mat[] = {
-        {"leather_", {1, 3, 2, 1}}, {"golden_", {2, 5, 3, 1}}, {"chainmail_", {2, 5, 4, 1}},
-        {"iron_", {2, 6, 5, 2}}, {"diamond_", {3, 8, 6, 3}}, {"netherite_", {3, 8, 6, 3}},
-        {"turtle_", {2, 0, 0, 0}}
-    };
-    static const char *const piece[4] = {"helmet", "chestplate", "leggings", "boots"};
-    const char *n;
-    size_t i;
-    int k;
-
-    if (item_key == NULL) return 0;
-    n = strip_ns(item_key);
-    for (i = 0; i < sizeof(mat) / sizeof(mat[0]); i++) {
-        size_t pl = strlen(mat[i].prefix);
-
-        if (strncmp(n, mat[i].prefix, pl) != 0) continue;
-        for (k = 0; k < 4; k++) if (strcmp(n + pl, piece[k]) == 0) return mat[i].pts[k];
-    }
-    return 0;
-}
-
 
 /* ===== HUD HANDS BEGIN ===== */
 
@@ -7100,6 +7408,7 @@ static int hh_hand_pose(const HHandIn *in, int hand, HMat *out, int *is_arm)
 
 typedef struct {
     int vis[2];                  /* item ids shown (0 empty) */
+    McItemStack shown[2];        /* owns the model until the swap animation changes vis */
     float h[2], oh[2];           /* mainHandHeight / offHandHeight and their old values */
     int sw_active, sw_hand, sw_ticks, sw_dur;
     float sw_anim, sw_old;
@@ -7144,6 +7453,22 @@ static float hh_swing_value(const HHands *s, float partial)
                                    : hh_lerp(partial, s->sw_old, s->sw_anim + 1.0f);
 }
 
+/* A container can replace the selected slot while the old hand is still
+ * lowering. Its model belongs to the displayed stack, not to that slot. */
+static void hh_remember(HHands *s, int hand, const McItemStack *item)
+{
+    McItemStack *old = &s->shown[hand];
+    if (!s->vis[hand]) {
+        mc_item_stack_clear(old);
+        return;
+    }
+    if (!item || item->item_id != s->vis[hand]) return;
+    if (old->item_id == item->item_id && old->count == item->count &&
+        old->components_size == item->components_size && (!item->components_size ||
+            !memcmp(old->components, item->components, item->components_size))) return;
+    if (!mc_item_stack_copy(old, item, NULL)) mc_item_stack_clear(old);
+}
+
 static void hh_tick(HHands *s, const HHandsTick *t)
 {
     float target[2];
@@ -7177,6 +7502,8 @@ static int hh_use_animation(const McItemStack *stack, int *duration)
     if (!strcmp(key, "minecraft:crossbow")) { *duration = 72000; return HUA_CROSSBOW; }
     if (!strcmp(key, "minecraft:trident")) { *duration = 72000; return HUA_TRIDENT; }
     if (!strcmp(key, "minecraft:brush")) { *duration = 200; return HUA_BRUSH; }
+    if (!strcmp(key, "minecraft:spyglass")) { *duration = 1200; return HUA_SPYGLASS; }
+    if (!strcmp(key, "minecraft:goat_horn")) { *duration = 140; return HUA_TOOT_HORN; }
     McBytes component;
     if (mc_item_stack_component(stack, 24, &component)) {
         McReader reader;
@@ -7290,6 +7617,7 @@ typedef struct {
     const McItemStack *stack[2];
     const char *skin;            /* textures/entity/player/{wide,slim}/NAME */
     int slim;
+    bool invisible;
     int has_bob;                 /* GameRenderer.bobHurt applies to the hand pass too */
     float bob[9];
 } HHandsView;
@@ -7483,6 +7811,9 @@ static void hh_draw(const HHandIn *in, const int item_id[2], const HHandsView *v
         int is_arm, n = 0, left = hand == 0 ? !in->right_main : in->right_main, i, k, c;
 
         if (!hh_hand_pose(in, hand, &pose, &is_arm)) continue;
+        /* FirstPersonHandsAndItemsRenderer still draws a held item when
+         * the player's own arm is invisible. */
+        if (is_arm && v->invisible) continue;
         if (is_arm) {
             char name[96];
             Sprite *sp;
@@ -7572,11 +7903,12 @@ static void hh_fire_draw(const HHandsView *v)
 #define HC_UNDERLINE 4U
 #define HC_STRIKE 8U
 #define HC_OBFUSCATED 16U
+#define HC_NO_SHADOW 32U
 #define HC_ALLFLAGS 31U
 #define HC_NOCOLOR 0xFFFFFFFFU
 #define HC_UNUSED __attribute__((unused))
 
-typedef struct { int start, len; uint32_t color; uint8_t fl; char *font; } HcSpan;
+typedef struct { int start, len; uint32_t color; uint8_t fl; int8_t face; char *font; } HcSpan;
 typedef struct { char *s; int len, cap; HcSpan *sp; int nsp, capsp; } HcText;
 typedef struct { uint32_t color; uint8_t set, val; const char *font; } HcStyle;   /* Style: colour and tri-state flags */
 
@@ -7624,7 +7956,8 @@ static void hc_text_free(HcText *t)
     memset(t, 0, sizeof(*t));
 }
 
-static void hc_text_run(HcText *t, const char *s, int n, uint32_t color, uint8_t fl, const char *font)
+static void hc_text_run(HcText *t, const char *s, int n, uint32_t color, uint8_t fl,
+    const char *font, int8_t face)
 {
     if (n <= 0) return;
     if (t->len + n + 1 > t->cap) {
@@ -7637,7 +7970,7 @@ static void hc_text_run(HcText *t, const char *s, int n, uint32_t color, uint8_t
         t->s = g;
         t->cap = cap;
     }
-    if (t->nsp > 0 && t->sp[t->nsp - 1].color == color && t->sp[t->nsp - 1].fl == fl &&
+    if (t->nsp > 0 && t->sp[t->nsp - 1].color == color && t->sp[t->nsp - 1].fl == fl && t->sp[t->nsp - 1].face == face &&
             (font == t->sp[t->nsp-1].font || (font && t->sp[t->nsp-1].font && !strcmp(font, t->sp[t->nsp-1].font))) &&
             t->sp[t->nsp - 1].start + t->sp[t->nsp - 1].len == t->len) {
         t->sp[t->nsp - 1].len += n;
@@ -7654,6 +7987,7 @@ static void hc_text_run(HcText *t, const char *s, int n, uint32_t color, uint8_t
         t->sp[t->nsp].len = n;
         t->sp[t->nsp].color = color;
         t->sp[t->nsp].fl = fl;
+        t->sp[t->nsp].face = face;
         t->sp[t->nsp].font = font ? str_dup(font) : NULL;
         t->nsp++;
     }
@@ -7664,7 +7998,7 @@ static void hc_text_run(HcText *t, const char *s, int n, uint32_t color, uint8_t
 
 static void hc_text_put(HcText *t, const char *s, int n, uint32_t color, uint8_t fl)
 {
-    hc_text_run(t, s, n, color, fl, NULL);
+    hc_text_run(t, s, n, color, fl, NULL, 0);
 }
 
 /* A literal run in a style; "section sign + code" sequences change the style as
@@ -7678,9 +8012,12 @@ static void hc_add_literal(HcText *t, const char *s, int n, HcStyle st)
         if ((unsigned char)s[i] == 0xC2U && i + 1 < n && (unsigned char)s[i + 1] == 0xA7U) {
             int code, k;
 
-            hc_text_run(t, s + from, i - from, cur.color, (uint8_t)(cur.val & cur.set), cur.font);
+            hc_text_run(t, s + from, i - from, cur.color, (uint8_t)(cur.val & cur.set), cur.font, 0);
             if (i + 2 >= n) { from = n; i = n; break; }
-            code = tolower((unsigned char)s[i + 2]);
+            /* Servers use section sign + a non-ASCII character as an
+             * invisible score owner. Consume the entire UTF-8 code point. */
+            int bytes = hf_utf8((const unsigned char *)s + i + 2, (size_t)(n - i - 2), &code);
+            if (code < 128) code = tolower(code);
             for (k = 0; k < 16; k++) {
                 if (code == "0123456789abcdef"[k]) {
                     cur.color = HC_COLORS[k]; cur.set = HC_ALLFLAGS; cur.val = 0;
@@ -7692,13 +8029,13 @@ static void hc_add_literal(HcText *t, const char *s, int n, HcStyle st)
             else if (code == 'm') { cur.set |= HC_STRIKE; cur.val |= HC_STRIKE; }
             else if (code == 'n') { cur.set |= HC_UNDERLINE; cur.val |= HC_UNDERLINE; }
             else if (code == 'o') { cur.set |= HC_ITALIC; cur.val |= HC_ITALIC; }
-            i += 3;
+            i += 2 + bytes;
             from = i;
             continue;
         }
         i++;
     }
-    hc_text_run(t, s + from, n - from, cur.color, (uint8_t)(cur.val & cur.set), cur.font);
+    hc_text_run(t, s + from, n - from, cur.color, (uint8_t)(cur.val & cur.set), cur.font, 0);
 }
 
 /* ---- network NBT ---- */
@@ -7708,6 +8045,7 @@ typedef struct HcNbt {
     char *name;
     char *str;
     double num;
+    const uint8_t *uuid; /* int[4], borrowed until the component has been visited */
     struct HcNbt *kid;
     int nkid;
 } HcNbt;
@@ -7792,6 +8130,7 @@ static int hc_nbt_payload(HcRd *r, int type, HcNbt *n, int depth)
         size_t bytes = (size_t)cnt * (type == 7 ? 1U : type == 11 ? 4U : 8U);
 
         if (r->bad || (size_t)(r->end - r->p) < bytes) { r->bad = 1; return 0; }
+        if (type == 11 && cnt == 4) n->uuid = r->p;
         r->p += bytes;
         break;
     }
@@ -7904,6 +8243,11 @@ static HcStyle hc_comp_style(const HcNbt *c)
     int i;
 
     if (c == NULL || c->type != 10) return s;
+    const HcNbt *shadow = hc_nbt_get(c, "shadow_color");
+    if (shadow && shadow->type == 3) {
+        s.set |= HC_NO_SHADOW;
+        if (shadow->num == 0) s.val |= HC_NO_SHADOW;
+    }
     const HcNbt *font = hc_nbt_get(c, "font");
     if (font && font->type == 8) s.font = font->str;
     col = hc_nbt_get(c, "color");
@@ -7919,6 +8263,8 @@ static HcStyle hc_comp_style(const HcNbt *c)
     return s;
 }
 
+static int pm_default_skin(const uint8_t uuid[16]);
+static void pm_skin_path(int skin, char *out, size_t n);
 static void hc_comp_visit(HcText *t, const HcNbt *c, HcStyle inh, size_t *visits_left);
 
 static void hc_add_number(HcText *t, const HcNbt *c, HcStyle st)
@@ -8009,6 +8355,13 @@ static void hc_comp_visit(HcText *t, const HcNbt *c, HcStyle inh, size_t *visits
         const char *name = hc_lang(v->str);
 
         hc_add_literal(t, name != NULL ? name : v->str, (int)strlen(name != NULL ? name : v->str), st);
+    } else if ((v = hc_nbt_get(c, "player")) != NULL && (v->type == 8 || v->type == 10)) {
+        /* ObjectContents visits one U+FFFC. Its font is local to this run, even
+         * when the next sibling has the same style. Negative means no hat. */
+        const HcNbt *id = hc_nbt_get(v, "id"), *hat = hc_nbt_get(c, "hat");
+        int skin = id && id->uuid ? pm_default_skin(id->uuid) : 6;
+        int face = hat && hat->type == 1 && hat->num == 0.0 ? -(skin + 1) : skin + 1;
+        hc_text_run(t, "\xef\xbf\xbc", 3, st.color, (uint8_t)(st.val & st.set), NULL, (int8_t)face);
     } else if ((v = hc_nbt_get(c, "selector")) != NULL && v->type == 8 && v->str != NULL) {
         hc_add_literal(t, v->str, (int)strlen(v->str), st);
     }
@@ -8050,6 +8403,7 @@ static void hc_text_plain_set(HcText *t, const char *s, HcStyle st)
 /* GlyphInfo.getAdvance(bold): the advance of the glyph, plus its bold offset (1, or 0.5 for unihex). */
 static float hc_char_adv(int c, const HcSpan *span)
 {
+    if (span && span->face) return (span->fl & HC_BOLD) ? 9.0f : 8.0f;
     const HFGlyph *g = hf_get(hf_font(span ? span->font : NULL), c);
 
     return g->advance + (span && (span->fl & HC_BOLD) != 0U ? g->bold : 0.0f);
@@ -8099,7 +8453,7 @@ static void hc_text_sub(const HcText *t, int a, int b, int indent, HcText *out)
         int s0 = t->sp[i].start > a ? t->sp[i].start : a;
         int s1 = t->sp[i].start + t->sp[i].len < b ? t->sp[i].start + t->sp[i].len : b;
 
-        if (s1 > s0) hc_text_run(out, t->s + s0, s1 - s0, t->sp[i].color, t->sp[i].fl, t->sp[i].font);
+        if (s1 > s0) hc_text_run(out, t->s + s0, s1 - s0, t->sp[i].color, t->sp[i].fl, t->sp[i].font, t->sp[i].face);
     }
 }
 
@@ -8221,12 +8575,31 @@ static void hc_draw_text(int x, int y, const HcText *t, int alpha, int shadow)
             uint32_t rgb = sp != NULL && sp->color != HC_NOCOLOR ? sp->color : 0xFFFFFFU;
             uint32_t col = ((uint32_t)alpha << 24) | rgb;
             int c = hud_next_char(&p), italic = (fl & HC_ITALIC) != 0U, bold = (fl & HC_BOLD) != 0U;
+            if (sp && sp->face) {
+                /* PlayerGlyphProvider uses the face and hat layers, ascent 8. */
+                if (pass || !(fl & HC_NO_SHADOW)) {
+                    char path[96];
+                    float fx = cx + (pass ? 0 : 1), fy = (float)y - (pass ? 1 : 0);
+                    pm_skin_path(abs(sp->face) - 1, path, sizeof(path));
+                    if (!pass) col = hud_scale_rgb(col, 0.25f);
+                    hud_blit_sub(path, fx, fy, 8, 8, 8, 8, 8, 8, col);
+                    if (sp->face > 0) hud_blit_sub(path, fx, fy, 8, 8, 40, 8, 8, 8, col);
+                }
+                cx += hc_char_adv(c, sp);
+                i = (int)(p - t->s);
+                continue;
+            }
             HFont *font = hf_font(sp ? sp->font : NULL);
             const HFGlyph *g = hf_get(font, c), *dg = g;
             float adv = g->advance + (bold ? g->bold : 0.0f);
             float off = pass == 0 ? g->shadow : 0.0f;
             float x0 = i == 0 ? cx - 1.0f : cx;
 
+            if (pass == 0 && (fl & HC_NO_SHADOW)) {
+                cx += adv;
+                i = (int)(p - t->s);
+                continue;
+            }
             if (pass == 0) col = hud_scale_rgb(col, 0.25f);
             if ((fl & HC_OBFUSCATED) != 0U && c != ' ') dg = hf_get(font, hc_obfuscated(font, c, i));
             if (c != ' ') {
@@ -8259,7 +8632,7 @@ typedef struct {
     McUuid profile;
     char profile_name[49];
     unsigned name_revision;
-    bool team_visible, friendly_invisible, has_team, has_passengers;
+    bool team_visible, friendly_invisible, has_team, has_passengers, rides_local;
     uint8_t shared_flags;
 } HWorldLabel;
 
@@ -8308,7 +8681,7 @@ static void hl_metadata(HWorldLabel *l, const McEntityMetadataEntry *e)
         if (idx == 0 && ser == 0) l->shared_flags = v.data[0];
         return;
     }
-    if (l->type != HM_ET_TEXT_DISPLAY) {
+    if (l->type != HM_ET_TEXT_DISPLAY && l->type != HM_ET_ITEM_DISPLAY) {
         if (idx == 2 && ser == 6) {
             McBytes name = {v.data + 1, v.data[0] ? v.size - 1 : 0U};
             hl_set_text(l, name);
@@ -8591,7 +8964,7 @@ enum { HC_SHOT_NONE, HC_SHOT_COPY, HC_SHOT_OPEN };
 static void hc_chat_add_shot_buttons(HcChat *c, const char *path, int tick)
 {
     HcText t;
-    HcStyle st;
+    HcStyle st = hc_style_none();
 
     memset(&t, 0, sizeof(t));
     st.color = 0x55FF55U; st.set = HC_ALLFLAGS; st.val = HC_UNDERLINE;
@@ -9243,6 +9616,133 @@ static void hc_tab_append(HcText *text, McBytes bytes, HcStyle style)
     }
 }
 
+/* Hud.displayScoreboardSidebar. The client owns the score data. Cache only
+ * the formatted rows, and rebuild them when a score, slot or team changes. */
+enum { HC_SIDEBAR_ROWS = 15 };
+typedef struct { HcText name, score; } HcSidebarRow;
+typedef struct {
+    HcText title;
+    HcSidebarRow rows[HC_SIDEBAR_ROWS];
+    int n;
+    bool active;
+} HcSidebar;
+
+static void hc_sidebar_free(HcSidebar *board)
+{
+    hc_text_free(&board->title);
+    for (int i = 0; i < board->n; i++) {
+        hc_text_free(&board->rows[i].name);
+        hc_text_free(&board->rows[i].score);
+    }
+    board->n = 0;
+    board->active = false;
+}
+
+static bool hc_score_before(const McScoreInfo *a, const McScoreInfo *b)
+{
+    if (a->value != b->value) return a->value > b->value;
+    const unsigned char *p = (const unsigned char *)a->owner, *q = (const unsigned char *)b->owner;
+    while (*p && tolower(*p) == tolower(*q)) { p++; q++; }
+    return tolower(*p) < tolower(*q);
+}
+
+static void hc_sidebar_number(HcText *out, int value, int format, McBytes component)
+{
+    if (format == 0) return;     /* BlankFormat */
+    if (format == 2) { hc_tab_append(out, component, hc_style_none()); return; }
+    char number[16];
+    int len = snprintf(number, sizeof(number), "%d", value);
+    HcStyle style = hc_style_none();
+    HcNbt nbt;
+    if (format == 1 && component.size && hc_nbt_parse(component.data, component.size, &nbt, NULL)) {
+        hc_add_literal(out, number, len, hc_comp_style(&nbt));
+        hc_nbt_free(&nbt);
+    } else {
+        style.color = HC_COLORS[12];
+        hc_add_literal(out, number, len, style);
+    }
+}
+
+static void hc_sidebar_collect(HcSidebar *board, const McClientState *state, const char *viewer)
+{
+    McNameTagStyle team;
+    McObjectiveInfo objective;
+    McScoreboardStyle header;
+    McScoreInfo top[HC_SIDEBAR_ROWS];
+    const char *name = NULL;
+
+    hc_sidebar_free(board);
+    if (mc_client_state_name_tag_style(state, viewer, &team) && team.color >= 0 && team.color < 16)
+        name = mc_client_state_display_slot(state, 3 + team.color);
+    if (!name) name = mc_client_state_display_slot(state, 1);
+    if (!name || !mc_client_state_score_style(state, NULL, name, &header)) return;
+    for (size_t i = 0;; i++) {
+        if (!mc_client_state_objective_at(state, i, &objective)) return;
+        if (!strcmp(objective.name, name)) break;
+    }
+    board->active = true;
+    hc_tab_append(&board->title, header.display, hc_style_none());
+    /* Bounded, stable selection. Most servers have several objectives. */
+    size_t count = mc_client_state_score_count(state, NULL);
+    for (size_t i = 0; i < count; i++) {
+        McScoreInfo score;
+        if (!mc_client_state_score_at(state, NULL, i, &score) || score.owner[0] == '#' ||
+                strcmp(score.objective, name)) continue;
+        int at = board->n;
+        while (at && hc_score_before(&score, &top[at - 1])) {
+            if (at < HC_SIDEBAR_ROWS) top[at] = top[at - 1];
+            at--;
+        }
+        if (at < HC_SIDEBAR_ROWS) top[at] = score;
+        if (board->n < HC_SIDEBAR_ROWS) board->n++;
+    }
+    for (int i = 0; i < board->n; i++) {
+        HcSidebarRow *row = &board->rows[i];
+        McScoreInfo *s = &top[i];
+        McScoreboardStyle components = {0};
+        HcStyle style = hc_style_none();
+        mc_client_state_score_style(state, s->owner, name, &components);
+        mc_client_state_name_tag_style(state, s->owner, &team);
+        if (team.color >= 0 && team.color < 16) style.color = HC_COLORS[team.color];
+        hc_tab_append(&row->name, team.prefix, style);
+        if (components.display.size) hc_tab_append(&row->name, components.display, style);
+        else hc_add_literal(&row->name, s->owner, (int)strlen(s->owner), style);
+        hc_tab_append(&row->name, team.suffix, style);
+        bool override = s->number_format >= 0;
+        hc_sidebar_number(&row->score, s->value, override ? s->number_format : objective.number_format,
+            override ? components.number_format : header.number_format);
+    }
+}
+
+static void hc_sidebar_draw(const HcSidebar *board, int gw, int gh)
+{
+    if (!board || !board->active) return;
+    int title = hc_text_width(&board->title), width = title, scores[HC_SIDEBAR_ROWS];
+    int spacer = hc_plain_width(": ", 2);
+    for (int i = 0; i < board->n; i++) {
+        scores[i] = hc_text_width(&board->rows[i].score);
+        int line = hc_text_width(&board->rows[i].name) + (scores[i] ? spacer + scores[i] : 0);
+        if (line > width) width = line;
+    }
+    int bottom = gh / 2 + board->n * 3, top = bottom - board->n * 9;
+    int left = gw - width - 3, right = gw - 1;
+    uint32_t header = 0x66000000U, body = 0x4C000000U;
+    if (hm_opt("backgroundForChatOnly") == 0.0)
+        header = body = (uint32_t)(hm_opt("textBackgroundOpacity") * 255.0) << 24;
+    hud_fill((float)(left - 2), (float)(top - 10), (float)right, (float)(top - 1), header);
+    hud_fill((float)(left - 2), (float)(top - 1), (float)right, (float)bottom, body);
+    hc_draw_text(left + width / 2 - title / 2, top - 9, &board->title, 255, 0);
+    for (int i = 0; i < board->n; i++) {
+        hc_draw_text(left, top + i * 9, &board->rows[i].name, 255, 0);
+        hc_draw_text(right - scores[i], top + i * 9, &board->rows[i].score, 255, 0);
+    }
+}
+
+static bool hl_player_body_visible(const HWorldLabel *label, bool spectator)
+{
+    return !(label->shared_flags & 0x20U) || spectator || label->friendly_invisible;
+}
+
 static void hl_player_name(HWorldLabel *label, const McClientState *state, const char *viewer_team,
     unsigned revision, bool spectator)
 {
@@ -9270,7 +9770,7 @@ static void hl_player_name(HWorldLabel *label, const McClientState *state, const
     label->view_range = (label->shared_flags & 2U) ? 0.5f : 1.0f;
     label->name_visible = label->profile_name[0] && label->team_visible
         && (label->has_team || !label->has_passengers)
-        && (!(label->shared_flags & 0x20U) || spectator || label->friendly_invisible);
+        && hl_player_body_visible(label, spectator);
 }
 
 /* PlayerTabOverlay.getNameForDisplay and PlayerTeam.getFormattedName. */
@@ -10298,10 +10798,10 @@ typedef struct {
 /* the ids of the fixed buttons */
 enum { HM_ID_NONE, HM_ID_JOIN, HM_ID_DIRECT, HM_ID_ADD, HM_ID_EDIT, HM_ID_DELETE, HM_ID_REFRESH, HM_ID_BACK,
     HM_ID_DONE, HM_ID_CANCEL, HM_ID_SELECT, HM_ID_YES, HM_ID_NO, HM_ID_PACKS, HM_ID_TOMENU, HM_ID_LINK_OPEN,
-    HM_ID_LINK_COPY, HM_ID_FOV, HM_ID_RESET, HM_ID_TAB0 = 40, HM_ID_SUB = 100, HM_ID_OPT = 1000 };
+    HM_ID_LINK_COPY, HM_ID_FOV, HM_ID_RESET, HM_ID_ACCOUNT, HM_ID_VERSION, HM_ID_TAB0 = 40, HM_ID_SUB = 100, HM_ID_OPT = 1000 };
 
 enum { HM_ACT_NONE, HM_ACT_JOIN, HM_ACT_CLOSE, HM_ACT_QUIT, HM_ACT_URL, HM_ACT_CANCEL_CONNECT, HM_ACT_OPTIONS_CHANGED,
-    HM_ACT_SAVE_SERVERS, HM_ACT_BACK_TO_SERVERS, HM_ACT_REQUEST_STATS };
+    HM_ACT_SAVE_SERVERS, HM_ACT_BACK_TO_SERVERS, HM_ACT_REQUEST_STATS, HM_ACT_ACCOUNT, HM_ACT_VERSION };
 
 typedef struct {
     int kind;
@@ -10312,6 +10812,9 @@ typedef struct {
 typedef struct {
     int stack[8], n;             /* the screens, the top one is shown */
     int in_world;                /* opened over a game: closing the last one gives the pause menu back */
+    int premium;
+    int versions, v188;          /* both versions can be played; 1.8.8 is chosen */
+    char profile[17];
     HmServerList servers;
     char dat_path[600];
     int selected;                /* a visible server, -1 none */
@@ -10487,6 +10990,8 @@ static int hm_layout(const HmUi *u, int gw, int gh, HmW *w)
         hm_w_add(w, &n, HM_ID_DELETE, HM_W_BUTTON, x0 + 78, fy + 24, 74, 20, hc_label("selectServer.delete", "Delete"), sel);
         hm_w_add(w, &n, HM_ID_REFRESH, HM_W_BUTTON, x0 + 156, fy + 24, 74, 20, hc_label("selectServer.refresh", "Refresh"), 1);
         hm_w_add(w, &n, HM_ID_BACK, HM_W_BUTTON, x0 + 234, fy + 24, 74, 20, hm_gui_back(), 1);
+        hm_w_add(w, &n, HM_ID_ACCOUNT, HM_W_BUTTON, 6, 6, 78, 20, u->premium ? "Account" : "Premium", 1);
+        if (u->versions) hm_w_add(w, &n, HM_ID_VERSION, HM_W_BUTTON, 88, 6, 78, 20, u->v188 ? "Play 1.8.8" : "Play 26.3", 1);
         break;
     }
     case HM_SC_DIRECT:
@@ -10868,7 +11373,11 @@ static void hm_draw_servers(HmUi *u, int gw, int gh, float mx, float my)
     hm_clip_off();
     hm_list_separators(gw, g.y, g.h, u->in_world);
     hm_scrollbar(g.row_left + g.row_w + 6 + 2, g.y, g.h, g.content_h, (int)u->scroll, g.max_scroll);
-    hm_text_c(gw / 2, 12, hc_label("multiplayer.title", "Play Multiplayer"), 0xFFFFFFU);
+    const char *title = hc_label("multiplayer.title", "Play Multiplayer");
+    int right = gw - 8 - hm_text_w(u->profile);
+    hm_text_c(gw / 2, 12, title, 0xFFFFFFU);
+    if (right > (gw + hm_text_w(title)) / 2 + 5)
+        hm_text(right, 12, u->profile, u->premium ? 0x55FF55U : 0xAAAAAAU, 1);
 }
 
 /* the stack of lines of the pause screens' sub menus' text, title at the top */
@@ -11778,6 +12287,8 @@ static void hm_activate(HmUi *u, int id, HmAction *act)
     }
     switch (id) {
     case HM_ID_JOIN: hm_join_selected(u, act); break;
+    case HM_ID_ACCOUNT: hm_act(act, HM_ACT_ACCOUNT); break;
+    case HM_ID_VERSION: hm_act(act, HM_ACT_VERSION); break;
     case HM_ID_DIRECT: hm_direct_open(u); break;
     case HM_ID_ADD: hm_manage_open(u, -1); break;
     case HM_ID_EDIT: if (sel >= 0) hm_manage_open(u, sel); break;
@@ -12059,9 +12570,12 @@ typedef struct {
     int show_hud;
     long tick;
     McInventory *inv;
+    const HcText *menu_title;
+    int menu_id;
     McPlayerVitals vit;
     uint32_t flags;          /* McPlayerState.flags */
     int draw_hands;
+    bool non_player_camera;
     int fire;                    /* ScreenEffectRenderer.submitFire: the local player burns in first person */
     HHandIn hand_in;
     int hand_item[2];
@@ -12076,6 +12590,7 @@ typedef struct {
     HudPreviewFn preview;    /* the player of the inventory screen, NULL when not drawn */
     void *preview_ctx;
     const McClientState *cstate;   /* the boss bars */
+    const HcSidebar *sidebar;
 } HudFrame;
 
 typedef struct {
@@ -12092,12 +12607,231 @@ static uint32_t hud_hash(uint32_t a)
     return a;
 }
 
+typedef struct {
+    char key[256];
+    int custom, visible, cx, cy, cols, rows;
+    float u0, v0, du, dv;
+    HItemMesh mesh;
+} HudPackSprite;
+static struct {
+    HMesher *atlas;
+    unsigned generation;
+    HudPackSprite sprites[1024];
+    size_t count;
+} hud_pack_cache;
+
+static const HudPackSprite *hud_pack_sprite(const char *name, bool item);
+
+/* ItemModelResolver uses the model component before the base item. Keep
+ * pack faces in the same coordinate system as the built-in item meshes so
+ * a model can use different transforms in the hand and in a GUI slot. */
+static const HudPackSprite *hud_pack_face_texture(const HJson *textures, const HJson *overrides, const char *tex)
+{
+    for (int j = 0; j < 12 && tex && tex[0] == '#'; j++) {
+        const HJson *replacement = hjson_get(overrides, tex + 1);
+        tex = hjson_str(replacement ? replacement : hjson_get(textures, tex + 1), NULL);
+    }
+    return tex && tex[0] != '#' ? hud_pack_sprite(tex, false) : NULL;
+}
+
+static bool hud_pack_elements(const HJson *definition, HItemMesh *mesh)
+{
+    const HJson *elements = hjson_get(definition, "elements");
+    const HJson *textures = hjson_get(definition, "textures");
+    if (!elements || elements->type != HJ_ARR || elements->count > 512) return false;
+    /* An explicit empty model hides the base item in every view. */
+    if (!elements->count) return true;
+    HItemPart *part = &mesh->part[0];
+    part->q = calloc(512, sizeof(Quad));
+    if (!part->q) return false;
+    for (int i = 0; i < 4; i++) part->tint[i] = 0xFFFFFFU;
+    part->gui_front = !strcmp(hjson_str(hjson_get(definition, "gui_light"), "side"), "front");
+    model_display(definition, part->disp);
+    bool ok = true;
+    for (size_t i = 0; ok && i < elements->count; i++) {
+        MElem el;
+        parse_elem(hjson_at(elements, i), &el);
+        for (int f = 0; f < 6; f++) {
+            if (!el.face[f].present) continue;
+            const HudPackSprite *art = hud_pack_face_texture(textures, NULL, el.face[f].tex);
+            if (!art || part->nq == 512) { ok = false; break; }
+            if (!art->visible) continue;
+            Sprite sp = {.u0=art->u0, .v0=art->v0, .u1=art->u0+art->du, .v1=art->v0+art->dv, .layer=HM_CUTOUT};
+            part->nq += bake_sprite_face(&el, f, 0, 0, 0, &sp, 0, &part->q[part->nq]);
+        }
+        free_elem(&el);
+    }
+    if (!ok || !part->nq) {
+        free(part->q);
+        part->q = NULL;
+        part->nq = 0;
+    } else {
+        mesh->np = 1;
+        Quad *trimmed = realloc(part->q, (size_t)part->nq * sizeof(Quad));
+        if (trimmed) part->q = trimmed;
+    }
+    return ok;
+}
+
+static const HJson *hud_pack_context(const HJson *model, const char *context)
+{
+    const HJson *cases = hjson_get(model, "cases");
+    for (size_t i = 0; cases && i < cases->count; i++) {
+        const HJson *entry = hjson_at(cases, i), *when = hjson_get(entry, "when");
+        if (!strcmp(hjson_str(when, ""), context)) return hjson_get(entry, "model");
+        for (size_t j = 0; when && j < when->count; j++)
+            if (!strcmp(hjson_str(hjson_at(when, j), ""), context)) return hjson_get(entry, "model");
+    }
+    return hjson_get(model, "fallback");
+}
+
+static bool hud_pack_item_path(const char *id, char *path, size_t cap, HudPackSprite *s, int ctx)
+{
+    if (!hf_resource_path(path, cap, id, "items", ".json")) return false;
+    HJson *item = hud_pack_json(path);
+    const HJson *model = hjson_get(item, "model");
+    if (!strcmp(strip_ns(hjson_str(hjson_get(model, "type"), "")), "select") &&
+        !strcmp(strip_ns(hjson_str(hjson_get(model, "property"), "")), "display_context")) {
+        model = hud_pack_context(model, HC_NAME[ctx]);
+    }
+    const char *type = strip_ns(hjson_str(hjson_get(model, "type"), ""));
+    const char *ref = hjson_str(hjson_get(model, "model"), NULL);
+    if (!strcmp(type, "empty")) s->custom = 1;
+    bool ok = ref && !strcmp(type, "model") && hf_resource_path(path, cap, ref, "models", ".json");
+    hjson_free(item);
+    if (!ok) return false;
+    HJson *definition = hud_pack_json(path);
+    const HJson *textures = hjson_get(definition, "textures");
+    const char *layer = hjson_str(hjson_get(textures, "layer0"), NULL);
+    if (hjson_get(definition, "elements")) {
+        s->custom = hud_pack_elements(definition, &s->mesh);
+        ok = false;
+    } else {
+        ok = layer && !hjson_get(textures, "layer1") &&
+            !strcmp(strip_ns(hjson_str(hjson_get(definition, "parent"), "")), "item/generated") &&
+            hf_resource_path(path, cap, layer, "textures", ".png");
+    }
+    hjson_free(definition);
+    return ok;
+}
+
+static void hud_pack_cache_clear(HMesher *atlas)
+{
+    for (size_t i = 0; i < hud_pack_cache.count; i++) {
+        HudPackSprite *s = &hud_pack_cache.sprites[i];
+        hud_mesh_free(&s->mesh);
+        if (atlas && hud_pack_cache.atlas == atlas) {
+            for (int row = 0; row < s->rows; row++)
+                memset(atlas->cells + (s->cy + row)*ATLAS_CELLS + s->cx, 0, (size_t)s->cols);
+        }
+    }
+    hud_pack_cache.count = 0;
+    hud_pack_cache.atlas = atlas;
+    hud_pack_cache.generation = hf_generation;
+}
+
+static const HudPackSprite *hud_pack_lookup(const char *name, int ctx)
+{
+    HMesher *m = hud_mesher;
+    if (!m) return NULL;
+    if (hud_pack_cache.atlas != m || hud_pack_cache.generation != hf_generation) hud_pack_cache_clear(m);
+    if (!hf_pack_count) return NULL;
+    char key[256];
+    int length = snprintf(key, sizeof(key), "%c%s", ctx < 0 ? 't' : '0' + ctx, name);
+    if (length <= 1 || (size_t)length >= sizeof(key)) return NULL;
+    for (size_t i = 0; i < hud_pack_cache.count; i++) {
+        const HudPackSprite *s = &hud_pack_cache.sprites[i];
+        if (!strcmp(s->key, key)) return s->custom ? s : NULL;
+    }
+    if (hud_pack_cache.count >= sizeof(hud_pack_cache.sprites)/sizeof(*hud_pack_cache.sprites)) return NULL;
+    HudPackSprite *s = &hud_pack_cache.sprites[hud_pack_cache.count++];
+    memset(s, 0, sizeof(*s));
+    memcpy(s->key, key, (size_t)length + 1U);
+    char path[512];
+    if (ctx >= 0 ? hud_pack_item_path(name, path, sizeof(path), s, ctx) :
+            hf_resource_path(path, sizeof(path), name, "textures", ".png")) {
+        size_t n = 0;
+        uint8_t *png = (uint8_t *)hud_pack_resource(path, &n);
+        HImage img = {0};
+        if (png && n >= 33 && be32(png + 16) <= 2048 && be32(png + 20) <= 2048 && hpng_decode(png,n,&img) == 0) {
+            s->custom = 1;
+            for (int j = 0; j < img.width * img.height && !s->visible; j++) s->visible = img.rgba[j*4+3] != 0;
+            int cols = (img.width+15)/16, rows = (img.height+15)/16;
+            if (s->visible && atlas_place(m, cols, rows, &s->cx, &s->cy)) {
+                s->cols = cols; s->rows = rows;
+                int ox = s->cx*16, oy = s->cy*16;
+                for (int j = 0; j < img.height; j++)
+                    memcpy(m->atlas + ((size_t)(oy+j)*ATLAS_SIZE + (size_t)ox)*4, img.rgba + (size_t)j*(size_t)img.width*4, (size_t)img.width*4);
+                s->u0 = ((float)ox + 0.01f)/ATLAS_SIZE; s->v0 = ((float)oy + 0.01f)/ATLAS_SIZE;
+                s->du = ((float)img.width - 0.02f)/ATLAS_SIZE; s->dv = ((float)img.height - 0.02f)/ATLAS_SIZE;
+                atlas_changed(m, s->cx, s->cy, cols, rows);
+            } else if (s->visible) s->custom = 0;
+        }
+        free(png);
+        himage_free(&img);
+    }
+    return s->custom ? s : NULL;
+}
+
+static const HudPackSprite *hud_pack_sprite(const char *name, bool item)
+{
+    return hud_pack_lookup(name, item ? HC_GUI : -1);
+}
+
+static bool hud_item_model_id(const McItemStack *st, char name[255])
+{
+    McBytes component, id;
+    McReader rd;
+    if (!st || !mc_item_stack_component(st, 10, &component)) return false;
+    mc_reader_init(&rd, component.data, component.size);
+    if (!mc_reader_string(&rd, &id) || !id.size || id.size >= 255U || memchr(id.data, 0, id.size)) return false;
+    memcpy(name, id.data, id.size);
+    name[id.size] = 0;
+    return true;
+}
+
+static const HudPackSprite *hud_pack_stack(const McItemStack *st)
+{
+    char name[255];
+    return hf_pack_count && hud_item_model_id(st, name) ? hud_pack_sprite(name, true) : NULL;
+}
+
+static const HItemMesh *hud_pack_hand_mesh(const McItemStack *stack, int ctx)
+{
+    char name[255];
+    if (!hf_pack_count || !hud_item_model_id(stack, name)) return NULL;
+    const HudPackSprite *s = hud_pack_lookup(name, ctx);
+    return s && (s->mesh.np || !s->visible) ? &s->mesh : NULL;
+}
+
+static bool hud_pack_item(const McItemStack *st, int x, int y)
+{
+    const HudPackSprite *s = hud_pack_stack(st);
+    if (!s) return false;
+    if (s->mesh.np) hud_draw_item_mesh(&s->mesh, (float)x, (float)y, 16);
+    else if (s->visible) hud_quad((float)x, (float)y, (float)x+16, (float)y+16,
+        s->u0, s->v0, s->u0+s->du, s->v0+s->dv, 0xFFFFFFFFU);
+    return true;
+}
+
+static bool hud_pack_blit(const char *name, float x, float y, float dw, float dh,
+    float u, float v, float du, float dv, uint32_t color)
+{
+    if (strncmp(name, "gui/sprites/hud/", 16) && strncmp(name, "gui/container/", 14) &&
+        strncmp(name, "gui/sprites/container/", 22) && strncmp(name, "gui/sprites/boss_bar/", 21)) return false;
+    const HudPackSprite *s = hud_pack_sprite(name, false);
+    if (!s) return false;
+    if (s->visible) hud_quad(x, y, x + dw, y + dh, s->u0 + u*s->du, s->v0 + v*s->dv,
+        s->u0 + (u+du)*s->du, s->v0 + (v+dv)*s->dv, color);
+    return true;
+}
+
 static void hud_draw_stack_using(const McItemStack *st, int x, int y, int counts, int use_ticks)
 {
     const HItemMesh *mesh;
 
     if (st == NULL || mc_item_stack_is_empty(st)) return;
-    mesh = hud_stack_mesh(hud_mesher, st->item_id, st, HC_GUI, use_ticks);
+    mesh = hud_pack_item(st, x, y) ? NULL : hud_stack_mesh(hud_mesher, st->item_id, st, HC_GUI, use_ticks);
     if (mesh != NULL) hud_draw_item_mesh(mesh, (float)x, (float)y, 16.0f);
     if (counts && st->count != 1) {
         char s[16];
@@ -12120,14 +12854,14 @@ static void hud_heart_sprite(char *out, size_t size, const char *kind, int hardc
         half ? "half" : "full");
 }
 
-static void hud_draw_status(const HudFrame *f, int gw, int gh, const McInventory *inv)
+static void hud_draw_status(const HudFrame *f, int gw, int gh)
 {
     const McPlayerVitals *v = &f->vit;
     HudBars bars = hud_bars(gw, gh, v->max_health, v->health, v->absorption);
     float total = v->max_health > v->health ? v->max_health : v->health;
     int absorb_ceil = (int)ceilf(v->absorption), hearts = (int)ceilf((total + (float)absorb_ceil) / 2.0f);
     int health_ceil = (int)ceilf(v->health), absorb_left = absorb_ceil, i;
-    int armor = 0, regen = (v->effects >> 9) & 1U, hunger = (v->effects >> 16) & 1U;
+    int armor = v->armor, regen = (v->effects >> 9) & 1U, hunger = (v->effects >> 16) & 1U;
     const char *kind = "";
     char name[160];
     uint32_t rnd = hud_hash((uint32_t)f->tick);
@@ -12135,11 +12869,6 @@ static void hud_draw_status(const HudFrame *f, int gw, int gh, const McInventory
     if ((v->effects >> 18) & 1U) kind = "poisoned_";
     else if ((v->effects >> 19) & 1U) kind = "withered_";
     else if (v->ticks_frozen >= 140) kind = "frozen_";
-    for (i = 36; i < 40; i++) {
-        const McItemStack *st = mc_inventory_item(inv, i);
-
-        if (st != NULL && !mc_item_stack_is_empty(st)) armor += hud_armor_points(mc_item_key(st->item_id));
-    }
     if (armor > 0) {
         for (i = 0; i < 10; i++) {
             int x, y, idx = i * 2 + 1;
@@ -12205,7 +12934,14 @@ static void hud_draw_status(const HudFrame *f, int gw, int gh, const McInventory
                 (float)x, (float)y);
         }
     }
-    /* experience */
+}
+
+/* Hud.extractHotbarAndDecorations draws the contextual bar independently
+ * of getCameraPlayer(), including when a stand owns the view. */
+static void hud_draw_experience(const HudFrame *f, int gw, int gh)
+{
+    const McPlayerVitals *v = &f->vit;
+    HudBars bars = hud_bars(gw, gh, v->max_health, v->health, v->absorption);
     hud_sprite_at("gui/sprites/hud/experience_bar_background", (float)bars.xp_x, (float)bars.xp_y);
     {
         int w = (int)(v->xp_progress * 183.0f);
@@ -12216,7 +12952,7 @@ static void hud_draw_status(const HudFrame *f, int gw, int gh, const McInventory
                 (float)w, 5.0f, 0.0f, 0.0f, (float)w, 5.0f, 0xFFFFFFFFU);
         }
     }
-    if (v->xp_level > 0) {
+    if (v->xp_level > 0 && !hf_hide_level) {
         char s[16];
         int x, y = bars.level_y;
 
@@ -12335,7 +13071,7 @@ static void hud_draw_container(const HudFrame *f, HudResult *r, McInventory *inv
 
     mc_inventory_menu(inv, &info);
     r->container_id = info.container_id;
-    hud_fill_gradient(0.0f, 0.0f, (float)gw, (float)gh, 0xC0101010U, 0xD0101010U);
+    if (!hud_discard_veil) hud_fill_gradient(0.0f, 0.0f, (float)gw, (float)gh, 0xC0101010U, 0xD0101010U);
     if (!l->valid) {
         const char *msg = "This screen is not drawn by the HUD (Esc closes it)";
 
@@ -12353,9 +13089,15 @@ static void hud_draw_container(const HudFrame *f, HudResult *r, McInventory *inv
         hud_blit_sub(l->tex, (float)l->left, (float)l->top, (float)l->w, (float)l->h, 0, 0,
             (float)l->w, (float)l->h, 0xFFFFFFFFU);
     }
-    if (l->title != NULL) hud_draw_text(l->left + l->title_x, l->top + l->title_y, l->title, 0xFF404040U, 0);
-    if (l->inv_label_y >= 0 || l->menu_type == MC_MENU_INVENTORY) {
-        if (l->inv_label_y >= 0) hud_draw_text(l->left + 8, l->top + l->inv_label_y, "Inventory", 0xFF404040U, 0);
+    if (info.container_id > 0 && f->menu_id == info.container_id && f->menu_title)
+        hc_draw_text(l->left + l->title_x, l->top + l->title_y, f->menu_title, 255, 0);
+    else if (l->title != NULL) {
+        const char *label = l->menu_type == MC_MENU_INVENTORY ? hud_lang_get("container.crafting") : NULL;
+        hud_draw_text(l->left + l->title_x, l->top + l->title_y, label ? label : l->title, 0xFF404040U, 0);
+    }
+    if (l->inv_label_y >= 0) {
+        const char *label = hud_lang_get("container.inventory");
+        hud_draw_text(l->left + 8, l->top + l->inv_label_y, label ? label : "Inventory", 0xFF404040U, 0);
     }
     if (l->menu_type == MC_MENU_FURNACE || l->menu_type == MC_MENU_BLAST_FURNACE ||
             l->menu_type == MC_MENU_SMOKER) {
@@ -12476,60 +13218,9 @@ static int hud_active_layout(McInventory *inv, int screen_requested, int gw, int
  * blend of the crosshair. Positions are framebuffer pixels. */
 /* BossHealthOverlay.extractRenderState: the bars (182x5, a background then the progress width, a notched overlay on both) with the name
  * centred above, stacked 19 apart from y 12 until a third of the screen height */
-typedef struct {
-    int resolved, custom, visible, cx, cy, cols, rows;
-    float u0, v0, du, dv;
-} HudBarSprite;
-static struct {
-    HMesher *atlas;
-    unsigned generation;
-    HudBarSprite sprites[22];
-} hud_bar_cache;
-
-static void hud_bar_sprite(int index, const char *name, float x, float y, float width)
+static void hud_bar_sprite(const char *name, float x, float y, float width)
 {
-    HMesher *m = hud_mesher;
-    if (hud_bar_cache.atlas != m || hud_bar_cache.generation != hf_generation) {
-        if (hud_bar_cache.atlas == m) {
-            for (size_t i = 0; i < 22; i++) {
-                HudBarSprite *s = &hud_bar_cache.sprites[i];
-                for (int row = 0; row < s->rows; row++)
-                    memset(m->cells + (s->cy + row)*ATLAS_CELLS + s->cx, 0, (size_t)s->cols);
-            }
-        }
-        memset(hud_bar_cache.sprites, 0, sizeof(hud_bar_cache.sprites));
-        hud_bar_cache.atlas = m;
-        hud_bar_cache.generation = hf_generation;
-    }
-    HudBarSprite *s = &hud_bar_cache.sprites[index];
-    if (!s->resolved) {
-        char path[150];
-        snprintf(path, sizeof(path), "assets/minecraft/textures/%s.png", name);
-        size_t n = 0;
-        uint8_t *png = NULL;
-        for (int l = hf_pack_count; l > 0 && !png; l--) png = (uint8_t *)hf_resource(NULL, path, l, &n);
-        HImage img = {0};
-        if (png && n >= 33 && be32(png + 16) <= 2048 && be32(png + 20) <= 2048 && hpng_decode(png,n,&img) == 0) {
-            s->custom = 1;
-            for (int j = 0; j < img.width * img.height && !s->visible; j++) s->visible = img.rgba[j*4+3] != 0;
-            int cols = (img.width+15)/16, rows = (img.height+15)/16;
-            if (s->visible && atlas_place(m, cols, rows, &s->cx, &s->cy)) {
-                s->cols = cols; s->rows = rows;
-                int ox = s->cx*16, oy = s->cy*16;
-                for (int j = 0; j < img.height; j++)
-                    memcpy(m->atlas + ((size_t)(oy+j)*ATLAS_SIZE + (size_t)ox)*4, img.rgba + (size_t)j*(size_t)img.width*4, (size_t)img.width*4);
-                s->u0 = ((float)ox + 0.01f)/ATLAS_SIZE; s->v0 = ((float)oy + 0.01f)/ATLAS_SIZE;
-                s->du = ((float)img.width - 0.02f)/ATLAS_SIZE; s->dv = ((float)img.height - 0.02f)/ATLAS_SIZE;
-                if (oy+rows*16 > m->used_height) m->used_height = oy+rows*16;
-                m->version++;
-            } else if (s->visible) s->custom = 0;
-        }
-        free(png);
-        himage_free(&img);
-        s->resolved = 1;
-    }
-    if (!s->custom) hud_blit_sub(name, x, y, width, 5, 0, 0, width, 5, 0xFFFFFFFFU);
-    else if (s->visible) hud_quad(x, y, x + width, y + 5, s->u0, s->v0, s->u0 + s->du*width/182, s->v0 + s->dv, 0xFFFFFFFFU);
+    hud_blit_sub(name, x, y, width, 5, 0, 0, width, 5, 0xFFFFFFFFU);
 }
 
 static void hud_draw_boss_bars(const McClientState *st, int gw, int gh, int gui_scale)
@@ -12556,10 +13247,10 @@ static void hud_draw_boss_bars(const McClientState *st, int gw, int gh, int gui_
 
             if (w <= 0) continue;
             snprintf(name, sizeof(name), "gui/sprites/boss_bar/%s_%s", col[c], pass == 0 ? "background" : "progress");
-            hud_bar_sprite(c * 2 + pass, name, (float)x, (float)y, (float)w);
+            hud_bar_sprite(name, (float)x, (float)y, (float)w);
             if (bar.overlay > 0 && bar.overlay < 5) {
                 snprintf(name, sizeof(name), "gui/sprites/boss_bar/notched_%d_%s", notch[bar.overlay], pass == 0 ? "background" : "progress");
-                hud_bar_sprite(14 + (bar.overlay - 1) * 2 + pass, name, (float)x, (float)y, (float)w);
+                hud_bar_sprite(name, (float)x, (float)y, (float)w);
             }
         }
         size_t text_start = hud_batch->n;
@@ -12577,6 +13268,30 @@ static void hud_draw_boss_bars(const McClientState *st, int gw, int gh, int gui_
     }
 }
 
+/* A bitmap title can extend above the top edge of its chest. In Auto
+ * scale, keep the visible top of the panel on screen. Mouse hit testing
+ * uses the same final scale and layout as drawing. */
+static int hud_menu_scale(const HudFrame *f)
+{
+    int scale = hud_gui_scale(f->w, f->h);
+    if (hud_gui_scale_opt || scale < 2 || !hf_pack_count || !f->inv || !f->menu_title ||
+        !f->menu_title->s || !f->show_hud) return scale;
+    McMenuInfo info;
+    mc_inventory_menu(f->inv, &info);
+    if (info.container_id <= 0 || info.container_id != f->menu_id ||
+        info.menu_type < MC_MENU_GENERIC_9X1 || info.menu_type > MC_MENU_GENERIC_9X6) return scale;
+    int height = 114 + 18 * (info.menu_type + 1);
+    float up = 0;
+    const HcText *t = f->menu_title;
+    for (const char *q = t->s; *q;) {
+        const HcSpan *span = hc_span_at(t, (int)(q - t->s));
+        const HFGlyph *g = hf_get(hf_font(span ? span->font : NULL), hud_next_char(&q));
+        if (g->kind == HFG_BITMAP && !g->nodraw && g->up < up && g->up >= -128) up = g->up;
+    }
+    while (scale > 1 && (float)((hud_gui_dim(f->h, scale) - height) / 2 + 6) + up < 0) scale--;
+    return scale;
+}
+
 static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFrame *f, HudResult *r)
 {
     McInventory *inv = f->inv;
@@ -12585,12 +13300,12 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
     McMenuInfo info;
 
     memset(r, 0, sizeof(*r));
-    r->scale = hud_gui_scale(f->w, f->h);
+    hud_mesher = m;
+    r->scale = hud_menu_scale(f);
     gw = hud_gui_dim(f->w, r->scale);
     gh = hud_gui_dim(f->h, r->scale);
     r->gw = gw; r->gh = gh;
     r->hover_slot = -1;
-    hud_mesher = m;
     hud_batch = main;
     if (inv == NULL || !f->show_hud) {
         if (f->fire) {
@@ -12634,7 +13349,7 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
         int gm = f->vit.game_mode, sx, sy, ix, iy;
         int survival = gm == MC_GAME_MODE_SURVIVAL || gm == MC_GAME_MODE_ADVENTURE;
 
-        if (gm != MC_GAME_MODE_SPECTATOR) {
+        if (gm != MC_GAME_MODE_SPECTATOR && !f->non_player_camera) {
             hud_hotbar_pos(gw, gh, &sx, &sy);
             hud_sprite_at("gui/sprites/hud/hotbar", (float)sx, (float)sy);
             {
@@ -12654,15 +13369,18 @@ static void hud_build(HMesher *m, HudBatch *main, HudBatch *cross, const HudFram
                     f->bow_active && f->bow_hand == 0 && i == selected ? f->bow_ticks : -1);
             }
         }
-        if (survival) hud_draw_status(f, gw, gh, inv);
+        if (survival && !f->non_player_camera) hud_draw_status(f, gw, gh);
+        if (survival) hud_draw_experience(f, gw, gh);
     }
+    hc_sidebar_draw(f->sidebar, gw, gh);
+    hud_draw_boss_bars(f->cstate, gw, gh, r->scale);
+    if (f->chat != NULL) hc_draw_all(f->chat, gw, gh);
+    if (f->f3_left != NULL && f->f3_right != NULL) hf3_draw(f->f3_left, f->f3_right, gw, 1);
+    /* The screen and its tooltips cover the HUD, including server overlays. */
     if (hud_active_layout(inv, f->screen, gw, gh, &r->layout)) {
         r->screen_active = 1;
         hud_draw_container(f, r, inv, gw, gh);
     }
-    hud_draw_boss_bars(f->cstate, gw, gh, r->scale);
-    if (f->chat != NULL) hc_draw_all(f->chat, gw, gh);
-    if (f->f3_left != NULL && f->f3_right != NULL) hf3_draw(f->f3_left, f->f3_right, gw, 1);
     for (i = 0; i < (int)main->n; i++) {
         main->v[i].x *= (float)r->scale;
         main->v[i].y *= (float)r->scale;
@@ -12998,12 +13716,27 @@ static void hud_entity_light(const McWorld *world, double x, double y, double z,
     *sky = s; *blk = b;
 }
 
+/* state_get may bake a block. Lock only the first lookup of that state,
+ * so a cached drop and its shadow can draw together while chunks mesh. */
+static int hud_receives_shadow(HMesher *m, int state, int locked)
+{
+    if (state <= 0) return 0;
+    size_t i = (size_t)state % (sizeof(m->shadowBlocks) / sizeof(m->shadowBlocks[0]));
+    if (m->shadowBlocks[i].state != state) {
+        if (!locked) pthread_mutex_lock(&m->lock);
+        m->shadowBlocks[i].solid = hm_state_quads(m, state) > 0 && hm_state_occlusion(m, state) == 63;
+        if (!locked) pthread_mutex_unlock(&m->lock);
+        m->shadowBlocks[i].state = state;
+    }
+    return m->shadowBlocks[i].solid;
+}
+
 /* EntityRenderer.extractShadow: the blob shadow pieces of an entity at (ex, ey, ez), dist_sq from
  * the camera, shadowRadius and shadowStrength of its renderer. Overworld light curve, no sky
  * darkening. A block below counts when it fills its cell and hides its neighbours (the
  * collision shape test is the mesher's occlusion mask), a shape is the unit cube. */
 static int hud_shadow_pieces(HMesher *m, const McWorld *world, double ex, double ey, double ez, double dist_sq,
-    float radius, float strength, HShadowPiece *out, int max)
+    float radius, float strength, HShadowPiece *out, int max, int locked)
 {
     float pow_ = (float)((1.0 - dist_sq / 256.0) * (double)strength), depth;
     int x0, x1, z0, z1, y0, y1, x, y, z, n = 0;
@@ -13021,10 +13754,10 @@ static int hud_shadow_pieces(HMesher *m, const McWorld *world, double ex, double
                 int32_t sky = 0, blk = 0;
                 int bright, below = mc_world_get_block(world, x, y - 1, z);
 
-                if (below < 0 || hm_state_quads(m, below) == 0) continue;
+                if (!hud_receives_shadow(m, below, locked)) continue;
                 if (!mc_world_light(world, x, y, z, &sky, &blk)) continue;
                 bright = sky > blk ? sky : blk;
-                if (bright <= 3 || hm_state_occlusion(m, below) != 63) continue;
+                if (bright <= 3) continue;
                 v = (float)bright / 15.0f;
                 curved = v / (4.0f - 3.0f * v);
                 alpha = power * 0.5f * curved;
@@ -13169,7 +13902,7 @@ typedef struct {
 
 /* HumanoidModel.ArmPose ordinals */
 enum { PM_ARM_EMPTY, PM_ARM_ITEM, PM_ARM_BLOCK, PM_ARM_BOW, PM_ARM_TRIDENT, PM_ARM_CROSSBOW_CHARGE,
-    PM_ARM_CROSSBOW_HOLD, PM_ARM_SPYGLASS, PM_ARM_TOOT_HORN, PM_ARM_BRUSH, PM_ARM_SPEAR };
+    PM_ARM_CROSSBOW_HOLD, PM_ARM_SPYGLASS, PM_ARM_TOOT_HORN, PM_ARM_BRUSH, PM_ARM_SPEAR, PM_ARM_EAT, PM_ARM_DRINK };
 
 /* The AvatarRenderState fields HumanoidModel.setupAnim reads. */
 typedef struct {
@@ -13289,6 +14022,15 @@ static void pm_pose_arm(const PmState *st, PmPose *po, int right)
         arm->rx = arm->rx * 0.5f - (float)(3.14159265358979323846 / 5);
         arm->ry = 0.0f;
         break;
+    case PM_ARM_EAT:
+    case PM_ARM_DRINK: {
+        /* A short lift and a small repeating movement at the mouth. */
+        float lift = pm_clamp(st->ticksUsing / 4.0f, 0.0f, 1.0f);
+        float bob = pose == PM_ARM_EAT ? 0.09f * sinf(st->ticksUsing * (PM_PI / 2.0f)) : -0.12f;
+        arm->rx = pm_lerp(lift, -PM_PI / 10.0f, pm_clamp(head->rx, -0.8f, 0.8f) - 1.65f + bob);
+        arm->ry = lift * (head->ry + (right ? -0.60f : 0.60f));
+        break;
+    }
     default:
         break;   /* SPEAR: SpearAnimations are not ported */
     }
@@ -13762,7 +14504,7 @@ static void pm_extract(const PmAnim *a, float partial, int pose, int crouching, 
     st->mainArm = mainArm;
     st->rightPose = rightPose;
     st->leftPose = leftPose;
-    st->maxCharge = 25.0f;
+    st->maxCharge = HUD_CROSSBOW_TICKS;
     st->ageInTicks = (float)a->tickCount + partial;
     st->ageScale = 1.0f;
     st->swingHand = a->swingActive ? a->swingHand : -1;
@@ -13882,6 +14624,11 @@ static float pm_eye_for_pose(int pose)
 /* ---- the players the world tracks ---- */
 
 typedef struct {
+    int32_t item;
+    int animation, charge;
+} PmHeld;
+
+typedef struct {
     int used;
     int32_t id;
     uint8_t uuid[16];
@@ -13891,12 +14638,13 @@ typedef struct {
     PmAnim a;
     int pose;
     int flags;               /* Entity shared flags (metadata index 0) */
+    bool hideBody;           /* viewer-specific invisibility, independent of the name tag */
     int living;              /* LivingEntity flags (index 8) */
     int mainArm;             /* 0 right, 1 left */
     int parts;               /* PlayerModelPart mask (index 16) */
-    int32_t vehicle;
-    int32_t item[2];         /* main hand, off hand item ids (0 empty) */
-    int32_t equip[8];        /* McEquipmentSlot item ids (the hands are item[]) */
+    PmHeld hand[2];          /* main hand, off hand */
+    int useTicks;             /* game ticks since the last change of active hand or item */
+    int32_t equip[8];        /* McEquipmentSlot item ids */
     int hasSprite;
     float su0, sv0, su1, sv1;
     int swingSeen;
@@ -13909,6 +14657,7 @@ typedef struct {
     PmEnt ent[PM_MAX_PLAYERS];
     int n;
     PmEnt local;
+    const McInventory *inventory;
     int hasLocal;
     int32_t localId;
     int perspective;          /* CameraType ordinal: 0 first person, 1 third back, 2 third front */
@@ -14010,11 +14759,115 @@ static int pm_read_varint(const uint8_t **p, const uint8_t *end, int32_t *out)
     return 1;
 }
 
-static void pm_set_item(PmEnt *e, int slot, int32_t id) { if (slot >= 0 && slot < 2) e->item[slot] = id; }
+static int pm_use_hand(const PmEnt *e)
+{
+    return (e->living & 1) ? (e->living >> 1) & 1 : -1;
+}
+
+static void pm_set_living(PmEnt *e, int flags)
+{
+    if (((e->living ^ flags) & 3) != 0) e->useTicks = 0;
+    e->living = flags;
+}
+
+static PmHeld pm_held(const McItemStack *stack)
+{
+    PmHeld held = {0};
+    int duration;
+    if (!mc_item_stack_is_empty(stack)) {
+        held.item = stack->item_id;
+        held.animation = hh_use_animation(stack, &duration);
+        if (held.animation == HUA_CROSSBOW) held.charge = hud_charge_type(stack);
+    }
+    return held;
+}
+
+static void pm_set_held(PmEnt *e, int hand, PmHeld held)
+{
+    const PmHeld *old = &e->hand[hand];
+    if (hand == pm_use_hand(e) && (old->item != held.item || old->animation != held.animation ||
+            old->charge != held.charge)) e->useTicks = 0;
+    e->hand[hand] = held;
+}
+
+/* The world stores equipment ids only. Resolve the 777 stack components while
+ * the packet is here. Commit both hands only after a complete, valid list. */
+static void pm_equipment(PmEnt *e, McReader *reader)
+{
+    PmHeld hands[2] = {0};
+    unsigned seen = 0;
+    uint8_t slot;
+    do {
+        if (!mc_reader_u8(reader, &slot)) return;
+        int idx = slot & 127;
+        if (idx >= MC_EQUIPMENT_SLOT_COUNT || (seen & (1U << idx))) return;
+        seen |= 1U << idx;
+        if (idx < 2) {
+            McItemStack stack = {0};
+            bool ok = mc_item_stack_read(&stack, reader, NULL);
+            if (ok) hands[idx] = pm_held(&stack);
+            mc_item_stack_clear(&stack);
+            if (!ok) return;
+        } else {
+            McItemStackView skip;
+            if (!mc_reader_item_stack(reader, 777, MC_ITEM_WIRE_FULL, &skip)) return;
+        }
+    } while (slot & 128);
+    if (!mc_reader_finish(reader)) return;
+    for (int h = 0; h < 2; h++) if (seen & (1U << h)) pm_set_held(e, h, hands[h]);
+}
+
+static void pm_tick_hands(PmEnt *e)
+{
+    for (int h = 0; h < 2; h++) {
+        if (e->hand[h].item != e->equip[h]) {
+            McItemStack stack = {.item_id = e->equip[h], .count = 1};
+            pm_set_held(e, h, pm_held(&stack));
+        }
+    }
+    int active = pm_use_hand(e);
+    if (active < 0 || !e->hand[active].item) e->useTicks = 0;
+    else if (e->useTicks < 72000) e->useTicks++;
+}
+
+static int pm_hand_pose(const PmEnt *e, int hand, int active)
+{
+    const PmHeld *held = &e->hand[hand];
+    if (!held->item) return PM_ARM_EMPTY;
+    if (held->charge && !e->a.swingActive && active < 0) return PM_ARM_CROSSBOW_HOLD;
+    if (active != hand) return PM_ARM_ITEM;
+    switch (held->animation) {
+    case HUA_BOW: return PM_ARM_BOW;
+    case HUA_CROSSBOW: return held->charge ? PM_ARM_CROSSBOW_HOLD : PM_ARM_CROSSBOW_CHARGE;
+    case HUA_TRIDENT: return PM_ARM_TRIDENT;
+    case HUA_BLOCK: return PM_ARM_BLOCK;
+    case HUA_SPYGLASS: return PM_ARM_SPYGLASS;
+    case HUA_TOOT_HORN: return PM_ARM_TOOT_HORN;
+    case HUA_BRUSH: return PM_ARM_BRUSH;
+    case HUA_EAT: return PM_ARM_EAT;
+    case HUA_DRINK: return PM_ARM_DRINK;
+    default: return PM_ARM_ITEM;
+    }
+}
+
+static void pm_player_state(const PmEnt *e, float partial, PmRender *r)
+{
+    int active = pm_use_hand(e);
+    if (active >= 0 && !e->hand[active].item) active = -1;
+    int main = pm_hand_pose(e, 0, active);
+    int off = pm_two_handed(main) ? (e->hand[1].item ? PM_ARM_ITEM : PM_ARM_EMPTY) : pm_hand_pose(e, 1, active);
+    pm_extract(&e->a, partial, e->pose, e->pose == MC_POSE_CROUCHING, e->pose == MC_POSE_FALL_FLYING,
+        e->mainArm, e->mainArm ? off : main, e->mainArm ? main : off, r);
+    if (active >= 0) {
+        r->st.isUsingItem = 1;
+        r->st.useHand = active;
+        r->st.ticksUsing = (float)e->useTicks + partial;
+    }
+}
 
 /* The play packets that carry player appearance: add_entity (uuid, head yaw), remove_entities,
  * rotate_head, set_entity_data (flags, pose, main hand, skin parts), swing_animation,
- * damage_event, set_passengers, set_equipment, login (the local id), respawn. */
+ * damage_event, set_equipment, login (the local id), respawn. */
 static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, size_t size)
 {
     const uint8_t *p = payload, *end = payload + size;
@@ -14028,48 +14881,31 @@ static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, si
             pm->hasLocal = 1;
             memset(&pm->local, 0, sizeof(pm->local));
             pm->local.id = pm->localId;
-            pm->local.vehicle = -1;
             pm->local.used = 1;
             pm->local.mainArm = 0;
             pm->local.parts = 0x7F;
         }
         break;
     case 1: {  /* add_entity: id, uuid, type, x y z, lp velocity, xRot yRot headYRot, data */
-        int32_t type = 0;
-        const uint8_t *q;
+        FbAdd add;
         PmEnt *slot;
 
-        if (!pm_read_varint(&p, end, &eid) || (size_t)(end - p) < 16U) break;
-        q = p;
-        p += 16;
-        if (!pm_read_varint(&p, end, &type) || type != PM_PLAYER_TYPE) break;
-        if ((size_t)(end - p) < 24U + 1U) break;
-        p += 24;
-        if (p[0] == 0) { p += 1; }
-        else {
-            uint8_t first;
-
-            if ((size_t)(end - p) < 6U) break;
-            first = p[0];
-            p += 6;
-            if (first & 4U) { int32_t skip; if (!pm_read_varint(&p, end, &skip)) break; }
-        }
-        if ((size_t)(end - p) < 3U) break;
-        pm_remove(pm, eid);
-        if (pm->n >= PM_MAX_PLAYERS) break;
+        if (!fb_parse_add(payload, size, &add)) break;
+        /* A reused id replaces the old model even if the type changed. */
+        pm_remove(pm, add.id);
+        if (add.type != PM_PLAYER_TYPE || pm->n >= PM_MAX_PLAYERS) break;
         slot = &pm->ent[pm->n++];
         memset(slot, 0, sizeof(*slot));
         slot->used = 1;
-        slot->id = eid;
-        memcpy(slot->uuid, q, 16);
+        slot->id = add.id;
+        memcpy(slot->uuid, add.uuid.bytes, sizeof(slot->uuid));
         slot->skin = pm_default_skin(slot->uuid);
-        slot->vehicle = -1;
         slot->mainArm = 0;
         slot->parts = 0;
         slot->lastPose = 0;
         slot->a.init = 0;
-        slot->a.yHeadRot = pm_angle(p[2]);
-        slot->a.yRot = pm_angle(p[1]);
+        slot->a.yHeadRot = pm_angle(add.head_yaw);
+        slot->a.yRot = pm_angle(add.yaw);
         break;
     }
     case 78: { /* remove_entities */
@@ -14092,7 +14928,7 @@ static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, si
         int32_t hand = 0, type = 0, dur = 0;
 
         if (pm_read_varint(&p, end, &eid) && pm_read_varint(&p, end, &hand) && pm_read_varint(&p, end, &type) &&
-                pm_read_varint(&p, end, &dur) && (e = pm_find(pm, eid)) != NULL && e != &pm->local && e->a.init) {
+                pm_read_varint(&p, end, &dur) && (e = pm_find(pm, eid)) != NULL && e != &pm->local && dur > 0) {
             pm_anim_swing(&e->a, hand == 0 ? 0 : 1, type, dur);
         }
         break;
@@ -14115,31 +14951,10 @@ static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, si
         }
         break;
     }
-    case 109: { /* set_passengers: vehicle, count, passengers */
-        int32_t vehicle = 0, n = 0, k, pid;
-        int i;
-
-        if (!pm_read_varint(&p, end, &vehicle) || !pm_read_varint(&p, end, &n)) break;
-        for (i = 0; i < pm->n; i++) if (pm->ent[i].vehicle == vehicle) pm->ent[i].vehicle = -1;
-        if (pm->hasLocal && pm->local.vehicle == vehicle) pm->local.vehicle = -1;
-        for (k = 0; k < n; k++) {
-            if (!pm_read_varint(&p, end, &pid)) break;
-            if ((e = pm_find(pm, pid)) != NULL) e->vehicle = vehicle;
-        }
-        break;
-    }
     case 104: { /* set_equipment */
         McReader reader;
-        McEntityEquipment eq;
-        size_t k;
-
-        memset(&eq, 0, sizeof(eq));
         mc_reader_init(&reader, payload, size);
-        if (!mc_reader_entity_equipment(&reader, 777, &eq) || (e = pm_find(pm, eq.entity_id)) == NULL) break;
-        for (k = 0; k < eq.entry_count; k++) {
-            if (eq.entries[k].slot == MC_EQUIPMENT_MAIN_HAND) pm_set_item(e, 0, eq.entries[k].count > 0 ? eq.entries[k].item_id : 0);
-            if (eq.entries[k].slot == MC_EQUIPMENT_OFF_HAND) pm_set_item(e, 1, eq.entries[k].count > 0 ? eq.entries[k].item_id : 0);
-        }
+        if (mc_reader_varint(&reader, &eid) && (e = pm_find(pm, eid)) != NULL) pm_equipment(e, &reader);
         break;
     }
     case 101: { /* set_entity_data */
@@ -14153,7 +14968,7 @@ static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, si
 
             if (entry.index == 0 && v < vend) e->flags = v[0];
             else if (entry.index == 6 && pm_read_varint(&v, vend, &num)) e->pose = num;
-            else if (entry.index == 8 && v < vend) e->living = v[0];
+            else if (entry.index == 8 && v < vend) pm_set_living(e, v[0]);
             else if (entry.index == 15 && pm_read_varint(&v, vend, &num)) e->mainArm = num == 0 ? 1 : 0;
             else if (entry.index == 16 && v < vend) e->parts = v[0];
         }
@@ -14167,7 +14982,7 @@ static void pm_on_packet(PmCtx *pm, int32_t id, const unsigned char *payload, si
 /* One game tick (20 Hz): feed every tracked player's animation from the entity state and the
  * local one from the physics state. */
 static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPlayer *lp,
-    const McPlayerState *cur, int havePosition, const char *localName, const int32_t localEquip[8])
+    const McPlayerState *cur, int havePosition, const int32_t localEquip[8])
 {
     int i;
 
@@ -14177,11 +14992,16 @@ static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPla
         McEntityState es;
         PmTick t;
 
-        if (!e->used || !mc_world_entity_state(world, e->id, &es)) continue;
+        if (!e->used || !mc_world_entity_state(world, e->id, &es) || es.type_id != PM_PLAYER_TYPE) {
+            *e = pm->ent[--pm->n];
+            i--;
+            continue;
+        }
         if (!e->a.init) {
-            float head = e->a.yHeadRot;
-
-            pm_anim_spawn(&e->a, es.x, es.y, es.z, es.y_rot, es.x_rot, head);
+            /* A swing may arrive in the same packet batch as the spawn. */
+            PmAnim initial = e->a;
+            pm_anim_spawn(&e->a, es.x, es.y, es.z, es.y_rot, es.x_rot, initial.yHeadRot);
+            if (initial.swingActive) pm_anim_swing(&e->a, initial.swingHand, initial.swingType, initial.swingDur);
             e->a.yRot = es.y_rot;
             e->lastPose = es.pose;
         }
@@ -14194,11 +15014,12 @@ static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPla
         t.pose = es.pose;
         t.swimPose = es.pose;
         t.alive = es.alive && es.health > 0.0f;
-        t.passenger = e->vehicle >= 0;
+        /* MEDIUM also detaches riders when the mount despawns or its id is reused. */
+        t.passenger = es.passenger;
         t.fallFlying = (e->flags & 0x80) != 0;
         e->pose = es.pose;
         memcpy(e->equip, es.equipment_item, sizeof(e->equip));
-        e->item[0] = es.equipment_item[0]; e->item[1] = es.equipment_item[1];
+        pm_tick_hands(e);
         pm_anim_tick(&e->a, &t);
     }
     if (pm->hasLocal && havePosition) {
@@ -14208,17 +15029,16 @@ static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPla
         int32_t swings = lp != NULL ? mc_local_player_swing_count(lp) : 0;
 
         if (!e->a.init) {
-            McUuid uuid;
-
             pm_anim_spawn(&e->a, c.x, c.y, c.z, c.yaw, c.pitch, c.yaw);
-            if (localName != NULL && mc_offline_uuid(localName, &uuid)) memcpy(e->uuid, uuid.bytes, 16);
-            e->skin = pm_default_skin(e->uuid);
             e->swingSeen = swings;
             e->lastPose = c.pose;
         }
         pm_ensure_skin(mesher, e);
         memcpy(e->equip, localEquip, sizeof(e->equip));
-        e->item[0] = localEquip[0]; e->item[1] = localEquip[1];
+        int32_t hand = 0, remaining = 0;
+        int usingItem = lp && mc_local_player_item_use(lp, &hand, &remaining) && remaining > 0;
+        pm_set_living(e, usingItem ? (hand == 1 ? 3 : 1) : 0);
+        pm_tick_hands(e);
         if (swings != e->swingSeen) {
             e->swingSeen = swings;
             pm_anim_swing(&e->a, 0, 1, 6);     /* SwingAnimation.DEFAULT: whack, 6 ticks */
@@ -14231,14 +15051,15 @@ static void pm_tick(PmCtx *pm, HMesher *mesher, const McWorld *world, McLocalPla
         t.swimPose = e->lastPose;      /* Player.updatePlayerPose runs after LivingEntity.tick */
         t.local = 1;
         t.alive = !pm->localDead;
-        t.passenger = e->vehicle >= 0;
+        t.passenger = mc_local_player_vehicle(lp, NULL);
         t.fallFlying = (c.flags & MC_PLAYER_FLAG_FALL_FLYING) != 0U;
         e->pose = c.pose;
         e->lastPose = c.pose;
         pm_anim_tick(&e->a, &t);
         /* Camera.tick: eyeHeight eases to the pose's eye height by half each tick */
         {
-            float target = pm_eye_for_pose(c.pose);
+            McCameraView camera;
+            float target = mc_world_camera_view(world, 1.0f, &camera) ? camera.eye_height : pm_eye_for_pose(c.pose);
 
             if (!pm->eyeInit) { pm->eyeHeight = pm->eyeHeightOld = target; pm->eyeInit = 1; }
             pm->eyeHeightOld = pm->eyeHeight;
@@ -14365,18 +15186,21 @@ static void em_emit_player_armor(HVertexBuf *buf, HMesher *mesher, const PmEnt *
 
 /* PlayerItemInHandLayer / ItemInHandLayer.submitArmWithItem for a player: the item of one arm (the arm pivot of a
  * slim model moves half a unit, PlayerModel.translateToHand), THIRD_PERSON display transform, lit by the face normal */
-static void pm_emit_held(HVertexBuf *itm, const HItemMesh *mesh, const PmPart *arm, const PmFrame *fr, int left, int slim,
+static void pm_emit_held(HVertexBuf *itm, const HItemMesh *mesh, const PmPart *anchor, const PmFrame *fr, int left, int slim, int eye,
     int sky, int blk)
 {
     int pi, qi, k, c;
     float pivot[3];
 
-    pivot[0] = (arm->x + (slim ? (left ? -0.5f : 0.5f) : 0.0f)) / 16.0f; pivot[1] = arm->y / 16.0f; pivot[2] = arm->z / 16.0f;
+    PmPart joint = *anchor;
+    if (eye) joint.rx = pm_clamp(joint.rx, -PM_PI / 6.0f, PM_PI / 2.0f);
+    else if (slim) joint.x += left ? -0.5f : 0.5f;
+    pivot[0] = joint.x / 16.0f; pivot[1] = joint.y / 16.0f; pivot[2] = joint.z / 16.0f;
     for (pi = 0; pi < mesh->np; pi++) {
         const HItemPart *part = &mesh->part[pi];
-        HDisp d = part->disp[left && part->disp[HD_TP_LEFT].present ? HD_TP_LEFT : HD_TP_RIGHT];
+        HDisp d = part->disp[eye ? HD_HEAD : (left && part->disp[HD_TP_LEFT].present ? HD_TP_LEFT : HD_TP_RIGHT)];
 
-        if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }
+        if (left && !eye) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }
         for (qi = 0; qi < part->nq; qi++) {
             const Quad *q = &part->q[qi];
             double w[4][3], e1[3], e2[3], n[3], len;
@@ -14388,10 +15212,17 @@ static void pm_emit_held(HVertexBuf *itm, const HItemMesh *mesh, const PmPart *a
                 float v[3], t;
 
                 hud_display_point(&d, q->p[k], v);
-                v[0] += (left ? -1.0f : 1.0f) / 16.0f; v[1] += 2.0f / 16.0f; v[2] += -10.0f / 16.0f;
-                v[0] = -v[0]; v[2] = -v[2];            /* rotY(180) */
-                t = v[1]; v[1] = v[2]; v[2] = -t;      /* rotX(-90) */
-                pm_part_xform(arm, v, v);
+                if (eye) {
+                    /* CustomHeadLayer.translateToHead and the eye offset. */
+                    v[0] = -0.625f * (v[0] + (left ? -2.5f : 2.5f) / 16.0f);
+                    v[1] = -0.25f - 0.625f * (v[1] - 1.0f / 16.0f);
+                    v[2] *= 0.625f;
+                } else {
+                    v[0] += (left ? -1.0f : 1.0f) / 16.0f; v[1] += 2.0f / 16.0f; v[2] -= 10.0f / 16.0f;
+                    v[0] = -v[0]; v[2] = -v[2];            /* rotY(180) */
+                    t = v[1]; v[1] = v[2]; v[2] = -t;      /* rotX(-90) */
+                }
+                pm_part_xform(&joint, v, v);
                 for (c = 0; c < 3; c++) v[c] += pivot[c];
                 pm_frame_point(fr, v, w[k], 0);
             }
@@ -14420,17 +15251,11 @@ static void pm_emit_player(HVertexBuf *buf, HVertexBuf *itm, HMesher *mesher, Pm
     PmRender r;
     PmPose pose;
     PmFrame fr;
-    int mainItem, offItem, rightPose, leftPose;
-    int crouching = e->pose == MC_POSE_CROUCHING;
     int fallFlying = e->pose == MC_POSE_FALL_FLYING;
     const PmCube *cubes;
 
     if (!e->hasSprite || !e->a.init) return;
-    mainItem = e->item[0] != 0;
-    offItem = e->item[1] != 0;
-    rightPose = (e->mainArm == 0 ? mainItem : offItem) ? PM_ARM_ITEM : PM_ARM_EMPTY;
-    leftPose = (e->mainArm == 0 ? offItem : mainItem) ? PM_ARM_ITEM : PM_ARM_EMPTY;
-    pm_extract(&e->a, partial, e->pose, crouching, fallFlying, e->mainArm, rightPose, leftPose, &r);
+    pm_player_state(e, partial, &r);
     if (isLocal) {
         float body = r.bodyRot;
 
@@ -14460,17 +15285,31 @@ static void pm_emit_player(HVertexBuf *buf, HVertexBuf *itm, HMesher *mesher, Pm
     }
     cubes = pm->cubes[pm_skin_slim(e->skin) ? 1 : 0];
     fx_ov = fx_overlay_alpha(e->a.hurtTime > 0 || e->a.deathTime > 0, 0.0f);   /* LivingEntityRenderer.getOverlayCoords */
-    pm_emit_model(buf, cubes, &pose, &fr, e, isLocal && pm->perspective == 0, sky, blk);
+    bool invisibleLocal = e == &pm->local && ov == NULL && (e->flags & 0x20) != 0;
+    if (!e->hideBody && !invisibleLocal) pm_emit_model(buf, cubes, &pose, &fr, e, isLocal && pm->perspective == 0, sky, blk);
     if (!(isLocal && pm->perspective == 0)) em_emit_player_armor(buf, mesher, e, &pose, &fr, sky, blk);
     fx_ov = 255;
     if (itm != NULL && !(isLocal && pm->perspective == 0)) {
         int arm;
 
         for (arm = 0; arm < 2; arm++) {   /* HumanoidArm.RIGHT, LEFT */
-            int item = e->item[arm == e->mainArm ? 0 : 1];
-            const HItemMesh *mesh = item > 0 ? em_item_mesh(mesher, item, arm == 0 ? HC_TP_RIGHT : HC_TP_LEFT) : NULL;
-
-            if (mesh != NULL) pm_emit_held(itm, mesh, &pose.p[arm == 0 ? PM_RARM : PM_LARM], &fr, arm == 1, pm_skin_slim(e->skin), sky, blk);
+            int hand = arm == e->mainArm ? 0 : 1;
+            const PmHeld *held = &e->hand[hand];
+            if (held->item <= 0) continue;
+            int ticks = r.st.isUsingItem && r.st.useHand == hand ? e->useTicks : -1;
+            int eye = ticks >= 0 && held->animation == HUA_SPYGLASS && r.st.swingAnimation < 1e-5f;
+            int ctx = eye ? HC_HEAD : (arm == 0 ? HC_TP_RIGHT : HC_TP_LEFT);
+            const HItemMesh *mesh = NULL;
+            if (e == &pm->local && pm->inventory && pm_lock_held) {
+                int slot = hand ? MC_INVENTORY_SLOT_OFFHAND : mc_inventory_selected_slot(pm->inventory);
+                const McItemStack *stack = mc_inventory_item(pm->inventory, slot);
+                if (stack && stack->item_id == held->item) mesh = hud_pack_hand_mesh(stack, ctx);
+            }
+            if (!mesh && (ticks >= 0 || held->charge))
+                mesh = hud_use_mesh(mesher, mc_item_key(held->item), ctx, ticks, held->charge, pm_lock_held);
+            if (!mesh) mesh = em_item_mesh(mesher, held->item, ctx);
+            int anchor = eye ? PM_HEAD : (arm == 0 ? PM_RARM : PM_LARM);
+            if (mesh) pm_emit_held(itm, mesh, &pose.p[anchor], &fr, arm == 1, pm_skin_slim(e->skin), eye, sky, blk);
         }
     }
 }
@@ -18929,6 +19768,50 @@ static int em_cube_polys(const EmLayer *L, const EmCube *c, EmPoly out[6])
     return pos;
 }
 
+/* These special models have no block elements. Bake their unposed
+ * ModelPart geometry into the same local space as the special head models.
+ * The item file provides the axis flip and the display transforms. */
+static int hud_bake_equipment(HMesher *m, const Model *md, int kind, HItemPart *part)
+{
+    static const EmLayer shield = {.texw = 64, .texh = 64};
+    static const EmCube shieldParts[] = {
+        {0, 0, -6,-11,-2, 12,22,1, 0,0,0, 0, 1,1, 63},
+        {26,0, -1, -3,-1,  2, 6,6, 0,0,0, 0, 1,1, 63}
+    };
+    const EmLayer *layer = kind == HUD_SHIELD ? &shield : em_layer("trident#main");
+    const Sprite *sp = get_sprite(m, kind == HUD_SHIELD ?
+        "entity/shield/shield_base_nopattern" : "entity/trident/trident");
+    if (!layer || !sp) return 0;
+    int count = 0;
+    if (kind == HUD_SHIELD) count = 2;
+    else for (int i = 0; i < layer->nparts; i++) count += em_part(layer, i)->ncubes;
+    part->q = calloc((size_t)count * 6U, sizeof(Quad));
+    if (!part->q) return 0;
+    part->gui_front = md->gui_front;
+    memcpy(part->disp, md->disp, sizeof(part->disp));
+    int parts = kind == HUD_SHIELD ? 1 : layer->nparts;
+    for (int i = 0; i < parts; i++) {
+        const EmPart *model = kind == HUD_SHIELD ? NULL : em_part(layer, i);
+        const EmCube *cubes = model ? &EM_CUBES[model->cube0] : shieldParts;
+        for (int j = 0; j < (model ? model->ncubes : count); j++) {
+            EmPoly polys[6];
+            int n = em_cube_polys(layer, &cubes[j], polys);
+            for (int f = 0; f < n; f++) {
+                Quad *q = &part->q[part->nq++];
+                q->cull = q->tint = -1;
+                q->layer = (uint8_t)sp->layer;
+                for (int k = 0; k < 4; k++) {
+                    const float *v = polys[f].v[k];
+                    for (int c = 0; c < 3; c++) q->p[k][c] = v[c] / 16.0f;
+                    q->uv[k][0] = sp->u0 + v[3] * (sp->u1 - sp->u0);
+                    q->uv[k][1] = sp->v0 + v[4] * (sp->v1 - sp->v0);
+                }
+            }
+        }
+    }
+    return part->nq > 0;
+}
+
 /* ---- the render state setupAnim reads (the fields of the LivingEntityRenderState family) ---- */
 
 typedef struct {
@@ -20822,34 +21705,23 @@ static void em_on_packet(EmCtx *cx, int32_t id, const unsigned char *payload, si
 
     switch (id) {
     case 1: {
-        int32_t type = 0;
+        FbAdd add;
+        int32_t type;
         int k;
         EmEnt *slot;
 
-        if (!pm_read_varint(&p, end, &eid) || (size_t)(end - p) < 16U) break;
-        p += 16;
-        if (!pm_read_varint(&p, end, &type) || !em_has_model(type)) break;
-        if ((size_t)(end - p) < 24U + 1U) break;
-        p += 24;
-        if (p[0] == 0) { p += 1; }
-        else {
-            uint8_t first;
-
-            if ((size_t)(end - p) < 6U) break;
-            first = p[0];
-            p += 6;
-            if (first & 4U) { int32_t skip; if (!pm_read_varint(&p, end, &skip)) break; }
-        }
-        if ((size_t)(end - p) < 3U) break;
+        if (!fb_parse_add(payload, size, &add)) break;
+        eid = add.id;
+        type = add.type;
         em_remove(cx, eid);
-        if (cx->n >= EM_MAX_ENTS) break;
+        if (!em_has_model(type) || cx->n >= EM_MAX_ENTS) break;
         slot = &cx->ent[cx->n++];
         memset(slot, 0, sizeof(*slot));
         slot->used = 1;
         slot->id = eid;
         slot->type = type;
-        slot->a.yHeadRot = pm_angle(p[2]);
-        slot->a.yRot = pm_angle(p[1]);
+        slot->a.yHeadRot = pm_angle(add.head_yaw);
+        slot->a.yRot = pm_angle(add.yaw);
         slot->swellDir = -1;
         slot->variant = -1;   /* the accessor default is TEMPERATE; it is only sent when it differs */
         slot->villagerType = 2;
@@ -21321,7 +22193,11 @@ static void em_tick(EmCtx *cx, const McWorld *world, EmFluidFn fluid, void *fctx
         EmEnt *e = &cx->ent[i];
         McEntityState es;
 
-        if (!e->used || !mc_world_entity_state(world, e->id, &es)) continue;
+        if (!e->used || !mc_world_entity_state(world, e->id, &es) || es.type_id != e->type) {
+            *e = cx->ent[--cx->n];
+            i--;
+            continue;
+        }
         if (!e->a.init) {
             float head = e->a.yHeadRot;
 
@@ -21683,9 +22559,39 @@ static const EmSprite *em_sprite(EmSpriteCache *c, HMesher *mesher, const char *
 
 /* ItemStackRenderState.LayerRenderState.submit: the model of an item (THIRD_PERSON display transform) under m, lit
  * like an entity (the normal in world space) */
+static void em_item_face(HVertexBuf *buf, const Quad *q, const HDisp *disp, const EmMat *m, uint32_t tint, int sky, int blk)
+{
+    int k, c;
+    double w[4][3], e1[3], e2[3], n[3], len, shade;
+    HVertex vt[4];
+
+    for (k = 0; k < 4; k++) {
+        float loc[3];
+
+        if (disp) hud_display_point(disp, q->p[k], loc);
+        else memcpy(loc, q->p[k], sizeof(loc));
+        for (c = 0; c < 3; c++) {
+            w[k][c] = m->m[c * 4] * (double)loc[0] + m->m[c * 4 + 1] * (double)loc[1] + m->m[c * 4 + 2] * (double)loc[2] + m->m[c * 4 + 3];
+        }
+    }
+    for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
+    n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+    n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+    n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+    len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    if (len < 1e-12) return;
+    for (c = 0; c < 3; c++) n[c] /= len;
+    shade = (double)em_light(n);
+    for (k = 0; k < 4; k++) {
+        hv_set(buf, &vt[k], w[k][0], w[k][1], w[k][2], q->uv[k][0], q->uv[k][1], (float)((double)((tint >> 16) & 255U) * shade),
+            (float)((double)((tint >> 8) & 255U) * shade), (float)((double)(tint & 255U) * shade), 255, (float)sky * 17.0f, (float)blk * 17.0f);
+    }
+    vbuf_push(buf, vt);
+}
+
 static void em_emit_item(HVertexBuf *buf, const HItemMesh *mesh, const EmMat *m, int left, int sky, int blk)
 {
-    int pi, qi, k, c;
+    int pi, qi;
 
     for (pi = 0; pi < mesh->np; pi++) {
         const HItemPart *part = &mesh->part[pi];
@@ -21694,46 +22600,335 @@ static void em_emit_item(HVertexBuf *buf, const HItemMesh *mesh, const EmMat *m,
         if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }   /* ItemTransform.apply(leftHand) */
         for (qi = 0; qi < part->nq; qi++) {
             const Quad *q = &part->q[qi];
-            double w[4][3], e1[3], e2[3], n[3], len, shade;
             uint32_t tint = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
-            HVertex vt[4];
-
-            for (k = 0; k < 4; k++) {
-                float loc[3];
-
-                hud_display_point(&d, q->p[k], loc);
-                for (c = 0; c < 3; c++) {
-                    w[k][c] = m->m[c * 4] * (double)loc[0] + m->m[c * 4 + 1] * (double)loc[1] + m->m[c * 4 + 2] * (double)loc[2] + m->m[c * 4 + 3];
-                }
-            }
-            for (c = 0; c < 3; c++) { e1[c] = w[1][c] - w[0][c]; e2[c] = w[2][c] - w[1][c]; }
-            n[0] = e1[1] * e2[2] - e1[2] * e2[1];
-            n[1] = e1[2] * e2[0] - e1[0] * e2[2];
-            n[2] = e1[0] * e2[1] - e1[1] * e2[0];
-            len = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-            if (len < 1e-12) continue;
-            for (c = 0; c < 3; c++) n[c] /= len;
-            shade = (double)em_light(n);
-            for (k = 0; k < 4; k++) {
-                hv_set(buf, &vt[k], w[k][0], w[k][1], w[k][2], q->uv[k][0], q->uv[k][1], (float)((double)((tint >> 16) & 255U) * shade),
-                    (float)((double)((tint >> 8) & 255U) * shade), (float)((double)(tint & 255U) * shade), 255, (float)sky * 17.0f, (float)blk * 17.0f);
-            }
-            vbuf_push(buf, vt);
+            em_item_face(buf, q, &d, m, tint, sky, blk);
         }
     }
+}
+
+/* Display transformations animate separately from the entity's world position.
+ * A new key frame starts from the last rendered pose, even midway through a blend. */
+typedef struct {
+    Quad quad;
+    uint32_t color;
+} HdFace;
+
+typedef struct {
+    McItemStack item;
+    HdFace *faces;
+    size_t count, capacity;
+    int context, brightness, duration, delay;
+    long start;
+    unsigned generation;
+    bool baked, custom, initialized, restart, dirty;
+    HTransform from, to, shown;
+} HItemDisplay;
+
+static void hd_release_mesh(HItemDisplay *d)
+{
+    free(d->faces);
+    d->faces = NULL;
+    d->count = d->capacity = 0;
+    d->baked = d->custom = false;
+}
+
+static void hd_clear(HItemDisplay *d)
+{
+    hd_release_mesh(d);
+    mc_item_stack_clear(&d->item);
+}
+
+static void hd_metadata(HItemDisplay *d, const McEntityMetadataEntry *e)
+{
+    McReader rd;
+    mc_reader_init(&rd, e->value.data, e->value.size);
+    int idx = e->index;
+    if (e->serializer == 1 && (idx == 8 || idx == 9 || idx == 16)) {
+        int32_t n;
+        if (!mc_reader_varint(&rd, &n)) return;
+        if (idx == 8) { d->delay = n; d->restart = true; }
+        if (idx == 9) d->duration = n;
+        if (idx == 16) d->brightness = n;
+    } else if (idx >= 11 && idx <= 14) {
+        d->dirty = true;
+    } else if (idx == 23 && e->serializer == 7) {
+        McItemStack item = {0};
+        if (mc_item_stack_read(&item, &rd, NULL) && !mc_item_stack_matches(&d->item, &item)) {
+            hd_release_mesh(d);
+            mc_item_stack_clear(&d->item);
+            d->item = item;
+        } else mc_item_stack_clear(&item);
+    } else if (idx == 24 && e->serializer == 0 && e->value.size) {
+        static const int contexts[] = {-1, HC_TP_LEFT, HC_TP_RIGHT, HC_FP_LEFT, HC_FP_RIGHT,
+            HC_HEAD, HC_GUI, HC_GROUND, HC_FIXED};
+        unsigned n = e->value.data[0];
+        int ctx = n < sizeof(contexts)/sizeof(contexts[0]) ? contexts[n] : -1;
+        if (d->context != ctx) hd_release_mesh(d);
+        d->context = ctx;
+    }
+}
+
+static void hd_slerp(float out[4], const float a[4], const float b[4], float t)
+{
+    float dot = a[0]*b[0]+a[1]*b[1]+a[2]*b[2]+a[3]*b[3];
+    float u = 1-t, v = t;
+    if (fabsf(dot) < 0.999999f) {
+        float angle = acosf(fabsf(dot)), inv = 1.0f / sinf(angle);
+        u = sinf(u*angle)*inv;
+        v = sinf(v*angle)*inv;
+    }
+    if (dot < 0) v = -v;
+    for (int i = 0; i < 4; i++) out[i] = u*a[i]+v*b[i];
+}
+
+static void hd_pose(HItemDisplay *d, const HTransform *target, long tick, float partial)
+{
+    if (d->restart) { d->start = tick + d->delay; d->restart = false; }
+    if (d->dirty || !d->initialized) {
+        d->from = d->initialized && d->duration > 0 ? d->shown : *target;
+        d->to = *target;
+        d->initialized = true;
+        d->dirty = false;
+    }
+    float t = d->duration > 0 ? ((float)(tick - d->start) + partial) / (float)d->duration : 1;
+    if (t >= 1) { d->shown = d->to; return; }
+    if (t <= 0) { d->shown = d->from; return; }
+    for (int i = 0; i < 3; i++) {
+        d->shown.translation[i] = pm_lerp(t, d->from.translation[i], d->to.translation[i]);
+        d->shown.scale[i] = pm_lerp(t, d->from.scale[i], d->to.scale[i]);
+    }
+    hd_slerp(d->shown.left, d->from.left, d->to.left, t);
+    hd_slerp(d->shown.right, d->from.right, d->to.right, t);
+}
+
+/* CustomModelData indices belong to each model node. Player skin models
+ * can reference hundreds of distinct colors on a single limb. */
+enum { HD_DATA_LIMIT = 4096, HD_FACE_LIMIT = 4096 };
+typedef struct {
+    float numbers[HD_DATA_LIMIT];
+    bool flags[HD_DATA_LIMIT];
+    uint32_t colors[HD_DATA_LIMIT];
+    int32_t color_count;
+    int nodes;
+} HdData;
+
+static bool hd_read_data(HdData *data, const McItemStack *item)
+{
+    McBytes bytes;
+    if (!mc_item_stack_component(item, 17, &bytes)) return true;
+    McReader r;
+    mc_reader_init(&r, bytes.data, bytes.size);
+    for (int list = 0; list < 4; list++) {
+        int32_t count;
+        if (!mc_reader_varint(&r, &count) || count < 0 || count > HD_DATA_LIMIT) return false;
+        if (list == 3) data->color_count = count;
+        for (int i = 0; i < count; i++) {
+            McBytes str;
+            int32_t rgb;
+            if (list == 0 && !mc_reader_float(&r, &data->numbers[i])) return false;
+            if (list == 1 && !mc_reader_bool(&r, &data->flags[i])) return false;
+            if (list == 2 && !mc_reader_string(&r, &str)) return false;
+            if (list == 3) {
+                if (!mc_reader_i32(&r, &rgb)) return false;
+                data->colors[i] = (uint32_t)rgb;
+            }
+        }
+    }
+    return true;
+}
+
+static int hd_index(const HJson *node)
+{
+    double n = hjson_num(hjson_get(node, "index"), 0);
+    return n >= 0 && n < (double)HD_DATA_LIMIT ? (int)n : -1;
+}
+
+static HDisp hd_display(const HDisp *disp, int ctx)
+{
+    if (ctx < 0 || ctx >= HD_COUNT) return (HDisp){0};
+    int left = ctx == HD_TP_LEFT || ctx == HD_FP_LEFT;
+    HDisp d = disp[left && !disp[ctx].present ? ctx-1 : ctx];
+    if (left) { d.tr[0] = -d.tr[0]; d.rot[1] = -d.rot[1]; d.rot[2] = -d.rot[2]; }
+    return d;
+}
+
+static bool hd_add(HItemDisplay *d, const Quad *q, uint32_t tint, const HDisp *disp, const HMat *pose)
+{
+    if (d->count >= HD_FACE_LIMIT) return false;
+    if (d->count == d->capacity) {
+        size_t n = d->capacity ? 2*d->capacity : 8;
+        HdFace *faces = realloc(d->faces, n*sizeof(*faces));
+        if (!faces) return false;
+        d->faces = faces;
+        d->capacity = n;
+    }
+    HdFace *face = &d->faces[d->count++];
+    face->quad = *q;
+    face->color = tint;
+    for (int i = 0; i < 4; i++) {
+        float p[3];
+        hud_display_point(disp, q->p[i], p);
+        hm_apply(pose, p, face->quad.p[i]);
+    }
+    return true;
+}
+
+static bool hd_model(HItemDisplay *d, const HdData *data, const HJson *node, const HMat *pose)
+{
+    char path[512];
+    const char *ref = hjson_str(hjson_get(node, "model"), NULL);
+    if (!ref || !hf_resource_path(path, sizeof(path), ref, "models", ".json")) return false;
+    HJson *model = hud_pack_json(path), *base = NULL;
+    const HJson *geometry = model, *tints = hjson_get(node, "tints");
+    const char *parent = hjson_str(hjson_get(model, "parent"), NULL);
+    if (!hjson_get(model, "elements") && parent && hf_resource_path(path, sizeof(path), parent, "models", ".json")) {
+        base = hud_pack_json(path);
+        geometry = base;
+    }
+    const HJson *textures = hjson_get(geometry, "textures"), *overrides = hjson_get(model, "textures");
+    const HJson *elements = hjson_get(geometry, "elements");
+    HDisp disp[HD_COUNT] = {0};
+    if (base) model_display(base, disp);
+    model_display(model, disp);
+    HDisp view = hd_display(disp, d->context);
+    bool ok = elements && elements->type == HJ_ARR && elements->count <= HD_FACE_LIMIT;
+    for (size_t i = 0; ok && i < elements->count; i++) {
+        MElem el;
+        parse_elem(hjson_at(elements, i), &el);
+        for (int f = 0; f < 6; f++) {
+            if (!el.face[f].present) continue;
+            const HudPackSprite *art = hud_pack_face_texture(textures, overrides, el.face[f].tex);
+            if (!art || !art->visible) continue;
+            Sprite sp = {.u0=art->u0, .v0=art->v0, .u1=art->u0+art->du, .v1=art->v0+art->dv, .layer=HM_CUTOUT};
+            Quad q;
+            if (!bake_sprite_face(&el, f, 0, 0, 0, &sp, 0, &q)) continue;
+            uint32_t color = 0xFFFFFFU;
+            const HJson *tint = el.face[f].tint < 0 ? NULL : hjson_at(tints, (size_t)el.face[f].tint);
+            if (tint) {
+                int index = hd_index(tint);
+                if (index >= 0 && index < data->color_count &&
+                    !strcmp(strip_ns(hjson_str(hjson_get(tint,"type"),"")), "custom_model_data"))
+                    color = data->colors[index];
+                else {
+                    double rgb = hjson_num(hjson_get(tint,"default"), hjson_num(hjson_get(tint,"value"), 16777215));
+                    if (rgb >= -2147483648.0 && rgb <= 4294967295.0) color = (uint32_t)(int64_t)rgb;
+                }
+            }
+            if (!hd_add(d, &q, color, &view, pose)) { ok = false; break; }
+        }
+        free_elem(&el);
+    }
+    hjson_free(base);
+    hjson_free(model);
+    return ok;
+}
+
+static bool hd_resolve(HItemDisplay *d, HdData *data, const HJson *node, HMat pose, unsigned depth)
+{
+    if (!node || depth > 16 || ++data->nodes > 8192) return false;
+    const HJson *tr = hjson_get(node, "transformation");
+    if (tr) {
+        HTransform t = H_TRANSFORM_IDENTITY;
+        hud_transform_vec(tr, "translation", t.translation, 3);
+        hud_transform_vec(tr, "left_rotation", t.left, 4);
+        hud_transform_vec(tr, "scale", t.scale, 3);
+        hud_transform_vec(tr, "right_rotation", t.right, 4);
+        hm_transform(&pose, &t);
+    }
+    const char *type = strip_ns(hjson_str(hjson_get(node, "type"), ""));
+    const char *prop = strip_ns(hjson_str(hjson_get(node, "property"), ""));
+    if (!strcmp(type, "empty")) return true;
+    if (!strcmp(type, "model")) return hd_model(d, data, node, &pose);
+    if (!strcmp(type, "composite")) {
+        const HJson *list = hjson_get(node, "models");
+        if (!list || list->type != HJ_ARR) return false;
+        for (size_t i = 0; i < list->count; i++) {
+            if (!hd_resolve(d, data, hjson_at(list,i), pose, depth+1)) return false;
+        }
+        return true;
+    }
+    const HJson *next = hjson_get(node, "fallback");
+    int idx = hd_index(node);
+    if (!strcmp(type, "select") && !strcmp(prop, "display_context")) {
+        next = hud_pack_context(node, d->context >= 0 ? HC_NAME[d->context] : "none");
+    } else if (!strcmp(type,"condition")) {
+        bool on = !strcmp(prop,"custom_model_data") && idx >= 0 && data->flags[idx];
+        next = hjson_get(node, on ? "on_true" : "on_false");
+    } else if (!strcmp(type, "range_dispatch") && !strcmp(prop,"custom_model_data") && idx >= 0) {
+        const HJson *entries = hjson_get(node,"entries");
+        double value = (double)data->numbers[idx] * hjson_num(hjson_get(node, "scale"), 1);
+        for (size_t i = 0; entries && i < entries->count; i++) {
+            const HJson *entry = hjson_at(entries,i);
+            if (value >= hjson_num(hjson_get(entry,"threshold"),0)) next = hjson_get(entry,"model");
+        }
+    }
+    return hd_resolve(d, data, next, pose, depth+1);
+}
+
+static void hd_bake(HItemDisplay *d, HMesher *m)
+{
+    char name[255], path[512];
+    hd_release_mesh(d);
+    d->generation = hf_generation;
+    d->baked = true;
+    HMat identity;
+    hm_ident(&identity);
+    if (hf_pack_count && hud_item_model_id(&d->item, name) &&
+        hf_resource_path(path, sizeof(path), name, "items", ".json")) {
+        HJson *item = hud_pack_json(path);
+        HdData data = {0};
+        d->custom = hd_read_data(&data, &d->item) && hd_resolve(d, &data, hjson_get(item,"model"), identity, 0);
+        hjson_free(item);
+        if (d->custom) return;
+        d->count = 0;
+    }
+    const HItemMesh *mesh = hud_item_cached(m, d->item.item_id, d->context >= 0 ? d->context : HC_FIXED);
+    for (int i = 0; mesh && i < mesh->np; i++) {
+        const HItemPart *part = &mesh->part[i];
+        HDisp view = hd_display(part->disp, d->context);
+        for (int j = 0; j < part->nq; j++) {
+            const Quad *q = &part->q[j];
+            uint32_t color = q->tint >= 0 && q->tint < 4 ? part->tint[q->tint] : 0xFFFFFFU;
+            if (!hd_add(d, q, color, &view, &identity)) return;
+        }
+    }
+}
+
+static bool hd_draw(HVertexBuf *buf, HItemDisplay *d, const HWorldLabel *label,
+    const McEntityState *es, HMesher *m, bool locked, const McWorld *world, const double pos[3],
+    long tick, float partial, float camera_yaw, float camera_pitch)
+{
+    hd_pose(d, &label->transform, tick, partial);
+    if (mc_item_stack_is_empty(&d->item)) return false;
+    if (!d->baked || d->generation != hf_generation) {
+        if (!locked) return false;
+        hd_bake(d, m);
+    }
+    if (!d->count) return false;
+    int sky = 15, blk = 0;
+    if (d->brightness < 0) hud_entity_light(world, pos[0], pos[1], pos[2], &sky, &blk);
+    else { sky = (d->brightness >> 20) & 15; blk = (d->brightness >> 4) & 15; }
+    HMat pose;
+    hm_ident(&pose);
+    hm_rot(&pose, 1, label->billboard & 1 ? 180.0f - camera_yaw : -pm_rot_lerp(partial, es->y_rot_o, es->y_rot));
+    hm_rot(&pose, 0, label->billboard & 2 ? -camera_pitch : pm_lerp(partial, es->x_rot_o, es->x_rot));
+    hm_transform(&pose, &d->shown);
+    /* DisplayRenderer.ItemDisplayRenderer rotates the item, not its offset. */
+    hm_rot(&pose, 1, 180);
+    EmMat model;
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) model.m[r*4+c] = (double)pose.m[c*4+r];
+        model.m[r*4+3] = pos[r] + (double)pose.m[12+r];
+    }
+    for (size_t i = 0; i < d->count; i++)
+        em_item_face(buf, &d->faces[i].quad, NULL, &model, d->faces[i].color, sky, blk);
+    return true;
 }
 
 /* the GROUND/THIRD_PERSON mesh of an item id, baked under the mesher lock when it is not cached yet */
 static const HItemMesh *em_item_mesh(HMesher *mesher, int item, int ctx)
 {
-    const HItemMesh *mesh;
-
-    if (item > 0 && item < HUD_ITEM_CACHE && hud_cache[ctx] != NULL && hud_cache[ctx][item].state == 1) return &hud_cache[ctx][item].mesh;
-    if (mesher == NULL || item <= 0) return NULL;
-    if (!pm_lock_held) pthread_mutex_lock(&mesher->lock);
-    mesh = hud_item_cached(mesher, item, ctx);
-    if (!pm_lock_held) pthread_mutex_unlock(&mesher->lock);
-    return mesh;
+    return hud_render_item(mesher, item, ctx, pm_lock_held);
 }
 
 /* ItemInHandLayer.submit: the items of both hands of a humanoid model. hands: 1 HumanoidModel.translateToHand,
@@ -22658,16 +23853,6 @@ static int pj_item_id(const char *key)
         }
     }
     return 0;
-}
-
-/* the GROUND mesh of an item: once baked it is read without the mesher lock (the cache entries never move),
- * so a frame with the lock busy does not drop the projectile */
-static const HItemMesh *pj_mesh(HMesher *m, int item, int locked)
-{
-    if (item > 0 && item < HUD_ITEM_CACHE && hud_cache[HC_GROUND] != NULL && hud_cache[HC_GROUND][item].state == 1) {
-        return &hud_cache[HC_GROUND][item].mesh;
-    }
-    return locked ? hud_item_cached(m, item, HC_GROUND) : NULL;
 }
 
 /* ===== PROJECTILES END ===== */
@@ -27807,6 +28992,10638 @@ static void pk_animate_tick(PkEngine *e, const PkWorld *w, int xt, int yt, int z
 #pragma STDC FP_CONTRACT ON
 /* ===== PARTICLES END ===== */
 
+/* These lists are iterated separately from the world labels. No remove
+ * packets are required when the server replaces the entire ClientLevel.
+ * Keep the baked models, the camera mode and the configuration registries. */
+static void high_reset_level_models(PmCtx *players, EmCtx *mobs, PkEngine *particles)
+{
+    players->n = 0;
+    players->eyeInit = 0;
+    memset(&players->local.a, 0, sizeof(players->local.a));
+    players->local.flags = 0;
+    mobs->n = 0;
+    fx_nent = 0;
+    pk_engine_clear(particles);
+}
+
+/* ===== HIGH 188 BEGIN ===== */
+/* Minecraft 1.8.8 as a second version of this client: the same window, atlas, section buffers and HUD
+ * batches, fed from Mc188World instead of McWorld. Ported from net.minecraft.client of 1.8.8. */
+
+/* ===== HIGH GENERATED-188 BEGIN ===== */
+/* Vanilla 1.8.8 blocks, biomes and items as its renderer sees them, from
+ * schema/derived/188-render.json by tools/render188_gen.py. Do not edit. */
+enum {
+    R188_MAT_AIR,
+    R188_MAT_ANVIL,
+    R188_MAT_BARRIER,
+    R188_MAT_CACTUS,
+    R188_MAT_CAKE,
+    R188_MAT_CARPET,
+    R188_MAT_CIRCUITS,
+    R188_MAT_CLAY,
+    R188_MAT_CLOTH,
+    R188_MAT_CRAFTED_SNOW,
+    R188_MAT_DRAGON_EGG,
+    R188_MAT_FIRE,
+    R188_MAT_GLASS,
+    R188_MAT_GOURD,
+    R188_MAT_GRASS,
+    R188_MAT_GROUND,
+    R188_MAT_ICE,
+    R188_MAT_IRON,
+    R188_MAT_LAVA,
+    R188_MAT_LEAVES,
+    R188_MAT_PACKED_ICE,
+    R188_MAT_PISTON,
+    R188_MAT_PLANTS,
+    R188_MAT_PORTAL,
+    R188_MAT_REDSTONE_LIGHT,
+    R188_MAT_ROCK,
+    R188_MAT_SAND,
+    R188_MAT_SNOW,
+    R188_MAT_SPONGE,
+    R188_MAT_TNT,
+    R188_MAT_VINE,
+    R188_MAT_WATER,
+    R188_MAT_WEB,
+    R188_MAT_WOOD,
+};
+enum {
+    R188_SIDE_BLOCK,
+    R188_SIDE_BLOCK_ANVIL,
+    R188_SIDE_BLOCK_BREAKABLE,
+    R188_SIDE_BLOCK_CARPET,
+    R188_SIDE_BLOCK_DRAGON_EGG,
+    R188_SIDE_BLOCK_END_PORTAL,
+    R188_SIDE_BLOCK_FARMLAND,
+    R188_SIDE_BLOCK_FENCE,
+    R188_SIDE_BLOCK_FENCE_GATE,
+    R188_SIDE_BLOCK_HOPPER,
+    R188_SIDE_BLOCK_LEAVES_BASE,
+    R188_SIDE_BLOCK_LIQUID,
+    R188_SIDE_BLOCK_PANE,
+    R188_SIDE_BLOCK_PISTON_EXTENSION,
+    R188_SIDE_BLOCK_PORTAL,
+    R188_SIDE_BLOCK_REDSTONE_DIODE,
+    R188_SIDE_BLOCK_SLAB,
+    R188_SIDE_BLOCK_SNOW,
+    R188_SIDE_BLOCK_WALL,
+};
+enum {
+    R188_ACT_BLOCK,
+    R188_ACT_BLOCK_BED,
+    R188_ACT_BLOCK_DIRT,
+    R188_ACT_BLOCK_DOOR,
+    R188_ACT_BLOCK_DOUBLE_PLANT,
+    R188_ACT_BLOCK_FENCE,
+    R188_ACT_BLOCK_FENCE_GATE,
+    R188_ACT_BLOCK_FIRE,
+    R188_ACT_BLOCK_FLOWER_POT,
+    R188_ACT_BLOCK_GRASS,
+    R188_ACT_BLOCK_MYCELIUM,
+    R188_ACT_BLOCK_PANE,
+    R188_ACT_BLOCK_REDSTONE_REPEATER,
+    R188_ACT_BLOCK_REDSTONE_WIRE,
+    R188_ACT_BLOCK_STAIRS,
+    R188_ACT_BLOCK_STEM,
+    R188_ACT_BLOCK_TRIP_WIRE,
+    R188_ACT_BLOCK_TRIP_WIRE_HOOK,
+    R188_ACT_BLOCK_VINE,
+    R188_ACT_BLOCK_WALL,
+};
+enum {
+    R188_TINT_BLOCK,
+    R188_TINT_BLOCK_DOUBLE_PLANT,
+    R188_TINT_BLOCK_FLOWER_POT,
+    R188_TINT_BLOCK_GRASS,
+    R188_TINT_BLOCK_LEAVES,
+    R188_TINT_BLOCK_LILY_PAD,
+    R188_TINT_BLOCK_LIQUID,
+    R188_TINT_BLOCK_OLD_LEAF,
+    R188_TINT_BLOCK_REDSTONE_WIRE,
+    R188_TINT_BLOCK_REED,
+    R188_TINT_BLOCK_STEM,
+    R188_TINT_BLOCK_TALL_GRASS,
+    R188_TINT_BLOCK_VINE,
+};
+enum {
+    R188_SOUND_ANVIL,
+    R188_SOUND_CLOTH,
+    R188_SOUND_GRASS,
+    R188_SOUND_GRAVEL,
+    R188_SOUND_LADDER,
+    R188_SOUND_SAND,
+    R188_SOUND_SLIME,
+    R188_SOUND_SNOW,
+    R188_SOUND_STONE,
+    R188_SOUND_WOOD,
+};
+enum {
+    R188_OPAQUE = 1 << 0,
+    R188_FULL_CUBE = 1 << 1,
+    R188_FULL_BLOCK = 1 << 2,
+    R188_NORMAL = 1 << 3,
+    R188_NORMAL_CUBE = 1 << 4,
+    R188_VISUALLY_OPAQUE = 1 << 5,
+    R188_TRANSLUCENT = 1 << 6,
+    R188_NEIGHBOR_LIGHT = 1 << 7,
+    R188_SOLID = 1 << 8,
+    R188_BLOCKS_MOVEMENT = 1 << 9,
+    R188_MAT_OPAQUE = 1 << 10,
+    R188_POWER = 1 << 11,
+    R188_BURNS = 1 << 12,
+    R188_IS_FENCE = 1 << 13,
+    R188_IS_FENCE_GATE = 1 << 14,
+    R188_IS_STAIRS = 1 << 15,
+    R188_IS_SLAB = 1 << 16,
+    R188_IS_PANE = 1 << 17,
+    R188_IS_LIQUID = 1 << 18,
+    R188_MIPPED = 1 << 19
+};
+enum { R188_OFFSET_NONE, R188_OFFSET_XZ, R188_OFFSET_XYZ };
+enum { R188_GRASS_PLAIN, R188_GRASS_SWAMP, R188_GRASS_ROOFED, R188_GRASS_MESA };
+enum { R188_USE_NONE, R188_USE_EAT, R188_USE_DRINK, R188_USE_BLOCK, R188_USE_BOW };
+
+/* props: "name:value,value;...". meta: the state of each metadata as a mixed radix index over
+ * props (last property fastest), -1 when the registry has none. file/vars: the StateMap rule, or with an
+ * empty file the whole table "index:file#variant|...". */
+typedef struct {
+    const char *name, *props, *file, *vars;
+    int16_t meta[16], dflt;
+    uint32_t flags;
+    int8_t render, layer;
+    uint8_t light, opacity, material, side, actual, tint, offset, sound;
+    float ao, bounds[6];
+    uint8_t box[16];     /* into R188_BOXES */
+} R188Block;
+
+static const R188Block R188_BLOCKS[256] = {
+    [0] = {"air", "", NULL, NULL,
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_FULL_CUBE | R188_TRANSLUCENT,
+        -1, HM_SOLID, 0, 0, R188_MAT_AIR, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [1] = {"stone", "variant:stone,granite,smooth_granite,diorite,smooth_diorite,andesite,smooth_andesite", "{variant}", "",
+        {0, 1, 2, 3, 4, 5, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [2] = {"grass", "snowy:true,false", "grass", "snowy",
+        {1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_MIPPED,
+        3, HM_CUTOUT, 0, 255, R188_MAT_GRASS, R188_SIDE_BLOCK, R188_ACT_BLOCK_GRASS, R188_TINT_BLOCK_GRASS, R188_OFFSET_NONE, R188_SOUND_GRASS, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [3] = {"dirt", "snowy:true,false;variant:dirt,coarse_dirt,podzol", "", "0:dirt#normal|1:coarse_dirt#normal|2:podzol#snowy=true|3:dirt#normal|4:coarse_dirt#normal|5:podzol#snowy=false",
+        {3, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 3,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_GROUND, R188_SIDE_BLOCK, R188_ACT_BLOCK_DIRT, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRAVEL, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [4] = {"cobblestone", "", "cobblestone", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [5] = {"planks", "variant:oak,spruce,birch,jungle,acacia,dark_oak", "{variant}_planks", "",
+        {0, 1, 2, 3, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [6] = {"sapling", "stage:0,1;type:oak,spruce,birch,jungle,acacia,dark_oak", "{type}_sapling", "stage",
+        {0, 1, 2, 3, 4, 5, -1, -1, 6, 7, 8, 9, 10, 11, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.099999994f, 0.0f, 0.099999994f, 0.899999976f, 0.800000012f, 0.899999976f}, {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+    [7] = {"bedrock", "", "bedrock", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [8] = {"flowing_water", "level:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", NULL, NULL,
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_IS_LIQUID,
+        1, HM_TRANSLUCENT, 0, 3, R188_MAT_WATER, R188_SIDE_BLOCK_LIQUID, R188_ACT_BLOCK, R188_TINT_BLOCK_LIQUID, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [9] = {"water", "level:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", NULL, NULL,
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_IS_LIQUID,
+        1, HM_TRANSLUCENT, 0, 3, R188_MAT_WATER, R188_SIDE_BLOCK_LIQUID, R188_ACT_BLOCK, R188_TINT_BLOCK_LIQUID, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [10] = {"flowing_lava", "level:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", NULL, NULL,
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_IS_LIQUID,
+        1, HM_SOLID, 15, 0, R188_MAT_LAVA, R188_SIDE_BLOCK_LIQUID, R188_ACT_BLOCK, R188_TINT_BLOCK_LIQUID, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [11] = {"lava", "level:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", NULL, NULL,
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_IS_LIQUID,
+        1, HM_SOLID, 15, 0, R188_MAT_LAVA, R188_SIDE_BLOCK_LIQUID, R188_ACT_BLOCK, R188_TINT_BLOCK_LIQUID, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [12] = {"sand", "variant:sand,red_sand", "{variant}", "",
+        {0, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_SAND, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_SAND, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [13] = {"gravel", "", "gravel", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_SAND, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRAVEL, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [14] = {"gold_ore", "", "gold_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [15] = {"iron_ore", "", "iron_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [16] = {"coal_ore", "", "coal_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [17] = {"log", "axis:x,y,z,none;variant:oak,spruce,birch,jungle", "{variant}_log", "axis",
+        {4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15}, 4,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [18] = {"leaves", "check_decay:true,false;decayable:true,false;variant:oak,spruce,birch,jungle", "{variant}_leaves", "",
+        {8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7}, 0,
+        R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_BURNS | R188_MIPPED,
+        3, HM_CUTOUT, 0, 1, R188_MAT_LEAVES, R188_SIDE_BLOCK_LEAVES_BASE, R188_ACT_BLOCK, R188_TINT_BLOCK_OLD_LEAF, R188_OFFSET_NONE, R188_SOUND_GRASS, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [19] = {"sponge", "wet:true,false", "sponge", "wet",
+        {1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_SPONGE, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [20] = {"glass", "", "glass", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_GLASS, R188_SIDE_BLOCK_BREAKABLE, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [21] = {"lapis_ore", "", "lapis_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [22] = {"lapis_block", "", "lapis_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [23] = {"dispenser", "facing:down,up,north,south,west,east;triggered:true,false", "dispenser", "facing",
+        {1, 3, 5, 7, 9, 11, -1, -1, 0, 2, 4, 6, 8, 10, -1, -1}, 5,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [24] = {"sandstone", "type:sandstone,chiseled_sandstone,smooth_sandstone", "{type}", "",
+        {0, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [25] = {"noteblock", "", "noteblock", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [26] = {"bed", "facing:north,south,west,east;occupied:true,false;part:head,foot", "bed", "facing,part",
+        {7, 11, 3, 15, -1, -1, -1, -1, 6, 10, 2, 14, 4, 8, 0, 12}, 3,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CLOTH, R188_SIDE_BLOCK, R188_ACT_BLOCK_BED, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.5625f, 1.0f}, {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}},
+    [27] = {"golden_rail", "powered:true,false;shape:north_south,east_west,ascending_east,ascending_west,ascending_north,ascending_south", "golden_rail", "powered,shape",
+        {6, 7, 8, 9, 10, 11, -1, -1, 0, 1, 2, 3, 4, 5, -1, -1}, 6,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f}, {3, 3, 4, 4, 4, 4, 4, 4, 3, 3, 4, 4, 4, 4, 4, 4}},
+    [28] = {"detector_rail", "powered:true,false;shape:north_south,east_west,ascending_east,ascending_west,ascending_north,ascending_south", "detector_rail", "powered,shape",
+        {6, 7, 8, 9, 10, 11, -1, -1, 0, 1, 2, 3, 4, 5, -1, -1}, 6,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f}, {3, 3, 4, 4, 4, 4, 4, 4, 3, 3, 4, 4, 4, 4, 4, 4}},
+    [29] = {"sticky_piston", "extended:true,false;facing:down,up,north,south,west,east", "sticky_piston", "extended,facing",
+        {6, 7, 8, 9, 10, 11, -1, -1, 0, 1, 2, 3, 4, 5, -1, -1}, 8,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 0, R188_MAT_PISTON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 9, 6, 8, 7, 10, 5, 5, 5}},
+    [30] = {"web", "", "web", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_SOLID,
+        3, HM_CUTOUT, 0, 1, R188_MAT_WEB, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [31] = {"tallgrass", "type:dead_bush,tall_grass,fern", "{type}", "",
+        {0, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_BURNS,
+        3, HM_CUTOUT, 0, 0, R188_MAT_VINE, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK_TALL_GRASS, R188_OFFSET_XYZ, R188_SOUND_GRASS, 1.0f, {0.099999994f, 0.0f, 0.099999994f, 0.899999976f, 0.800000012f, 0.899999976f}, {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+    [32] = {"deadbush", "", "dead_bush", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_BURNS,
+        3, HM_CUTOUT, 0, 0, R188_MAT_VINE, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.099999994f, 0.0f, 0.099999994f, 0.899999976f, 0.800000012f, 0.899999976f}, {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}},
+    [33] = {"piston", "extended:true,false;facing:down,up,north,south,west,east", "piston", "extended,facing",
+        {6, 7, 8, 9, 10, 11, -1, -1, 0, 1, 2, 3, 4, 5, -1, -1}, 8,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 0, R188_MAT_PISTON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 9, 6, 8, 7, 10, 5, 5, 5}},
+    [34] = {"piston_head", "facing:down,up,north,south,west,east;short:true,false;type:normal,sticky", "piston_head", "facing,short,type",
+        {2, 6, 10, 14, 18, 22, -1, -1, 3, 7, 11, 15, 19, 23, -1, -1}, 10,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 0, R188_MAT_PISTON, R188_SIDE_BLOCK_PISTON_EXTENSION, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {12, 15, 13, 14, 11, 16, 16, 16, 12, 15, 13, 14, 11, 16, 16, 16}},
+    [35] = {"wool", "color:white,orange,magenta,light_blue,yellow,lime,pink,gray,silver,cyan,purple,blue,brown,green,red,black", "{color}_wool", "",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS,
+        3, HM_SOLID, 0, 255, R188_MAT_CLOTH, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_CLOTH, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [36] = {"piston_extension", "facing:down,up,north,south,west,east;type:normal,sticky", NULL, NULL,
+        {0, 2, 4, 6, 8, 10, -1, -1, 1, 3, 5, 7, 9, 11, -1, -1}, 4,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        -1, HM_SOLID, 0, 0, R188_MAT_PISTON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [37] = {"yellow_flower", "type:dandelion", "dandelion", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_BURNS,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_XZ, R188_SOUND_GRASS, 1.0f, {0.300000012f, 0.0f, 0.300000012f, 0.699999988f, 0.600000024f, 0.699999988f}, {17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17}},
+    [38] = {"red_flower", "type:poppy,blue_orchid,allium,houstonia,red_tulip,orange_tulip,white_tulip,pink_tulip,oxeye_daisy", "{type}", "",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_BURNS,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_XZ, R188_SOUND_GRASS, 1.0f, {0.300000012f, 0.0f, 0.300000012f, 0.699999988f, 0.600000024f, 0.699999988f}, {17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17}},
+    [39] = {"brown_mushroom", "", "brown_mushroom", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 1, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.300000012f, 0.0f, 0.300000012f, 0.699999988f, 0.400000006f, 0.699999988f}, {18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18}},
+    [40] = {"red_mushroom", "", "red_mushroom", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.300000012f, 0.0f, 0.300000012f, 0.699999988f, 0.400000006f, 0.699999988f}, {18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18}},
+    [41] = {"gold_block", "", "gold_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [42] = {"iron_block", "", "iron_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [43] = {"double_stone_slab", "seamless:true,false;variant:stone,sandstone,wood_old,cobblestone,brick,stone_brick,nether_brick,quartz", "", "0:stone_double_slab#all|1:sandstone_double_slab#all|2:wood_old_double_slab#all|3:cobblestone_double_slab#all|4:brick_double_slab#all|5:stone_brick_double_slab#all|6:nether_brick_double_slab#all|7:quartz_double_slab#all|8:stone_double_slab#normal|9:sandstone_double_slab#normal|10:wood_old_double_slab#normal|11:cobblestone_double_slab#normal|12:brick_double_slab#normal|13:stone_brick_double_slab#normal|14:nether_brick_double_slab#normal|15:quartz_double_slab#normal",
+        {8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7}, 8,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_SLAB,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK_SLAB, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [44] = {"stone_slab", "half:top,bottom;variant:stone,sandstone,wood_old,cobblestone,brick,stone_brick,nether_brick,quartz", "{variant}_slab", "half",
+        {8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7}, 8,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_SLAB,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK_SLAB, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f}, {19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20}},
+    [45] = {"brick_block", "", "brick_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [46] = {"tnt", "explode:true,false", "tnt", "",
+        {1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_BURNS,
+        3, HM_SOLID, 0, 255, R188_MAT_TNT, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [47] = {"bookshelf", "", "bookshelf", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [48] = {"mossy_cobblestone", "", "mossy_cobblestone", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [49] = {"obsidian", "", "obsidian", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [50] = {"torch", "facing:up,north,south,west,east", "torch", "facing",
+        {-1, 4, 3, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 14, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [51] = {"fire", "age:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;alt:true,false;east:true,false;flip:true,false;north:true,false;south:true,false;upper:0,1,2;west:true,false", "fire", "alt,east,flip,north,south,upper,west",
+        {191, 383, 575, 767, 959, 1151, 1343, 1535, 1727, 1919, 2111, 2303, 2495, 2687, 2879, 3071}, 187,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 15, 0, R188_MAT_FIRE, R188_SIDE_BLOCK, R188_ACT_BLOCK_FIRE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_CLOTH, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [52] = {"mob_spawner", "", "mob_spawner", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_FULL_CUBE | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [53] = {"oak_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "oak_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [54] = {"chest", "facing:north,south,west,east", NULL, NULL,
+        {-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        2, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0625f, 0.0f, 0.0625f, 0.9375f, 0.875f, 0.9375f}, {21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21}},
+    [55] = {"redstone_wire", "east:up,side,none;north:up,side,none;power:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15;south:up,side,none;west:up,side,none", "redstone_wire", "east,north,south,west",
+        {1160, 1169, 1178, 1187, 1196, 1205, 1214, 1223, 1232, 1241, 1250, 1259, 1268, 1277, 1286, 1295}, 1160,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK_REDSTONE_WIRE, R188_TINT_BLOCK_REDSTONE_WIRE, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.0625f, 1.0f}, {22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22}},
+    [56] = {"diamond_ore", "", "diamond_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [57] = {"diamond_block", "", "diamond_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [58] = {"crafting_table", "", "crafting_table", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [59] = {"wheat", "age:0,1,2,3,4,5,6,7", "wheat", "age",
+        {0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 1.0f}, {12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12}},
+    [60] = {"farmland", "moisture:0,1,2,3,4,5,6,7", "farmland", "moisture",
+        {0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_GROUND, R188_SIDE_BLOCK_FARMLAND, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRAVEL, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.9375f, 1.0f}, {23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23}},
+    [61] = {"furnace", "facing:north,south,west,east", "furnace", "facing",
+        {-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [62] = {"lit_furnace", "facing:north,south,west,east", "lit_furnace", "facing",
+        {-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 13, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [63] = {"standing_sign", "rotation:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", NULL, NULL,
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        -1, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.25f, 0.0f, 0.25f, 0.75f, 1.0f, 0.75f}, {24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24}},
+    [64] = {"wooden_door", "facing:north,south,west,east;half:upper,lower;hinge:left,right;open:true,false;powered:true,false", "wooden_door", "facing,half,hinge,open",
+        {63, 31, 47, 15, 61, 29, 45, 13, 51, 55, 50, 54, -1, -1, -1, -1}, 11,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_DOOR, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {25, 26, 28, 27, 26, 28, 27, 25, 25, 25, 25, 25, 25, 25, 25, 25}},
+    [65] = {"ladder", "facing:north,south,west,east", "ladder", "facing",
+        {-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_LADDER, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 31, 30, 32, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29, 29}},
+    [66] = {"rail", "shape:north_south,east_west,ascending_east,ascending_west,ascending_north,ascending_south,south_east,south_west,north_west,north_east", "rail", "shape",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f}, {3, 3, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}},
+    [67] = {"stone_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "stone_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [68] = {"wall_sign", "facing:north,south,west,east", NULL, NULL,
+        {-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        -1, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.25f, 0.0f, 0.25f, 0.75f, 1.0f, 0.75f}, {24, 24, 35, 34, 36, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33}},
+    [69] = {"lever", "facing:down_x,east,west,south,north,up_z,up_x,down_z;powered:true,false", "lever", "facing,powered",
+        {1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14}, 9,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {39, 37, 42, 40, 41, 38, 38, 39, 39, 37, 42, 40, 41, 38, 38, 39}},
+    [70] = {"stone_pressure_plate", "powered:true,false", "stone_pressure_plate", "powered",
+        {1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {44, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43}},
+    [71] = {"iron_door", "facing:north,south,west,east;half:upper,lower;hinge:left,right;open:true,false;powered:true,false", "iron_door", "facing,half,hinge,open",
+        {63, 31, 47, 15, 61, 29, 45, 13, 51, 55, 50, 54, -1, -1, -1, -1}, 11,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK_DOOR, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {25, 26, 28, 27, 26, 28, 27, 25, 25, 25, 25, 25, 25, 25, 25, 25}},
+    [72] = {"wooden_pressure_plate", "powered:true,false", "wooden_pressure_plate", "powered",
+        {1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {44, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43}},
+    [73] = {"redstone_ore", "", "redstone_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [74] = {"lit_redstone_ore", "", "lit_redstone_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 9, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [75] = {"unlit_redstone_torch", "facing:up,north,south,west,east", "unlit_redstone_torch", "facing",
+        {-1, 4, 3, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [76] = {"redstone_torch", "facing:up,north,south,west,east", "redstone_torch", "facing",
+        {-1, 4, 3, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_CUTOUT, 7, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [77] = {"stone_button", "facing:down,up,north,south,west,east;powered:true,false", "stone_button", "facing,powered",
+        {1, 11, 9, 7, 5, 3, -1, -1, 0, 10, 8, 6, 4, 2, -1, -1}, 5,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {53, 46, 55, 50, 51, 48, 48, 48, 54, 45, 56, 49, 52, 47, 47, 47}},
+    [78] = {"snow_layer", "layers:1,2,3,4,5,6,7,8", "snow_layer", "layers",
+        {0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_SOLID, 0, 0, R188_MAT_SNOW, R188_SIDE_BLOCK_SNOW, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_SNOW, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f}, {3, 12, 57, 19, 4, 6, 58, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [79] = {"ice", "", "ice", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_FULL_CUBE | R188_NORMAL | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT,
+        3, HM_TRANSLUCENT, 0, 3, R188_MAT_ICE, R188_SIDE_BLOCK_BREAKABLE, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [80] = {"snow", "", "snow", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_CRAFTED_SNOW, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_SNOW, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [81] = {"cactus", "age:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", "cactus", "",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CACTUS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_CLOTH, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [82] = {"clay", "", "clay", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_CLAY, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRAVEL, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [83] = {"reeds", "age:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", "reeds", "",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK_REED, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.125f, 0.0f, 0.125f, 0.875f, 1.0f, 0.875f}, {59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59, 59}},
+    [84] = {"jukebox", "has_record:true,false", "jukebox", "",
+        {1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [85] = {"fence", "east:true,false;north:true,false;south:true,false;west:true,false", "fence", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE, R188_ACT_BLOCK_FENCE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [86] = {"pumpkin", "facing:north,south,west,east", "pumpkin", "facing",
+        {1, 2, 0, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_GOURD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [87] = {"netherrack", "", "netherrack", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [88] = {"soul_sand", "", "soul_sand", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_SAND, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_SAND, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [89] = {"glowstone", "", "glowstone", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT,
+        3, HM_SOLID, 15, 255, R188_MAT_GLASS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [90] = {"portal", "axis:x,z", "portal", "axis",
+        {-1, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_TRANSLUCENT, 11, 0, R188_MAT_PORTAL, R188_SIDE_BLOCK_PORTAL, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 61, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62, 62}},
+    [91] = {"lit_pumpkin", "facing:north,south,west,east", "lit_pumpkin", "facing",
+        {1, 2, 0, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 15, 255, R188_MAT_GOURD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [92] = {"cake", "bites:0,1,2,3,4,5,6", "cake", "bites",
+        {0, 1, 2, 3, 4, 5, 6, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CAKE, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_CLOTH, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {63, 64, 65, 66, 67, 68, 69, 69, 69, 69, 69, 69, 69, 69, 69, 69}},
+    [93] = {"unpowered_repeater", "delay:1,2,3,4;facing:north,south,west,east;locked:true,false", "unpowered_repeater", "delay,facing,locked",
+        {3, 5, 1, 7, 11, 13, 9, 15, 19, 21, 17, 23, 27, 29, 25, 31}, 1,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK_REDSTONE_DIODE, R188_ACT_BLOCK_REDSTONE_REPEATER, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f}, {3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}},
+    [94] = {"powered_repeater", "delay:1,2,3,4;facing:north,south,west,east;locked:true,false", "powered_repeater", "delay,facing,locked",
+        {3, 5, 1, 7, 11, 13, 9, 15, 19, 21, 17, 23, 27, 29, 25, 31}, 1,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK_REDSTONE_DIODE, R188_ACT_BLOCK_REDSTONE_REPEATER, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f}, {3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}},
+    [95] = {"stained_glass", "color:white,orange,magenta,light_blue,yellow,lime,pink,gray,silver,cyan,purple,blue,brown,green,red,black", "{color}_stained_glass", "",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT,
+        3, HM_TRANSLUCENT, 0, 0, R188_MAT_GLASS, R188_SIDE_BLOCK_BREAKABLE, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [96] = {"trapdoor", "facing:north,south,west,east;half:top,bottom;open:true,false", "trapdoor", "facing,half,open",
+        {3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12}, 3,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {70, 70, 70, 70, 27, 26, 28, 25, 71, 71, 71, 71, 27, 26, 28, 25}},
+    [97] = {"monster_egg", "variant:stone,cobblestone,stone_brick,mossy_brick,cracked_brick,chiseled_brick", "{variant}_monster_egg", "",
+        {0, 1, 2, 3, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_CLAY, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [98] = {"stonebrick", "variant:stonebrick,mossy_stonebrick,cracked_stonebrick,chiseled_stonebrick", "{variant}", "",
+        {0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [99] = {"brown_mushroom_block", "variant:north_west,north,north_east,west,center,east,south_west,south,south_east,stem,all_inside,all_outside,all_stem", "brown_mushroom_block", "variant",
+        {10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, 11, 12}, 11,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [100] = {"red_mushroom_block", "variant:north_west,north,north_east,west,center,east,south_west,south,south_east,stem,all_inside,all_outside,all_stem", "red_mushroom_block", "variant",
+        {10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, 11, 12}, 11,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [101] = {"iron_bars", "east:true,false;north:true,false;south:true,false;west:true,false", "iron_bars", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_PANE | R188_MIPPED,
+        3, HM_CUTOUT, 0, 0, R188_MAT_IRON, R188_SIDE_BLOCK_PANE, R188_ACT_BLOCK_PANE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [102] = {"glass_pane", "east:true,false;north:true,false;south:true,false;west:true,false", "glass_pane", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_IS_PANE | R188_MIPPED,
+        3, HM_CUTOUT, 0, 0, R188_MAT_GLASS, R188_SIDE_BLOCK_PANE, R188_ACT_BLOCK_PANE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [103] = {"melon_block", "", "melon_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_GOURD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [104] = {"pumpkin_stem", "age:0,1,2,3,4,5,6,7;facing:up,north,south,west,east", "", "0:pumpkin_stem#age=0,facing=up|1:pumpkin_stem#facing=north|2:pumpkin_stem#facing=south|3:pumpkin_stem#facing=west|4:pumpkin_stem#facing=east|5:pumpkin_stem#age=1,facing=up|6:pumpkin_stem#facing=north|7:pumpkin_stem#facing=south|8:pumpkin_stem#facing=west|9:pumpkin_stem#facing=east|10:pumpkin_stem#age=2,facing=up|11:pumpkin_stem#facing=north|12:pumpkin_stem#facing=south|13:pumpkin_stem#facing=west|14:pumpkin_stem#facing=east|15:pumpkin_stem#age=3,facing=up|16:pumpkin_stem#facing=north|17:pumpkin_stem#facing=south|18:pumpkin_stem#facing=west|19:pumpkin_stem#facing=east|20:pumpkin_stem#age=4,facing=up|21:pumpkin_stem#facing=north|22:pumpkin_stem#facing=south|23:pumpkin_stem#facing=west|24:pumpkin_stem#facing=east|25:pumpkin_stem#age=5,facing=up|26:pumpkin_stem#facing=north|27:pumpkin_stem#facing=south|28:pumpkin_stem#facing=west|29:pumpkin_stem#facing=east|30:pumpkin_stem#age=6,facing=up|31:pumpkin_stem#facing=north|32:pumpkin_stem#facing=south|33:pumpkin_stem#facing=west|34:pumpkin_stem#facing=east|35:pumpkin_stem#age=7,facing=up|36:pumpkin_stem#facing=north|37:pumpkin_stem#facing=south|38:pumpkin_stem#facing=west|39:pumpkin_stem#facing=east",
+        {4, 9, 14, 19, 24, 29, 34, 39, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK_STEM, R188_TINT_BLOCK_STEM, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.375f, 0.0f, 0.375f, 0.625f, 0.25f, 0.625f}, {72, 73, 74, 75, 76, 77, 78, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [105] = {"melon_stem", "age:0,1,2,3,4,5,6,7;facing:up,north,south,west,east", "", "0:melon_stem#age=0,facing=up|1:melon_stem#facing=north|2:melon_stem#facing=south|3:melon_stem#facing=west|4:melon_stem#facing=east|5:melon_stem#age=1,facing=up|6:melon_stem#facing=north|7:melon_stem#facing=south|8:melon_stem#facing=west|9:melon_stem#facing=east|10:melon_stem#age=2,facing=up|11:melon_stem#facing=north|12:melon_stem#facing=south|13:melon_stem#facing=west|14:melon_stem#facing=east|15:melon_stem#age=3,facing=up|16:melon_stem#facing=north|17:melon_stem#facing=south|18:melon_stem#facing=west|19:melon_stem#facing=east|20:melon_stem#age=4,facing=up|21:melon_stem#facing=north|22:melon_stem#facing=south|23:melon_stem#facing=west|24:melon_stem#facing=east|25:melon_stem#age=5,facing=up|26:melon_stem#facing=north|27:melon_stem#facing=south|28:melon_stem#facing=west|29:melon_stem#facing=east|30:melon_stem#age=6,facing=up|31:melon_stem#facing=north|32:melon_stem#facing=south|33:melon_stem#facing=west|34:melon_stem#facing=east|35:melon_stem#age=7,facing=up|36:melon_stem#facing=north|37:melon_stem#facing=south|38:melon_stem#facing=west|39:melon_stem#facing=east",
+        {4, 9, 14, 19, 24, 29, 34, 39, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK_STEM, R188_TINT_BLOCK_STEM, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.375f, 0.0f, 0.375f, 0.625f, 0.25f, 0.625f}, {72, 73, 74, 75, 76, 77, 78, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [106] = {"vine", "east:true,false;north:true,false;south:true,false;up:true,false;west:true,false", "vine", "east,north,south,up,west",
+        {31, 27, 30, 26, 23, 19, 22, 18, 15, 11, 14, 10, 7, 3, 6, 2}, 31,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_BURNS,
+        3, HM_CUTOUT, 0, 0, R188_MAT_VINE, R188_SIDE_BLOCK, R188_ACT_BLOCK_VINE, R188_TINT_BLOCK_VINE, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {83, 81, 79, 0, 80, 0, 0, 0, 82, 0, 0, 0, 0, 0, 0, 0}},
+    [107] = {"fence_gate", "facing:north,south,west,east;in_wall:true,false;open:true,false;powered:true,false", "fence_gate", "facing,in_wall,open",
+        {15, 23, 7, 31, 13, 21, 5, 29, 14, 22, 6, 30, 12, 20, 4, 28}, 7,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE_GATE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE_GATE, R188_ACT_BLOCK_FENCE_GATE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62}},
+    [108] = {"brick_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "brick_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [109] = {"stone_brick_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "stone_brick_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [110] = {"mycelium", "snowy:true,false", "mycelium", "snowy",
+        {1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_GRASS, R188_SIDE_BLOCK, R188_ACT_BLOCK_MYCELIUM, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [111] = {"waterlily", "", "waterlily", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK_LILY_PAD, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.015625f, 1.0f}, {84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84, 84}},
+    [112] = {"nether_brick", "", "nether_brick", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [113] = {"nether_brick_fence", "east:true,false;north:true,false;south:true,false;west:true,false", "nether_brick_fence", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_FENCE,
+        3, HM_SOLID, 0, 0, R188_MAT_ROCK, R188_SIDE_BLOCK_FENCE, R188_ACT_BLOCK_FENCE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [114] = {"nether_brick_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "nether_brick_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [115] = {"nether_wart", "age:0,1,2,3", "nether_wart", "age",
+        {0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 1.0f}, {12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12}},
+    [116] = {"enchanting_table", "", "enchanting_table", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 0, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.75f, 1.0f}, {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6}},
+    [117] = {"brewing_stand", "has_bottle_0:true,false;has_bottle_1:true,false;has_bottle_2:true,false", "brewing_stand", "has_bottle_0,has_bottle_1,has_bottle_2",
+        {7, 3, 5, 1, 6, 2, 4, 0, -1, -1, -1, -1, -1, -1, -1, -1}, 7,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 1, 0, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [118] = {"cauldron", "level:0,1,2,3", "cauldron", "level",
+        {0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 0, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [119] = {"end_portal", "", NULL, NULL,
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        -1, HM_SOLID, 15, 0, R188_MAT_PORTAL, R188_SIDE_BLOCK_END_PORTAL, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22}},
+    [120] = {"end_portal_frame", "eye:true,false;facing:north,south,west,east", "end_portal_frame", "eye,facing",
+        {5, 6, 4, 7, 1, 2, 0, 3, -1, -1, -1, -1, -1, -1, -1, -1}, 4,
+        R188_FULL_CUBE | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 1, 0, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [121] = {"end_stone", "", "end_stone", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [122] = {"dragon_egg", "", "dragon_egg", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 1, 0, R188_MAT_DRAGON_EGG, R188_SIDE_BLOCK_DRAGON_EGG, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0625f, 0.0f, 0.0625f, 0.9375f, 1.0f, 0.9375f}, {85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85}},
+    [123] = {"redstone_lamp", "", "redstone_lamp", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_REDSTONE_LIGHT, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [124] = {"lit_redstone_lamp", "", "lit_redstone_lamp", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 15, 255, R188_MAT_REDSTONE_LIGHT, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [125] = {"double_wooden_slab", "variant:oak,spruce,birch,jungle,acacia,dark_oak", "{variant}_double_slab", "",
+        {0, 1, 2, 3, 4, 5, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_SLAB,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK_SLAB, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [126] = {"wooden_slab", "half:top,bottom;variant:oak,spruce,birch,jungle,acacia,dark_oak", "{variant}_slab", "half",
+        {6, 7, 8, 9, 10, 11, -1, -1, 0, 1, 2, 3, 4, 5, -1, -1}, 6,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_SLAB,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK_SLAB, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f}, {19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20}},
+    [127] = {"cocoa", "age:0,1,2;facing:north,south,west,east", "cocoa", "age,facing",
+        {1, 2, 0, 3, 5, 6, 4, 7, 9, 10, 8, 11, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {94, 88, 93, 97, 92, 87, 91, 96, 90, 86, 89, 95, 95, 95, 95, 95}},
+    [128] = {"sandstone_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "sandstone_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [129] = {"emerald_ore", "", "emerald_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [130] = {"ender_chest", "facing:north,south,west,east", NULL, NULL,
+        {-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        2, HM_SOLID, 7, 0, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0625f, 0.0f, 0.0625f, 0.9375f, 0.875f, 0.9375f}, {21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21}},
+    [131] = {"tripwire_hook", "attached:true,false;facing:north,south,west,east;powered:true,false;suspended:true,false", "tripwire_hook", "attached,facing,powered,suspended",
+        {23, 27, 19, 31, 7, 11, 3, 15, 21, 25, 17, 29, 5, 9, 1, 13}, 19,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER | R188_MIPPED,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK_TRIP_WIRE_HOOK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {40, 42, 41, 37, 40, 42, 41, 37, 40, 42, 41, 37, 40, 42, 41, 37}},
+    [132] = {"tripwire", "attached:true,false;disarmed:true,false;east:true,false;north:true,false;powered:true,false;south:true,false;suspended:true,false;west:true,false", "tripwire", "attached,east,north,south,suspended,west",
+        {255, 247, 253, 245, 127, 119, 125, 117, 191, 183, 189, 181, 63, 55, 61, 53}, 255,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_TRANSLUCENT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK_TRIP_WIRE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.15625f, 1.0f}, {98, 98, 19, 19, 98, 98, 99, 99, 98, 98, 19, 19, 98, 98, 99, 99}},
+    [133] = {"emerald_block", "", "emerald_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [134] = {"spruce_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "spruce_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [135] = {"birch_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "birch_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [136] = {"jungle_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "jungle_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [137] = {"command_block", "triggered:true,false", "command_block", "",
+        {1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [138] = {"beacon", "", "beacon", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT,
+        3, HM_CUTOUT, 15, 0, R188_MAT_GLASS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [139] = {"cobblestone_wall", "east:true,false;north:true,false;south:true,false;up:true,false;variant:cobblestone,mossy_cobblestone;west:true,false", "{variant}_wall", "east,north,south,up,west",
+        {61, 63, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 61,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 0, R188_MAT_ROCK, R188_SIDE_BLOCK_WALL, R188_ACT_BLOCK_WALL, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24}},
+    [140] = {"flower_pot", "contents:empty,rose,blue_orchid,allium,houstonia,red_tulip,orange_tulip,white_tulip,pink_tulip,oxeye_daisy,dandelion,oak_sapling,spruce_sapling,birch_sapling,jungle_sapling,acacia_sapling,dark_oak_sapling,mushroom_red,mushroom_brown,dead_bush,fern,cactus;legacy_data:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", "flower_pot", "contents",
+        {336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK_FLOWER_POT, R188_TINT_BLOCK_FLOWER_POT, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.3125f, 0.0f, 0.3125f, 0.6875f, 0.375f, 0.6875f}, {100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100}},
+    [141] = {"carrots", "age:0,1,2,3,4,5,6,7", "carrots", "age",
+        {0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 1.0f}, {12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12}},
+    [142] = {"potatoes", "age:0,1,2,3,4,5,6,7", "potatoes", "age",
+        {0, 1, 2, 3, 4, 5, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_PLANTS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 1.0f}, {12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12}},
+    [143] = {"wooden_button", "facing:down,up,north,south,west,east;powered:true,false", "wooden_button", "facing,powered",
+        {1, 11, 9, 7, 5, 3, -1, -1, 0, 10, 8, 6, 4, 2, -1, -1}, 5,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {53, 46, 55, 50, 51, 48, 48, 48, 54, 45, 56, 49, 52, 47, 47, 47}},
+    [144] = {"skull", "facing:down,up,north,south,west,east;nodrop:true,false", NULL, NULL,
+        {1, 3, 5, 7, 9, 11, -1, -1, 0, 2, 4, 6, 8, 10, -1, -1}, 5,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        -1, HM_SOLID, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.25f, 0.0f, 0.25f, 0.75f, 0.5f, 0.75f}, {102, 102, 104, 103, 105, 101, 101, 101, 102, 102, 104, 103, 105, 101, 101, 101}},
+    [145] = {"anvil", "damage:0,1,2;facing:north,south,west,east", "anvil", "damage,facing",
+        {1, 2, 0, 3, 5, 6, 4, 7, 9, 10, 8, 11, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 0, R188_MAT_ANVIL, R188_SIDE_BLOCK_ANVIL, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_ANVIL, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {107, 106, 107, 106, 107, 106, 107, 106, 107, 106, 107, 106, 106, 106, 106, 106}},
+    [146] = {"trapped_chest", "facing:north,south,west,east", NULL, NULL,
+        {-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_POWER,
+        2, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0625f, 0.0f, 0.0625f, 0.9375f, 0.875f, 0.9375f}, {21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21}},
+    [147] = {"light_weighted_pressure_plate", "power:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", "light_weighted_pressure_plate", "power",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {44, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43}},
+    [148] = {"heavy_weighted_pressure_plate", "power:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", "heavy_weighted_pressure_plate", "power",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {44, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43}},
+    [149] = {"unpowered_comparator", "facing:north,south,west,east;mode:compare,subtract;powered:true,false", "unpowered_comparator", "facing,mode,powered",
+        {5, 9, 1, 13, 7, 11, 3, 15, 4, 8, 0, 12, 6, 10, 2, 14}, 1,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK_REDSTONE_DIODE, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f}, {3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}},
+    [150] = {"powered_comparator", "facing:north,south,west,east;mode:compare,subtract;powered:true,false", "powered_comparator", "facing,mode,powered",
+        {5, 9, 1, 13, 7, 11, 3, 15, 4, 8, 0, 12, 6, 10, 2, 14}, 1,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_POWER,
+        3, HM_CUTOUT, 9, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK_REDSTONE_DIODE, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f}, {3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}},
+    [151] = {"daylight_detector", "power:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", "daylight_detector", "power",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.375f, 1.0f}, {57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57}},
+    [152] = {"redstone_block", "", "redstone_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_POWER,
+        3, HM_SOLID, 0, 255, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [153] = {"quartz_ore", "", "quartz_ore", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [154] = {"hopper", "enabled:true,false;facing:down,north,south,west,east", "hopper", "facing",
+        {0, -1, 1, 2, 3, 4, -1, -1, 5, -1, 6, 7, 8, 9, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_MIPPED,
+        3, HM_CUTOUT, 0, 0, R188_MAT_IRON, R188_SIDE_BLOCK_HOPPER, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [155] = {"quartz_block", "variant:default,chiseled,lines_y,lines_x,lines_z", "", "0:quartz_block#normal|1:chiseled_quartz_block#normal|2:quartz_column#axis=y|3:quartz_column#axis=x|4:quartz_column#axis=z",
+        {0, 1, 2, 3, 4, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [156] = {"quartz_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "quartz_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [157] = {"activator_rail", "powered:true,false;shape:north_south,east_west,ascending_east,ascending_west,ascending_north,ascending_south", "activator_rail", "powered,shape",
+        {6, 7, 8, 9, 10, 11, -1, -1, 0, 1, 2, 3, 4, 5, -1, -1}, 6,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT,
+        3, HM_CUTOUT, 0, 0, R188_MAT_CIRCUITS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f}, {3, 3, 4, 4, 4, 4, 4, 4, 3, 3, 4, 4, 4, 4, 4, 4}},
+    [158] = {"dropper", "facing:down,up,north,south,west,east;triggered:true,false", "dropper", "facing",
+        {1, 3, 5, 7, 9, 11, -1, -1, 0, 2, 4, 6, 8, 10, -1, -1}, 5,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [159] = {"stained_hardened_clay", "color:white,orange,magenta,light_blue,yellow,lime,pink,gray,silver,cyan,purple,blue,brown,green,red,black", "{color}_stained_hardened_clay", "",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [160] = {"stained_glass_pane", "color:white,orange,magenta,light_blue,yellow,lime,pink,gray,silver,cyan,purple,blue,brown,green,red,black;east:true,false;north:true,false;south:true,false;west:true,false", "{color}_stained_glass_pane", "east,north,south,west",
+        {15, 31, 47, 63, 79, 95, 111, 127, 143, 159, 175, 191, 207, 223, 239, 255}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_IS_PANE,
+        3, HM_TRANSLUCENT, 0, 0, R188_MAT_GLASS, R188_SIDE_BLOCK_PANE, R188_ACT_BLOCK_PANE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [161] = {"leaves2", "check_decay:true,false;decayable:true,false;variant:acacia,dark_oak", "{variant}_leaves", "",
+        {4, 5, -1, -1, 6, 7, -1, -1, 0, 1, -1, -1, 2, 3, -1, -1}, 0,
+        R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_BURNS | R188_MIPPED,
+        3, HM_CUTOUT, 0, 1, R188_MAT_LEAVES, R188_SIDE_BLOCK_LEAVES_BASE, R188_ACT_BLOCK, R188_TINT_BLOCK_LEAVES, R188_OFFSET_NONE, R188_SOUND_GRASS, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [162] = {"log2", "axis:x,y,z,none;variant:acacia,dark_oak", "{variant}_log", "axis",
+        {2, 3, -1, -1, 0, 1, -1, -1, 4, 5, -1, -1, 6, 7, -1, -1}, 2,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [163] = {"acacia_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "acacia_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [164] = {"dark_oak_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "dark_oak_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [165] = {"slime", "", "slime", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_FULL_CUBE | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_TRANSLUCENT, 0, 0, R188_MAT_CLAY, R188_SIDE_BLOCK_BREAKABLE, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_SLIME, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [166] = {"barrier", "", NULL, NULL,
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_FULL_CUBE | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        -1, HM_SOLID, 0, 0, R188_MAT_BARRIER, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [167] = {"iron_trapdoor", "facing:north,south,west,east;half:top,bottom;open:true,false", "iron_trapdoor", "facing,half,open",
+        {3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12}, 3,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_IRON, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {70, 70, 70, 70, 27, 26, 28, 25, 71, 71, 71, 71, 27, 26, 28, 25}},
+    [168] = {"prismarine", "variant:prismarine,prismarine_bricks,dark_prismarine", "{variant}", "",
+        {0, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [169] = {"sea_lantern", "", "sea_lantern", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT,
+        3, HM_SOLID, 15, 255, R188_MAT_GLASS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [170] = {"hay_block", "axis:x,y,z", "hay_block", "axis",
+        {1, -1, -1, -1, 0, -1, -1, -1, 2, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS,
+        3, HM_SOLID, 0, 255, R188_MAT_GRASS, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_GRASS, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [171] = {"carpet", "color:white,orange,magenta,light_blue,yellow,lime,pink,gray,silver,cyan,purple,blue,brown,green,red,black", "{color}_carpet", "",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_BURNS,
+        3, HM_SOLID, 0, 0, R188_MAT_CARPET, R188_SIDE_BLOCK_CARPET, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_CLOTH, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.0625f, 1.0f}, {22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22}},
+    [172] = {"hardened_clay", "", "hardened_clay", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [173] = {"coal_block", "", "coal_block", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [174] = {"packed_ice", "", "packed_ice", "",
+        {0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_PACKED_ICE, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [175] = {"double_plant", "facing:north,south,west,east;half:upper,lower;variant:sunflower,syringa,double_grass,double_fern,double_rose,paeonia", "{variant}", "half",
+        {42, 43, 44, 45, 46, 47, -1, -1, 17, 29, 5, 41, -1, -1, -1, -1}, 6,
+        R188_TRANSLUCENT | R188_NEIGHBOR_LIGHT | R188_BURNS,
+        3, HM_CUTOUT, 0, 0, R188_MAT_VINE, R188_SIDE_BLOCK, R188_ACT_BLOCK_DOUBLE_PLANT, R188_TINT_BLOCK_DOUBLE_PLANT, R188_OFFSET_XZ, R188_SOUND_GRASS, 1.0f, {0.300000012f, 0.0f, 0.300000012f, 0.699999988f, 0.600000024f, 0.699999988f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [176] = {"standing_banner", "rotation:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", NULL, NULL,
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        -1, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.25f, 0.0f, 0.25f, 0.75f, 1.0f, 0.75f}, {24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24}},
+    [177] = {"wall_banner", "facing:north,south,west,east", NULL, NULL,
+        {-1, -1, 0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        -1, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.25f, 0.0f, 0.25f, 0.75f, 1.0f, 0.75f}, {24, 24, 110, 109, 111, 108, 108, 108, 108, 108, 108, 108, 108, 108, 108, 108}},
+    [178] = {"daylight_detector_inverted", "power:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", "daylight_detector_inverted", "power",
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_POWER,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.375f, 1.0f}, {57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57, 57}},
+    [179] = {"red_sandstone", "type:red_sandstone,chiseled_red_sandstone,smooth_red_sandstone", "{type}", "",
+        {0, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [180] = {"red_sandstone_stairs", "facing:north,south,west,east;half:top,bottom;shape:straight,inner_left,inner_right,outer_left,outer_right", "red_sandstone_stairs", "facing,half,shape",
+        {39, 29, 19, 9, 34, 24, 14, 4, -1, -1, -1, -1, -1, -1, -1, -1}, 5,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_STAIRS,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK, R188_ACT_BLOCK_STAIRS, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [181] = {"double_stone_slab2", "seamless:true,false;variant:red_sandstone", "", "0:red_sandstone_double_slab#all|1:red_sandstone_double_slab#normal",
+        {1, -1, -1, -1, -1, -1, -1, -1, 0, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_OPAQUE | R188_FULL_CUBE | R188_FULL_BLOCK | R188_NORMAL | R188_NORMAL_CUBE | R188_VISUALLY_OPAQUE | R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_SLAB,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK_SLAB, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 0.2f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    [182] = {"stone_slab2", "half:top,bottom;variant:red_sandstone", "red_sandstone_slab", "half",
+        {1, -1, -1, -1, -1, -1, -1, -1, 0, -1, -1, -1, -1, -1, -1, -1}, 1,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_IS_SLAB,
+        3, HM_SOLID, 0, 255, R188_MAT_ROCK, R188_SIDE_BLOCK_SLAB, R188_ACT_BLOCK, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_STONE, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f}, {19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 20, 20}},
+    [183] = {"spruce_fence_gate", "facing:north,south,west,east;in_wall:true,false;open:true,false;powered:true,false", "spruce_fence_gate", "facing,in_wall,open",
+        {15, 23, 7, 31, 13, 21, 5, 29, 14, 22, 6, 30, 12, 20, 4, 28}, 7,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE_GATE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE_GATE, R188_ACT_BLOCK_FENCE_GATE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62}},
+    [184] = {"birch_fence_gate", "facing:north,south,west,east;in_wall:true,false;open:true,false;powered:true,false", "birch_fence_gate", "facing,in_wall,open",
+        {15, 23, 7, 31, 13, 21, 5, 29, 14, 22, 6, 30, 12, 20, 4, 28}, 7,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE_GATE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE_GATE, R188_ACT_BLOCK_FENCE_GATE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62}},
+    [185] = {"jungle_fence_gate", "facing:north,south,west,east;in_wall:true,false;open:true,false;powered:true,false", "jungle_fence_gate", "facing,in_wall,open",
+        {15, 23, 7, 31, 13, 21, 5, 29, 14, 22, 6, 30, 12, 20, 4, 28}, 7,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE_GATE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE_GATE, R188_ACT_BLOCK_FENCE_GATE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62}},
+    [186] = {"dark_oak_fence_gate", "facing:north,south,west,east;in_wall:true,false;open:true,false;powered:true,false", "dark_oak_fence_gate", "facing,in_wall,open",
+        {15, 23, 7, 31, 13, 21, 5, 29, 14, 22, 6, 30, 12, 20, 4, 28}, 7,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE_GATE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE_GATE, R188_ACT_BLOCK_FENCE_GATE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62}},
+    [187] = {"acacia_fence_gate", "facing:north,south,west,east;in_wall:true,false;open:true,false;powered:true,false", "acacia_fence_gate", "facing,in_wall,open",
+        {15, 23, 7, 31, 13, 21, 5, 29, 14, 22, 6, 30, 12, 20, 4, 28}, 7,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE_GATE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE_GATE, R188_ACT_BLOCK_FENCE_GATE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62, 61, 62}},
+    [188] = {"spruce_fence", "east:true,false;north:true,false;south:true,false;west:true,false", "spruce_fence", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE, R188_ACT_BLOCK_FENCE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [189] = {"birch_fence", "east:true,false;north:true,false;south:true,false;west:true,false", "birch_fence", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE, R188_ACT_BLOCK_FENCE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [190] = {"jungle_fence", "east:true,false;north:true,false;south:true,false;west:true,false", "jungle_fence", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE, R188_ACT_BLOCK_FENCE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [191] = {"dark_oak_fence", "east:true,false;north:true,false;south:true,false;west:true,false", "dark_oak_fence", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE, R188_ACT_BLOCK_FENCE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [192] = {"acacia_fence", "east:true,false;north:true,false;south:true,false;west:true,false", "acacia_fence", "east,north,south,west",
+        {15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 15,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE | R188_BURNS | R188_IS_FENCE,
+        3, HM_SOLID, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK_FENCE, R188_ACT_BLOCK_FENCE, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60, 60}},
+    [193] = {"spruce_door", "facing:north,south,west,east;half:upper,lower;hinge:left,right;open:true,false;powered:true,false", "spruce_door", "facing,half,hinge,open",
+        {63, 31, 47, 15, 61, 29, 45, 13, 51, 55, 50, 54, -1, -1, -1, -1}, 11,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_DOOR, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {25, 26, 28, 27, 26, 28, 27, 25, 25, 25, 25, 25, 25, 25, 25, 25}},
+    [194] = {"birch_door", "facing:north,south,west,east;half:upper,lower;hinge:left,right;open:true,false;powered:true,false", "birch_door", "facing,half,hinge,open",
+        {63, 31, 47, 15, 61, 29, 45, 13, 51, 55, 50, 54, -1, -1, -1, -1}, 11,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_DOOR, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {25, 26, 28, 27, 26, 28, 27, 25, 25, 25, 25, 25, 25, 25, 25, 25}},
+    [195] = {"jungle_door", "facing:north,south,west,east;half:upper,lower;hinge:left,right;open:true,false;powered:true,false", "jungle_door", "facing,half,hinge,open",
+        {63, 31, 47, 15, 61, 29, 45, 13, 51, 55, 50, 54, -1, -1, -1, -1}, 11,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_DOOR, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {25, 26, 28, 27, 26, 28, 27, 25, 25, 25, 25, 25, 25, 25, 25, 25}},
+    [196] = {"acacia_door", "facing:north,south,west,east;half:upper,lower;hinge:left,right;open:true,false;powered:true,false", "acacia_door", "facing,half,hinge,open",
+        {63, 31, 47, 15, 61, 29, 45, 13, 51, 55, 50, 54, -1, -1, -1, -1}, 11,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_DOOR, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {25, 26, 28, 27, 26, 28, 27, 25, 25, 25, 25, 25, 25, 25, 25, 25}},
+    [197] = {"dark_oak_door", "facing:north,south,west,east;half:upper,lower;hinge:left,right;open:true,false;powered:true,false", "dark_oak_door", "facing,half,hinge,open",
+        {63, 31, 47, 15, 61, 29, 45, 13, 51, 55, 50, 54, -1, -1, -1, -1}, 11,
+        R188_NEIGHBOR_LIGHT | R188_SOLID | R188_BLOCKS_MOVEMENT | R188_MAT_OPAQUE,
+        3, HM_CUTOUT, 0, 0, R188_MAT_WOOD, R188_SIDE_BLOCK, R188_ACT_BLOCK_DOOR, R188_TINT_BLOCK, R188_OFFSET_NONE, R188_SOUND_WOOD, 1.0f, {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f}, {25, 26, 28, 27, 26, 28, 27, 25, 25, 25, 25, 25, 25, 25, 25, 25}},
+};
+
+/* Block.setBlockBoundsBasedOnState of a block alone in the world, by R188Block.box[metadata] */
+static const float R188_BOXES[][6] = {
+    {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.099999994f, 0.0f, 0.099999994f, 0.899999976f, 0.800000012f, 0.899999976f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.5625f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.125f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.625f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 0.75f, 1.0f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.75f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.75f},
+    {0.0f, 0.0f, 0.25f, 1.0f, 1.0f, 1.0f},
+    {0.0f, 0.25f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.25f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 0.25f, 1.0f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.25f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.25f},
+    {0.0f, 0.0f, 0.75f, 1.0f, 1.0f, 1.0f},
+    {0.0f, 0.75f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.75f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.300000012f, 0.0f, 0.300000012f, 0.699999988f, 0.600000024f, 0.699999988f},
+    {0.300000012f, 0.0f, 0.300000012f, 0.699999988f, 0.400000006f, 0.699999988f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 1.0f},
+    {0.0f, 0.5f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.0625f, 0.0f, 0.0625f, 0.9375f, 0.875f, 0.9375f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.0625f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.9375f, 1.0f},
+    {0.25f, 0.0f, 0.25f, 0.75f, 1.0f, 0.75f},
+    {0.0f, 0.0f, 0.0f, 0.1875f, 1.0f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.1875f},
+    {0.0f, 0.0f, 0.8125f, 1.0f, 1.0f, 1.0f},
+    {0.8125f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 0.125f, 1.0f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.125f},
+    {0.0f, 0.0f, 0.875f, 1.0f, 1.0f, 1.0f},
+    {0.875f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.0f, 0.28125f, 0.0f, 0.125f, 0.78125f, 1.0f},
+    {0.0f, 0.28125f, 0.0f, 1.0f, 0.78125f, 0.125f},
+    {0.0f, 0.28125f, 0.875f, 1.0f, 0.78125f, 1.0f},
+    {0.875f, 0.28125f, 0.0f, 1.0f, 0.78125f, 1.0f},
+    {0.0f, 0.200000003f, 0.3125f, 0.375f, 0.800000012f, 0.6875f},
+    {0.25f, 0.0f, 0.25f, 0.75f, 0.600000024f, 0.75f},
+    {0.25f, 0.400000006f, 0.25f, 0.75f, 1.0f, 0.75f},
+    {0.3125f, 0.200000003f, 0.0f, 0.6875f, 0.800000012f, 0.375f},
+    {0.3125f, 0.200000003f, 0.625f, 0.6875f, 0.800000012f, 1.0f},
+    {0.625f, 0.200000003f, 0.3125f, 1.0f, 0.800000012f, 0.6875f},
+    {0.0625f, 0.0f, 0.0625f, 0.9375f, 0.03125f, 0.9375f},
+    {0.0625f, 0.0f, 0.0625f, 0.9375f, 0.0625f, 0.9375f},
+    {0.0f, 0.375f, 0.3125f, 0.0625f, 0.625f, 0.6875f},
+    {0.0f, 0.375f, 0.3125f, 0.125f, 0.625f, 0.6875f},
+    {0.3125f, 0.0f, 0.375f, 0.6875f, 0.0625f, 0.625f},
+    {0.3125f, 0.0f, 0.375f, 0.6875f, 0.125f, 0.625f},
+    {0.3125f, 0.375f, 0.0f, 0.6875f, 0.625f, 0.0625f},
+    {0.3125f, 0.375f, 0.0f, 0.6875f, 0.625f, 0.125f},
+    {0.3125f, 0.375f, 0.875f, 0.6875f, 0.625f, 1.0f},
+    {0.3125f, 0.375f, 0.9375f, 0.6875f, 0.625f, 1.0f},
+    {0.3125f, 0.875f, 0.375f, 0.6875f, 1.0f, 0.625f},
+    {0.3125f, 0.9375f, 0.375f, 0.6875f, 1.0f, 0.625f},
+    {0.875f, 0.375f, 0.3125f, 1.0f, 0.625f, 0.6875f},
+    {0.9375f, 0.375f, 0.3125f, 1.0f, 0.625f, 0.6875f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.375f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.875f, 1.0f},
+    {0.125f, 0.0f, 0.125f, 0.875f, 1.0f, 0.875f},
+    {0.375f, 0.0f, 0.375f, 0.625f, 1.0f, 0.625f},
+    {0.0f, 0.0f, 0.375f, 1.0f, 1.0f, 0.625f},
+    {0.375f, 0.0f, 0.0f, 0.625f, 1.0f, 1.0f},
+    {0.0625f, 0.0f, 0.0625f, 0.9375f, 0.5f, 0.9375f},
+    {0.1875f, 0.0f, 0.0625f, 0.9375f, 0.5f, 0.9375f},
+    {0.3125f, 0.0f, 0.0625f, 0.9375f, 0.5f, 0.9375f},
+    {0.4375f, 0.0f, 0.0625f, 0.9375f, 0.5f, 0.9375f},
+    {0.5625f, 0.0f, 0.0625f, 0.9375f, 0.5f, 0.9375f},
+    {0.6875f, 0.0f, 0.0625f, 0.9375f, 0.5f, 0.9375f},
+    {0.8125f, 0.0f, 0.0625f, 0.9375f, 0.5f, 0.9375f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.1875f, 1.0f},
+    {0.0f, 0.8125f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {0.375f, 0.0f, 0.375f, 0.625f, 0.125f, 0.625f},
+    {0.375f, 0.0f, 0.375f, 0.625f, 0.25f, 0.625f},
+    {0.375f, 0.0f, 0.375f, 0.625f, 0.375f, 0.625f},
+    {0.375f, 0.0f, 0.375f, 0.625f, 0.5f, 0.625f},
+    {0.375f, 0.0f, 0.375f, 0.625f, 0.625f, 0.625f},
+    {0.375f, 0.0f, 0.375f, 0.625f, 0.75f, 0.625f},
+    {0.375f, 0.0f, 0.375f, 0.625f, 0.875f, 0.625f},
+    {0.0f, 0.0f, 0.0f, 0.0625f, 1.0f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0625f},
+    {0.0f, 0.0f, 0.9375f, 1.0f, 1.0f, 1.0f},
+    {0.9375f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+    {1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.015625f, 1.0f},
+    {0.0625f, 0.0f, 0.0625f, 0.9375f, 1.0f, 0.9375f},
+    {0.0625f, 0.1875f, 0.25f, 0.5625f, 0.75f, 0.75f},
+    {0.0625f, 0.3125f, 0.3125f, 0.4375f, 0.75f, 0.6875f},
+    {0.0625f, 0.4375f, 0.375f, 0.3125f, 0.75f, 0.625f},
+    {0.25f, 0.1875f, 0.0625f, 0.75f, 0.75f, 0.5625f},
+    {0.25f, 0.1875f, 0.4375f, 0.75f, 0.75f, 0.9375f},
+    {0.3125f, 0.3125f, 0.0625f, 0.6875f, 0.75f, 0.4375f},
+    {0.3125f, 0.3125f, 0.5625f, 0.6875f, 0.75f, 0.9375f},
+    {0.375f, 0.4375f, 0.0625f, 0.625f, 0.75f, 0.3125f},
+    {0.375f, 0.4375f, 0.6875f, 0.625f, 0.75f, 0.9375f},
+    {0.4375f, 0.1875f, 0.25f, 0.9375f, 0.75f, 0.75f},
+    {0.5625f, 0.3125f, 0.3125f, 0.9375f, 0.75f, 0.6875f},
+    {0.6875f, 0.4375f, 0.375f, 0.9375f, 0.75f, 0.625f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.09375f, 1.0f},
+    {0.0f, 0.0625f, 0.0f, 1.0f, 0.15625f, 1.0f},
+    {0.3125f, 0.0f, 0.3125f, 0.6875f, 0.375f, 0.6875f},
+    {0.0f, 0.25f, 0.25f, 0.5f, 0.75f, 0.75f},
+    {0.25f, 0.0f, 0.25f, 0.75f, 0.5f, 0.75f},
+    {0.25f, 0.25f, 0.0f, 0.75f, 0.75f, 0.5f},
+    {0.25f, 0.25f, 0.5f, 0.75f, 0.75f, 1.0f},
+    {0.5f, 0.25f, 0.25f, 1.0f, 0.75f, 0.75f},
+    {0.0f, 0.0f, 0.125f, 1.0f, 1.0f, 0.875f},
+    {0.125f, 0.0f, 0.0f, 0.875f, 1.0f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 0.125f, 0.78125f, 1.0f},
+    {0.0f, 0.0f, 0.0f, 1.0f, 0.78125f, 0.125f},
+    {0.0f, 0.0f, 0.875f, 1.0f, 0.78125f, 1.0f},
+    {0.875f, 0.0f, 0.0f, 1.0f, 0.78125f, 1.0f},
+};
+
+typedef struct { const char *name; float temp, rain, tint_temp, tint_rain; uint32_t water; uint8_t grass, present, rains, snows; } R188Biome;
+static const R188Biome R188_BIOMES[256] = {
+    [0] = {"Ocean", 0.5f, 0.5f, 0.5f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [1] = {"Plains", 0.8f, 0.4f, 0.8f, 0.4f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [2] = {"Desert", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [3] = {"Extreme Hills", 0.2f, 0.3f, 0.2f, 0.3f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [4] = {"Forest", 0.7f, 0.8f, 0.7f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [5] = {"Taiga", 0.25f, 0.8f, 0.25f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [6] = {"Swampland", 0.8f, 0.9f, 0.8f, 0.9f, 0xE0FFAEU, R188_GRASS_SWAMP, 1, 1, 0},
+    [7] = {"River", 0.5f, 0.5f, 0.5f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [8] = {"Hell", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [9] = {"The End", 0.5f, 0.5f, 0.5f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [10] = {"FrozenOcean", 0.0f, 0.5f, 0.0f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [11] = {"FrozenRiver", 0.0f, 0.5f, 0.0f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [12] = {"Ice Plains", 0.0f, 0.5f, 0.0f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [13] = {"Ice Mountains", 0.0f, 0.5f, 0.0f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [14] = {"MushroomIsland", 0.9f, 1.0f, 0.9f, 1.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [15] = {"MushroomIslandShore", 0.9f, 1.0f, 0.9f, 1.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [16] = {"Beach", 0.8f, 0.4f, 0.8f, 0.4f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [17] = {"DesertHills", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [18] = {"ForestHills", 0.7f, 0.8f, 0.7f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [19] = {"TaigaHills", 0.25f, 0.8f, 0.25f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [20] = {"Extreme Hills Edge", 0.2f, 0.3f, 0.2f, 0.3f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [21] = {"Jungle", 0.95f, 0.9f, 0.95f, 0.9f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [22] = {"JungleHills", 0.95f, 0.9f, 0.95f, 0.9f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [23] = {"JungleEdge", 0.95f, 0.8f, 0.95f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [24] = {"Deep Ocean", 0.5f, 0.5f, 0.5f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [25] = {"Stone Beach", 0.2f, 0.3f, 0.2f, 0.3f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [26] = {"Cold Beach", 0.05f, 0.3f, 0.05f, 0.3f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [27] = {"Birch Forest", 0.6f, 0.6f, 0.6f, 0.6f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [28] = {"Birch Forest Hills", 0.6f, 0.6f, 0.6f, 0.6f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [29] = {"Roofed Forest", 0.7f, 0.8f, 0.7f, 0.8f, 0xFFFFFFU, R188_GRASS_ROOFED, 1, 1, 0},
+    [30] = {"Cold Taiga", -0.5f, 0.4f, -0.5f, 0.4f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [31] = {"Cold Taiga Hills", -0.5f, 0.4f, -0.5f, 0.4f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [32] = {"Mega Taiga", 0.3f, 0.8f, 0.3f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [33] = {"Mega Taiga Hills", 0.3f, 0.8f, 0.3f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [34] = {"Extreme Hills+", 0.2f, 0.3f, 0.2f, 0.3f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [35] = {"Savanna", 1.2f, 0.0f, 1.2f, 0.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [36] = {"Savanna Plateau", 1.0f, 0.0f, 1.0f, 0.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [37] = {"Mesa", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_MESA, 1, 0, 0},
+    [38] = {"Mesa Plateau F", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_MESA, 1, 0, 0},
+    [39] = {"Mesa Plateau", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_MESA, 1, 0, 0},
+    [129] = {"Sunflower Plains", 0.8f, 0.4f, 0.8f, 0.4f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [130] = {"Desert M", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [131] = {"Extreme Hills M", 0.2f, 0.3f, 0.2f, 0.3f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [132] = {"Flower Forest", 0.7f, 0.8f, 0.7f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [133] = {"Taiga M", 0.25f, 0.8f, 0.25f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [134] = {"Swampland M", 0.8f, 0.9f, 0.8f, 0.9f, 0xE0FFAEU, R188_GRASS_SWAMP, 1, 1, 0},
+    [140] = {"Ice Plains Spikes", 0.0f, 0.5f, 0.0f, 0.5f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [149] = {"Jungle M", 0.95f, 0.9f, 0.95f, 0.9f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [151] = {"JungleEdge M", 0.95f, 0.8f, 0.95f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [155] = {"Birch Forest M", 0.6f, 0.6f, 0.6f, 0.6f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [156] = {"Birch Forest Hills M", 0.6f, 0.6f, 0.6f, 0.6f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [157] = {"Roofed Forest M", 0.7f, 0.8f, 0.7f, 0.8f, 0xFFFFFFU, R188_GRASS_ROOFED, 1, 1, 0},
+    [158] = {"Cold Taiga M", -0.5f, 0.4f, -0.5f, 0.4f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 1},
+    [160] = {"Mega Spruce Taiga", 0.25f, 0.8f, 0.25f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [161] = {"Redwood Taiga Hills M", 0.25f, 0.8f, 0.25f, 0.8f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [162] = {"Extreme Hills+ M", 0.2f, 0.3f, 0.2f, 0.3f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 1, 0},
+    [163] = {"Savanna M", 1.1f, 0.0f, 1.2f, 0.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [164] = {"Savanna Plateau M", 1.0f, 0.0f, 1.0f, 0.0f, 0xFFFFFFU, R188_GRASS_PLAIN, 1, 0, 0},
+    [165] = {"Mesa (Bryce)", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_MESA, 1, 0, 0},
+    [166] = {"Mesa Plateau F M", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_MESA, 1, 0, 0},
+    [167] = {"Mesa Plateau M", 2.0f, 0.0f, 2.0f, 0.0f, 0xFFFFFFU, R188_GRASS_MESA, 1, 0, 0},
+};
+
+/* models: "damage:model|...". lang: the unlocalized name, or one per damage value. color: the tint of
+ * layer 0 per damage value; 0x010203 is grass and 0x040506 foliage of the default climate. */
+typedef struct {
+    const char *name, *models, *lang, *colors;
+    int16_t id, block, max_damage;
+    uint8_t stack, subtypes, full3d, rotate, use, rarity;
+    int8_t armor, armor_mat;
+    int32_t use_ticks;
+} R188Item;
+static const R188Item R188_ITEMS[] = {
+    {"stone", "0:stone|1:granite|2:granite_smooth|3:diorite|4:diorite_smooth|5:andesite|6:andesite_smooth", "tile.stone.stone|tile.stone.granite|tile.stone.graniteSmooth|tile.stone.diorite|tile.stone.dioriteSmooth|tile.stone.andesite|tile.stone.andesiteSmooth|tile.stone.stone|tile.stone.stone|tile.stone.stone|tile.stone.stone|tile.stone.stone|tile.stone.stone|tile.stone.stone|tile.stone.stone|tile.stone.stone", "", 1, 1, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"grass", "0:grass", "tile.grass", "010203", 2, 2, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"dirt", "0:dirt|1:coarse_dirt|2:podzol", "tile.dirt.default|tile.dirt.coarse|tile.dirt.podzol|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default|tile.dirt.default", "", 3, 3, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"cobblestone", "0:cobblestone", "tile.stonebrick", "", 4, 4, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"planks", "0:oak_planks|1:spruce_planks|2:birch_planks|3:jungle_planks|4:acacia_planks|5:dark_oak_planks", "tile.wood.oak|tile.wood.spruce|tile.wood.birch|tile.wood.jungle|tile.wood.acacia|tile.wood.big_oak|tile.wood.oak|tile.wood.oak|tile.wood.oak|tile.wood.oak|tile.wood.oak|tile.wood.oak|tile.wood.oak|tile.wood.oak|tile.wood.oak|tile.wood.oak", "", 5, 5, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"sapling", "0:oak_sapling|1:spruce_sapling|2:birch_sapling|3:jungle_sapling|4:acacia_sapling|5:dark_oak_sapling", "tile.sapling.oak|tile.sapling.spruce|tile.sapling.birch|tile.sapling.jungle|tile.sapling.acacia|tile.sapling.big_oak|tile.sapling.oak|tile.sapling.oak|tile.sapling.oak|tile.sapling.oak|tile.sapling.oak|tile.sapling.oak|tile.sapling.oak|tile.sapling.oak|tile.sapling.oak|tile.sapling.oak", "", 6, 6, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"bedrock", "0:bedrock", "tile.bedrock", "", 7, 7, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"sand", "0:sand|1:red_sand", "tile.sand.default|tile.sand.red|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default|tile.sand.default", "", 12, 12, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"gravel", "0:gravel", "tile.gravel", "", 13, 13, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"gold_ore", "0:gold_ore", "tile.oreGold", "", 14, 14, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_ore", "0:iron_ore", "tile.oreIron", "", 15, 15, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"coal_ore", "0:coal_ore", "tile.oreCoal", "", 16, 16, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"log", "0:oak_log|1:spruce_log|2:birch_log|3:jungle_log", "tile.log.oak|tile.log.spruce|tile.log.birch|tile.log.jungle|tile.log.acacia|tile.log.big_oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak", "", 17, 17, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"leaves", "0:oak_leaves|1:spruce_leaves|2:birch_leaves|3:jungle_leaves", "tile.leaves.oak|tile.leaves.spruce|tile.leaves.birch|tile.leaves.jungle|tile.leaves.oak|tile.leaves.spruce|tile.leaves.birch|tile.leaves.jungle|tile.leaves.oak|tile.leaves.spruce|tile.leaves.birch|tile.leaves.jungle|tile.leaves.oak|tile.leaves.spruce|tile.leaves.birch|tile.leaves.jungle", "48B518|619961|80A755|48B518|48B518|619961|80A755|48B518|48B518|619961|80A755|48B518|48B518|619961|80A755|48B518", 18, 18, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"sponge", "0:sponge|1:sponge_wet", "tile.sponge.dry|tile.sponge.wet|tile.sponge.dry|tile.sponge.wet|tile.sponge.dry|tile.sponge.wet|tile.sponge.dry|tile.sponge.wet|tile.sponge.dry|tile.sponge.wet|tile.sponge.dry|tile.sponge.wet|tile.sponge.dry|tile.sponge.wet|tile.sponge.dry|tile.sponge.wet", "", 19, 19, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"glass", "0:glass", "tile.glass", "", 20, 20, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"lapis_ore", "0:lapis_ore", "tile.oreLapis", "", 21, 21, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"lapis_block", "0:lapis_block", "tile.blockLapis", "", 22, 22, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"dispenser", "0:dispenser", "tile.dispenser", "", 23, 23, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"sandstone", "0:sandstone|1:chiseled_sandstone|2:smooth_sandstone", "tile.sandStone.default|tile.sandStone.chiseled|tile.sandStone.smooth|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default|tile.sandStone.default", "", 24, 24, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"noteblock", "0:noteblock", "tile.musicBlock", "", 25, 25, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"golden_rail", "0:golden_rail", "tile.goldenRail", "", 27, 27, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"detector_rail", "0:detector_rail", "tile.detectorRail", "", 28, 28, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"sticky_piston", "0:sticky_piston", "tile.pistonStickyBase", "", 29, 29, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"web", "0:web", "tile.web", "", 30, 30, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"tallgrass", "0:dead_bush|1:tall_grass|2:fern", "tile.tallgrass.shrub|tile.tallgrass.grass|tile.tallgrass.fern|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass|tile.tallgrass", "FFFFFF|010203|010203|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF", 31, 31, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"deadbush", "0:dead_bush", "tile.deadbush", "", 32, 32, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"piston", "0:piston", "tile.pistonBase", "", 33, 33, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wool", "0:white_wool|1:orange_wool|2:magenta_wool|3:light_blue_wool|4:yellow_wool|5:lime_wool|6:pink_wool|7:gray_wool|8:silver_wool|9:cyan_wool|10:purple_wool|11:blue_wool|12:brown_wool|13:green_wool|14:red_wool|15:black_wool", "tile.cloth.white|tile.cloth.orange|tile.cloth.magenta|tile.cloth.lightBlue|tile.cloth.yellow|tile.cloth.lime|tile.cloth.pink|tile.cloth.gray|tile.cloth.silver|tile.cloth.cyan|tile.cloth.purple|tile.cloth.blue|tile.cloth.brown|tile.cloth.green|tile.cloth.red|tile.cloth.black", "", 35, 35, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"yellow_flower", "0:dandelion", "tile.flower1.dandelion", "", 37, 37, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"red_flower", "0:poppy|1:blue_orchid|2:allium|3:houstonia|4:red_tulip|5:orange_tulip|6:white_tulip|7:pink_tulip|8:oxeye_daisy", "tile.flower2.poppy|tile.flower2.blueOrchid|tile.flower2.allium|tile.flower2.houstonia|tile.flower2.tulipRed|tile.flower2.tulipOrange|tile.flower2.tulipWhite|tile.flower2.tulipPink|tile.flower2.oxeyeDaisy|tile.flower2.poppy|tile.flower2.poppy|tile.flower2.poppy|tile.flower2.poppy|tile.flower2.poppy|tile.flower2.poppy|tile.flower2.poppy", "", 38, 38, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"brown_mushroom", "0:brown_mushroom", "tile.mushroom", "", 39, 39, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"red_mushroom", "0:red_mushroom", "tile.mushroom", "", 40, 40, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"gold_block", "0:gold_block", "tile.blockGold", "", 41, 41, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_block", "0:iron_block", "tile.blockIron", "", 42, 42, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_slab", "0:stone_slab|1:sandstone_slab|2:old_wood_slab|3:cobblestone_slab|4:brick_slab|5:stone_brick_slab|6:nether_brick_slab|7:quartz_slab", "tile.stoneSlab.stone|tile.stoneSlab.sand|tile.stoneSlab.wood|tile.stoneSlab.cobble|tile.stoneSlab.brick|tile.stoneSlab.smoothStoneBrick|tile.stoneSlab.netherBrick|tile.stoneSlab.quartz|tile.stoneSlab.stone|tile.stoneSlab.stone|tile.stoneSlab.stone|tile.stoneSlab.stone|tile.stoneSlab.stone|tile.stoneSlab.stone|tile.stoneSlab.stone|tile.stoneSlab.stone", "", 44, 44, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"brick_block", "0:brick_block", "tile.brick", "", 45, 45, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"tnt", "0:tnt", "tile.tnt", "", 46, 46, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"bookshelf", "0:bookshelf", "tile.bookshelf", "", 47, 47, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"mossy_cobblestone", "0:mossy_cobblestone", "tile.stoneMoss", "", 48, 48, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"obsidian", "0:obsidian", "tile.obsidian", "", 49, 49, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"torch", "0:torch", "tile.torch", "", 50, 50, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"mob_spawner", "0:mob_spawner", "tile.mobSpawner", "", 52, 52, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"oak_stairs", "0:oak_stairs", "tile.stairsWood", "", 53, 53, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"chest", "0:chest", "tile.chest", "", 54, 54, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"diamond_ore", "0:diamond_ore", "tile.oreDiamond", "", 56, 56, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"diamond_block", "0:diamond_block", "tile.blockDiamond", "", 57, 57, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"crafting_table", "0:crafting_table", "tile.workbench", "", 58, 58, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"farmland", "", "tile.farmland", "", 60, 60, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"furnace", "0:furnace", "tile.furnace", "", 61, 61, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"lit_furnace", "", "tile.furnace", "", 62, 62, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"ladder", "0:ladder", "tile.ladder", "", 65, 65, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"rail", "0:rail", "tile.rail", "", 66, 66, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_stairs", "0:stone_stairs", "tile.stairsStone", "", 67, 67, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"lever", "0:lever", "tile.lever", "", 69, 69, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_pressure_plate", "0:stone_pressure_plate", "tile.pressurePlateStone", "", 70, 70, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wooden_pressure_plate", "0:wooden_pressure_plate", "tile.pressurePlateWood", "", 72, 72, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"redstone_ore", "0:redstone_ore", "tile.oreRedstone", "", 73, 73, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"redstone_torch", "0:redstone_torch", "tile.notGate", "", 76, 76, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_button", "0:stone_button", "tile.button", "", 77, 77, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"snow_layer", "0:snow_layer", "tile.snow", "", 78, 78, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"ice", "0:ice", "tile.ice", "", 79, 79, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"snow", "0:snow", "tile.snow", "", 80, 80, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"cactus", "0:cactus", "tile.cactus", "", 81, 81, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"clay", "0:clay", "tile.clay", "", 82, 82, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"jukebox", "0:jukebox", "tile.jukebox", "", 84, 84, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"fence", "0:oak_fence", "tile.fence", "", 85, 85, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"pumpkin", "0:pumpkin", "tile.pumpkin", "", 86, 86, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"netherrack", "0:netherrack", "tile.hellrock", "", 87, 87, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"soul_sand", "0:soul_sand", "tile.hellsand", "", 88, 88, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"glowstone", "0:glowstone", "tile.lightgem", "", 89, 89, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"lit_pumpkin", "0:lit_pumpkin", "tile.litpumpkin", "", 91, 91, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stained_glass", "0:white_stained_glass|1:orange_stained_glass|2:magenta_stained_glass|3:light_blue_stained_glass|4:yellow_stained_glass|5:lime_stained_glass|6:pink_stained_glass|7:gray_stained_glass|8:silver_stained_glass|9:cyan_stained_glass|10:purple_stained_glass|11:blue_stained_glass|12:brown_stained_glass|13:green_stained_glass|14:red_stained_glass|15:black_stained_glass", "tile.stainedGlass.white|tile.stainedGlass.orange|tile.stainedGlass.magenta|tile.stainedGlass.lightBlue|tile.stainedGlass.yellow|tile.stainedGlass.lime|tile.stainedGlass.pink|tile.stainedGlass.gray|tile.stainedGlass.silver|tile.stainedGlass.cyan|tile.stainedGlass.purple|tile.stainedGlass.blue|tile.stainedGlass.brown|tile.stainedGlass.green|tile.stainedGlass.red|tile.stainedGlass.black", "", 95, 95, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"trapdoor", "0:trapdoor", "tile.trapdoor", "", 96, 96, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"monster_egg", "0:stone_monster_egg|1:cobblestone_monster_egg|2:stone_brick_monster_egg|3:mossy_brick_monster_egg|4:cracked_brick_monster_egg|5:chiseled_brick_monster_egg", "tile.monsterStoneEgg.stone|tile.monsterStoneEgg.cobble|tile.monsterStoneEgg.brick|tile.monsterStoneEgg.mossybrick|tile.monsterStoneEgg.crackedbrick|tile.monsterStoneEgg.chiseledbrick|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone|tile.monsterStoneEgg.stone", "", 97, 97, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stonebrick", "0:stonebrick|1:mossy_stonebrick|2:cracked_stonebrick|3:chiseled_stonebrick", "tile.stonebricksmooth.default|tile.stonebricksmooth.mossy|tile.stonebricksmooth.cracked|tile.stonebricksmooth.chiseled|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default|tile.stonebricksmooth.default", "", 98, 98, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"brown_mushroom_block", "0:brown_mushroom_block", "tile.mushroom", "", 99, 99, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"red_mushroom_block", "0:red_mushroom_block", "tile.mushroom", "", 100, 100, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_bars", "0:iron_bars", "tile.fenceIron", "", 101, 101, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"glass_pane", "0:glass_pane", "tile.thinGlass", "", 102, 102, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"melon_block", "0:melon_block", "tile.melon", "", 103, 103, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"vine", "0:vine", "tile.vine", "48B518", 106, 106, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"fence_gate", "0:oak_fence_gate", "tile.fenceGate", "", 107, 107, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"brick_stairs", "0:brick_stairs", "tile.stairsBrick", "", 108, 108, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_brick_stairs", "0:stone_brick_stairs", "tile.stairsStoneBrickSmooth", "", 109, 109, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"mycelium", "0:mycelium", "tile.mycel", "", 110, 110, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"waterlily", "0:waterlily", "tile.waterlily", "71C35C", 111, 111, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"nether_brick", "0:nether_brick", "tile.netherBrick", "", 112, 112, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"nether_brick_fence", "0:nether_brick_fence", "tile.netherFence", "", 113, 113, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"nether_brick_stairs", "0:nether_brick_stairs", "tile.stairsNetherBrick", "", 114, 114, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"enchanting_table", "0:enchanting_table", "tile.enchantmentTable", "", 116, 116, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"end_portal_frame", "0:end_portal_frame", "tile.endPortalFrame", "", 120, 120, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"end_stone", "0:end_stone", "tile.whiteStone", "", 121, 121, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"dragon_egg", "0:dragon_egg", "tile.dragonEgg", "", 122, 122, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"redstone_lamp", "0:redstone_lamp", "tile.redstoneLight", "", 123, 123, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wooden_slab", "0:oak_slab|1:spruce_slab|2:birch_slab|3:jungle_slab|4:acacia_slab|5:dark_oak_slab", "tile.woodSlab.oak|tile.woodSlab.spruce|tile.woodSlab.birch|tile.woodSlab.jungle|tile.woodSlab.acacia|tile.woodSlab.big_oak|tile.woodSlab.oak|tile.woodSlab.oak|tile.woodSlab.oak|tile.woodSlab.oak|tile.woodSlab.oak|tile.woodSlab.oak|tile.woodSlab.oak|tile.woodSlab.oak|tile.woodSlab.oak|tile.woodSlab.oak", "", 126, 126, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"sandstone_stairs", "0:sandstone_stairs", "tile.stairsSandStone", "", 128, 128, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"emerald_ore", "0:emerald_ore", "tile.oreEmerald", "", 129, 129, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"ender_chest", "0:ender_chest", "tile.enderChest", "", 130, 130, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"tripwire_hook", "0:tripwire_hook", "tile.tripWireSource", "", 131, 131, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"emerald_block", "0:emerald_block", "tile.blockEmerald", "", 133, 133, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"spruce_stairs", "0:spruce_stairs", "tile.stairsWoodSpruce", "", 134, 134, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"birch_stairs", "0:birch_stairs", "tile.stairsWoodBirch", "", 135, 135, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"jungle_stairs", "0:jungle_stairs", "tile.stairsWoodJungle", "", 136, 136, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"command_block", "0:command_block", "tile.commandBlock", "", 137, 137, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"beacon", "0:beacon", "tile.beacon", "", 138, 138, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"cobblestone_wall", "0:cobblestone_wall|1:mossy_cobblestone_wall", "tile.cobbleWall.normal|tile.cobbleWall.mossy|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal|tile.cobbleWall.normal", "", 139, 139, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wooden_button", "0:wooden_button", "tile.button", "", 143, 143, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"anvil", "0:anvil_intact|1:anvil_slightly_damaged|2:anvil_very_damaged", "tile.anvil.intact|tile.anvil.slightlyDamaged|tile.anvil.veryDamaged|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact|tile.anvil.intact", "", 145, 145, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"trapped_chest", "0:trapped_chest", "tile.chestTrap", "", 146, 146, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"light_weighted_pressure_plate", "0:light_weighted_pressure_plate", "tile.weightedPlate_light", "", 147, 147, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"heavy_weighted_pressure_plate", "0:heavy_weighted_pressure_plate", "tile.weightedPlate_heavy", "", 148, 148, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"daylight_detector", "0:daylight_detector", "tile.daylightDetector", "", 151, 151, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"redstone_block", "0:redstone_block", "tile.blockRedstone", "", 152, 152, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"quartz_ore", "0:quartz_ore", "tile.netherquartz", "", 153, 153, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"hopper", "0:hopper", "tile.hopper", "", 154, 154, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"quartz_block", "0:quartz_block|1:chiseled_quartz_block|2:quartz_column", "tile.quartzBlock.default|tile.quartzBlock.chiseled|tile.quartzBlock.lines|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default|tile.quartzBlock.default", "", 155, 155, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"quartz_stairs", "0:quartz_stairs", "tile.stairsQuartz", "", 156, 156, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"activator_rail", "0:activator_rail", "tile.activatorRail", "", 157, 157, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"dropper", "0:dropper", "tile.dropper", "", 158, 158, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stained_hardened_clay", "0:white_stained_hardened_clay|1:orange_stained_hardened_clay|2:magenta_stained_hardened_clay|3:light_blue_stained_hardened_clay|4:yellow_stained_hardened_clay|5:lime_stained_hardened_clay|6:pink_stained_hardened_clay|7:gray_stained_hardened_clay|8:silver_stained_hardened_clay|9:cyan_stained_hardened_clay|10:purple_stained_hardened_clay|11:blue_stained_hardened_clay|12:brown_stained_hardened_clay|13:green_stained_hardened_clay|14:red_stained_hardened_clay|15:black_stained_hardened_clay", "tile.clayHardenedStained.white|tile.clayHardenedStained.orange|tile.clayHardenedStained.magenta|tile.clayHardenedStained.lightBlue|tile.clayHardenedStained.yellow|tile.clayHardenedStained.lime|tile.clayHardenedStained.pink|tile.clayHardenedStained.gray|tile.clayHardenedStained.silver|tile.clayHardenedStained.cyan|tile.clayHardenedStained.purple|tile.clayHardenedStained.blue|tile.clayHardenedStained.brown|tile.clayHardenedStained.green|tile.clayHardenedStained.red|tile.clayHardenedStained.black", "", 159, 159, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stained_glass_pane", "0:white_stained_glass_pane|1:orange_stained_glass_pane|2:magenta_stained_glass_pane|3:light_blue_stained_glass_pane|4:yellow_stained_glass_pane|5:lime_stained_glass_pane|6:pink_stained_glass_pane|7:gray_stained_glass_pane|8:silver_stained_glass_pane|9:cyan_stained_glass_pane|10:purple_stained_glass_pane|11:blue_stained_glass_pane|12:brown_stained_glass_pane|13:green_stained_glass_pane|14:red_stained_glass_pane|15:black_stained_glass_pane", "tile.thinStainedGlass.white|tile.thinStainedGlass.orange|tile.thinStainedGlass.magenta|tile.thinStainedGlass.lightBlue|tile.thinStainedGlass.yellow|tile.thinStainedGlass.lime|tile.thinStainedGlass.pink|tile.thinStainedGlass.gray|tile.thinStainedGlass.silver|tile.thinStainedGlass.cyan|tile.thinStainedGlass.purple|tile.thinStainedGlass.blue|tile.thinStainedGlass.brown|tile.thinStainedGlass.green|tile.thinStainedGlass.red|tile.thinStainedGlass.black", "", 160, 160, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"leaves2", "0:acacia_leaves|1:dark_oak_leaves", "tile.leaves.acacia|tile.leaves.big_oak|tile.leaves.oak|tile.leaves.oak|tile.leaves.acacia|tile.leaves.big_oak|tile.leaves.oak|tile.leaves.oak|tile.leaves.acacia|tile.leaves.big_oak|tile.leaves.oak|tile.leaves.oak|tile.leaves.acacia|tile.leaves.big_oak|tile.leaves.oak|tile.leaves.oak", "48B518|48B518|FFFFFF|FFFFFF|48B518|48B518|FFFFFF|FFFFFF|48B518|48B518|FFFFFF|FFFFFF|48B518|48B518|FFFFFF|FFFFFF", 161, 161, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"log2", "0:acacia_log|1:dark_oak_log", "tile.log.acacia|tile.log.big_oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak|tile.log.oak", "", 162, 162, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"acacia_stairs", "0:acacia_stairs", "tile.stairsWoodAcacia", "", 163, 163, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"dark_oak_stairs", "0:dark_oak_stairs", "tile.stairsWoodDarkOak", "", 164, 164, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"slime", "0:slime", "tile.slime", "", 165, 165, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"barrier", "0:barrier", "tile.barrier", "", 166, 166, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_trapdoor", "0:iron_trapdoor", "tile.ironTrapdoor", "", 167, 167, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"prismarine", "0:prismarine|1:prismarine_bricks|2:dark_prismarine", "tile.prismarine.rough|tile.prismarine.bricks|tile.prismarine.dark|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough|tile.prismarine.rough", "", 168, 168, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"sea_lantern", "0:sea_lantern", "tile.seaLantern", "", 169, 169, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"hay_block", "0:hay_block", "tile.hayBlock", "", 170, 170, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"carpet", "0:white_carpet|1:orange_carpet|2:magenta_carpet|3:light_blue_carpet|4:yellow_carpet|5:lime_carpet|6:pink_carpet|7:gray_carpet|8:silver_carpet|9:cyan_carpet|10:purple_carpet|11:blue_carpet|12:brown_carpet|13:green_carpet|14:red_carpet|15:black_carpet", "tile.woolCarpet.white|tile.woolCarpet.orange|tile.woolCarpet.magenta|tile.woolCarpet.lightBlue|tile.woolCarpet.yellow|tile.woolCarpet.lime|tile.woolCarpet.pink|tile.woolCarpet.gray|tile.woolCarpet.silver|tile.woolCarpet.cyan|tile.woolCarpet.purple|tile.woolCarpet.blue|tile.woolCarpet.brown|tile.woolCarpet.green|tile.woolCarpet.red|tile.woolCarpet.black", "", 171, 171, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"hardened_clay", "0:hardened_clay", "tile.clayHardened", "", 172, 172, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"coal_block", "0:coal_block", "tile.blockCoal", "", 173, 173, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"packed_ice", "0:packed_ice", "tile.icePacked", "", 174, 174, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"double_plant", "0:sunflower|1:syringa|2:double_grass|3:double_fern|4:double_rose|5:paeonia", "tile.doublePlant.sunflower|tile.doublePlant.syringa|tile.doublePlant.grass|tile.doublePlant.fern|tile.doublePlant.rose|tile.doublePlant.paeonia|tile.doublePlant.sunflower|tile.doublePlant.sunflower|tile.doublePlant.sunflower|tile.doublePlant.sunflower|tile.doublePlant.sunflower|tile.doublePlant.sunflower|tile.doublePlant.sunflower|tile.doublePlant.sunflower|tile.doublePlant.sunflower|tile.doublePlant.sunflower", "FFFFFF|FFFFFF|010203|010203|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF|FFFFFF", 175, 175, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"red_sandstone", "0:red_sandstone|1:chiseled_red_sandstone|2:smooth_red_sandstone", "tile.redSandStone.default|tile.redSandStone.chiseled|tile.redSandStone.smooth|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default|tile.redSandStone.default", "", 179, 179, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"red_sandstone_stairs", "0:red_sandstone_stairs", "tile.stairsRedSandStone", "", 180, 180, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_slab2", "0:red_sandstone_slab", "tile.stoneSlab2.red_sandstone", "", 182, 182, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"spruce_fence_gate", "0:spruce_fence_gate", "tile.spruceFenceGate", "", 183, 183, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"birch_fence_gate", "0:birch_fence_gate", "tile.birchFenceGate", "", 184, 184, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"jungle_fence_gate", "0:jungle_fence_gate", "tile.jungleFenceGate", "", 185, 185, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"dark_oak_fence_gate", "0:dark_oak_fence_gate", "tile.darkOakFenceGate", "", 186, 186, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"acacia_fence_gate", "0:acacia_fence_gate", "tile.acaciaFenceGate", "", 187, 187, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"spruce_fence", "0:spruce_fence", "tile.spruceFence", "", 188, 188, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"birch_fence", "0:birch_fence", "tile.birchFence", "", 189, 189, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"jungle_fence", "0:jungle_fence", "tile.jungleFence", "", 190, 190, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"dark_oak_fence", "0:dark_oak_fence", "tile.darkOakFence", "", 191, 191, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"acacia_fence", "0:acacia_fence", "tile.acaciaFence", "", 192, 192, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_shovel", "0:iron_shovel", "item.shovelIron", "", 256, -1, 250, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_pickaxe", "0:iron_pickaxe", "item.pickaxeIron", "", 257, -1, 250, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_axe", "0:iron_axe", "item.hatchetIron", "", 258, -1, 250, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"flint_and_steel", "0:flint_and_steel", "item.flintAndSteel", "", 259, -1, 64, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"apple", "0:apple", "item.apple", "", 260, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"bow", "0:bow|1:bow_pulling_0|2:bow_pulling_1|3:bow_pulling_2", "item.bow", "", 261, -1, 384, 1, 0, 0, 0, R188_USE_BOW, 0, -1, -1, 72000},
+    {"arrow", "0:arrow", "item.arrow", "", 262, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"coal", "0:coal|1:charcoal", "item.coal|item.charcoal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal|item.coal", "", 263, -1, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"diamond", "0:diamond", "item.diamond", "", 264, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_ingot", "0:iron_ingot", "item.ingotIron", "", 265, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"gold_ingot", "0:gold_ingot", "item.ingotGold", "", 266, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_sword", "0:iron_sword", "item.swordIron", "", 267, -1, 250, 1, 0, 1, 0, R188_USE_BLOCK, 0, -1, -1, 72000},
+    {"wooden_sword", "0:wooden_sword", "item.swordWood", "", 268, -1, 59, 1, 0, 1, 0, R188_USE_BLOCK, 0, -1, -1, 72000},
+    {"wooden_shovel", "0:wooden_shovel", "item.shovelWood", "", 269, -1, 59, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wooden_pickaxe", "0:wooden_pickaxe", "item.pickaxeWood", "", 270, -1, 59, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wooden_axe", "0:wooden_axe", "item.hatchetWood", "", 271, -1, 59, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_sword", "0:stone_sword", "item.swordStone", "", 272, -1, 131, 1, 0, 1, 0, R188_USE_BLOCK, 0, -1, -1, 72000},
+    {"stone_shovel", "0:stone_shovel", "item.shovelStone", "", 273, -1, 131, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_pickaxe", "0:stone_pickaxe", "item.pickaxeStone", "", 274, -1, 131, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_axe", "0:stone_axe", "item.hatchetStone", "", 275, -1, 131, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"diamond_sword", "0:diamond_sword", "item.swordDiamond", "", 276, -1, 1561, 1, 0, 1, 0, R188_USE_BLOCK, 0, -1, -1, 72000},
+    {"diamond_shovel", "0:diamond_shovel", "item.shovelDiamond", "", 277, -1, 1561, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"diamond_pickaxe", "0:diamond_pickaxe", "item.pickaxeDiamond", "", 278, -1, 1561, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"diamond_axe", "0:diamond_axe", "item.hatchetDiamond", "", 279, -1, 1561, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stick", "0:stick", "item.stick", "", 280, -1, 0, 64, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"bowl", "0:bowl", "item.bowl", "", 281, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"mushroom_stew", "0:mushroom_stew", "item.mushroomStew", "", 282, -1, 0, 1, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"golden_sword", "0:golden_sword", "item.swordGold", "", 283, -1, 32, 1, 0, 1, 0, R188_USE_BLOCK, 0, -1, -1, 72000},
+    {"golden_shovel", "0:golden_shovel", "item.shovelGold", "", 284, -1, 32, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"golden_pickaxe", "0:golden_pickaxe", "item.pickaxeGold", "", 285, -1, 32, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"golden_axe", "0:golden_axe", "item.hatchetGold", "", 286, -1, 32, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"string", "0:string", "item.string", "", 287, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"feather", "0:feather", "item.feather", "", 288, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"gunpowder", "0:gunpowder", "item.sulphur", "", 289, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wooden_hoe", "0:wooden_hoe", "item.hoeWood", "", 290, -1, 59, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"stone_hoe", "0:stone_hoe", "item.hoeStone", "", 291, -1, 131, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_hoe", "0:iron_hoe", "item.hoeIron", "", 292, -1, 250, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"diamond_hoe", "0:diamond_hoe", "item.hoeDiamond", "", 293, -1, 1561, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"golden_hoe", "0:golden_hoe", "item.hoeGold", "", 294, -1, 32, 1, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wheat_seeds", "0:wheat_seeds", "item.seeds", "", 295, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wheat", "0:wheat", "item.wheat", "", 296, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"bread", "0:bread", "item.bread", "", 297, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"leather_helmet", "0:leather_helmet", "item.helmetCloth", "A06540", 298, -1, 55, 1, 0, 0, 0, R188_USE_NONE, 0, 0, 0, 0},
+    {"leather_chestplate", "0:leather_chestplate", "item.chestplateCloth", "A06540", 299, -1, 80, 1, 0, 0, 0, R188_USE_NONE, 0, 1, 0, 0},
+    {"leather_leggings", "0:leather_leggings", "item.leggingsCloth", "A06540", 300, -1, 75, 1, 0, 0, 0, R188_USE_NONE, 0, 2, 0, 0},
+    {"leather_boots", "0:leather_boots", "item.bootsCloth", "A06540", 301, -1, 65, 1, 0, 0, 0, R188_USE_NONE, 0, 3, 0, 0},
+    {"chainmail_helmet", "0:chainmail_helmet", "item.helmetChain", "", 302, -1, 165, 1, 0, 0, 0, R188_USE_NONE, 0, 0, 1, 0},
+    {"chainmail_chestplate", "0:chainmail_chestplate", "item.chestplateChain", "", 303, -1, 240, 1, 0, 0, 0, R188_USE_NONE, 0, 1, 1, 0},
+    {"chainmail_leggings", "0:chainmail_leggings", "item.leggingsChain", "", 304, -1, 225, 1, 0, 0, 0, R188_USE_NONE, 0, 2, 1, 0},
+    {"chainmail_boots", "0:chainmail_boots", "item.bootsChain", "", 305, -1, 195, 1, 0, 0, 0, R188_USE_NONE, 0, 3, 1, 0},
+    {"iron_helmet", "0:iron_helmet", "item.helmetIron", "", 306, -1, 165, 1, 0, 0, 0, R188_USE_NONE, 0, 0, 2, 0},
+    {"iron_chestplate", "0:iron_chestplate", "item.chestplateIron", "", 307, -1, 240, 1, 0, 0, 0, R188_USE_NONE, 0, 1, 2, 0},
+    {"iron_leggings", "0:iron_leggings", "item.leggingsIron", "", 308, -1, 225, 1, 0, 0, 0, R188_USE_NONE, 0, 2, 2, 0},
+    {"iron_boots", "0:iron_boots", "item.bootsIron", "", 309, -1, 195, 1, 0, 0, 0, R188_USE_NONE, 0, 3, 2, 0},
+    {"diamond_helmet", "0:diamond_helmet", "item.helmetDiamond", "", 310, -1, 363, 1, 0, 0, 0, R188_USE_NONE, 0, 0, 4, 0},
+    {"diamond_chestplate", "0:diamond_chestplate", "item.chestplateDiamond", "", 311, -1, 528, 1, 0, 0, 0, R188_USE_NONE, 0, 1, 4, 0},
+    {"diamond_leggings", "0:diamond_leggings", "item.leggingsDiamond", "", 312, -1, 495, 1, 0, 0, 0, R188_USE_NONE, 0, 2, 4, 0},
+    {"diamond_boots", "0:diamond_boots", "item.bootsDiamond", "", 313, -1, 429, 1, 0, 0, 0, R188_USE_NONE, 0, 3, 4, 0},
+    {"golden_helmet", "0:golden_helmet", "item.helmetGold", "", 314, -1, 77, 1, 0, 0, 0, R188_USE_NONE, 0, 0, 3, 0},
+    {"golden_chestplate", "0:golden_chestplate", "item.chestplateGold", "", 315, -1, 112, 1, 0, 0, 0, R188_USE_NONE, 0, 1, 3, 0},
+    {"golden_leggings", "0:golden_leggings", "item.leggingsGold", "", 316, -1, 105, 1, 0, 0, 0, R188_USE_NONE, 0, 2, 3, 0},
+    {"golden_boots", "0:golden_boots", "item.bootsGold", "", 317, -1, 91, 1, 0, 0, 0, R188_USE_NONE, 0, 3, 3, 0},
+    {"flint", "0:flint", "item.flint", "", 318, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"porkchop", "0:porkchop", "item.porkchopRaw", "", 319, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"cooked_porkchop", "0:cooked_porkchop", "item.porkchopCooked", "", 320, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"painting", "0:painting", "item.painting", "", 321, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"golden_apple", "0:golden_apple|1:golden_apple", "item.appleGold", "", 322, -1, 0, 64, 1, 0, 0, R188_USE_EAT, 2, -1, -1, 32},
+    {"sign", "0:sign", "item.sign", "", 323, -1, 0, 16, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"wooden_door", "0:oak_door", "item.doorOak", "", 324, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"bucket", "0:bucket", "item.bucket", "", 325, -1, 0, 16, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"water_bucket", "0:water_bucket", "item.bucketWater", "", 326, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"lava_bucket", "0:lava_bucket", "item.bucketLava", "", 327, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"minecart", "0:minecart", "item.minecart", "", 328, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"saddle", "0:saddle", "item.saddle", "", 329, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_door", "0:iron_door", "item.doorIron", "", 330, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"redstone", "0:redstone", "item.redstone", "", 331, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"snowball", "0:snowball", "item.snowball", "", 332, -1, 0, 16, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"boat", "0:boat", "item.boat", "", 333, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"leather", "0:leather", "item.leather", "", 334, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"milk_bucket", "0:milk_bucket", "item.milk", "", 335, -1, 0, 1, 0, 0, 0, R188_USE_DRINK, 0, -1, -1, 32},
+    {"brick", "0:brick", "item.brick", "", 336, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"clay_ball", "0:clay_ball", "item.clay", "", 337, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"reeds", "0:reeds", "item.reeds", "", 338, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"paper", "0:paper", "item.paper", "", 339, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"book", "0:book", "item.book", "", 340, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"slime_ball", "0:slime_ball", "item.slimeball", "", 341, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"chest_minecart", "0:chest_minecart", "item.minecartChest", "", 342, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"furnace_minecart", "0:furnace_minecart", "item.minecartFurnace", "", 343, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"egg", "0:egg", "item.egg", "", 344, -1, 0, 16, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"compass", "0:compass", "item.compass", "", 345, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"fishing_rod", "0:fishing_rod|1:fishing_rod_cast", "item.fishingRod", "", 346, -1, 64, 1, 0, 1, 1, R188_USE_NONE, 0, -1, -1, 0},
+    {"clock", "0:clock", "item.clock", "", 347, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"glowstone_dust", "0:glowstone_dust", "item.yellowDust", "", 348, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"fish", "0:cod|1:salmon|2:clownfish|3:pufferfish", "item.fish.cod.raw|item.fish.salmon.raw|item.fish.clownfish.raw|item.fish.pufferfish.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw|item.fish.cod.raw", "", 349, -1, 0, 64, 1, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"cooked_fish", "0:cooked_cod|1:cooked_salmon", "item.fish.cod.cooked|item.fish.salmon.cooked|item.fish.clownfish.raw|item.fish.pufferfish.raw|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked|item.fish.cod.cooked", "", 350, -1, 0, 64, 1, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"dye", "0:dye_black|1:dye_red|2:dye_green|3:dye_brown|4:dye_blue|5:dye_purple|6:dye_cyan|7:dye_silver|8:dye_gray|9:dye_pink|10:dye_lime|11:dye_yellow|12:dye_light_blue|13:dye_magenta|14:dye_orange|15:dye_white", "item.dyePowder.black|item.dyePowder.red|item.dyePowder.green|item.dyePowder.brown|item.dyePowder.blue|item.dyePowder.purple|item.dyePowder.cyan|item.dyePowder.silver|item.dyePowder.gray|item.dyePowder.pink|item.dyePowder.lime|item.dyePowder.yellow|item.dyePowder.lightBlue|item.dyePowder.magenta|item.dyePowder.orange|item.dyePowder.white", "", 351, -1, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"bone", "0:bone", "item.bone", "", 352, -1, 0, 64, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"sugar", "0:sugar", "item.sugar", "", 353, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"cake", "0:cake", "item.cake", "", 354, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"bed", "0:bed", "item.bed", "", 355, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"repeater", "0:repeater", "item.diode", "", 356, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"cookie", "0:cookie", "item.cookie", "", 357, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"filled_map", "0:filled_map", "item.map", "", 358, -1, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"shears", "0:shears", "item.shears", "", 359, -1, 238, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"melon", "0:melon", "item.melon", "", 360, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"pumpkin_seeds", "0:pumpkin_seeds", "item.seeds_pumpkin", "", 361, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"melon_seeds", "0:melon_seeds", "item.seeds_melon", "", 362, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"beef", "0:beef", "item.beefRaw", "", 363, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"cooked_beef", "0:cooked_beef", "item.beefCooked", "", 364, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"chicken", "0:chicken", "item.chickenRaw", "", 365, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"cooked_chicken", "0:cooked_chicken", "item.chickenCooked", "", 366, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"rotten_flesh", "0:rotten_flesh", "item.rottenFlesh", "", 367, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"ender_pearl", "0:ender_pearl", "item.enderPearl", "", 368, -1, 0, 16, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"blaze_rod", "0:blaze_rod", "item.blazeRod", "", 369, -1, 0, 64, 0, 1, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"ghast_tear", "0:ghast_tear", "item.ghastTear", "", 370, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"gold_nugget", "0:gold_nugget", "item.goldNugget", "", 371, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"nether_wart", "0:nether_wart", "item.netherStalkSeeds", "", 372, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"potion", "0:bottle_drinkable|16384:bottle_splash", "item.potion", "385DC6|CD5CAB|7CAFC6|E49A3A|4E9331|F82423|1F1FA1|385DC6|484D48|932423|5A6C81|22FF4C|430A09|2E5299|7F8392|385DC6", 373, -1, 0, 1, 1, 0, 0, R188_USE_DRINK, 0, -1, -1, 32},
+    {"glass_bottle", "0:glass_bottle", "item.glassBottle", "", 374, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"spider_eye", "0:spider_eye", "item.spiderEye", "", 375, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"fermented_spider_eye", "0:fermented_spider_eye", "item.fermentedSpiderEye", "", 376, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"blaze_powder", "0:blaze_powder", "item.blazePowder", "", 377, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"magma_cream", "0:magma_cream", "item.magmaCream", "", 378, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"brewing_stand", "0:brewing_stand", "item.brewingStand", "", 379, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"cauldron", "0:cauldron", "item.cauldron", "", 380, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"ender_eye", "0:ender_eye", "item.eyeOfEnder", "", 381, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"speckled_melon", "0:speckled_melon", "item.speckledMelon", "", 382, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"spawn_egg", "0:spawn_egg", "item.monsterPlacer", "", 383, -1, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"experience_bottle", "0:experience_bottle", "item.expBottle", "", 384, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"fire_charge", "0:fire_charge", "item.fireball", "", 385, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"writable_book", "0:writable_book", "item.writingBook", "", 386, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"written_book", "0:written_book", "item.writtenBook", "", 387, -1, 0, 16, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"emerald", "0:emerald", "item.emerald", "", 388, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"item_frame", "0:item_frame", "item.frame", "", 389, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"flower_pot", "0:flower_pot", "item.flowerPot", "", 390, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"carrot", "0:carrot", "item.carrots", "", 391, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"potato", "0:potato", "item.potato", "", 392, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"baked_potato", "0:baked_potato", "item.potatoBaked", "", 393, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"poisonous_potato", "0:poisonous_potato", "item.potatoPoisonous", "", 394, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"map", "0:map", "item.emptyMap", "", 395, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"golden_carrot", "0:golden_carrot", "item.carrotGolden", "", 396, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"skull", "0:skull_skeleton|1:skull_wither|2:skull_zombie|3:skull_char|4:skull_creeper", "item.skull.skeleton|item.skull.wither|item.skull.zombie|item.skull.char|item.skull.creeper|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton|item.skull.skeleton", "", 397, -1, 0, 64, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"carrot_on_a_stick", "0:carrot_on_a_stick", "item.carrotOnAStick", "", 398, -1, 25, 1, 0, 1, 1, R188_USE_NONE, 0, -1, -1, 0},
+    {"nether_star", "0:nether_star", "item.netherStar", "", 399, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"pumpkin_pie", "0:pumpkin_pie", "item.pumpkinPie", "", 400, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"fireworks", "0:fireworks", "item.fireworks", "", 401, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"firework_charge", "0:firework_charge", "item.fireworksCharge", "", 402, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"enchanted_book", "0:enchanted_book", "item.enchantedBook", "", 403, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"comparator", "0:comparator", "item.comparator", "", 404, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"netherbrick", "0:netherbrick", "item.netherbrick", "", 405, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"quartz", "0:quartz", "item.netherquartz", "", 406, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"tnt_minecart", "0:tnt_minecart", "item.minecartTnt", "", 407, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"hopper_minecart", "0:hopper_minecart", "item.minecartHopper", "", 408, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"prismarine_shard", "0:prismarine_shard", "item.prismarineShard", "", 409, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"prismarine_crystals", "0:prismarine_crystals", "item.prismarineCrystals", "", 410, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"rabbit", "0:rabbit", "item.rabbitRaw", "", 411, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"cooked_rabbit", "0:cooked_rabbit", "item.rabbitCooked", "", 412, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"rabbit_stew", "0:rabbit_stew", "item.rabbitStew", "", 413, -1, 0, 1, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"rabbit_foot", "0:rabbit_foot", "item.rabbitFoot", "", 414, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"rabbit_hide", "0:rabbit_hide", "item.rabbitHide", "", 415, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"armor_stand", "0:armor_stand", "item.armorStand", "", 416, -1, 0, 16, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"iron_horse_armor", "0:iron_horse_armor", "item.horsearmormetal", "", 417, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"golden_horse_armor", "0:golden_horse_armor", "item.horsearmorgold", "", 418, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"diamond_horse_armor", "0:diamond_horse_armor", "item.horsearmordiamond", "", 419, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"lead", "0:lead", "item.leash", "", 420, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"name_tag", "0:name_tag", "item.nameTag", "", 421, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"command_block_minecart", "0:command_block_minecart", "item.minecartCommandBlock", "", 422, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"mutton", "0:mutton", "item.muttonRaw", "", 423, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"cooked_mutton", "0:cooked_mutton", "item.muttonCooked", "", 424, -1, 0, 64, 0, 0, 0, R188_USE_EAT, 0, -1, -1, 32},
+    {"banner", "0:banner", "tile.banner", "", 425, 176, 0, 16, 1, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"spruce_door", "0:spruce_door", "item.doorSpruce", "", 427, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"birch_door", "0:birch_door", "item.doorBirch", "", 428, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"jungle_door", "0:jungle_door", "item.doorJungle", "", 429, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"acacia_door", "0:acacia_door", "item.doorAcacia", "", 430, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"dark_oak_door", "0:dark_oak_door", "item.doorDarkOak", "", 431, -1, 0, 64, 0, 0, 0, R188_USE_NONE, 0, -1, -1, 0},
+    {"record_13", "0:record_13", "item.record", "", 2256, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_cat", "0:record_cat", "item.record", "", 2257, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_blocks", "0:record_blocks", "item.record", "", 2258, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_chirp", "0:record_chirp", "item.record", "", 2259, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_far", "0:record_far", "item.record", "", 2260, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_mall", "0:record_mall", "item.record", "", 2261, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_mellohi", "0:record_mellohi", "item.record", "", 2262, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_stal", "0:record_stal", "item.record", "", 2263, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_strad", "0:record_strad", "item.record", "", 2264, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_ward", "0:record_ward", "item.record", "", 2265, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_11", "0:record_11", "item.record", "", 2266, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+    {"record_wait", "0:record_wait", "item.record", "", 2267, -1, 0, 1, 0, 0, 0, R188_USE_NONE, 2, -1, -1, 0},
+};
+
+/* net.minecraft.client.model: parent is an index inside the model, -1 for a part drawn by itself. */
+typedef struct { int16_t tu, tv; float x, y, z; int16_t w, h, d; float grow; uint8_t mirror; } R188Box;
+typedef struct { const char *name; int8_t parent; int16_t tw, th; float at[3], rot[3]; uint8_t show; int16_t box, nbox; } R188Part;
+typedef struct { const char *name; int16_t part, nparts; } R188Skeleton;
+static const R188Box R188_MODEL_BOXES[] = {
+    {48, 48, -1.0f, -2.0f, -2.0f, 4, 12, 4, 0.25f, 0},
+    {40, 32, -3.0f, -2.0f, -2.0f, 4, 12, 4, 0.25f, 0},
+    {0, 48, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.25f, 0},
+    {0, 32, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.25f, 0},
+    {16, 32, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.25f, 0},
+    {0, 0, -5.0f, 0.0f, -1.0f, 10, 16, 1, 0.0f, 0},
+    {24, 0, -3.0f, -6.0f, -1.0f, 6, 6, 1, 0.0f, 0},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.0f, 0},
+    {40, 16, -3.0f, -2.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {32, 48, -1.0f, -2.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {16, 48, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {48, 48, -1.0f, -2.0f, -2.0f, 3, 12, 4, 0.25f, 0},
+    {40, 32, -2.0f, -2.0f, -2.0f, 3, 12, 4, 0.25f, 0},
+    {0, 48, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.25f, 0},
+    {0, 32, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.25f, 0},
+    {16, 32, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.25f, 0},
+    {0, 0, -5.0f, 0.0f, -1.0f, 10, 16, 1, 0.0f, 0},
+    {24, 0, -3.0f, -6.0f, -1.0f, 6, 6, 1, 0.0f, 0},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.0f, 0},
+    {40, 16, -2.0f, -2.0f, -2.0f, 3, 12, 4, 0.0f, 0},
+    {32, 48, -1.0f, -2.0f, -2.0f, 3, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {16, 48, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 1.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 1.5f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 1.0f, 0},
+    {40, 16, -3.0f, -2.0f, -2.0f, 4, 12, 4, 1.0f, 0},
+    {40, 16, -1.0f, -2.0f, -2.0f, 4, 12, 4, 1.0f, 1},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 1.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 1.0f, 1},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 1.0f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.5f, 0},
+    {40, 16, -3.0f, -2.0f, -2.0f, 4, 12, 4, 0.5f, 0},
+    {40, 16, -1.0f, -2.0f, -2.0f, 4, 12, 4, 0.5f, 1},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.5f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.5f, 1},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.0f, 0},
+    {40, 16, -3.0f, -2.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {40, 16, -1.0f, -2.0f, -2.0f, 4, 12, 4, 0.0f, 1},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 1},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 1.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 1.5f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 1.0f, 0},
+    {40, 16, -3.0f, -2.0f, -2.0f, 4, 12, 4, 1.0f, 0},
+    {40, 16, -1.0f, -2.0f, -2.0f, 4, 12, 4, 1.0f, 1},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 1.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 1.0f, 1},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 1.0f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.5f, 0},
+    {40, 16, -3.0f, -2.0f, -2.0f, 4, 12, 4, 0.5f, 0},
+    {40, 16, -1.0f, -2.0f, -2.0f, 4, 12, 4, 0.5f, 1},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.5f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.5f, 1},
+    {0, 32, -4.0f, -10.0f, -4.0f, 8, 10, 8, 0.0f, 0},
+    {24, 32, -1.0f, -3.0f, -6.0f, 2, 4, 2, 0.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.0f, 0},
+    {40, 16, -3.0f, -2.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {40, 16, -1.0f, -2.0f, -2.0f, 4, 12, 4, 0.0f, 1},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 1},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.0f, 0},
+    {40, 16, -1.0f, -2.0f, -1.0f, 2, 12, 2, 0.0f, 0},
+    {40, 16, -1.0f, -2.0f, -1.0f, 2, 12, 2, 0.0f, 1},
+    {0, 16, -1.0f, 0.0f, -1.0f, 2, 12, 2, 0.0f, 0},
+    {0, 16, -1.0f, 0.0f, -1.0f, 2, 12, 2, 0.0f, 1},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {16, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.0f, 0},
+    {32, 4, -4.0f, -4.0f, -8.0f, 8, 8, 8, 0.0f, 0},
+    {0, 0, -3.0f, -3.0f, -3.0f, 6, 6, 6, 0.0f, 0},
+    {0, 12, -5.0f, -4.0f, -6.0f, 10, 8, 12, 0.0f, 0},
+    {18, 0, -15.0f, -1.0f, -1.0f, 16, 2, 2, 0.0f, 0},
+    {18, 0, -1.0f, -1.0f, -1.0f, 16, 2, 2, 0.0f, 0},
+    {18, 0, -15.0f, -1.0f, -1.0f, 16, 2, 2, 0.0f, 0},
+    {18, 0, -1.0f, -1.0f, -1.0f, 16, 2, 2, 0.0f, 0},
+    {18, 0, -15.0f, -1.0f, -1.0f, 16, 2, 2, 0.0f, 0},
+    {18, 0, -1.0f, -1.0f, -1.0f, 16, 2, 2, 0.0f, 0},
+    {18, 0, -15.0f, -1.0f, -1.0f, 16, 2, 2, 0.0f, 0},
+    {18, 0, -1.0f, -1.0f, -1.0f, 16, 2, 2, 0.0f, 0},
+    {0, 0, -4.0f, -4.0f, -8.0f, 8, 8, 8, 0.0f, 0},
+    {16, 16, -2.0f, 0.0f, -9.0f, 4, 3, 1, 0.0f, 0},
+    {28, 8, -5.0f, -10.0f, -7.0f, 10, 16, 8, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.0f, 0},
+    {0, 0, -4.0f, -4.0f, -6.0f, 8, 8, 6, 0.0f, 0},
+    {22, 0, -5.0f, -5.0f, -4.0f, 1, 3, 1, 0.0f, 0},
+    {22, 0, 4.0f, -5.0f, -4.0f, 1, 3, 1, 0.0f, 0},
+    {18, 4, -6.0f, -10.0f, -7.0f, 12, 18, 10, 0.0f, 0},
+    {52, 0, -2.0f, 2.0f, -8.0f, 4, 6, 1, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 0, -3.0f, -4.0f, -6.0f, 6, 6, 8, 0.0f, 0},
+    {28, 8, -4.0f, -10.0f, -7.0f, 8, 16, 6, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 0, -3.0f, -4.0f, -4.0f, 6, 6, 6, 0.6f, 0},
+    {28, 8, -4.0f, -10.0f, -7.0f, 8, 16, 6, 1.75f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.5f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.5f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.5f, 0},
+    {0, 16, -2.0f, 0.0f, -2.0f, 4, 6, 4, 0.5f, 0},
+    {0, 0, -2.0f, -6.0f, -2.0f, 4, 6, 3, 0.0f, 0},
+    {0, 9, -3.0f, -4.0f, -3.0f, 6, 8, 6, 0.0f, 0},
+    {26, 0, -1.0f, 0.0f, -3.0f, 3, 5, 3, 0.0f, 0},
+    {26, 0, -1.0f, 0.0f, -3.0f, 3, 5, 3, 0.0f, 0},
+    {24, 13, 0.0f, 0.0f, -3.0f, 1, 4, 6, 0.0f, 0},
+    {24, 13, -1.0f, 0.0f, -3.0f, 1, 4, 6, 0.0f, 0},
+    {14, 0, -2.0f, -4.0f, -4.0f, 4, 2, 2, 0.0f, 0},
+    {14, 4, -1.0f, -2.0f, -3.0f, 2, 2, 2, 0.0f, 0},
+    {0, 0, -4.0f, -10.0f, -4.0f, 8, 10, 8, 0.0f, 0},
+    {24, 0, -1.0f, -1.0f, -6.0f, 2, 4, 2, 0.0f, 0},
+    {16, 20, -4.0f, 0.0f, -3.0f, 8, 12, 6, 0.0f, 0},
+    {0, 38, -4.0f, 0.0f, -3.0f, 8, 18, 6, 0.5f, 0},
+    {44, 22, -8.0f, -2.0f, -2.0f, 4, 8, 4, 0.0f, 0},
+    {44, 22, 4.0f, -2.0f, -2.0f, 4, 8, 4, 0.0f, 0},
+    {40, 38, -4.0f, 2.0f, -2.0f, 8, 4, 4, 0.0f, 0},
+    {0, 22, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 22, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 1},
+    {0, 0, -4.0f, -10.0f, -4.0f, 8, 10, 8, 0.0f, 0},
+    {24, 0, -1.0f, -1.0f, -6.0f, 2, 4, 2, 0.0f, 0},
+    {0, 0, 0.0f, 3.0f, -6.75f, 1, 1, 1, -0.25f, 0},
+    {0, 64, 0.0f, 0.0f, 0.0f, 10, 2, 10, 0.0f, 0},
+    {0, 76, 0.0f, 0.0f, 0.0f, 7, 4, 7, 0.0f, 0},
+    {0, 87, 0.0f, 0.0f, 0.0f, 4, 4, 4, 0.0f, 0},
+    {0, 95, 0.0f, 0.0f, 0.0f, 1, 2, 1, 0.25f, 0},
+    {16, 20, -4.0f, 0.0f, -3.0f, 8, 12, 6, 0.0f, 0},
+    {0, 38, -4.0f, 0.0f, -3.0f, 8, 18, 6, 0.5f, 0},
+    {44, 22, -8.0f, -2.0f, -2.0f, 4, 8, 4, 0.0f, 0},
+    {44, 22, 4.0f, -2.0f, -2.0f, 4, 8, 4, 0.0f, 0},
+    {40, 38, -4.0f, 2.0f, -2.0f, 8, 4, 4, 0.0f, 0},
+    {0, 22, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 0},
+    {0, 22, -2.0f, 0.0f, -2.0f, 4, 12, 4, 0.0f, 1},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {0, 16, -4.0f, -8.0f, -4.0f, 8, 8, 8, -0.5f, 0},
+    {32, 16, -4.0f, 0.0f, -2.0f, 8, 12, 4, 0.0f, 0},
+    {56, 0, -1.0f, -2.0f, -1.0f, 2, 30, 2, 0.0f, 0},
+    {56, 0, -1.0f, -2.0f, -1.0f, 2, 30, 2, 0.0f, 1},
+    {56, 0, -1.0f, 0.0f, -1.0f, 2, 30, 2, 0.0f, 0},
+    {56, 0, -1.0f, 0.0f, -1.0f, 2, 30, 2, 0.0f, 1},
+    {0, 16, -3.0f, 17.0f, -3.0f, 6, 6, 6, 0.0f, 0},
+    {32, 0, -3.25f, 18.0f, -3.5f, 2, 2, 2, 0.0f, 0},
+    {32, 4, 1.25f, 18.0f, -3.5f, 2, 2, 2, 0.0f, 0},
+    {32, 8, 0.0f, 21.0f, -3.5f, 1, 1, 1, 0.0f, 0},
+    {0, 0, -4.0f, 16.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {0, 0, -4.0f, 16.0f, -4.0f, 8, 1, 8, 0.0f, 0},
+    {0, 1, -4.0f, 17.0f, -4.0f, 8, 1, 8, 0.0f, 0},
+    {24, 10, -4.0f, 18.0f, -4.0f, 8, 1, 8, 0.0f, 0},
+    {24, 19, -4.0f, 19.0f, -4.0f, 8, 1, 8, 0.0f, 0},
+    {0, 4, -4.0f, 20.0f, -4.0f, 8, 1, 8, 0.0f, 0},
+    {0, 5, -4.0f, 21.0f, -4.0f, 8, 1, 8, 0.0f, 0},
+    {0, 6, -4.0f, 22.0f, -4.0f, 8, 1, 8, 0.0f, 0},
+    {0, 7, -4.0f, 23.0f, -4.0f, 8, 1, 8, 0.0f, 0},
+    {0, 16, -2.0f, 18.0f, -2.0f, 4, 4, 4, 0.0f, 0},
+    {0, 0, -8.0f, -8.0f, -8.0f, 16, 16, 16, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 8, 2, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 13, 2, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 11, 2, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 11, 2, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 10, 2, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 12, 2, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, 0.0f, -1.0f, 2, 12, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 16, 0.0f, 0.0f, 0.0f, 2, 8, 2, 0.0f, 0},
+    {0, 0, -4.0f, -4.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {0, 0, -6.0f, -8.0f, -6.0f, 12, 16, 12, 0.0f, 0},
+    {48, 0, -1.0f, 0.0f, -1.0f, 2, 18, 2, 0.0f, 0},
+    {48, 0, -1.0f, 0.0f, -1.0f, 2, 18, 2, 0.0f, 0},
+    {48, 0, -1.0f, 0.0f, -1.0f, 2, 18, 2, 0.0f, 0},
+    {48, 0, -1.0f, 0.0f, -1.0f, 2, 18, 2, 0.0f, 0},
+    {48, 0, -1.0f, 0.0f, -1.0f, 2, 18, 2, 0.0f, 0},
+    {48, 0, -1.0f, 0.0f, -1.0f, 2, 18, 2, 0.0f, 0},
+    {48, 0, -1.0f, 0.0f, -1.0f, 2, 18, 2, 0.0f, 0},
+    {48, 0, -1.0f, 0.0f, -1.0f, 2, 18, 2, 0.0f, 0},
+    {0, 0, -3.0f, -3.0f, -2.0f, 6, 6, 4, 0.0f, 0},
+    {16, 14, -3.0f, -5.0f, 0.0f, 2, 2, 1, 0.0f, 0},
+    {16, 14, 1.0f, -5.0f, 0.0f, 2, 2, 1, 0.0f, 0},
+    {0, 10, -1.5f, 0.0f, -5.0f, 3, 3, 4, 0.0f, 0},
+    {18, 14, -4.0f, -2.0f, -3.0f, 6, 9, 6, 0.0f, 0},
+    {0, 18, -1.0f, 0.0f, -1.0f, 2, 8, 2, 0.0f, 0},
+    {0, 18, -1.0f, 0.0f, -1.0f, 2, 8, 2, 0.0f, 0},
+    {0, 18, -1.0f, 0.0f, -1.0f, 2, 8, 2, 0.0f, 0},
+    {0, 18, -1.0f, 0.0f, -1.0f, 2, 8, 2, 0.0f, 0},
+    {9, 18, -1.0f, 0.0f, -1.0f, 2, 8, 2, 0.0f, 0},
+    {21, 0, -4.0f, -3.0f, -3.0f, 8, 6, 7, 0.0f, 0},
+    {8, 13, -1.0f, 0.0f, 1.0f, 2, 6, 2, 0.0f, 0},
+    {8, 13, -1.0f, 0.0f, 1.0f, 2, 6, 2, 0.0f, 0},
+    {40, 0, -1.0f, 0.0f, 0.0f, 2, 10, 2, 0.0f, 0},
+    {40, 0, -1.0f, 0.0f, 0.0f, 2, 10, 2, 0.0f, 0},
+    {0, 15, -0.5f, 0.0f, 0.0f, 1, 8, 1, 0.0f, 0},
+    {4, 15, -0.5f, 0.0f, 0.0f, 1, 8, 1, 0.0f, 0},
+    {0, 0, -2.5f, -2.0f, -3.0f, 5, 4, 5, 0.0f, 0},
+    {0, 24, -1.5f, 0.0f, -4.0f, 3, 2, 2, 0.0f, 0},
+    {0, 10, -2.0f, -3.0f, 0.0f, 1, 1, 2, 0.0f, 0},
+    {6, 10, 1.0f, -3.0f, 0.0f, 1, 1, 2, 0.0f, 0},
+    {20, 0, -2.0f, 3.0f, -8.0f, 4, 16, 6, 0.0f, 0},
+    {26, 24, -1.0f, 5.5f, -3.7f, 2, 1, 7, 0.0f, 0},
+    {8, 24, -1.0f, 5.5f, -3.7f, 2, 1, 7, 0.0f, 0},
+    {30, 15, -1.0f, 0.0f, 0.0f, 2, 4, 5, 0.0f, 0},
+    {16, 15, -1.0f, 0.0f, 0.0f, 2, 4, 5, 0.0f, 0},
+    {0, 0, -3.0f, -2.0f, -10.0f, 6, 5, 10, 0.0f, 0},
+    {8, 15, -1.0f, 0.0f, -1.0f, 2, 7, 2, 0.0f, 0},
+    {0, 15, -1.0f, 0.0f, -1.0f, 2, 7, 2, 0.0f, 0},
+    {32, 0, -2.5f, -4.0f, -5.0f, 5, 4, 5, 0.0f, 0},
+    {52, 0, -2.5f, -9.0f, -1.0f, 2, 5, 1, 0.0f, 0},
+    {58, 0, 0.5f, -9.0f, -1.0f, 2, 5, 1, 0.0f, 0},
+    {52, 6, -1.5f, -1.5f, 0.0f, 3, 3, 2, 0.0f, 0},
+    {32, 9, -0.5f, -2.5f, -5.5f, 1, 1, 1, 0.0f, 0},
+    {0, 0, -1.5f, 0.0f, -1.0f, 3, 2, 2, 0.0f, 0},
+    {0, 4, -2.0f, 0.0f, -1.0f, 4, 3, 2, 0.0f, 0},
+    {0, 9, -3.0f, 0.0f, -1.5f, 6, 4, 3, 0.0f, 0},
+    {0, 16, -1.5f, 0.0f, -1.5f, 3, 3, 3, 0.0f, 0},
+    {0, 22, -1.0f, 0.0f, -1.5f, 2, 2, 3, 0.0f, 0},
+    {11, 0, -1.0f, 0.0f, -1.0f, 2, 1, 2, 0.0f, 0},
+    {13, 4, -0.5f, 0.0f, -1.0f, 1, 1, 2, 0.0f, 0},
+    {20, 0, -5.0f, 0.0f, -1.5f, 10, 8, 3, 0.0f, 0},
+    {20, 11, -3.0f, 0.0f, -1.5f, 6, 4, 3, 0.0f, 0},
+    {20, 18, -3.0f, 0.0f, -1.5f, 6, 5, 2, 0.0f, 0},
+    {0, 0, -2.0f, 0.0f, -1.0f, 4, 3, 2, 0.0f, 0},
+    {0, 5, -3.0f, 0.0f, -2.5f, 6, 4, 5, 0.0f, 0},
+    {0, 14, -1.5f, 0.0f, -0.5f, 3, 3, 1, 0.0f, 0},
+    {0, 18, -0.5f, 0.0f, -0.5f, 1, 2, 1, 0.0f, 0},
+    {0, 16, -5.0f, -10.0f, -5.0f, 10, 10, 10, -0.5f, 0},
+    {0, 36, -6.0f, -12.0f, -6.0f, 12, 12, 12, -0.5f, 0},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, -0.5f, 0},
+    {32, 0, -1.0f, 0.0f, -1.0f, 12, 2, 2, -0.5f, 0},
+    {32, 0, -1.0f, 0.0f, -1.0f, 12, 2, 2, -0.5f, 0},
+    {0, 0, -4.0f, -12.0f, -5.5f, 8, 10, 8, 0.0f, 0},
+    {24, 0, -1.0f, -5.0f, -7.5f, 2, 4, 2, 0.0f, 0},
+    {0, 40, -9.0f, -2.0f, -6.0f, 18, 12, 11, 0.0f, 0},
+    {0, 70, -4.5f, 10.0f, -3.0f, 9, 5, 6, 0.5f, 0},
+    {60, 21, -13.0f, -2.5f, -3.0f, 4, 30, 6, 0.0f, 0},
+    {60, 58, 9.0f, -2.5f, -3.0f, 4, 30, 6, 0.0f, 0},
+    {37, 0, -3.5f, -3.0f, -3.0f, 6, 16, 5, 0.0f, 0},
+    {60, 0, -3.5f, -3.0f, -3.0f, 6, 16, 5, 0.0f, 1},
+    {0, 0, -3.0f, -3.0f, -3.0f, 6, 6, 6, 0.0f, 0},
+    {24, 0, -4.0f, -6.0f, -2.0f, 3, 4, 1, 0.0f, 0},
+    {24, 0, 1.0f, -6.0f, -2.0f, 3, 4, 1, 0.0f, 1},
+    {0, 16, -3.0f, 4.0f, -3.0f, 6, 12, 6, 0.0f, 0},
+    {0, 34, -5.0f, 16.0f, 0.0f, 10, 6, 1, 0.0f, 0},
+    {42, 0, -12.0f, 1.0f, 1.5f, 10, 16, 1, 0.0f, 0},
+    {24, 16, -8.0f, 1.0f, 0.0f, 8, 12, 1, 0.0f, 0},
+    {42, 0, 2.0f, 1.0f, 1.5f, 10, 16, 1, 0.0f, 1},
+    {24, 16, 0.0f, 1.0f, 0.0f, 8, 12, 1, 0.0f, 1},
+    {0, 0, -6.0f, 10.0f, -8.0f, 12, 12, 16, 0.0f, 0},
+    {0, 28, -8.0f, 10.0f, -6.0f, 2, 12, 12, 0.0f, 0},
+    {0, 28, 6.0f, 10.0f, -6.0f, 2, 12, 12, 0.0f, 1},
+    {16, 40, -6.0f, 8.0f, -6.0f, 12, 2, 12, 0.0f, 0},
+    {16, 40, -6.0f, 22.0f, -6.0f, 12, 2, 12, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {0, 0, -1.0f, -4.5f, -1.0f, 2, 9, 2, 0.0f, 0},
+    {8, 0, -1.0f, 15.0f, 0.0f, 2, 2, 1, 0.0f, 0},
+    {40, 0, -2.0f, 14.0f, 7.0f, 4, 4, 8, 0.0f, 0},
+    {0, 54, 0.0f, 14.0f, 0.0f, 3, 3, 7, 0.0f, 0},
+    {41, 32, 0.0f, 14.0f, 0.0f, 2, 2, 6, 0.0f, 0},
+    {25, 19, 1.0f, 10.5f, 3.0f, 1, 9, 9, 0.0f, 0},
+    {0, 0, -2.5f, -10.0f, -1.5f, 5, 5, 7, 0.0f, 0},
+    {24, 18, -2.0f, -10.0f, -7.0f, 4, 3, 6, 0.0f, 0},
+    {24, 27, -2.0f, -7.0f, -6.5f, 4, 2, 5, 0.0f, 0},
+    {0, 0, 0.45f, -12.0f, 4.0f, 2, 3, 1, 0.0f, 0},
+    {0, 0, -2.45f, -12.0f, 4.0f, 2, 3, 1, 0.0f, 0},
+    {0, 12, -2.0f, -16.0f, 4.0f, 2, 7, 1, 0.0f, 0},
+    {0, 12, 0.0f, -16.0f, 4.0f, 2, 7, 1, 0.0f, 0},
+    {0, 12, -2.05f, -9.8f, -2.0f, 4, 14, 8, 0.0f, 0},
+    {80, 12, -2.5f, -10.1f, -7.0f, 5, 5, 12, 0.2f, 0},
+    {58, 0, -1.0f, -11.5f, 5.0f, 2, 16, 4, 0.0f, 0},
+    {0, 34, -5.0f, -8.0f, -19.0f, 10, 10, 24, 0.0f, 0},
+    {44, 0, -1.0f, -1.0f, 0.0f, 2, 2, 3, 0.0f, 0},
+    {38, 7, -1.5f, -2.0f, 3.0f, 3, 4, 7, 0.0f, 0},
+    {24, 3, -1.5f, -4.5f, 9.0f, 3, 4, 7, 0.0f, 0},
+    {78, 29, -2.5f, -2.0f, -2.5f, 4, 9, 5, 0.0f, 0},
+    {78, 43, -2.0f, 0.0f, -1.5f, 3, 5, 3, 0.0f, 0},
+    {78, 51, -2.5f, 5.1f, -2.0f, 4, 3, 4, 0.0f, 0},
+    {96, 29, -1.5f, -2.0f, -2.5f, 4, 9, 5, 0.0f, 0},
+    {96, 43, -1.0f, 0.0f, -1.5f, 3, 5, 3, 0.0f, 0},
+    {96, 51, -1.5f, 5.1f, -2.0f, 4, 3, 4, 0.0f, 0},
+    {44, 29, -1.9f, -1.0f, -2.1f, 3, 8, 4, 0.0f, 0},
+    {44, 41, -1.9f, 0.0f, -1.6f, 3, 5, 3, 0.0f, 0},
+    {44, 51, -2.4f, 5.1f, -2.1f, 4, 3, 4, 0.0f, 0},
+    {60, 29, -1.1f, -1.0f, -2.1f, 3, 8, 4, 0.0f, 0},
+    {60, 41, -1.1f, 0.0f, -1.6f, 3, 5, 3, 0.0f, 0},
+    {60, 51, -1.6f, 5.1f, -2.1f, 4, 3, 4, 0.0f, 0},
+    {0, 34, -3.0f, 0.0f, 0.0f, 8, 8, 3, 0.0f, 0},
+    {0, 47, -3.0f, 0.0f, 0.0f, 8, 8, 3, 0.0f, 0},
+    {80, 0, -5.0f, 0.0f, -3.0f, 10, 1, 8, 0.0f, 0},
+    {106, 9, -1.5f, -1.0f, -3.0f, 3, 1, 2, 0.0f, 0},
+    {80, 9, -4.0f, -1.0f, 3.0f, 8, 1, 2, 0.0f, 0},
+    {70, 0, -0.5f, 0.0f, -0.5f, 1, 6, 1, 0.0f, 0},
+    {74, 0, -0.5f, 6.0f, -1.0f, 1, 2, 2, 0.0f, 0},
+    {80, 0, -0.5f, 0.0f, -0.5f, 1, 6, 1, 0.0f, 0},
+    {74, 4, -0.5f, 6.0f, -1.0f, 1, 2, 2, 0.0f, 0},
+    {74, 13, 1.5f, -8.0f, -4.0f, 1, 2, 2, 0.0f, 0},
+    {74, 13, -2.5f, -8.0f, -4.0f, 1, 2, 2, 0.0f, 0},
+    {44, 10, 2.6f, -6.0f, -6.0f, 0, 3, 16, 0.0f, 0},
+    {44, 5, -2.6f, -6.0f, -6.0f, 0, 3, 16, 0.0f, 0},
+    {0, 16, -10.0f, 3.9f, -0.5f, 20, 3, 3, 0.0f, 0},
+    {0, 22, 0.0f, 0.0f, 0.0f, 3, 10, 3, 0.0f, 0},
+    {24, 22, -4.0f, 1.5f, 0.5f, 11, 2, 2, 0.0f, 0},
+    {24, 22, -4.0f, 4.0f, 0.5f, 11, 2, 2, 0.0f, 0},
+    {24, 22, -4.0f, 6.5f, 0.5f, 11, 2, 2, 0.0f, 0},
+    {12, 22, 0.0f, 0.0f, 0.0f, 3, 6, 3, 0.0f, 0},
+    {0, 0, -4.0f, -4.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {32, 0, -4.0f, -4.0f, -4.0f, 6, 6, 6, 0.0f, 0},
+    {32, 0, -4.0f, -4.0f, -4.0f, 6, 6, 6, 0.0f, 0},
+    {176, 44, -6.0f, -1.0f, -24.0f, 12, 5, 16, 0.0f, 0},
+    {112, 30, -8.0f, -8.0f, -10.0f, 16, 16, 16, 0.0f, 0},
+    {0, 0, -5.0f, -12.0f, -4.0f, 2, 4, 6, 0.0f, 1},
+    {112, 0, -5.0f, -3.0f, -22.0f, 2, 2, 4, 0.0f, 1},
+    {0, 0, 3.0f, -12.0f, -4.0f, 2, 4, 6, 0.0f, 0},
+    {112, 0, 3.0f, -3.0f, -22.0f, 2, 2, 4, 0.0f, 0},
+    {176, 65, -6.0f, 0.0f, -16.0f, 12, 4, 16, 0.0f, 0},
+    {192, 104, -5.0f, -5.0f, -5.0f, 10, 10, 10, 0.0f, 0},
+    {48, 0, -1.0f, -9.0f, -3.0f, 2, 4, 6, 0.0f, 0},
+    {0, 0, -12.0f, 0.0f, -16.0f, 24, 24, 64, 0.0f, 0},
+    {220, 53, -1.0f, -6.0f, -10.0f, 2, 6, 12, 0.0f, 0},
+    {220, 53, -1.0f, -6.0f, 10.0f, 2, 6, 12, 0.0f, 0},
+    {220, 53, -1.0f, -6.0f, 30.0f, 2, 6, 12, 0.0f, 0},
+    {0, 0, -8.0f, -4.0f, -8.0f, 16, 32, 16, 0.0f, 0},
+    {196, 0, -6.0f, -2.0f, 0.0f, 12, 32, 12, 0.0f, 0},
+    {112, 0, -9.0f, 0.0f, -20.0f, 18, 6, 24, 0.0f, 0},
+    {112, 104, -4.0f, -4.0f, -4.0f, 8, 24, 8, 0.0f, 0},
+    {226, 138, -3.0f, -1.0f, -3.0f, 6, 24, 6, 0.0f, 0},
+    {144, 104, -4.0f, 0.0f, -12.0f, 8, 4, 16, 0.0f, 0},
+    {112, 88, -56.0f, -4.0f, -4.0f, 56, 8, 8, 0.0f, 0},
+    {-56, 88, -56.0f, 0.0f, 2.0f, 56, 0, 56, 0.0f, 0},
+    {112, 136, -56.0f, -2.0f, -2.0f, 56, 4, 4, 0.0f, 0},
+    {-56, 144, -56.0f, 0.0f, 2.0f, 56, 0, 56, 0.0f, 0},
+    {16, 0, -3.0f, 3.0f, -1.0f, 2, 7, 2, 0.0f, 0},
+    {48, 16, 1.0f, 3.0f, -1.0f, 2, 7, 2, 0.0f, 0},
+    {0, 48, -4.0f, 10.0f, -1.0f, 8, 2, 2, 0.0f, 0},
+    {0, 32, -6.0f, 11.0f, -6.0f, 12, 1, 12, 0.0f, 0},
+    {0, 0, -1.0f, -7.0f, -1.0f, 2, 7, 2, 0.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.5f, 0},
+    {0, 26, -6.0f, 0.0f, -1.5f, 12, 3, 3, 0.0f, 0},
+    {24, 0, -2.0f, -2.0f, -1.0f, 2, 12, 2, 0.0f, 0},
+    {32, 16, 0.0f, -2.0f, -1.0f, 2, 12, 2, 0.0f, 1},
+    {8, 0, -1.0f, 0.0f, -1.0f, 2, 11, 2, 0.0f, 0},
+    {40, 16, -1.0f, 0.0f, -1.0f, 2, 11, 2, 0.0f, 1},
+    {0, 8, -12.0f, -8.0f, -3.0f, 24, 16, 4, 0.0f, 0},
+    {0, 0, -10.0f, -7.0f, -1.0f, 20, 6, 2, 0.0f, 0},
+    {0, 0, -10.0f, -7.0f, -1.0f, 20, 6, 2, 0.0f, 0},
+    {0, 0, -10.0f, -7.0f, -1.0f, 20, 6, 2, 0.0f, 0},
+    {0, 0, -10.0f, -7.0f, -1.0f, 20, 6, 2, 0.0f, 0},
+    {0, 10, -10.0f, -8.0f, -1.0f, 20, 16, 2, 0.0f, 0},
+    {0, 0, -8.0f, -9.0f, -1.0f, 16, 8, 2, 0.0f, 0},
+    {0, 0, -8.0f, -9.0f, -1.0f, 16, 8, 2, 0.0f, 0},
+    {0, 0, -8.0f, -9.0f, -1.0f, 16, 8, 2, 0.0f, 0},
+    {0, 0, -8.0f, -9.0f, -1.0f, 16, 8, 2, 0.0f, 0},
+    {44, 10, -9.0f, -7.0f, -1.0f, 18, 14, 1, 0.0f, 0},
+    {32, 0, -4.0f, -4.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {0, 0, -4.0f, -4.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {0, 16, -6.0f, 0.0f, -6.0f, 12, 4, 12, 0.0f, 0},
+    {0, 0, 0.0f, -5.0f, -14.0f, 14, 5, 14, 0.0f, 0},
+    {0, 19, 0.0f, 0.0f, 0.0f, 14, 10, 14, 0.0f, 0},
+    {0, 0, -1.0f, -2.0f, -15.0f, 2, 4, 1, 0.0f, 0},
+    {0, 0, 0.0f, -5.0f, -14.0f, 30, 5, 14, 0.0f, 0},
+    {0, 19, 0.0f, 0.0f, 0.0f, 30, 10, 14, 0.0f, 0},
+    {0, 0, -1.0f, -2.0f, -15.0f, 2, 4, 1, 0.0f, 0},
+    {0, 0, -12.0f, -14.0f, -1.0f, 24, 12, 2, 0.0f, 0},
+    {0, 14, -1.0f, -2.0f, -1.0f, 2, 14, 2, 0.0f, 0},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {0, 35, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {32, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.25f, 0},
+    {0, 0, -4.0f, -8.0f, -4.0f, 8, 8, 8, 0.0f, 0},
+    {0, 0, -10.0f, 0.0f, -2.0f, 20, 40, 1, 0.0f, 0},
+    {44, 0, -1.0f, -30.0f, -1.0f, 2, 42, 2, 0.0f, 0},
+    {0, 42, -10.0f, -32.0f, -1.0f, 20, 2, 2, 0.0f, 0},
+    {0, 0, -3.0f, -6.0f, -3.0f, 6, 8, 6, 0.0f, 0},
+};
+static const R188Part R188_PARTS[] = {
+    {"bipedLeftArmwear", -1, 64, 64, {5.0f, 2.0f, -0.0f}, {0.0f, 0.0f, -0.1f}, 1, 0, 1},
+    {"bipedRightArmwear", -1, 64, 64, {-5.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 0.1f}, 1, 1, 1},
+    {"bipedLeftLegwear", -1, 64, 64, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 2, 1},
+    {"bipedRightLegwear", -1, 64, 64, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 3, 1},
+    {"bipedBodyWear", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 4, 1},
+    {"bipedCape", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 5, 1},
+    {"bipedDeadmau5Head", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 6, 1},
+    {"bipedHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 7, 1},
+    {"bipedHeadwear", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 8, 1},
+    {"bipedBody", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 9, 1},
+    {"bipedRightArm", -1, 64, 64, {-5.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 0.1f}, 1, 10, 1},
+    {"bipedLeftArm", -1, 64, 64, {5.0f, 2.0f, -0.0f}, {0.0f, 0.0f, -0.1f}, 1, 11, 1},
+    {"bipedRightLeg", -1, 64, 64, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 12, 1},
+    {"bipedLeftLeg", -1, 64, 64, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 13, 1},
+    {"bipedLeftArmwear", -1, 64, 64, {5.0f, 2.5f, -0.0f}, {0.0f, 0.0f, -0.1f}, 1, 14, 1},
+    {"bipedRightArmwear", -1, 64, 64, {-5.0f, 2.5f, 0.0f}, {0.0f, 0.0f, 0.1f}, 1, 15, 1},
+    {"bipedLeftLegwear", -1, 64, 64, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 16, 1},
+    {"bipedRightLegwear", -1, 64, 64, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 17, 1},
+    {"bipedBodyWear", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 18, 1},
+    {"bipedCape", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 19, 1},
+    {"bipedDeadmau5Head", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 20, 1},
+    {"bipedHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 21, 1},
+    {"bipedHeadwear", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 22, 1},
+    {"bipedBody", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 23, 1},
+    {"bipedRightArm", -1, 64, 64, {-5.0f, 2.5f, 0.0f}, {0.0f, 0.0f, 0.1f}, 1, 24, 1},
+    {"bipedLeftArm", -1, 64, 64, {5.0f, 2.5f, -0.0f}, {0.0f, 0.0f, -0.1f}, 1, 25, 1},
+    {"bipedRightLeg", -1, 64, 64, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 26, 1},
+    {"bipedLeftLeg", -1, 64, 64, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 27, 1},
+    {"bipedHead", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 28, 1},
+    {"bipedHeadwear", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 29, 1},
+    {"bipedBody", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 30, 1},
+    {"bipedRightArm", -1, 64, 32, {-5.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 0.1f}, 1, 31, 1},
+    {"bipedLeftArm", -1, 64, 32, {5.0f, 2.0f, -0.0f}, {0.0f, 0.0f, -0.1f}, 1, 32, 1},
+    {"bipedRightLeg", -1, 64, 32, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 33, 1},
+    {"bipedLeftLeg", -1, 64, 32, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 34, 1},
+    {"bipedHead", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 35, 1},
+    {"bipedHeadwear", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 36, 1},
+    {"bipedBody", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 37, 1},
+    {"bipedRightArm", -1, 64, 32, {-5.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 0.1f}, 1, 38, 1},
+    {"bipedLeftArm", -1, 64, 32, {5.0f, 2.0f, -0.0f}, {0.0f, 0.0f, -0.1f}, 1, 39, 1},
+    {"bipedRightLeg", -1, 64, 32, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 40, 1},
+    {"bipedLeftLeg", -1, 64, 32, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 41, 1},
+    {"bipedHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 42, 1},
+    {"bipedHeadwear", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 43, 1},
+    {"bipedBody", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 44, 1},
+    {"bipedRightArm", -1, 64, 64, {-5.0f, 2.0f, 0.0f}, {-1.5707964f, -0.1f, 0.1f}, 1, 45, 1},
+    {"bipedLeftArm", -1, 64, 64, {5.0f, 2.0f, -0.0f}, {-1.5707964f, 0.1f, -0.1f}, 1, 46, 1},
+    {"bipedRightLeg", -1, 64, 64, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 47, 1},
+    {"bipedLeftLeg", -1, 64, 64, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 48, 1},
+    {"bipedHead", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 49, 1},
+    {"bipedHeadwear", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 50, 1},
+    {"bipedBody", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 51, 1},
+    {"bipedRightArm", -1, 64, 32, {-5.0f, 2.0f, 0.0f}, {-1.5707964f, -0.1f, 0.1f}, 1, 52, 1},
+    {"bipedLeftArm", -1, 64, 32, {5.0f, 2.0f, -0.0f}, {-1.5707964f, 0.1f, -0.1f}, 1, 53, 1},
+    {"bipedRightLeg", -1, 64, 32, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 54, 1},
+    {"bipedLeftLeg", -1, 64, 32, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 55, 1},
+    {"bipedHead", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 56, 1},
+    {"bipedHeadwear", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 57, 1},
+    {"bipedBody", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 58, 1},
+    {"bipedRightArm", -1, 64, 32, {-5.0f, 2.0f, 0.0f}, {-1.5707964f, -0.1f, 0.1f}, 1, 59, 1},
+    {"bipedLeftArm", -1, 64, 32, {5.0f, 2.0f, -0.0f}, {-1.5707964f, 0.1f, -0.1f}, 1, 60, 1},
+    {"bipedRightLeg", -1, 64, 32, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 61, 1},
+    {"bipedLeftLeg", -1, 64, 32, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 62, 1},
+    {"bipedHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 63, 2},
+    {"bipedHeadwear", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 65, 1},
+    {"bipedBody", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 66, 1},
+    {"bipedRightArm", -1, 64, 64, {-5.0f, 2.0f, 0.0f}, {-1.5707964f, -0.1f, 0.1f}, 1, 67, 1},
+    {"bipedLeftArm", -1, 64, 64, {5.0f, 2.0f, -0.0f}, {-1.5707964f, 0.1f, -0.1f}, 1, 68, 1},
+    {"bipedRightLeg", -1, 64, 64, {-1.9f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 69, 1},
+    {"bipedLeftLeg", -1, 64, 64, {1.9f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 70, 1},
+    {"bipedHead", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 71, 1},
+    {"bipedHeadwear", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 72, 1},
+    {"bipedBody", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 73, 1},
+    {"bipedRightArm", -1, 64, 32, {-5.0f, 2.0f, 0.0f}, {-1.5707964f, -0.1f, 0.1f}, 1, 74, 1},
+    {"bipedLeftArm", -1, 64, 32, {5.0f, 2.0f, -0.0f}, {-1.5707964f, 0.1f, -0.1f}, 1, 75, 1},
+    {"bipedRightLeg", -1, 64, 32, {-2.0f, 12.0f, 0.1f}, {0.0f, 0.0f, 0.0f}, 1, 76, 1},
+    {"bipedLeftLeg", -1, 64, 32, {2.0f, 12.0f, 0.1f}, {-0.0f, 0.0f, 0.0f}, 1, 77, 1},
+    {"head", -1, 64, 32, {0.0f, 6.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 78, 1},
+    {"creeperArmor", -1, 64, 32, {0.0f, 6.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 79, 1},
+    {"body", -1, 64, 32, {0.0f, 6.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 80, 1},
+    {"leg1", -1, 64, 32, {-2.0f, 18.0f, 4.0f}, {0.0f, 0.0f, 0.0f}, 1, 81, 1},
+    {"leg2", -1, 64, 32, {2.0f, 18.0f, 4.0f}, {-0.0f, 0.0f, 0.0f}, 1, 82, 1},
+    {"leg3", -1, 64, 32, {-2.0f, 18.0f, -4.0f}, {-0.0f, 0.0f, 0.0f}, 1, 83, 1},
+    {"leg4", -1, 64, 32, {2.0f, 18.0f, -4.0f}, {0.0f, 0.0f, 0.0f}, 1, 84, 1},
+    {"spiderHead", -1, 64, 32, {0.0f, 15.0f, -3.0f}, {0.0f, 0.0f, 0.0f}, 1, 85, 1},
+    {"spiderNeck", -1, 64, 32, {0.0f, 15.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 86, 1},
+    {"spiderBody", -1, 64, 32, {0.0f, 15.0f, 9.0f}, {0.0f, 0.0f, 0.0f}, 1, 87, 1},
+    {"spiderLeg1", -1, 64, 32, {-4.0f, 15.0f, 2.0f}, {0.0f, 0.7853982f, -0.7853982f}, 1, 88, 1},
+    {"spiderLeg2", -1, 64, 32, {4.0f, 15.0f, 2.0f}, {0.0f, -0.7853982f, 0.7853982f}, 1, 89, 1},
+    {"spiderLeg3", -1, 64, 32, {-4.0f, 15.0f, 1.0f}, {0.0f, 0.3926991f, -0.58119464f}, 1, 90, 1},
+    {"spiderLeg4", -1, 64, 32, {4.0f, 15.0f, 1.0f}, {0.0f, -0.3926991f, 0.58119464f}, 1, 91, 1},
+    {"spiderLeg5", -1, 64, 32, {-4.0f, 15.0f, 0.0f}, {0.0f, -0.3926991f, -0.58119464f}, 1, 92, 1},
+    {"spiderLeg6", -1, 64, 32, {4.0f, 15.0f, 0.0f}, {0.0f, 0.3926991f, 0.58119464f}, 1, 93, 1},
+    {"spiderLeg7", -1, 64, 32, {-4.0f, 15.0f, -1.0f}, {0.0f, -0.7853982f, -0.7853982f}, 1, 94, 1},
+    {"spiderLeg8", -1, 64, 32, {4.0f, 15.0f, -1.0f}, {0.0f, 0.7853982f, 0.7853982f}, 1, 95, 1},
+    {"head", -1, 64, 32, {0.0f, 12.0f, -6.0f}, {0.0f, 0.0f, 0.0f}, 1, 96, 2},
+    {"body", -1, 64, 32, {0.0f, 11.0f, 2.0f}, {1.5707964f, 0.0f, 0.0f}, 1, 98, 1},
+    {"leg1", -1, 64, 32, {-3.0f, 18.0f, 7.0f}, {0.0f, 0.0f, 0.0f}, 1, 99, 1},
+    {"leg2", -1, 64, 32, {3.0f, 18.0f, 7.0f}, {-0.0f, 0.0f, 0.0f}, 1, 100, 1},
+    {"leg3", -1, 64, 32, {-3.0f, 18.0f, -5.0f}, {-0.0f, 0.0f, 0.0f}, 1, 101, 1},
+    {"leg4", -1, 64, 32, {3.0f, 18.0f, -5.0f}, {0.0f, 0.0f, 0.0f}, 1, 102, 1},
+    {"head", -1, 64, 32, {0.0f, 4.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 103, 3},
+    {"body", -1, 64, 32, {0.0f, 5.0f, 2.0f}, {1.5707964f, 0.0f, 0.0f}, 1, 106, 2},
+    {"leg1", -1, 64, 32, {-4.0f, 12.0f, 7.0f}, {0.0f, 0.0f, 0.0f}, 1, 108, 1},
+    {"leg2", -1, 64, 32, {4.0f, 12.0f, 7.0f}, {-0.0f, 0.0f, 0.0f}, 1, 109, 1},
+    {"leg3", -1, 64, 32, {-4.0f, 12.0f, -6.0f}, {-0.0f, 0.0f, 0.0f}, 1, 110, 1},
+    {"leg4", -1, 64, 32, {4.0f, 12.0f, -6.0f}, {0.0f, 0.0f, 0.0f}, 1, 111, 1},
+    {"head", -1, 64, 32, {0.0f, 6.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 112, 1},
+    {"body", -1, 64, 32, {0.0f, 5.0f, 2.0f}, {1.5707964f, 0.0f, 0.0f}, 1, 113, 1},
+    {"leg1", -1, 64, 32, {-3.0f, 12.0f, 7.0f}, {0.0f, 0.0f, 0.0f}, 1, 114, 1},
+    {"leg2", -1, 64, 32, {3.0f, 12.0f, 7.0f}, {-0.0f, 0.0f, 0.0f}, 1, 115, 1},
+    {"leg3", -1, 64, 32, {-3.0f, 12.0f, -5.0f}, {-0.0f, 0.0f, 0.0f}, 1, 116, 1},
+    {"leg4", -1, 64, 32, {3.0f, 12.0f, -5.0f}, {0.0f, 0.0f, 0.0f}, 1, 117, 1},
+    {"head", -1, 64, 32, {0.0f, 6.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 118, 1},
+    {"body", -1, 64, 32, {0.0f, 5.0f, 2.0f}, {1.5707964f, 0.0f, 0.0f}, 1, 119, 1},
+    {"leg1", -1, 64, 32, {-3.0f, 12.0f, 7.0f}, {0.0f, 0.0f, 0.0f}, 1, 120, 1},
+    {"leg2", -1, 64, 32, {3.0f, 12.0f, 7.0f}, {-0.0f, 0.0f, 0.0f}, 1, 121, 1},
+    {"leg3", -1, 64, 32, {-3.0f, 12.0f, -5.0f}, {-0.0f, 0.0f, 0.0f}, 1, 122, 1},
+    {"leg4", -1, 64, 32, {3.0f, 12.0f, -5.0f}, {0.0f, 0.0f, 0.0f}, 1, 123, 1},
+    {"head", -1, 64, 32, {0.0f, 15.0f, -4.0f}, {0.0f, 0.0f, 0.0f}, 1, 124, 1},
+    {"body", -1, 64, 32, {0.0f, 16.0f, 0.0f}, {1.5707964f, 0.0f, 0.0f}, 1, 125, 1},
+    {"rightLeg", -1, 64, 32, {-2.0f, 19.0f, 1.0f}, {0.0f, 0.0f, 0.0f}, 1, 126, 1},
+    {"leftLeg", -1, 64, 32, {1.0f, 19.0f, 1.0f}, {-0.0f, 0.0f, 0.0f}, 1, 127, 1},
+    {"rightWing", -1, 64, 32, {-4.0f, 13.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 128, 1},
+    {"leftWing", -1, 64, 32, {4.0f, 13.0f, 0.0f}, {0.0f, 0.0f, -0.0f}, 1, 129, 1},
+    {"bill", -1, 64, 32, {0.0f, 15.0f, -4.0f}, {0.0f, 0.0f, 0.0f}, 1, 130, 1},
+    {"chin", -1, 64, 32, {0.0f, 15.0f, -4.0f}, {0.0f, 0.0f, 0.0f}, 1, 131, 1},
+    {"villagerHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 132, 1},
+    {"villagerNose", 0, 64, 64, {0.0f, -2.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 133, 1},
+    {"villagerBody", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 134, 2},
+    {"villagerArms", -1, 64, 64, {0.0f, 3.0f, -1.0f}, {-0.75f, 0.0f, 0.0f}, 1, 136, 3},
+    {"rightVillagerLeg", -1, 64, 64, {-2.0f, 12.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 139, 1},
+    {"leftVillagerLeg", -1, 64, 64, {2.0f, 12.0f, 0.0f}, {-0.0f, 0.0f, 0.0f}, 1, 140, 1},
+    {"villagerHead", -1, 64, 128, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 141, 1},
+    {"villagerNose", 0, 64, 128, {0.0f, -2.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 142, 1},
+    {"field_82901_h", 1, 64, 128, {0.0f, -2.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 143, 1},
+    {"witchHat", 0, 64, 128, {-5.0f, -10.03125f, -5.0f}, {0.0f, 0.0f, 0.0f}, 1, 144, 1},
+    {"", 3, 64, 128, {1.75f, -4.0f, 2.0f}, {-0.05235988f, 0.0f, 0.02617994f}, 1, 145, 1},
+    {"", 4, 64, 128, {1.75f, -4.0f, 2.0f}, {-0.10471976f, 0.0f, 0.05235988f}, 1, 146, 1},
+    {"", 5, 64, 128, {1.75f, -2.0f, 2.0f}, {-0.20943952f, 0.0f, 0.10471976f}, 1, 147, 1},
+    {"villagerBody", -1, 64, 128, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 148, 2},
+    {"villagerArms", -1, 64, 128, {0.0f, 3.0f, -1.0f}, {-0.75f, 0.0f, 0.0f}, 1, 150, 3},
+    {"rightVillagerLeg", -1, 64, 128, {-2.0f, 12.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 153, 1},
+    {"leftVillagerLeg", -1, 64, 128, {2.0f, 12.0f, 0.0f}, {-0.0f, 0.0f, 0.0f}, 1, 154, 1},
+    {"bipedHead", -1, 64, 32, {0.0f, -13.0f, -0.0f}, {0.0f, 0.0f, 0.0f}, 1, 155, 1},
+    {"bipedHeadwear", -1, 64, 32, {0.0f, -13.0f, -0.0f}, {0.0f, 0.0f, 0.0f}, 1, 156, 1},
+    {"bipedBody", -1, 64, 32, {0.0f, -14.0f, -0.0f}, {0.0f, 0.0f, 0.0f}, 1, 157, 1},
+    {"bipedRightArm", -1, 64, 32, {-5.0f, -12.0f, 0.0f}, {0.0f, 0.0f, 0.1f}, 1, 158, 1},
+    {"bipedLeftArm", -1, 64, 32, {5.0f, -12.0f, 0.0f}, {0.0f, 0.0f, -0.1f}, 1, 159, 1},
+    {"bipedRightLeg", -1, 64, 32, {-2.0f, -5.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 160, 1},
+    {"bipedLeftLeg", -1, 64, 32, {2.0f, -5.0f, 0.0f}, {-0.0f, 0.0f, 0.0f}, 1, 161, 1},
+    {"slimeBodies", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 162, 1},
+    {"slimeRightEye", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 163, 1},
+    {"slimeLeftEye", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 164, 1},
+    {"slimeMouth", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 165, 1},
+    {"slimeBodies", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 166, 1},
+    {"segments0", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 167, 1},
+    {"segments1", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 168, 1},
+    {"segments2", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 169, 1},
+    {"segments3", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 170, 1},
+    {"segments4", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 171, 1},
+    {"segments5", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 172, 1},
+    {"segments6", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 173, 1},
+    {"segments7", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 174, 1},
+    {"core", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 175, 1},
+    {"body", -1, 64, 32, {0.0f, 8.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 176, 1},
+    {"tentacles0", -1, 64, 32, {-3.75f, 15.0f, -5.0f}, {0.4f, 0.0f, 0.0f}, 1, 177, 1},
+    {"tentacles1", -1, 64, 32, {1.25f, 15.0f, -5.0f}, {0.5682903f, 0.0f, 0.0f}, 1, 178, 1},
+    {"tentacles2", -1, 64, 32, {6.25f, 15.0f, -5.0f}, {0.58186555f, 0.0f, 0.0f}, 1, 179, 1},
+    {"tentacles3", -1, 64, 32, {-6.25f, 15.0f, 0.0f}, {0.42822656f, 0.0f, 0.0f}, 1, 180, 1},
+    {"tentacles4", -1, 64, 32, {-1.25f, 15.0f, 0.0f}, {0.24864595f, 0.0f, 0.0f}, 1, 181, 1},
+    {"tentacles5", -1, 64, 32, {3.75f, 15.0f, 0.0f}, {0.20821029f, 0.0f, 0.0f}, 1, 182, 1},
+    {"tentacles6", -1, 64, 32, {-3.75f, 15.0f, 5.0f}, {0.34411192f, 0.0f, 0.0f}, 1, 183, 1},
+    {"tentacles7", -1, 64, 32, {1.25f, 15.0f, 5.0f}, {0.5313879f, 0.0f, 0.0f}, 1, 184, 1},
+    {"tentacles8", -1, 64, 32, {6.25f, 15.0f, 5.0f}, {0.5978717f, 0.0f, 0.0f}, 1, 185, 1},
+    {"blazeSticks0", -1, 64, 32, {9.0f, -1.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 186, 1},
+    {"blazeSticks1", -1, 64, 32, {1.1021821e-15f, -1.1224087f, 9.0f}, {0.0f, 0.0f, 0.0f}, 1, 187, 1},
+    {"blazeSticks2", -1, 64, 32, {-9.0f, -1.4596672f, 1.1021821e-15f}, {0.0f, 0.0f, 0.0f}, 1, 188, 1},
+    {"blazeSticks3", -1, 64, 32, {0.0f, -1.9292085f, -9.0f}, {0.0f, 0.0f, 0.0f}, 1, 189, 1},
+    {"blazeSticks4", -1, 64, 32, {4.9497476f, 1.5839192f, 4.9497476f}, {0.0f, 0.0f, 0.0f}, 1, 190, 1},
+    {"blazeSticks5", -1, 64, 32, {-4.9497476f, 1.1989107f, 4.9497476f}, {0.0f, 0.0f, 0.0f}, 1, 191, 1},
+    {"blazeSticks6", -1, 64, 32, {-4.9497476f, 1.0100093f, -4.9497476f}, {0.0f, 0.0f, 0.0f}, 1, 192, 1},
+    {"blazeSticks7", -1, 64, 32, {4.9497476f, 1.0635324f, -4.9497476f}, {0.0f, 0.0f, 0.0f}, 1, 193, 1},
+    {"blazeSticks8", -1, 64, 32, {4.455076f, 11.960163f, 2.269867f}, {0.0f, 0.0f, 0.0f}, 1, 194, 1},
+    {"blazeSticks9", -1, 64, 32, {-2.269867f, 11.893008f, 4.455076f}, {0.0f, 0.0f, 0.0f}, 1, 195, 1},
+    {"blazeSticks10", -1, 64, 32, {-4.455076f, 11.34671f, -2.269867f}, {0.0f, 0.0f, 0.0f}, 1, 196, 1},
+    {"blazeSticks11", -1, 64, 32, {2.269867f, 10.614307f, -4.455076f}, {0.0f, 0.0f, 0.0f}, 1, 197, 1},
+    {"blazeHead", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 198, 1},
+    {"squidBody", -1, 64, 32, {0.0f, 8.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 199, 1},
+    {"squidTentacles0", -1, 64, 32, {5.0f, 15.0f, 0.0f}, {0.0f, 1.5707964f, 0.0f}, 1, 200, 1},
+    {"squidTentacles1", -1, 64, 32, {3.535534f, 15.0f, 3.535534f}, {0.0f, 0.7853982f, 0.0f}, 1, 201, 1},
+    {"squidTentacles2", -1, 64, 32, {3.061617e-16f, 15.0f, 5.0f}, {0.0f, 0.0f, 0.0f}, 1, 202, 1},
+    {"squidTentacles3", -1, 64, 32, {-3.535534f, 15.0f, 3.535534f}, {0.0f, -0.7853982f, 0.0f}, 1, 203, 1},
+    {"squidTentacles4", -1, 64, 32, {-5.0f, 15.0f, 6.123234e-16f}, {0.0f, -1.5707964f, 0.0f}, 1, 204, 1},
+    {"squidTentacles5", -1, 64, 32, {-3.535534f, 15.0f, -3.535534f}, {0.0f, -2.3561945f, 0.0f}, 1, 205, 1},
+    {"squidTentacles6", -1, 64, 32, {-9.18485e-16f, 15.0f, -5.0f}, {0.0f, -3.1415927f, 0.0f}, 1, 206, 1},
+    {"squidTentacles7", -1, 64, 32, {3.535534f, 15.0f, -3.535534f}, {0.0f, -3.9269907f, 0.0f}, 1, 207, 1},
+    {"wolfHeadMain", -1, 64, 32, {-1.0f, 13.5f, -7.0f}, {0.0f, 0.0f, 0.0f}, 1, 208, 4},
+    {"wolfBody", -1, 64, 32, {0.0f, 14.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 212, 1},
+    {"wolfLeg1", -1, 64, 32, {-2.5f, 16.0f, 7.0f}, {0.0f, 0.0f, 0.0f}, 1, 213, 1},
+    {"wolfLeg2", -1, 64, 32, {0.5f, 16.0f, 7.0f}, {0.0f, 0.0f, 0.0f}, 1, 214, 1},
+    {"wolfLeg3", -1, 64, 32, {-2.5f, 16.0f, -4.0f}, {0.0f, 0.0f, 0.0f}, 1, 215, 1},
+    {"wolfLeg4", -1, 64, 32, {0.5f, 16.0f, -4.0f}, {0.0f, 0.0f, 0.0f}, 1, 216, 1},
+    {"wolfTail", -1, 64, 32, {-1.0f, 12.0f, 8.0f}, {0.0f, 0.0f, 0.0f}, 1, 217, 1},
+    {"wolfMane", -1, 64, 32, {-1.0f, 14.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 218, 1},
+    {"ocelotBackLeftLeg", -1, 64, 32, {1.1f, 18.0f, 5.0f}, {0.0f, 0.0f, 0.0f}, 1, 219, 1},
+    {"ocelotBackRightLeg", -1, 64, 32, {-1.1f, 18.0f, 5.0f}, {-0.0f, 0.0f, 0.0f}, 1, 220, 1},
+    {"ocelotFrontLeftLeg", -1, 64, 32, {1.2f, 13.8f, -5.0f}, {-0.0f, 0.0f, 0.0f}, 1, 221, 1},
+    {"ocelotFrontRightLeg", -1, 64, 32, {-1.2f, 13.8f, -5.0f}, {0.0f, 0.0f, 0.0f}, 1, 222, 1},
+    {"ocelotTail", -1, 64, 32, {0.0f, 15.0f, 8.0f}, {0.9f, 0.0f, 0.0f}, 1, 223, 1},
+    {"ocelotTail2", -1, 64, 32, {0.0f, 20.0f, 14.0f}, {1.7278761f, 0.0f, 0.0f}, 1, 224, 1},
+    {"ocelotHead", -1, 64, 32, {0.0f, 15.0f, -9.0f}, {0.0f, 0.0f, 0.0f}, 1, 225, 4},
+    {"ocelotBody", -1, 64, 32, {0.0f, 12.0f, -10.0f}, {1.5707964f, 0.0f, 0.0f}, 1, 229, 1},
+    {"rabbitLeftFoot", -1, 64, 32, {3.0f, 17.5f, 3.7f}, {0.0f, 0.0f, 0.0f}, 1, 230, 1},
+    {"rabbitRightFoot", -1, 64, 32, {-3.0f, 17.5f, 3.7f}, {0.0f, 0.0f, 0.0f}, 1, 231, 1},
+    {"rabbitLeftThigh", -1, 64, 32, {3.0f, 17.5f, 3.7f}, {-0.34906584f, 0.0f, 0.0f}, 1, 232, 1},
+    {"rabbitRightThigh", -1, 64, 32, {-3.0f, 17.5f, 3.7f}, {-0.34906584f, 0.0f, 0.0f}, 1, 233, 1},
+    {"rabbitBody", -1, 64, 32, {0.0f, 19.0f, 8.0f}, {-0.34906584f, 0.0f, 0.0f}, 1, 234, 1},
+    {"rabbitLeftArm", -1, 64, 32, {3.0f, 17.0f, -1.0f}, {-0.17453292f, 0.0f, 0.0f}, 1, 235, 1},
+    {"rabbitRightArm", -1, 64, 32, {-3.0f, 17.0f, -1.0f}, {-0.17453292f, 0.0f, 0.0f}, 1, 236, 1},
+    {"rabbitHead", -1, 64, 32, {0.0f, 16.0f, -1.0f}, {0.0f, 0.0f, 0.0f}, 1, 237, 1},
+    {"rabbitRightEar", -1, 64, 32, {0.0f, 16.0f, -1.0f}, {0.0f, -0.2617994f, 0.0f}, 1, 238, 1},
+    {"rabbitLeftEar", -1, 64, 32, {0.0f, 16.0f, -1.0f}, {0.0f, 0.2617994f, 0.0f}, 1, 239, 1},
+    {"rabbitTail", -1, 64, 32, {0.0f, 20.0f, 7.0f}, {-0.3490659f, 0.0f, 0.0f}, 1, 240, 1},
+    {"rabbitNose", -1, 64, 32, {0.0f, 16.0f, -1.0f}, {0.0f, 0.0f, 0.0f}, 1, 241, 1},
+    {"silverfishBodyParts0", -1, 64, 32, {0.0f, 22.0f, -3.5f}, {0.0f, 0.4712389f, 0.0f}, 1, 242, 1},
+    {"silverfishBodyParts1", -1, 64, 32, {0.2852399f, 21.0f, -1.5f}, {0.0f, 0.2799207f, 0.0f}, 1, 243, 1},
+    {"silverfishBodyParts2", -1, 64, 32, {0.0f, 20.0f, 1.0f}, {0.0f, 0.09233397f, 0.0f}, 1, 244, 1},
+    {"silverfishBodyParts3", -1, 64, 32, {0.6205773f, 21.0f, 4.0f}, {0.0f, 0.04916319f, 0.0f}, 1, 245, 1},
+    {"silverfishBodyParts4", -1, 64, 32, {1.1951627f, 22.0f, 7.0f}, {0.0f, -0.14558645f, 0.0f}, 1, 246, 1},
+    {"silverfishBodyParts5", -1, 64, 32, {1.332865f, 23.0f, 9.5f}, {0.0f, -0.4442883f, 0.0f}, 1, 247, 1},
+    {"silverfishBodyParts6", -1, 64, 32, {0.7766903f, 23.0f, 11.5f}, {0.0f, -0.7469534f, 0.0f}, 1, 248, 1},
+    {"silverfishWings0", -1, 64, 32, {0.0f, 16.0f, 1.0f}, {0.0f, 0.09233397f, 0.0f}, 1, 249, 1},
+    {"silverfishWings1", -1, 64, 32, {1.1951627f, 20.0f, 7.0f}, {0.0f, -0.14558645f, 0.0f}, 1, 250, 1},
+    {"silverfishWings2", -1, 64, 32, {0.2852399f, 19.0f, -1.5f}, {0.0f, 0.2799207f, 0.0f}, 1, 251, 1},
+    {"field_178713_d0", -1, 64, 32, {0.0f, 21.0f, -3.5f}, {0.0f, 0.09424779f, 0.0f}, 1, 252, 1},
+    {"field_178713_d1", -1, 64, 32, {0.14261995f, 20.0f, 0.0f}, {0.0f, 0.05598414f, 0.0f}, 1, 253, 1},
+    {"field_178713_d2", -1, 64, 32, {0.0f, 21.0f, 3.0f}, {0.0f, 0.018466795f, 0.0f}, 1, 254, 1},
+    {"field_178713_d3", -1, 64, 32, {0.31028864f, 22.0f, 4.0f}, {0.0f, 0.009832637f, 0.0f}, 1, 255, 1},
+    {"body", -1, 64, 64, {0.0f, 13.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 256, 1},
+    {"bottomBody", -1, 64, 64, {0.0f, 24.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 257, 1},
+    {"head", -1, 64, 64, {0.0f, 4.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 258, 1},
+    {"rightHand", -1, 64, 64, {5.0f, 6.0f, -0.0f}, {0.0f, 0.0f, 1.0f}, 1, 259, 1},
+    {"leftHand", -1, 64, 64, {-5.0f, 6.0f, 0.0f}, {0.0f, 3.1415927f, -1.0f}, 1, 260, 1},
+    {"ironGolemHead", -1, 128, 128, {0.0f, -7.0f, -2.0f}, {0.0f, 0.0f, 0.0f}, 1, 261, 2},
+    {"ironGolemBody", -1, 128, 128, {0.0f, -7.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 263, 2},
+    {"ironGolemRightArm", -1, 128, 128, {0.0f, -7.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 265, 1},
+    {"ironGolemLeftArm", -1, 128, 128, {0.0f, -7.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 266, 1},
+    {"ironGolemLeftLeg", -1, 128, 128, {-4.0f, 11.0f, 0.0f}, {-0.0f, 0.0f, 0.0f}, 1, 267, 1},
+    {"ironGolemRightLeg", -1, 128, 128, {5.0f, 11.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 268, 1},
+    {"batHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 269, 1},
+    {"", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 270, 1},
+    {"", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 271, 1},
+    {"batBody", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 272, 2},
+    {"batRightWing", 3, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 274, 1},
+    {"batOuterRightWing", 4, 64, 64, {-12.0f, 1.0f, 1.5f}, {0.0f, 0.0f, 0.0f}, 1, 275, 1},
+    {"batLeftWing", 3, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 276, 1},
+    {"batOuterLeftWing", 6, 64, 64, {12.0f, 1.0f, 1.5f}, {0.0f, 0.0f, 0.0f}, 1, 277, 1},
+    {"guardianBody", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 278, 5},
+    {"guardianSpines0", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 283, 1},
+    {"guardianSpines1", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 284, 1},
+    {"guardianSpines2", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 285, 1},
+    {"guardianSpines3", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 286, 1},
+    {"guardianSpines4", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 287, 1},
+    {"guardianSpines5", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 288, 1},
+    {"guardianSpines6", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 289, 1},
+    {"guardianSpines7", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 290, 1},
+    {"guardianSpines8", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 291, 1},
+    {"guardianSpines9", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 292, 1},
+    {"guardianSpines10", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 293, 1},
+    {"guardianSpines11", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 294, 1},
+    {"guardianEye", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 295, 1},
+    {"guardianTail0", 0, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 296, 1},
+    {"guardianTail1", 14, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 297, 1},
+    {"guardianTail2", 15, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 298, 2},
+    {"head", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 300, 1},
+    {"field_178711_b", 0, 128, 128, {0.0f, 3.95f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 301, 1},
+    {"field_178712_c", 0, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 302, 1},
+    {"horseLeftEar", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 303, 1},
+    {"horseRightEar", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 304, 1},
+    {"muleLeftEar", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.2617994f}, 1, 305, 1},
+    {"muleRightEar", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, -0.2617994f}, 1, 306, 1},
+    {"neck", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 307, 1},
+    {"horseFaceRopes", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 308, 1},
+    {"mane", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 309, 1},
+    {"body", -1, 128, 128, {0.0f, 11.0f, 9.0f}, {0.0f, 0.0f, 0.0f}, 1, 310, 1},
+    {"tailBase", -1, 128, 128, {0.0f, 3.0f, 14.0f}, {-1.134464f, 0.0f, 0.0f}, 1, 311, 1},
+    {"tailMiddle", -1, 128, 128, {0.0f, 3.0f, 14.0f}, {-1.134464f, 0.0f, 0.0f}, 1, 312, 1},
+    {"tailTip", -1, 128, 128, {0.0f, 3.0f, 14.0f}, {-1.40215f, 0.0f, 0.0f}, 1, 313, 1},
+    {"backLeftLeg", -1, 128, 128, {4.0f, 9.0f, 11.0f}, {0.0f, 0.0f, 0.0f}, 1, 314, 1},
+    {"backLeftShin", -1, 128, 128, {4.0f, 16.0f, 11.0f}, {0.0f, 0.0f, 0.0f}, 1, 315, 1},
+    {"backLeftHoof", -1, 128, 128, {4.0f, 16.0f, 11.0f}, {0.0f, 0.0f, 0.0f}, 1, 316, 1},
+    {"backRightLeg", -1, 128, 128, {-4.0f, 9.0f, 11.0f}, {0.0f, 0.0f, 0.0f}, 1, 317, 1},
+    {"backRightShin", -1, 128, 128, {-4.0f, 16.0f, 11.0f}, {0.0f, 0.0f, 0.0f}, 1, 318, 1},
+    {"backRightHoof", -1, 128, 128, {-4.0f, 16.0f, 11.0f}, {0.0f, 0.0f, 0.0f}, 1, 319, 1},
+    {"frontLeftLeg", -1, 128, 128, {4.0f, 9.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 320, 1},
+    {"frontLeftShin", -1, 128, 128, {4.0f, 16.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 321, 1},
+    {"frontLeftHoof", -1, 128, 128, {4.0f, 16.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 322, 1},
+    {"frontRightLeg", -1, 128, 128, {-4.0f, 9.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 323, 1},
+    {"frontRightShin", -1, 128, 128, {-4.0f, 16.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 324, 1},
+    {"frontRightHoof", -1, 128, 128, {-4.0f, 16.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 325, 1},
+    {"muleLeftChest", -1, 128, 128, {-7.5f, 3.0f, 10.0f}, {0.0f, 1.5707964f, 0.0f}, 1, 326, 1},
+    {"muleRightChest", -1, 128, 128, {4.5f, 3.0f, 10.0f}, {0.0f, 1.5707964f, 0.0f}, 1, 327, 1},
+    {"horseSaddleBottom", -1, 128, 128, {0.0f, 2.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 328, 1},
+    {"horseSaddleFront", -1, 128, 128, {0.0f, 2.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 329, 1},
+    {"horseSaddleBack", -1, 128, 128, {0.0f, 2.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 330, 1},
+    {"horseLeftSaddleRope", -1, 128, 128, {5.0f, 3.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 331, 1},
+    {"horseLeftSaddleMetal", -1, 128, 128, {5.0f, 3.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 332, 1},
+    {"horseRightSaddleRope", -1, 128, 128, {-5.0f, 3.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 333, 1},
+    {"horseRightSaddleMetal", -1, 128, 128, {-5.0f, 3.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 334, 1},
+    {"horseLeftFaceMetal", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 335, 1},
+    {"horseRightFaceMetal", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.5235988f, 0.0f, 0.0f}, 1, 336, 1},
+    {"horseLeftRein", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.0f, 0.0f, 0.0f}, 1, 337, 1},
+    {"horseRightRein", -1, 128, 128, {0.0f, 4.0f, -10.0f}, {0.0f, 0.0f, 0.0f}, 1, 338, 1},
+    {"field_82905_a0", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 339, 1},
+    {"field_82905_a1", -1, 64, 64, {-2.0f, 6.9f, -0.5f}, {0.36128315f, 0.0f, 0.0f}, 1, 340, 4},
+    {"field_82905_a2", -1, 64, 64, {-2.0f, 16.254549f, 3.0344615f}, {1.1466813f, 0.0f, 0.0f}, 1, 344, 1},
+    {"field_82904_b0", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 345, 1},
+    {"field_82904_b1", -1, 64, 64, {-8.0f, 4.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 346, 1},
+    {"field_82904_b2", -1, 64, 64, {10.0f, 4.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 347, 1},
+    {"head", -1, 256, 256, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 348, 6},
+    {"jaw", 0, 256, 256, {0.0f, 4.0f, -8.0f}, {0.0f, 0.0f, 0.0f}, 1, 354, 1},
+    {"spine", -1, 256, 256, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 355, 2},
+    {"body", -1, 256, 256, {0.0f, 4.0f, 8.0f}, {0.0f, 0.0f, 0.0f}, 1, 357, 4},
+    {"rearLeg", -1, 256, 256, {-16.0f, 16.0f, 42.0f}, {0.0f, 0.0f, 0.0f}, 1, 361, 1},
+    {"rearLegTip", 4, 256, 256, {0.0f, 32.0f, -4.0f}, {0.0f, 0.0f, 0.0f}, 1, 362, 1},
+    {"rearFoot", 5, 256, 256, {0.0f, 31.0f, 4.0f}, {0.0f, 0.0f, 0.0f}, 1, 363, 1},
+    {"frontLeg", -1, 256, 256, {-12.0f, 20.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 364, 1},
+    {"frontLegTip", 7, 256, 256, {0.0f, 20.0f, -1.0f}, {0.0f, 0.0f, 0.0f}, 1, 365, 1},
+    {"frontFoot", 8, 256, 256, {0.0f, 23.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 366, 1},
+    {"wing", -1, 256, 256, {-12.0f, 5.0f, 2.0f}, {0.0f, 0.0f, 0.0f}, 1, 367, 2},
+    {"wingTip", 10, 256, 256, {-56.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 369, 2},
+    {"standRightSide", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 371, 1},
+    {"standLeftSide", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 372, 1},
+    {"standWaist", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 373, 1},
+    {"standBase", -1, 64, 64, {0.0f, 12.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 374, 1},
+    {"bipedHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 375, 1},
+    {"bipedHeadwear", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 376, 1},
+    {"bipedBody", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 377, 1},
+    {"bipedRightArm", -1, 64, 64, {-5.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 378, 1},
+    {"bipedLeftArm", -1, 64, 64, {5.0f, 2.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 379, 1},
+    {"bipedRightLeg", -1, 64, 64, {-1.9f, 12.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 380, 1},
+    {"bipedLeftLeg", -1, 64, 64, {1.9f, 12.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 381, 1},
+    {"boatSides0", -1, 64, 32, {0.0f, 4.0f, 0.0f}, {1.5707964f, 0.0f, 0.0f}, 1, 382, 1},
+    {"boatSides1", -1, 64, 32, {-11.0f, 4.0f, 0.0f}, {0.0f, 4.712389f, 0.0f}, 1, 383, 1},
+    {"boatSides2", -1, 64, 32, {11.0f, 4.0f, 0.0f}, {0.0f, 1.5707964f, 0.0f}, 1, 384, 1},
+    {"boatSides3", -1, 64, 32, {0.0f, 4.0f, -9.0f}, {0.0f, 3.1415927f, 0.0f}, 1, 385, 1},
+    {"boatSides4", -1, 64, 32, {0.0f, 4.0f, 9.0f}, {0.0f, 0.0f, 0.0f}, 1, 386, 1},
+    {"sideModels0", -1, 64, 32, {0.0f, 4.0f, 0.0f}, {1.5707964f, 0.0f, 0.0f}, 1, 387, 1},
+    {"sideModels1", -1, 64, 32, {-9.0f, 4.0f, 0.0f}, {0.0f, 4.712389f, 0.0f}, 1, 388, 1},
+    {"sideModels2", -1, 64, 32, {9.0f, 4.0f, 0.0f}, {0.0f, 1.5707964f, 0.0f}, 1, 389, 1},
+    {"sideModels3", -1, 64, 32, {0.0f, 4.0f, -7.0f}, {0.0f, 3.1415927f, 0.0f}, 1, 390, 1},
+    {"sideModels4", -1, 64, 32, {0.0f, 4.0f, 7.0f}, {0.0f, 0.0f, 0.0f}, 1, 391, 1},
+    {"sideModels5", -1, 64, 32, {0.0f, 4.0f, 0.0f}, {-1.5707964f, 0.0f, 0.0f}, 1, 392, 1},
+    {"cube", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 393, 1},
+    {"glass", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 394, 1},
+    {"base", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 395, 1},
+    {"chestLid", -1, 64, 64, {1.0f, 7.0f, 15.0f}, {0.0f, 0.0f, 0.0f}, 1, 396, 1},
+    {"chestBelow", -1, 64, 64, {1.0f, 6.0f, 1.0f}, {0.0f, 0.0f, 0.0f}, 1, 397, 1},
+    {"chestKnob", -1, 64, 64, {8.0f, 7.0f, 15.0f}, {0.0f, 0.0f, 0.0f}, 1, 398, 1},
+    {"chestLid", -1, 128, 64, {1.0f, 7.0f, 15.0f}, {0.0f, 0.0f, 0.0f}, 1, 399, 1},
+    {"chestBelow", -1, 128, 64, {1.0f, 6.0f, 1.0f}, {0.0f, 0.0f, 0.0f}, 1, 400, 1},
+    {"chestKnob", -1, 128, 64, {16.0f, 7.0f, 15.0f}, {0.0f, 0.0f, 0.0f}, 1, 401, 1},
+    {"signBoard", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 402, 1},
+    {"signStick", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 403, 1},
+    {"skeletonHead", -1, 64, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 404, 1},
+    {"skeletonHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 405, 1},
+    {"head", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 406, 1},
+    {"skeletonHead", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 407, 1},
+    {"bannerSlate", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 408, 1},
+    {"bannerStand", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 409, 1},
+    {"bannerTop", -1, 64, 64, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 410, 1},
+    {"field_110723_a", -1, 32, 32, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 1, 411, 1},
+};
+static const R188Skeleton R188_SKELETONS[] = {
+    {"player", 0, 14},
+    {"player_slim", 14, 14},
+    {"armor_outer", 28, 7},
+    {"armor_inner", 35, 7},
+    {"zombie", 42, 7},
+    {"zombie_armor_outer", 49, 7},
+    {"zombie_armor_inner", 56, 7},
+    {"zombie_villager", 63, 7},
+    {"skeleton", 70, 7},
+    {"creeper", 77, 7},
+    {"spider", 84, 11},
+    {"pig", 95, 6},
+    {"cow", 101, 6},
+    {"sheep", 107, 6},
+    {"sheep_wool", 113, 6},
+    {"chicken", 119, 8},
+    {"villager", 127, 6},
+    {"witch", 133, 11},
+    {"enderman", 144, 7},
+    {"slime", 151, 4},
+    {"slime_outer", 155, 1},
+    {"magma_cube", 156, 9},
+    {"ghast", 165, 10},
+    {"blaze", 175, 13},
+    {"squid", 188, 9},
+    {"wolf", 197, 8},
+    {"ocelot", 205, 8},
+    {"rabbit", 213, 12},
+    {"silverfish", 225, 10},
+    {"endermite", 235, 4},
+    {"snowman", 239, 5},
+    {"iron_golem", 244, 6},
+    {"bat", 250, 8},
+    {"guardian", 258, 17},
+    {"horse", 275, 39},
+    {"wither", 314, 6},
+    {"dragon", 320, 12},
+    {"armor_stand", 332, 11},
+    {"boat", 343, 5},
+    {"minecart", 348, 6},
+    {"ender_crystal", 354, 3},
+    {"chest", 357, 3},
+    {"large_chest", 360, 3},
+    {"sign", 363, 2},
+    {"skull", 365, 1},
+    {"wither_skull", 366, 1},
+    {"head", 367, 2},
+    {"banner", 369, 3},
+    {"leash_knot", 372, 1},
+};
+/* ===== HIGH GENERATED-188 END ===== */
+
+#pragma STDC FP_CONTRACT OFF      /* float steps as the JVM does them: the oracle compares the vertices */
+
+/* ---- the 1.8.8 block table ----
+ * A 1.8.8 state is `id << 4 | metadata`. HBlocks is filled with those numbers, so that every helper that
+ * takes a state (names, particles, the debug screen) works on either version. */
+
+enum { R1_PROPS = 8 };
+typedef struct {
+    int n, total;
+    struct { const char *key; int nval, stride; const char *val[32]; } p[R1_PROPS];
+} R1Props;
+
+static R1Props r1_props[256];
+static char *r1_text[256];
+static HBlocks *r1_blocks;
+static pthread_once_t r1_once = PTHREAD_ONCE_INIT;
+
+static uint64_t r1_random_next(uint64_t *seed, int bits)
+{
+    *seed = (*seed * 0x5DEECE66DULL + 0xBULL) & ((1ULL << 48) - 1U);
+    return *seed >> (48 - bits);
+}
+
+static double r1_random_double(uint64_t *seed)
+{
+    uint64_t high = r1_random_next(seed, 26) << 27;
+    return (double)(high + r1_random_next(seed, 27)) * 0x1.0p-53;
+}
+
+static int r1_random_int(uint64_t *seed, int bound)
+{
+    int32_t bits, value;
+
+    if ((bound & -bound) == bound) return (int)(((int64_t)bound * (int64_t)r1_random_next(seed, 31)) >> 31);
+    do {
+        bits = (int32_t)r1_random_next(seed, 31);
+        value = bits % bound;
+    } while ((int32_t)((uint32_t)bits - (uint32_t)value + (uint32_t)(bound - 1)) < 0);
+    return value;
+}
+
+typedef struct { int perm[512]; } R1Simplex;
+static R1Simplex r1_temperature_noise, r1_grass_noise;
+
+/* NoiseGeneratorSimplex(Random); the three offsets are drawn but only the bulk generator reads them. */
+static void r1_simplex_init(R1Simplex *s, int64_t seed)
+{
+    uint64_t random = ((uint64_t)seed ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1U);
+
+    for (int i = 0; i < 3; i++) (void)r1_random_double(&random);
+    for (int i = 0; i < 256; i++) s->perm[i] = i;
+    for (int i = 0; i < 256; i++) {
+        int j = r1_random_int(&random, 256 - i) + i, t = s->perm[i];
+
+        s->perm[i] = s->perm[j];
+        s->perm[j] = t;
+        s->perm[i + 256] = s->perm[i];
+    }
+}
+
+/* NoiseGeneratorSimplex.func_151605_a */
+static double r1_simplex(const R1Simplex *s, double x, double z)
+{
+    static const int grad[12][2] = {{1, 1}, {-1, 1}, {1, -1}, {-1, -1}, {1, 0}, {-1, 0}, {1, 0}, {-1, 0},
+        {0, 1}, {0, -1}, {0, 1}, {0, -1}};
+    const double root = sqrt(3.0), unskew = (3.0 - root) / 6.0;
+    double skew = (x + z) * (0.5 * (root - 1.0)), a = x + skew, b = z + skew, sum = 0.0;
+    int i = a > 0.0 ? (int)a : (int)a - 1, j = b > 0.0 ? (int)b : (int)b - 1;
+    double back = (double)(i + j) * unskew, dx[3], dz[3];
+    int oi, oj, g[3];
+
+    dx[0] = x - ((double)i - back);
+    dz[0] = z - ((double)j - back);
+    oi = dx[0] > dz[0];
+    oj = !oi;
+    dx[1] = dx[0] - oi + unskew;
+    dz[1] = dz[0] - oj + unskew;
+    dx[2] = dx[0] - 1.0 + 2.0 * unskew;
+    dz[2] = dz[0] - 1.0 + 2.0 * unskew;
+    i &= 255;
+    j &= 255;
+    g[0] = s->perm[i + s->perm[j]] % 12;
+    g[1] = s->perm[i + oi + s->perm[j + oj]] % 12;
+    g[2] = s->perm[i + 1 + s->perm[j + 1]] % 12;
+    for (int k = 0; k < 3; k++) {
+        double t = 0.5 - dx[k] * dx[k] - dz[k] * dz[k];
+
+        if (t < 0.0) continue;
+        t *= t;
+        sum += t * t * ((double)grad[g[k]][0] * dx[k] + (double)grad[g[k]][1] * dz[k]);
+    }
+    return 70.0 * sum;
+}
+
+static void r1_init(void)
+{
+    r1_simplex_init(&r1_temperature_noise, 1234);
+    r1_simplex_init(&r1_grass_noise, 2345);
+    r1_blocks = calloc(1, sizeof(*r1_blocks));
+    if (r1_blocks == NULL) return;
+    r1_blocks->nblocks = 256;
+    r1_blocks->nstates = 4096;
+    r1_blocks->blocks = calloc(256, sizeof(Block));
+    r1_blocks->states = calloc(4097, sizeof(State));
+    r1_blocks->vals = calloc(4096U * R1_PROPS, 1);
+    if (r1_blocks->blocks == NULL || r1_blocks->states == NULL || r1_blocks->vals == NULL) return;
+    for (int id = 0; id < 256; id++) {
+        const R188Block *rb = R188_BLOCKS[id].name != NULL ? &R188_BLOCKS[id] : &R188_BLOCKS[0];
+        R1Props *pr = &r1_props[id];
+        Block *b = &r1_blocks->blocks[id];
+        char name[64], *s, *save = NULL;
+
+        snprintf(name, sizeof(name), "minecraft:%s", rb->name);
+        b->name = dup_str(name);
+        b->default_state = id << 4;
+        pr->total = 1;
+        r1_text[id] = dup_str(rb->props);
+        for (s = strtok_r(r1_text[id], ";", &save); s != NULL && pr->n < R1_PROPS; s = strtok_r(NULL, ";", &save)) {
+            char *colon = strchr(s, ':'), *v, *inner = NULL;
+            int at = pr->n++;
+
+            *colon = '\0';
+            pr->p[at].key = s;
+            for (v = strtok_r(colon + 1, ",", &inner); v != NULL && pr->p[at].nval < 32; v = strtok_r(NULL, ",", &inner))
+                pr->p[at].val[pr->p[at].nval++] = v;
+        }
+        for (int i = pr->n - 1; i >= 0; i--) {
+            pr->p[i].stride = pr->total;
+            pr->total *= pr->p[i].nval;
+        }
+        b->nprops = pr->n;
+        b->keys = calloc((size_t)pr->n + 1U, sizeof(char *));
+        b->nvalues = calloc((size_t)pr->n + 1U, sizeof(int));
+        b->values = calloc((size_t)pr->n + 1U, sizeof(char **));
+        for (int i = 0; i < pr->n; i++) {
+            b->keys[i] = dup_str(pr->p[i].key);
+            b->nvalues[i] = pr->p[i].nval;
+            b->values[i] = calloc((size_t)pr->p[i].nval + 1U, sizeof(char *));
+            for (int v = 0; v < pr->p[i].nval; v++) b->values[i][v] = dup_str(pr->p[i].val[v]);
+        }
+        for (int meta = 0; meta < 16; meta++) {
+            int st = id << 4 | meta, index = rb->meta[meta];
+
+            /* a metadata the registry has no state for reads as air (Chunk.getBlockState) */
+            r1_blocks->states[st].block = (uint16_t)(index < 0 ? 0 : id);
+            r1_blocks->states[st].offset = (uint32_t)r1_blocks->nvals;
+            for (int i = 0; i < pr->n; i++)
+                r1_blocks->vals[r1_blocks->nvals++] = (uint8_t)(index < 0 ? 0 : index / pr->p[i].stride % pr->p[i].nval);
+        }
+    }
+}
+
+static const HBlocks *r188_blocks(void)
+{
+    pthread_once(&r1_once, r1_init);
+    return r1_blocks;
+}
+
+static const R188Block *r1_block(int state)
+{
+    int id = state >> 4 & 255;
+
+    return R188_BLOCKS[id].name != NULL && R188_BLOCKS[id].meta[state & 15] >= 0 ? &R188_BLOCKS[id] : &R188_BLOCKS[0];
+}
+
+static int r1_id(int state) { return r1_block(state) == &R188_BLOCKS[0] ? 0 : state >> 4 & 255; }
+static bool r1_is(int state, uint32_t flag) { return (r1_block(state)->flags & flag) != 0U; }
+
+/* BlockSlab.isSlab: the half slabs */
+static bool r1_half_slab(int state) { return r1_is(state, R188_IS_SLAB) && !r1_is(state, R188_FULL_CUBE); }
+static bool r1_slab_top(int state) { return r1_half_slab(state) && (state & 8) != 0; }
+
+/* ids the code names */
+enum {
+    R1_GRASS = 2, R1_GLASS = 20, R1_PISTON_EXT = 36, R1_FIRE = 51, R1_CHEST = 54, R1_WIRE = 55, R1_FARMLAND = 60, R1_SIGN = 63,
+    R1_WALL_SIGN = 68, R1_SNOW_LAYER = 78, R1_SNOW = 80, R1_PORTAL = 90, R1_REPEATER = 93, R1_REPEATER_ON = 94, R1_STAINED_GLASS = 95,
+    R1_PUMPKIN = 86, R1_MELON = 103, R1_PUMPKIN_STEM = 104, R1_END_PORTAL = 119, R1_ENDER_CHEST = 130, R1_HOOK = 131, R1_TRIPWIRE = 132,
+    R1_WALL = 139, R1_FLOWER_POT = 140, R1_SKULL = 144, R1_TRAPPED_CHEST = 146, R1_COMPARATOR = 149, R1_COMPARATOR_ON = 150,
+    R1_HOPPER = 154, R1_STAINED_PANE = 160, R1_BARRIER = 166, R1_DOUBLE_PLANT = 175, R1_BANNER = 176, R1_WALL_BANNER = 177
+};
+
+/* ---- what the renderer reads of the world ----
+ * The seam between the meshes and Mc188World: the offline scene puts its own light behind it. */
+
+typedef struct {
+    int x0, y0, z0, nx, ny, nz;
+    uint8_t *sky, *blk;
+    int biome;
+} R188SceneLight;
+
+typedef struct {
+    Mc188World *world;
+    const R188SceneLight *scene;   /* light and biome of the offline scene, NULL with a server */
+    bool no_sky;                   /* WorldProvider.getHasNoSky */
+} R188View;
+
+static int r188_light(const R188View *v, int x, int y, int z, bool sky)
+{
+    const R188SceneLight *s = v->scene;
+
+    if (sky && v->no_sky) return 0;
+    if (y < 0 || y >= 256) return sky ? 15 : 0;
+    if (s == NULL) return mc188_world_light(v->world, x, y, z, sky) & 15;
+    if (x < s->x0 || y < s->y0 || z < s->z0 || x >= s->x0 + s->nx || y >= s->y0 + s->ny || z >= s->z0 + s->nz) return sky ? 15 : 0;
+    return (sky ? s->sky : s->blk)[((size_t)(y - s->y0) * (size_t)s->nz + (size_t)(z - s->z0)) * (size_t)s->nx + (size_t)(x - s->x0)];
+}
+
+static int r188_biome(const R188View *v, int x, int z)
+{
+    int id = v->scene != NULL ? v->scene->biome : mc188_world_biome(v->world, x, z);
+
+    return id >= 0 && id < 256 && R188_BIOMES[id].present ? id : 0;   /* BiomeGenBase.getBiome: an unknown id is the ocean */
+}
+
+static int r188_state(const R188View *v, int x, int y, int z)
+{
+    int st = y < 0 || y >= 256 ? 0 : mc188_world_get_block(v->world, x, y, z);
+
+    return st < 0 ? 0 : st & 4095;
+}
+
+/* A block entity tag as the packets of 1.8.8 carry it: the root has a name. */
+static int r1_nbt_parse(const uint8_t *p, size_t size, HcNbt *out)
+{
+    HcRd r = {p, p + size, 0, 65536};
+    int type = (int)hc_rd(&r, 1);
+    char *name;
+
+    memset(out, 0, sizeof(*out));
+    if (r.bad || type != 10) return 0;
+    name = hc_rd_string(&r);
+    free(name);
+    if (hc_nbt_payload(&r, type, out, 0) && !r.bad) return 1;
+    hc_nbt_free(out);
+    return 0;
+}
+
+static int r1_item_by_name(const char *name)
+{
+    for (size_t i = 0; i < sizeof(R188_ITEMS) / sizeof(R188_ITEMS[0]); i++)
+        if (strcmp(R188_ITEMS[i].name, strip_ns(name)) == 0) return R188_ITEMS[i].id;
+    return -1;
+}
+
+/* TileEntityFlowerPot: the item is a name in the chunk and a number in S35 */
+static bool r188_flower_pot(const R188View *v, int x, int y, int z, int *item, int *damage)
+{
+    McBytes nbt = {0};
+    HcNbt root;
+    const HcNbt *it, *data;
+
+    if (!mc188_world_block_entity(v->world, x, y, z, &nbt) || nbt.size == 0U || !r1_nbt_parse(nbt.data, nbt.size, &root)) return false;
+    it = hc_nbt_get(&root, "Item");
+    data = hc_nbt_get(&root, "Data");
+    *item = it == NULL ? 0 : it->str != NULL ? r1_item_by_name(it->str) : (int)it->num;
+    *damage = data == NULL ? 0 : (int)data->num;
+    hc_nbt_free(&root);
+    return *item > 0;
+}
+
+/* ---- snapshot of a section ----
+ * The cells around a section: ambient occlusion reads two blocks out, BlockPortal three. */
+
+enum { R1N = 22, R1NY = 20, R1M = 3, R1MY = 2, R1_CELLS = R1N * R1N * R1NY };
+#define RI(x, y, z) ((((y) + R1MY) * R1N + ((z) + R1M)) * R1N + ((x) + R1M))
+
+typedef struct { int16_t cell, item, damage; } R188Pot;
+
+typedef struct {
+    uint16_t st[R1_CELLS];
+    uint8_t sky[R1_CELLS], blk[R1_CELLS];
+    int32_t mixed[R1_CELLS];      /* Block.getMixedBrightnessForBlock, computed on demand; -1 unknown */
+    uint8_t biome[R1N * R1N];
+    R188Pot pots[32];             /* TileEntityFlowerPot contents */
+    int npots;
+    int x0, y0, z0;
+} R188Cache;
+
+/* BiomeGenBase.getFloatTemperature; the tint and the rain use different base temperatures for a mutated biome */
+static float r1_temperature(float base, int x, int y, int z)
+{
+    float noise;
+
+    if (y <= 64) return base;
+    noise = (float)(r1_simplex(&r1_temperature_noise, (double)x * 1.0 / 8.0, (double)z * 1.0 / 8.0) * 4.0);
+    return base - (noise + (float)y - 64.0f) * 0.05f / 30.0f;
+}
+
+static uint32_t *r1_colormap[2];   /* grass, foliage: 256x256 RGB */
+
+static uint32_t r1_colorizer(int map, double temperature, double rainfall)
+{
+    int x, y;
+
+    rainfall *= temperature;
+    x = (int)((1.0 - temperature) * 255.0);
+    y = (int)((1.0 - rainfall) * 255.0);
+    if (r1_colormap[map] == NULL) return map == 0 ? 0x7CBD6BU : 0x48B518U;
+    return r1_colormap[map][(y << 8 | x) & 65535];
+}
+
+/* BiomeGenBase.getGrassColorAtPos and its overrides */
+static uint32_t r1_grass_color(int biome, int x, int y, int z)
+{
+    const R188Biome *b = &R188_BIOMES[biome];
+    float t, r;
+    uint32_t color;
+
+    if (b->grass == R188_GRASS_MESA) return 9470285U;
+    if (b->grass == R188_GRASS_SWAMP) return r1_simplex(&r1_grass_noise, (double)x * 0.0225, (double)z * 0.0225) < -0.1 ? 5011004U : 6975545U;
+    t = r1_temperature(b->tint_temp, x, y, z);
+    t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+    r = b->tint_rain < 0.0f ? 0.0f : b->tint_rain > 1.0f ? 1.0f : b->tint_rain;
+    color = r1_colorizer(0, (double)t, (double)r);
+    return b->grass == R188_GRASS_ROOFED ? ((color & 16711422U) + 2634762U) >> 1 : color;
+}
+
+static uint32_t r1_foliage_color(int biome, int x, int y, int z)
+{
+    const R188Biome *b = &R188_BIOMES[biome];
+    float t, r;
+
+    if (b->grass == R188_GRASS_MESA) return 10387789U;
+    if (b->grass == R188_GRASS_SWAMP) return 6975545U;
+    t = r1_temperature(b->tint_temp, x, y, z);
+    t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+    r = b->tint_rain < 0.0f ? 0.0f : b->tint_rain > 1.0f ? 1.0f : b->tint_rain;
+    return r1_colorizer(1, (double)t, (double)r);
+}
+
+enum { R1_BLEND_GRASS, R1_BLEND_FOLIAGE, R1_BLEND_WATER };
+
+/* BiomeColorHelper.func_180285_a: the mean over 3x3 columns. Coordinates are local to the cache. */
+static uint32_t r1_blend(const R188Cache *c, int kind, int x, int y, int z)
+{
+    uint32_t r = 0, g = 0, b = 0;
+
+    for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
+        int biome = c->biome[(z + dz + R1M) * R1N + x + dx + R1M];
+        int wx = c->x0 + x + dx, wy = c->y0 + y, wz = c->z0 + z + dz;
+        uint32_t v = kind == R1_BLEND_GRASS ? r1_grass_color(biome, wx, wy, wz) : kind == R1_BLEND_FOLIAGE
+            ? r1_foliage_color(biome, wx, wy, wz) : R188_BIOMES[biome].water;
+
+        r += v >> 16 & 255U;
+        g += v >> 8 & 255U;
+        b += v & 255U;
+    }
+    return (r / 9U & 255U) << 16 | (g / 9U & 255U) << 8 | (b / 9U & 255U);
+}
+
+/* ChunkCache.getLightForExt */
+static int r1_light_ext(const R188Cache *c, const uint8_t *map, int dflt, int x, int y, int z)
+{
+    int best = 0, wy = c->y0 + y;
+
+    if (wy < 0 || wy >= 256) return dflt;
+    if (!r1_is(c->st[RI(x, y, z)], R188_NEIGHBOR_LIGHT)) return map[RI(x, y, z)];
+    for (int d = 0; d < 6; d++) {
+        int nx = x + DV[d][0], ny = y + DV[d][1], nz = z + DV[d][2], l;
+
+        if (wy + DV[d][1] < 0 || wy + DV[d][1] >= 256) l = dflt;
+        else if (ny < -R1MY || ny >= R1NY - R1MY) continue;
+        else l = map[RI(nx, ny, nz)];
+        if (l > best) best = l;
+    }
+    return best;
+}
+
+static int r1_combined(const R188Cache *c, int x, int y, int z, int min_block)
+{
+    int sky = r1_light_ext(c, c->sky, 15, x, y, z), blk = r1_light_ext(c, c->blk, 0, x, y, z);
+
+    return sky << 20 | (blk < min_block ? min_block : blk) << 4;
+}
+
+/* Block.getMixedBrightnessForBlock */
+static int r1_mixed(R188Cache *c, int x, int y, int z)
+{
+    int i = RI(x, y, z), v = c->mixed[i];
+
+    if (v >= 0) return v;
+    v = r1_combined(c, x, y, z, r1_block(c->st[i])->light);
+    if (v == 0 && r1_is(c->st[i], R188_IS_SLAB) && y > -R1MY)
+        v = r1_combined(c, x, y - 1, z, r1_block(c->st[RI(x, y - 1, z)])->light);
+    c->mixed[i] = v;
+    return v;
+}
+
+/* The part that reads the world: runs on its thread. NULL with *empty set when nothing is drawn. */
+static R188Cache *r188_snapshot(const R188View *view, int sx, int sy, int sz, int *empty)
+{
+    R188Cache *c = malloc(sizeof(*c));
+    int solid = 0;
+
+    *empty = 0;
+    if (c == NULL) return NULL;
+    c->x0 = sx * 16;
+    c->y0 = sy * 16;
+    c->z0 = sz * 16;
+    c->npots = 0;
+    /* column by column: the world finds the chunk once */
+    for (int z = -R1M; z < 16 + R1M; z++) for (int x = -R1M; x < 16 + R1M; x++) for (int y = -R1MY; y < 16 + R1MY; y++) {
+        int st = r188_state(view, c->x0 + x, c->y0 + y, c->z0 + z);
+
+        c->st[RI(x, y, z)] = (uint16_t)(r1_id(st) == 0 ? 0 : st);
+        if (st != 0 && x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16) solid = 1;
+    }
+    if (!solid) { free(c); *empty = 1; return NULL; }
+    for (int z = -R1M; z < 16 + R1M; z++) for (int x = -R1M; x < 16 + R1M; x++) {
+        c->biome[(z + R1M) * R1N + x + R1M] = (uint8_t)r188_biome(view, c->x0 + x, c->z0 + z);
+        for (int y = -R1MY; y < 16 + R1MY; y++) {
+            int i = RI(x, y, z);
+
+            c->sky[i] = (uint8_t)r188_light(view, c->x0 + x, c->y0 + y, c->z0 + z, true);
+            c->blk[i] = (uint8_t)r188_light(view, c->x0 + x, c->y0 + y, c->z0 + z, false);
+            if (c->st[i] >> 4 == R1_FLOWER_POT && c->npots < 32 && x >= 0 && x < 16 && y >= 0 && y < 16 && z >= 0 && z < 16) {
+                int item = 0, damage = 0;
+
+                if (r188_flower_pot(view, c->x0 + x, c->y0 + y, c->z0 + z, &item, &damage))
+                    c->pots[c->npots++] = (R188Pot){(int16_t)i, (int16_t)item, (int16_t)damage};
+            }
+        }
+    }
+    memset(c->mixed, 0xff, sizeof(c->mixed));
+    return c;
+}
+
+/* ---- actual states ---- */
+
+static int r1_prop(const R1Props *p, const char *key)
+{
+    for (int i = 0; i < p->n; i++) if (strcmp(p->p[i].key, key) == 0) return i;
+    return -1;
+}
+
+static const char *r1_get(int id, int index, const char *key)
+{
+    const R1Props *p = &r1_props[id];
+    int at = r1_prop(p, key);
+
+    return at < 0 || index < 0 ? "" : p->p[at].val[index / p->p[at].stride % p->p[at].nval];
+}
+
+/* IBlockState.withProperty */
+static int r1_with(int id, int index, const char *key, const char *value)
+{
+    const R1Props *p = &r1_props[id];
+    int at = r1_prop(p, key);
+
+    if (at < 0) return index;
+    for (int v = 0; v < p->p[at].nval; v++) {
+        if (strcmp(p->p[at].val[v], value) == 0)
+            return index + (v - index / p->p[at].stride % p->p[at].nval) * p->p[at].stride;
+    }
+    return index;
+}
+
+static int r1_with_bool(int id, int index, const char *key, bool value)
+{
+    return r1_with(id, index, key, value ? "true" : "false");
+}
+
+static int r1_index(int state) { return r1_block(state)->meta[state & 15] < 0 ? 0 : r1_block(state)->meta[state & 15]; }
+
+/* EnumFacing.rotateY / rotateYCCW of a horizontal direction */
+static const int R1_CW[6] = {0, 1, 5, 4, 2, 3}, R1_CCW[6] = {0, 1, 4, 5, 3, 2};
+/* EnumFacing.getHorizontal: south, west, north, east */
+static const int R1_HORIZONTAL[4] = {3, 4, 2, 5};
+static const char *const R1_SIDES[4] = {"north", "east", "south", "west"};
+static const int R1_SIDE_DIR[4] = {2, 5, 3, 4};
+
+static int r1_stair_facing(int state) { return 5 - (state & 3); }
+
+static bool r1_same_stair(const R188Cache *c, int x, int y, int z, int state)
+{
+    int o = c->st[RI(x, y, z)];
+
+    return r1_is(o, R188_IS_STAIRS) && (o & 7) == (state & 7);
+}
+
+/* BlockStairs.func_176306_h, func_176305_g, func_176307_f */
+static const char *r1_stair_shape(const R188Cache *c, int x, int y, int z, int state)
+{
+    int f = r1_stair_facing(state), g;
+    bool top = (state & 4) != 0;
+    int o = c->st[RI(x + DV[f][0], y, z + DV[f][2])];
+
+    if (r1_is(o, R188_IS_STAIRS) && ((o ^ state) & 4) == 0) {
+        g = r1_stair_facing(o);
+        if (AXIS_OF[g] != AXIS_OF[f] && !r1_same_stair(c, x - DV[g][0], y, z - DV[g][2], state))
+            return (g == R1_CCW[f]) != top ? "outer_left" : "outer_right";
+    }
+    o = c->st[RI(x - DV[f][0], y, z - DV[f][2])];
+    if (r1_is(o, R188_IS_STAIRS) && ((o ^ state) & 4) == 0) {
+        g = r1_stair_facing(o);
+        if (AXIS_OF[g] != AXIS_OF[f] && !r1_same_stair(c, x + DV[g][0], y, z + DV[g][2], state))
+            return (g == R1_CCW[f]) != top ? "inner_left" : "inner_right";
+    }
+    return "straight";
+}
+
+/* BlockFence.canConnectTo / BlockWall.canConnectTo */
+static bool r1_connects(int self, int other)
+{
+    const R188Block *a = r1_block(self), *b = r1_block(other);
+
+    if (r1_id(other) == R1_BARRIER) return false;
+    if ((b->flags & R188_IS_FENCE_GATE) != 0U) return true;
+    if (r1_id(self) == R1_WALL) { if (r1_id(other) == R1_WALL) return true; }
+    else if ((b->flags & R188_IS_FENCE) != 0U && a->material == b->material) return true;
+    return (b->flags & R188_MAT_OPAQUE) != 0U && (b->flags & R188_FULL_CUBE) != 0U && b->material != R188_MAT_GOURD;
+}
+
+/* BlockPane.canPaneConnectToBlock */
+static bool r1_pane_connects(int other)
+{
+    int id = r1_id(other);
+
+    return r1_is(other, R188_FULL_BLOCK | R188_IS_PANE) || id == R1_GLASS || id == R1_STAINED_GLASS;
+}
+
+/* BlockRedstoneWire.canConnectTo; dir -1 is the null of canConnectUpwardsTo */
+static bool r1_wire_connects(int state, int dir)
+{
+    int id = r1_id(state);
+
+    if (id == R1_WIRE) return true;
+    if (id == R1_REPEATER || id == R1_REPEATER_ON) return dir >= 0 && AXIS_OF[R1_HORIZONTAL[state & 3]] == AXIS_OF[dir];
+    return r1_is(state, R188_POWER) && dir >= 0;
+}
+
+/* World.doesBlockHaveSolidTopSurface */
+static bool r1_solid_top(int state)
+{
+    const R188Block *b = r1_block(state);
+
+    if ((b->flags & R188_MAT_OPAQUE) != 0U && (b->flags & R188_FULL_CUBE) != 0U) return true;
+    if ((b->flags & R188_IS_STAIRS) != 0U) return (state & 4) != 0;
+    if ((b->flags & R188_IS_SLAB) != 0U) return (state & 8) != 0;
+    return r1_id(state) == R1_HOPPER || (r1_id(state) == R1_SNOW_LAYER && (state & 7) == 6);
+}
+
+/* BlockRedstoneDiode.getPowerOnSide of a repeater: only another diode locks it, and the strength of a comparator
+ * is in a block entity the server does not send, so on the client it is 0 */
+static bool r1_diode_powers(int state, int dir)
+{
+    return r1_id(state) == R1_REPEATER_ON && R1_HORIZONTAL[state & 3] == dir;
+}
+
+static const char *r1_pot_contents(const R188Cache *c, int cell)
+{
+    static const char *const sapling[6] = {"oak_sapling", "spruce_sapling", "birch_sapling", "jungle_sapling", "acacia_sapling", "dark_oak_sapling"};
+    static const char *const flower[9] = {"rose", "blue_orchid", "allium", "houstonia", "red_tulip", "orange_tulip", "white_tulip",
+        "pink_tulip", "oxeye_daisy"};
+
+    for (int i = 0; i < c->npots; i++) {
+        int item = c->pots[i].item, damage = c->pots[i].damage;
+
+        if (c->pots[i].cell != cell) continue;
+        switch (item) {
+        case 6: return damage >= 0 && damage < 6 ? sapling[damage] : "oak_sapling";
+        case 31: return damage == 0 ? "dead_bush" : damage == 2 ? "fern" : "empty";
+        case 37: return "dandelion";
+        case 38: return damage >= 0 && damage < 9 ? flower[damage] : "rose";
+        case 40: return "mushroom_red";
+        case 39: return "mushroom_brown";
+        case 32: return "dead_bush";
+        case 81: return "cactus";
+        default: return "empty";
+        }
+    }
+    return "empty";
+}
+
+/* Block.getActualState: the state as a mixed radix index over the properties of the block */
+static int r1_actual(const R188Cache *c, int x, int y, int z)
+{
+    int cell = RI(x, y, z), st = c->st[cell], id = r1_id(st), index = r1_index(st);
+    int up = c->st[RI(x, y + 1, z)], down = c->st[RI(x, y - 1, z)];
+    int wx = c->x0 + x, wy = c->y0 + y, wz = c->z0 + z;
+
+    switch (r1_block(st)->actual) {
+    case R188_ACT_BLOCK: break;
+    case R188_ACT_BLOCK_BED:
+        if ((st & 8) == 0) {
+            int f = R1_HORIZONTAL[st & 3], head = c->st[RI(x + DV[f][0], y, z + DV[f][2])];
+
+            if (r1_id(head) == id) index = r1_with(id, index, "occupied", r1_get(id, r1_index(head), "occupied"));
+        }
+        break;
+    case R188_ACT_BLOCK_DIRT:
+        if ((st & 15) != 2) break;
+        __attribute__((fallthrough));
+    case R188_ACT_BLOCK_GRASS:
+    case R188_ACT_BLOCK_MYCELIUM:
+        index = r1_with_bool(id, index, "snowy", r1_id(up) == R1_SNOW || r1_id(up) == R1_SNOW_LAYER);
+        break;
+    case R188_ACT_BLOCK_DOOR: {
+        bool upper = (st & 8) != 0;
+        int other = upper ? down : up;
+
+        if (r1_id(other) != id) break;
+        index = r1_with(id, index, upper ? "facing" : "hinge", r1_get(id, r1_index(other), upper ? "facing" : "hinge"));
+        index = r1_with(id, index, upper ? "open" : "powered", r1_get(id, r1_index(other), upper ? "open" : "powered"));
+        break;
+    }
+    case R188_ACT_BLOCK_DOUBLE_PLANT:
+        if ((st & 8) != 0 && r1_id(down) == id) index = r1_with(id, index, "variant", r1_get(id, r1_index(down), "variant"));
+        break;
+    case R188_ACT_BLOCK_FENCE:
+    case R188_ACT_BLOCK_WALL:
+        for (int s = 0; s < 4; s++) {
+            const int *d = DV[R1_SIDE_DIR[s]];
+
+            index = r1_with_bool(id, index, R1_SIDES[s], r1_connects(st, c->st[RI(x + d[0], y, z + d[2])]));
+        }
+        if (id == R1_WALL) index = r1_with_bool(id, index, "up", r1_block(up)->material != R188_MAT_AIR);
+        break;
+    case R188_ACT_BLOCK_FENCE_GATE: {
+        int f = R1_HORIZONTAL[st & 3], a = R1_CW[f];
+
+        if (r1_id(c->st[RI(x + DV[a][0], y, z + DV[a][2])]) == R1_WALL || r1_id(c->st[RI(x - DV[a][0], y, z - DV[a][2])]) == R1_WALL)
+            index = r1_with_bool(id, index, "in_wall", true);
+        break;
+    }
+    case R188_ACT_BLOCK_FIRE:
+        if (!r1_solid_top(down) && !r1_is(down, R188_BURNS)) {
+            bool odd = ((wx + wy + wz) & 1) == 1;
+
+            for (int s = 0; s < 4; s++) {
+                const int *d = DV[R1_SIDE_DIR[s]];
+
+                index = r1_with_bool(id, index, R1_SIDES[s], r1_is(c->st[RI(x + d[0], y, z + d[2])], R188_BURNS));
+            }
+            index = r1_with(id, index, "upper", !r1_is(up, R188_BURNS) ? "0" : odd ? "1" : "2");
+            index = r1_with_bool(id, index, "flip", ((wx / 2 + wy / 2 + wz / 2) & 1) == 1);
+            index = r1_with_bool(id, index, "alt", odd);
+        } else index = r1_block(st)->dflt;
+        break;
+    case R188_ACT_BLOCK_FLOWER_POT: index = r1_with(id, index, "contents", r1_pot_contents(c, cell)); break;
+    case R188_ACT_BLOCK_PANE:
+        for (int s = 0; s < 4; s++) {
+            index = r1_with_bool(id, index, R1_SIDES[s], r1_pane_connects(c->st[RI(x + DV[R1_SIDE_DIR[s]][0], y, z + DV[R1_SIDE_DIR[s]][2])]));
+        }
+        break;
+    case R188_ACT_BLOCK_REDSTONE_REPEATER: {
+        int f = R1_HORIZONTAL[st & 3], a = R1_CW[f], b = R1_CCW[f];
+
+        index = r1_with_bool(id, index, "locked", r1_diode_powers(c->st[RI(x + DV[a][0], y, z + DV[a][2])], a)
+            || r1_diode_powers(c->st[RI(x + DV[b][0], y, z + DV[b][2])], b));
+        break;
+    }
+    case R188_ACT_BLOCK_REDSTONE_WIRE:
+        for (int s = 0; s < 4; s++) {
+            const int *d = DV[R1_SIDE_DIR[s]];
+            int o = c->st[RI(x + d[0], y, z + d[2])];
+            bool cube = r1_is(o, R188_NORMAL), side = r1_wire_connects(o, R1_SIDE_DIR[s])
+                || (!cube && r1_wire_connects(c->st[RI(x + d[0], y - 1, z + d[2])], -1));
+
+            index = r1_with(id, index, R1_SIDES[s], side ? "side" : !r1_is(up, R188_NORMAL) && cube
+                && r1_wire_connects(c->st[RI(x + d[0], y + 1, z + d[2])], -1) ? "up" : "none");
+        }
+        break;
+    case R188_ACT_BLOCK_STAIRS: index = r1_with(id, index, "shape", r1_stair_shape(c, x, y, z, st)); break;
+    case R188_ACT_BLOCK_STEM: {
+        /* EnumFacing.Plane.HORIZONTAL: north, east, south, west */
+        const char *facing = "up";
+
+        for (int s = 0; s < 4; s++) {
+            const int *d = DV[R1_SIDE_DIR[s]];
+
+            if (r1_id(c->st[RI(x + d[0], y, z + d[2])]) == (id == R1_PUMPKIN_STEM ? R1_PUMPKIN : R1_MELON)) { facing = R1_SIDES[s]; break; }
+        }
+        index = r1_with(id, index, "facing", facing);
+        break;
+    }
+    case R188_ACT_BLOCK_TRIP_WIRE:
+        for (int s = 0; s < 4; s++) {
+            int dir = R1_SIDE_DIR[s], o = c->st[RI(x + DV[dir][0], y, z + DV[dir][2])];
+
+            index = r1_with_bool(id, index, R1_SIDES[s], (r1_id(o) == R1_HOOK && R1_HORIZONTAL[o & 3] == OPP[dir])
+                || (r1_id(o) == R1_TRIPWIRE && ((o ^ st) & 2) == 0));
+        }
+        break;
+    case R188_ACT_BLOCK_TRIP_WIRE_HOOK: index = r1_with_bool(id, index, "suspended", !r1_solid_top(down)); break;
+    case R188_ACT_BLOCK_VINE: index = r1_with_bool(id, index, "up", r1_is(up, R188_NORMAL)); break;
+    }
+    return index;
+}
+
+/* ---- face culling: shouldSideBeRendered ---- */
+
+static void r1_box(float b[6], float x0, float y0, float z0, float x1, float y1, float z1)
+{
+    b[0] = x0; b[1] = y0; b[2] = z0; b[3] = x1; b[4] = y1; b[5] = z1;
+}
+
+/* Block.setBlockBoundsBasedOnState: culling and the selection box read these */
+static void r1_bounds(const R188Cache *c, int x, int y, int z, float b[6])
+{
+    int st = c->st[RI(x, y, z)], id = r1_id(st);
+    const R188Block *rb = r1_block(st);
+    bool side[4], any = false;      /* north, east, south, west */
+
+    memcpy(b, R188_BOXES[rb->box[st & 15]], 6U * sizeof(*b));
+    if (rb->actual == R188_ACT_BLOCK_DOOR) {
+        /* BlockDoor.combineMetadata, setBoundBasedOnMeta */
+        bool upper = (st & 8) != 0;
+        int low = upper ? c->st[RI(x, y - 1, z)] & 15 : st & 15, high = upper ? st & 15 : c->st[RI(x, y + 1, z)] & 15;
+        int f = R1_HORIZONTAL[(low + 3) & 3];   /* getFacing: getHorizontal(meta & 3).rotateYCCW() */
+        int at = (low & 4) == 0 ? OPP[f] : (high & 1) != 0 ? R1_CW[f] : R1_CCW[f];
+
+        r1_box(b, at == D_EAST ? 0.8125f : 0.0f, 0.0f, at == D_SOUTH ? 0.8125f : 0.0f, at == D_WEST ? 0.1875f : 1.0f, 1.0f, at == D_NORTH ? 0.1875f : 1.0f);
+        return;
+    }
+    if ((rb->flags & (R188_IS_FENCE | R188_IS_PANE)) == 0U && id != R1_WALL) return;
+    for (int s = 0; s < 4; s++) {
+        int o = c->st[RI(x + DV[R1_SIDE_DIR[s]][0], y, z + DV[R1_SIDE_DIR[s]][2])];
+
+        side[s] = (rb->flags & R188_IS_PANE) != 0U ? r1_pane_connects(o) : r1_connects(st, o);
+        any = any || side[s];
+    }
+    if ((rb->flags & R188_IS_PANE) != 0U) {
+        bool x_all = (side[3] && side[1]) || !any, z_all = (side[0] && side[2]) || !any;
+
+        r1_box(b, x_all || side[3] ? 0.0f : 0.4375f, 0.0f, z_all || side[0] ? 0.0f : 0.4375f,
+            x_all || side[1] ? 1.0f : 0.5625f, 1.0f, z_all || side[2] ? 1.0f : 0.5625f);
+    } else if (id == R1_WALL) {
+        r1_box(b, side[3] ? 0.0f : 0.25f, 0.0f, side[0] ? 0.0f : 0.25f, side[1] ? 1.0f : 0.75f, 1.0f, side[2] ? 1.0f : 0.75f);
+        if (side[0] && side[2] && !side[1] && !side[3]) { b[4] = 0.8125f; b[0] = 0.3125f; b[3] = 0.6875f; }
+        else if (side[1] && side[3] && !side[0] && !side[2]) { b[4] = 0.8125f; b[2] = 0.3125f; b[5] = 0.6875f; }
+    } else r1_box(b, side[3] ? 0.0f : 0.375f, 0.0f, side[0] ? 0.0f : 0.375f, side[1] ? 1.0f : 0.625f, 1.0f, side[2] ? 1.0f : 0.625f);
+}
+
+/* Block.shouldSideBeRendered; (x, y, z) is the neighbour */
+static bool r1_side_default(const R188Cache *c, const float bounds[6], int x, int y, int z, int dir)
+{
+    static const int axis[6] = {1, 4, 2, 5, 0, 3};
+    float v = bounds[axis[dir]];
+
+    if ((dir & 1) == 0 ? v > 0.0f : v < 1.0f) return true;
+    return !r1_is(c->st[RI(x, y, z)], R188_OPAQUE);
+}
+
+static bool r1_portal_edge(const R188Cache *c, int x, int y, int z, int dir)
+{
+    int ax = x + DV[dir][0], az = z + DV[dir][2], bx = ax + DV[dir][0], bz = az + DV[dir][2];
+
+    if (bx < -R1M || bx >= 16 + R1M || bz < -R1M || bz >= 16 + R1M) return false;
+    return c->st[RI(ax, y, az)] >> 4 == R1_PORTAL && c->st[RI(bx, y, bz)] >> 4 != R1_PORTAL;
+}
+
+static bool r1_side(const R188Cache *c, int x, int y, int z, int dir)
+{
+    int st = c->st[RI(x, y, z)], nx = x + DV[dir][0], ny = y + DV[dir][1], nz = z + DV[dir][2];
+    int o = c->st[RI(nx, ny, nz)], id = r1_id(st), oid = r1_id(o);
+    const R188Block *b = r1_block(st);
+    float box[6];
+
+    if (b->side == R188_SIDE_BLOCK && b->box[st & 15] == 0 && (b->flags & R188_OPAQUE) != 0U) return !r1_is(o, R188_OPAQUE);
+    r1_bounds(c, x, y, z, box);
+    switch (b->side) {
+    case R188_SIDE_BLOCK_ANVIL: case R188_SIDE_BLOCK_DRAGON_EGG: case R188_SIDE_BLOCK_FENCE: case R188_SIDE_BLOCK_FENCE_GATE:
+    case R188_SIDE_BLOCK_HOPPER: case R188_SIDE_BLOCK_PISTON_EXTENSION:
+        return true;
+    case R188_SIDE_BLOCK_BREAKABLE:
+        if (id == R1_GLASS || id == R1_STAINED_GLASS) {
+            if (o != st) return true;
+            return false;
+        }
+        /* ignoreSimilarity: only slime and ice are built with false */
+        return oid == id ? false : r1_side_default(c, box, nx, ny, nz, dir);
+    case R188_SIDE_BLOCK_CARPET: case R188_SIDE_BLOCK_SNOW:
+        return dir == D_UP || r1_side_default(c, box, nx, ny, nz, dir);
+    case R188_SIDE_BLOCK_END_PORTAL: return dir == D_DOWN && r1_side_default(c, box, nx, ny, nz, dir);
+    case R188_SIDE_BLOCK_FARMLAND:
+        if (dir == D_UP) return true;
+        if (dir == D_DOWN) return r1_side_default(c, box, nx, ny, nz, dir);
+        return !r1_is(o, R188_OPAQUE) && oid != R1_FARMLAND;
+    case R188_SIDE_BLOCK_LIQUID:
+        if (r1_block(o)->material == b->material) return false;
+        return dir == D_UP || r1_side_default(c, box, nx, ny, nz, dir);
+    case R188_SIDE_BLOCK_PANE: return oid != id && r1_side_default(c, box, nx, ny, nz, dir);
+    case R188_SIDE_BLOCK_PORTAL: {
+        int axis = -1;     /* 0 x, 2 z */
+        bool along_x, along_z;
+
+        if (oid == R1_PORTAL) {
+            axis = (o & 3) == 2 ? 2 : 0;
+            if (axis == 2 && dir != D_EAST && dir != D_WEST) return false;
+            if (axis == 0 && dir != D_SOUTH && dir != D_NORTH) return false;
+        }
+        along_x = r1_portal_edge(c, nx, ny, nz, D_WEST) || r1_portal_edge(c, nx, ny, nz, D_EAST) || axis == 0;
+        along_z = r1_portal_edge(c, nx, ny, nz, D_NORTH) || r1_portal_edge(c, nx, ny, nz, D_SOUTH) || axis == 2;
+        return (along_x && (dir == D_WEST || dir == D_EAST)) || (along_z && (dir == D_NORTH || dir == D_SOUTH));
+    }
+    case R188_SIDE_BLOCK_REDSTONE_DIODE: return dir != D_UP && dir != D_DOWN;
+    case R188_SIDE_BLOCK_SLAB: {
+        bool base = r1_side_default(c, box, nx, ny, nz, dir), other_slab = r1_half_slab(o), other_top;
+
+        if ((b->flags & R188_FULL_CUBE) != 0U) return base;     /* isDouble */
+        if (dir != D_UP && dir != D_DOWN && !base) return false;
+        other_top = r1_slab_top(o);
+        if (r1_slab_top(st)) {
+            if (dir == D_DOWN) return true;
+            return (dir == D_UP && base) || !other_slab || !other_top;
+        }
+        if (dir == D_UP) return true;
+        return (dir == D_DOWN && base) || !other_slab || other_top;
+    }
+    case R188_SIDE_BLOCK_WALL: return dir != D_DOWN || r1_side_default(c, box, nx, ny, nz, dir);
+    case R188_SIDE_BLOCK_LEAVES_BASE:     /* fancy graphics */
+    default: return r1_side_default(c, box, nx, ny, nz, dir);
+    }
+}
+
+/* ---- tint: colorMultiplier ---- */
+
+static uint32_t r1_tint_of(const R188Cache *c, const R188Block *b, int st, int x, int y, int z);
+
+static uint32_t r1_wire_color(int power)
+{
+    /* BlockRedstoneWire.colorMultiplier(int) */
+    float p = (float)power / 15.0f, r = p * 0.6f + 0.4f, g = p * p * 0.7f - 0.5f, bl = p * p * 0.6f - 0.7f;
+
+    if (power == 0) r = 0.3f;
+    if (g < 0.0f) g = 0.0f;
+    if (bl < 0.0f) bl = 0.0f;
+    return (uint32_t)(int)(r * 255.0f) << 16 | (uint32_t)(int)(g * 255.0f) << 8 | (uint32_t)(int)(bl * 255.0f);
+}
+
+static uint32_t r1_tint_of(const R188Cache *c, const R188Block *b, int st, int x, int y, int z)
+{
+    int column = (z + R1M) * R1N + x + R1M, wx = c->x0 + x, wy = c->y0 + y, wz = c->z0 + z;
+
+    switch (b->tint) {
+    case R188_TINT_BLOCK_GRASS: return r1_blend(c, R1_BLEND_GRASS, x, y, z);
+    case R188_TINT_BLOCK_TALL_GRASS: case R188_TINT_BLOCK_REED: return r1_grass_color(c->biome[column], wx, wy, wz);
+    case R188_TINT_BLOCK_VINE: return r1_foliage_color(c->biome[column], wx, wy, wz);
+    case R188_TINT_BLOCK_OLD_LEAF:
+        if ((st & 3) == 1) return 6396257U;      /* ColorizerFoliage.getFoliageColorPine */
+        if ((st & 3) == 2) return 8431445U;      /* getFoliageColorBirch */
+        return r1_blend(c, R1_BLEND_FOLIAGE, x, y, z);
+    case R188_TINT_BLOCK_LEAVES: return r1_blend(c, R1_BLEND_FOLIAGE, x, y, z);
+    case R188_TINT_BLOCK_LILY_PAD: return 2129968U;
+    case R188_TINT_BLOCK_LIQUID: return b->material == R188_MAT_WATER ? r1_blend(c, R1_BLEND_WATER, x, y, z) : 0xFFFFFFU;
+    case R188_TINT_BLOCK_REDSTONE_WIRE: return r1_wire_color(st & 15);
+    case R188_TINT_BLOCK_STEM: {
+        uint32_t age = (uint32_t)(st & 7);
+
+        return (age * 32U) << 16 | (255U - age * 8U) << 8 | age * 4U;
+    }
+    case R188_TINT_BLOCK_DOUBLE_PLANT: {
+        int lower = (st & 8) != 0 ? c->st[RI(x, y - 1, z)] : st, kind = lower >> 4 == R1_DOUBLE_PLANT ? lower & 7 : 0;
+
+        /* EnumPlantType: grass 2, fern 3. An upper half alone keeps the variant of its own metadata, the sunflower. */
+        return kind == 2 || kind == 3 ? r1_blend(c, R1_BLEND_GRASS, x, y, z) : 0xFFFFFFU;
+    }
+    case R188_TINT_BLOCK_FLOWER_POT:
+        for (int i = 0; i < c->npots; i++) {
+            int item = c->pots[i].item;
+
+            if (c->pots[i].cell != RI(x, y, z) || item <= 0 || item > 255 || R188_BLOCKS[item].name == NULL) continue;
+            if (R188_BLOCKS[item].tint == R188_TINT_BLOCK_FLOWER_POT) return 0xFFFFFFU;
+            /* the colour of the plant's own block, asked at the place of the pot */
+            return r1_tint_of(c, &R188_BLOCKS[item], item << 4, x, y, z);
+        }
+        return 0xFFFFFFU;
+    default: return 0xFFFFFFU;
+    }
+}
+
+/* ---- model baking: FaceBakery, ModelRotation ---- */
+
+typedef struct {
+    float p[4][3];
+    float uv[4][2];      /* in the sprite, 0..16 */
+    int sprite;          /* index into HMesher.sprites */
+    int8_t face, cull, tint;
+    uint8_t shade;       /* getFaceShadeColor, 255 without shade */
+} R188Quad;
+
+typedef struct {
+    R188Quad *q;         /* by cull face, the general quads last */
+    int n, start[8];     /* start[d]..start[d + 1], 6 for the general ones */
+    int weight;
+    bool ao;
+    char *name;
+} R188Model;
+
+typedef struct { R188Model *alt; int nalt, total; } R188Baked;
+
+/* EnumFacing.rotateAround */
+static int r1_rotate_x(int d) { static const int t[6] = {3, 2, 0, 1, 4, 5}; return t[d]; }
+static int r1_rotate_y(int d) { return R1_CW[d]; }
+
+/* ModelRotation.rotateFace */
+static int r1_rotate_face(int d, int qx, int qy)
+{
+    for (int i = 0; i < qx; i++) d = r1_rotate_x(d);
+    if (d > D_UP) for (int i = 0; i < qy; i++) d = r1_rotate_y(d);
+    return d;
+}
+
+/* ModelRotation.rotateVertex */
+static int r1_rotate_vertex(int d, int v, int qx, int qy)
+{
+    if (d >= D_WEST) v = (v + qx) % 4;
+    for (int i = 0; i < qx; i++) d = r1_rotate_x(d);
+    if (d <= D_UP) v = (v + qy) % 4;
+    return v;
+}
+
+/* A 3x3 matrix as org.lwjgl.util.vector.Matrix4f builds and applies it: column, row; the rounding of every step
+ * shows in the ambient occlusion weights. */
+typedef struct { float m[3][3]; } R1Mat;
+
+static R1Mat r1_rotation(int axis, float degrees)
+{
+    float a = degrees * (float)(M_PI / 180.0), s = (float)sin((double)a), c = (float)cos((double)a);
+    int i = (axis + 1) % 3, j = (axis + 2) % 3;
+    R1Mat r = {{{0.0f}}};
+
+    r.m[axis][axis] = 1.0f - c + c;
+    r.m[i][i] = r.m[j][j] = c;
+    r.m[i][j] = s;
+    r.m[j][i] = -s;
+    return r;
+}
+
+static R1Mat r1_mat_mul(R1Mat l, R1Mat r)
+{
+    R1Mat o;
+
+    for (int c = 0; c < 3; c++) for (int k = 0; k < 3; k++)
+        o.m[c][k] = l.m[0][k] * r.m[c][0] + l.m[1][k] * r.m[c][1] + l.m[2][k] * r.m[c][2];
+    return o;
+}
+
+/* FaceBakery.rotateScale */
+static void r1_rotate_about(float p[3], const float origin[3], const R1Mat *m, const float scale[3])
+{
+    float v[3];
+
+    for (int k = 0; k < 3; k++) v[k] = p[k] - origin[k];
+    for (int k = 0; k < 3; k++) p[k] = (m->m[0][k] * v[0] + m->m[1][k] * v[1] + m->m[2][k] * v[2]) * scale[k] + origin[k];
+}
+
+/* FaceBakery.getFacingFromVertexData */
+static int r1_facing(float p[4][3])
+{
+    float a[3], b[3], n[3], len, best = 0.0f;
+    int face = -1;
+
+    for (int k = 0; k < 3; k++) { a[k] = p[0][k] - p[1][k]; b[k] = p[2][k] - p[1][k]; }
+    n[0] = b[1] * a[2] - b[2] * a[1];
+    n[1] = b[2] * a[0] - b[0] * a[2];
+    n[2] = b[0] * a[1] - b[1] * a[0];
+    len = (float)sqrt((double)(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]));
+    for (int d = 0; d < 6; d++) {
+        float dot = n[0] / len * (float)DV[d][0] + n[1] / len * (float)DV[d][1] + n[2] / len * (float)DV[d][2];
+
+        if (dot >= 0.0f && dot > best) { best = dot; face = d; }
+    }
+    return face < 0 ? D_UP : face;
+}
+
+static void r1_position_uv(int face, const float p[3], float uv[2])
+{
+    switch (face) {
+    case D_DOWN: uv[0] = p[0] * 16.0f; uv[1] = (1.0f - p[2]) * 16.0f; break;
+    case D_UP: uv[0] = p[0] * 16.0f; uv[1] = p[2] * 16.0f; break;
+    case D_NORTH: uv[0] = (1.0f - p[0]) * 16.0f; uv[1] = (1.0f - p[1]) * 16.0f; break;
+    case D_SOUTH: uv[0] = p[0] * 16.0f; uv[1] = (1.0f - p[1]) * 16.0f; break;
+    case D_WEST: uv[0] = p[2] * 16.0f; uv[1] = (1.0f - p[1]) * 16.0f; break;
+    default: uv[0] = (1.0f - p[2]) * 16.0f; uv[1] = (1.0f - p[1]) * 16.0f; break;
+    }
+}
+
+/* FaceBakery.func_178408_a: an axis-aligned quad is put back on its bounding box, in the vertex order of its face */
+static void r1_snap(R188Quad *q)
+{
+    float lo[3] = {999.0f, 999.0f, 999.0f}, hi[3] = {-999.0f, -999.0f, -999.0f}, op[4][3], ouv[4][2];
+
+    memcpy(op, q->p, sizeof(op));
+    memcpy(ouv, q->uv, sizeof(ouv));
+    for (int v = 0; v < 4; v++) for (int k = 0; k < 3; k++) {
+        if (op[v][k] < lo[k]) lo[k] = op[v][k];
+        if (op[v][k] > hi[k]) hi[k] = op[v][k];
+    }
+    for (int v = 0; v < 4; v++) {
+        for (int k = 0; k < 3; k++) q->p[v][k] = FACE_CORNER[q->face][v][k] ? hi[k] : lo[k];
+        for (int o = 0; o < 4; o++) {
+            if (fabsf(q->p[v][0] - op[o][0]) < 1.0e-5f && fabsf(q->p[v][1] - op[o][1]) < 1.0e-5f && fabsf(q->p[v][2] - op[o][2]) < 1.0e-5f)
+                memcpy(q->uv[v], ouv[o], sizeof(q->uv[v]));
+        }
+    }
+}
+
+static const uint8_t R1_SHADE[6] = {127, 255, 204, 204, 153, 153};   /* (int)(getFaceBrightness * 255) */
+
+/* FaceBakery.makeBakedQuad */
+static void r1_make_quad(R188Quad *q, const MElem *e, int d, int qx, int qy, bool uvlock)
+{
+    static const float half[3] = {0.5f, 0.5f, 0.5f}, one[3] = {1.0f, 1.0f, 1.0f};
+    const MFace *f = &e->face[d];
+    float uv[4], origin[3];
+    R1Mat part = {{{0.0f}}}, turned = {{{0.0f}}};
+    int turn = f->rot / 90;
+
+    if (f->has_uv) memcpy(uv, f->uv, sizeof(uv));
+    else {
+        /* BlockPart.getFaceUvs */
+        bool flat = d <= D_UP;
+        uv[0] = d >= D_WEST ? e->from[2] : e->from[0];
+        uv[1] = flat ? e->from[2] : 16.0f - e->to[1];
+        uv[2] = d >= D_WEST ? e->to[2] : e->to[0];
+        uv[3] = flat ? e->to[2] : 16.0f - e->from[1];
+    }
+    for (int k = 0; k < 3; k++) origin[k] = e->origin[k] * 0.0625f;
+    if (e->has_rot) part = r1_rotation(e->axis, e->angle);
+    /* ModelRotation: x first, then y, both clockwise */
+    if (qx != 0 || qy != 0) turned = r1_mat_mul(r1_rotation(1, (float)(-90 * qy)), r1_rotation(0, (float)(-90 * qx)));
+    for (int v = 0; v < 4; v++) {
+        float p[3], scale[3] = {1.0f, 1.0f, 1.0f};
+        int at = v, t = (v + turn) % 4;
+
+        for (int k = 0; k < 3; k++) p[k] = (FACE_CORNER[d][v][k] ? e->to[k] : e->from[k]) / 16.0f;
+        if (e->has_rot) {
+            if (e->rescale) {
+                float grow = fabsf(e->angle) == 22.5f ? 1.0f / (float)cos((double)(float)(M_PI / 8)) : 1.0f / (float)cos((double)(float)(M_PI / 4));
+
+                for (int k = 0; k < 3; k++) if (k != e->axis) scale[k] = grow - 1.0f + 1.0f;
+            }
+            r1_rotate_about(p, origin, &part, scale);
+        }
+        if (qx != 0 || qy != 0) {
+            r1_rotate_about(p, half, &turned, one);
+            at = r1_rotate_vertex(d, v, qx, qy);
+        }
+        memcpy(q->p[at], p, sizeof(p));
+        q->uv[at][0] = t != 0 && t != 1 ? uv[2] : uv[0];
+        q->uv[at][1] = t != 0 && t != 3 ? uv[3] : uv[1];
+    }
+    q->shade = e->no_shade ? 255 : R1_SHADE[r1_rotate_face(d, qx, qy)];
+    q->tint = (int8_t)f->tint;
+    q->cull = (int8_t)(f->cull < 0 ? -1 : r1_rotate_face(f->cull, qx, qy));
+    q->face = (int8_t)r1_facing(q->p);
+    if (uvlock) {
+        /* FaceBakery.func_178401_a */
+        for (int v = 0; v < 4; v++) {
+            float p[3];
+
+            for (int k = 0; k < 3; k++) {
+                p[k] = q->p[v][k];
+                if (p[k] < -0.1f || p[k] >= 1.1f) p[k] -= floorf(p[k]);
+            }
+            r1_position_uv(q->face, p, q->uv[(v + 4 - turn) % 4]);
+        }
+    }
+    if (!e->has_rot) r1_snap(q);
+}
+
+static int r1_sprite(HMesher *m, const char *name) { return (int)(get_sprite(m, name) - m->sprites); }
+
+/* ModelBakery.bakeModel */
+static void r1_bake_model(HMesher *m, const Model *md, int qx, int qy, bool uvlock, R188Model *out)
+{
+    int n = 0;
+
+    out->ao = !md->flat_light;
+    out->name = str_dup(md->name);
+    out->q = calloc((size_t)md->nel * 6U + 1U, sizeof(R188Quad));
+    if (out->q == NULL) return;
+    for (int pass = 0; pass < 7; pass++) {
+        out->start[pass] = n;
+        for (int i = 0; i < md->nel; i++) for (int d = 0; d < 6; d++) {
+            const MFace *f = &md->el[i].face[d];
+            const char *tex = f->tex;
+            int cull = f->cull < 0 ? 6 : r1_rotate_face(f->cull, qx, qy);
+
+            if (!f->present || cull != pass) continue;
+            for (int hop = 0; tex != NULL && tex[0] == '#' && hop < 16; hop++) tex = model_tex(md, tex + 1);
+            r1_make_quad(&out->q[n], &md->el[i], d, qx, qy, uvlock);
+            out->q[n].sprite = r1_sprite(m, tex == NULL || tex[0] == '#' ? "missingno" : tex);
+            n++;
+        }
+    }
+    out->start[7] = out->n = n;
+}
+
+typedef struct R188Mesher {
+    HMesher *m;
+    R188Baked *baked[256];       /* per block, one entry for each state of its properties */
+    uint8_t *done[256];
+    char *file_name[512];        /* blockstate files, parsed once */
+    HJson *file_json[512];
+    int nfiles;
+    int water_still, water_flow, lava_still, lava_flow;
+    int missing;                 /* states with no variant or model */
+} R188Mesher;
+
+static const HJson *r1_blockstate(R188Mesher *r, const char *name)
+{
+    char rel[160];
+
+    for (int i = 0; i < r->nfiles; i++) if (strcmp(r->file_name[i], name) == 0) return r->file_json[i];
+    if (r->nfiles == 512) return NULL;
+    snprintf(rel, sizeof(rel), "blockstates/%s.json", name);
+    r->file_name[r->nfiles] = str_dup(name);
+    r->file_json[r->nfiles] = load_json(r->m, rel);
+    return r->file_json[r->nfiles++];
+}
+
+/* BlockModelShapes: "file#variant" of a state. False when the block has no model. */
+static bool r188_model_location(int id, int index, char *file, size_t file_size, char *variant, size_t variant_size)
+{
+    const R188Block *b = &R188_BLOCKS[id];
+    const R1Props *p = &r1_props[id];
+    const char *s;
+    size_t n = 0;
+
+    if (b->file == NULL) return false;
+    if (b->file[0] == '\0') {
+        /* a StateMapper with code of its own: the whole table */
+        for (s = b->vars; s != NULL && *s != '\0'; s = strchr(s, '|') != NULL ? strchr(s, '|') + 1 : NULL) {
+            const char *colon = strchr(s, ':'), *hash = strchr(s, '#'), *end = strchr(s, '|');
+
+            if (atoi(s) != index) continue;
+            if (end == NULL) end = s + strlen(s);
+            snprintf(file, file_size, "%.*s", (int)(hash - colon - 1), colon + 1);
+            snprintf(variant, variant_size, "%.*s", (int)(end - hash - 1), hash + 1);
+            return true;
+        }
+        return false;
+    }
+    if (b->file[0] == '{') {
+        char key[32];
+        const char *close = strchr(b->file, '}');
+
+        snprintf(key, sizeof(key), "%.*s", (int)(close - b->file - 1), b->file + 1);
+        snprintf(file, file_size, "%s%s", r1_get(id, index, key), close + 1);
+    } else snprintf(file, file_size, "%s", b->file);
+    variant[0] = '\0';
+    for (int i = 0; i < p->n; i++) {
+        const char *hit = strstr(b->vars, p->p[i].key);
+        size_t len = strlen(p->p[i].key);
+
+        while (hit != NULL && !((hit == b->vars || hit[-1] == ',') && (hit[len] == ',' || hit[len] == '\0'))) hit = strstr(hit + 1, p->p[i].key);
+        if (hit == NULL) continue;
+        n += (size_t)snprintf(variant + n, variant_size - n, "%s%s=%s", n == 0U ? "" : ",", p->p[i].key,
+            p->p[i].val[index / p->p[i].stride % p->p[i].nval]);
+        if (n >= variant_size) return false;
+    }
+    if (n == 0U) snprintf(variant, variant_size, "normal");
+    return true;
+}
+
+static const R188Baked *r188_baked(R188Mesher *r, int id, int index)
+{
+    char file[80], variant[256], model[128];
+    const HJson *def, *choice;
+    R188Baked *b;
+
+    if (R188_BLOCKS[id].name == NULL || index < 0 || index >= r1_props[id].total) return NULL;
+    if (r->baked[id] == NULL) {
+        r->baked[id] = calloc((size_t)r1_props[id].total, sizeof(R188Baked));
+        r->done[id] = calloc((size_t)r1_props[id].total, 1);
+        if (r->baked[id] == NULL || r->done[id] == NULL) return NULL;
+    }
+    b = &r->baked[id][index];
+    if (r->done[id][index]) return b;
+    r->done[id][index] = 1;
+    if (!r188_model_location(id, index, file, sizeof(file), variant, sizeof(variant))) return b;
+    def = r1_blockstate(r, file);
+    choice = hjson_get(hjson_get(def, "variants"), variant);
+    if (choice == NULL) { r->missing++; return b; }
+    b->nalt = choice->type == HJ_ARR ? (int)choice->count : 1;
+    b->alt = calloc((size_t)b->nalt + 1U, sizeof(R188Model));
+    if (b->alt == NULL) { b->nalt = 0; return b; }
+    for (int i = 0; i < b->nalt; i++) {
+        const HJson *v = choice->type == HJ_ARR ? choice->items[i] : choice;
+        const Model *md;
+
+        snprintf(model, sizeof(model), "block/%s", strip_ns(hjson_str(hjson_get(v, "model"), "")));
+        md = model_get(r->m, model, 0);
+        b->alt[i].weight = (int)hjson_num(hjson_get(v, "weight"), 1.0);
+        b->total += b->alt[i].weight;
+        if (md == NULL) { r->missing++; continue; }
+        r1_bake_model(r->m, md, (int)hjson_num(hjson_get(v, "x"), 0.0) / 90, (int)hjson_num(hjson_get(v, "y"), 0.0) / 90,
+            hjson_num(hjson_get(v, "uvlock"), 0.0) != 0.0, &b->alt[i]);
+    }
+    return b;
+}
+
+/* MathHelper.getCoordinateRandom */
+static int64_t r1_position_random(int x, int y, int z)
+{
+    int64_t i = (int64_t)(int32_t)((uint32_t)x * 3129871U) ^ (int64_t)((uint64_t)(int64_t)z * 116129781ULL) ^ (int64_t)y;
+
+    return (int64_t)((uint64_t)i * (uint64_t)i * 42317861ULL + (uint64_t)i * 11ULL);
+}
+
+/* WeightedBakedModel.getAlternativeModel */
+static const R188Model *r1_pick(const R188Baked *b, int x, int y, int z)
+{
+    int32_t roll;
+
+    if (b == NULL || b->nalt == 0) return NULL;
+    if (b->nalt == 1) return &b->alt[0];
+    roll = (int32_t)r1_position_random(x, y, z) >> 16;
+    roll = (roll < 0 ? -roll : roll) % b->total;
+    for (int i = 0; i < b->nalt; i++) {
+        roll -= b->alt[i].weight;
+        if (roll < 0) return &b->alt[i];
+    }
+    return &b->alt[0];
+}
+
+/* ---- BlockModelRenderer ---- */
+
+typedef struct { float color[4]; int light[4]; } R188Ao;
+
+/* BlockModelRenderer.EnumNeighborInfo: the four sides of a face, and for the side faces the pairs of bounds whose
+ * products weigh the four corners (orientation: direction, + 6 for its complement) */
+static const uint8_t R1_AO_SIDES[6][4] = {{4, 5, 2, 3}, {5, 4, 2, 3}, {1, 0, 5, 4}, {4, 5, 0, 1}, {1, 0, 2, 3}, {0, 1, 2, 3}};
+#define F(d) ((d) + 6)
+static const uint8_t R1_AO_WEIGHTS[6][4][8] = {
+    [D_NORTH] = {{1, F(4), 1, 4, F(1), 4, F(1), F(4)}, {1, F(5), 1, 5, F(1), 5, F(1), F(5)},
+        {0, F(5), 0, 5, F(0), 5, F(0), F(5)}, {0, F(4), 0, 4, F(0), 4, F(0), F(4)}},
+    [D_SOUTH] = {{1, F(4), F(1), F(4), F(1), 4, 1, 4}, {0, F(4), F(0), F(4), F(0), 4, 0, 4},
+        {0, F(5), F(0), F(5), F(0), 5, 0, 5}, {1, F(5), F(1), F(5), F(1), 5, 1, 5}},
+    [D_WEST] = {{1, 3, 1, F(3), F(1), F(3), F(1), 3}, {1, 2, 1, F(2), F(1), F(2), F(1), 2},
+        {0, 2, 0, F(2), F(0), F(2), F(0), 2}, {0, 3, 0, F(3), F(0), F(3), F(0), 3}},
+    [D_EAST] = {{F(0), 3, F(0), F(3), 0, F(3), 0, 3}, {F(0), 2, F(0), F(2), 0, F(2), 0, 2},
+        {F(1), 2, F(1), F(2), 1, F(2), 1, 2}, {F(1), 3, F(1), F(3), 1, F(3), 1, 3}}
+};
+#undef F
+/* BlockModelRenderer.VertexTranslations */
+static const uint8_t R1_AO_VERTEX[6][4] = {{0, 1, 2, 3}, {2, 3, 0, 1}, {3, 0, 1, 2}, {0, 1, 2, 3}, {3, 0, 1, 2}, {1, 2, 3, 0}};
+
+/* BlockModelRenderer.fillQuadBounds: bit 0 the light comes from the neighbour, bit 1 the quad covers part of the face */
+static int r1_quad_bounds(const R188Quad *q, bool full_cube, float bounds[12])
+{
+    float lo[3] = {32.0f, 32.0f, 32.0f}, hi[3] = {-32.0f, -32.0f, -32.0f};
+    int ax = AXIS_OF[q->face], a = (ax + 1) % 3, b = (ax + 2) % 3, bits = 0;
+
+    for (int v = 0; v < 4; v++) for (int k = 0; k < 3; k++) {
+        if (q->p[v][k] < lo[k]) lo[k] = q->p[v][k];
+        if (q->p[v][k] > hi[k]) hi[k] = q->p[v][k];
+    }
+    if (bounds != NULL) for (int d = 0; d < 6; d++) {
+        bounds[d] = (d & 1) != 0 ? hi[AXIS_OF[d]] : lo[AXIS_OF[d]];
+        bounds[d + 6] = 1.0f - bounds[d];
+    }
+    if (lo[a] >= 1.0E-4f || lo[b] >= 1.0E-4f || hi[a] <= 0.9999f || hi[b] <= 0.9999f) bits |= 2;
+    if (((q->face & 1) != 0 ? hi[ax] > 0.9999f : lo[ax] < 1.0E-4f) || full_cube) if (lo[ax] == hi[ax]) bits |= 1;
+    return bits;
+}
+
+/* AmbientOcclusionFace.getAoBrightness */
+static int r1_ao_light(int a, int b, int c, int d)
+{
+    if (a == 0) a = d;
+    if (b == 0) b = d;
+    if (c == 0) c = d;
+    return (a + b + c + d) >> 2 & 16711935;
+}
+
+/* AmbientOcclusionFace.updateVertexBrightness */
+static void r1_ao(R188Cache *c, int x, int y, int z, const R188Quad *q, const float bounds[12], int bits, R188Ao *out)
+{
+    const int *f = DV[q->face];
+    const uint8_t *vt = R1_AO_VERTEX[q->face];
+    int bx = x, by = y, bz = z, light[4], cl[4], own;
+    float ao[4], ca[4], self;
+    bool open[4];
+    /* the four corners: (side 0, 3), (0, 2), (1, 2), (1, 3) */
+    static const int first[4] = {0, 0, 1, 1}, second[4] = {3, 2, 2, 3};
+
+    if ((bits & 1) != 0) { bx += f[0]; by += f[1]; bz += f[2]; }
+    for (int i = 0; i < 4; i++) {
+        const int *s = DV[R1_AO_SIDES[q->face][i]];
+        int sx = bx + s[0], sy = by + s[1], sz = bz + s[2];
+
+        light[i] = r1_mixed(c, sx, sy, sz);
+        ao[i] = r1_block(c->st[RI(sx, sy, sz)])->ao;
+        open[i] = r1_is(c->st[RI(sx + f[0], sy + f[1], sz + f[2])], R188_TRANSLUCENT);
+    }
+    for (int i = 0; i < 4; i++) {
+        int a = first[i], b = second[i];
+        const int *s = DV[R1_AO_SIDES[q->face][a]], *t = DV[R1_AO_SIDES[q->face][b]];
+
+        if (!open[b] && !open[a]) { ca[i] = ao[a]; cl[i] = light[a]; }
+        else {
+            int sx = bx + s[0] + t[0], sy = by + s[1] + t[1], sz = bz + s[2] + t[2];
+
+            ca[i] = r1_block(c->st[RI(sx, sy, sz)])->ao;
+            cl[i] = r1_mixed(c, sx, sy, sz);
+        }
+    }
+    own = r1_mixed(c, x, y, z);
+    if ((bits & 1) != 0 || !r1_is(c->st[RI(x + f[0], y + f[1], z + f[2])], R188_OPAQUE)) own = r1_mixed(c, x + f[0], y + f[1], z + f[2]);
+    self = r1_block(c->st[RI(bx, by, bz)])->ao;
+    for (int i = 0; i < 4; i++) {
+        ca[i] = (ao[second[i]] + ao[first[i]] + ca[i] + self) * 0.25f;
+        cl[i] = r1_ao_light(light[second[i]], light[first[i]], cl[i], own);
+    }
+    if ((bits & 2) != 0 && q->face >= D_NORTH) {
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *w = R1_AO_WEIGHTS[q->face][i];
+            float w0 = bounds[w[0]] * bounds[w[1]], w1 = bounds[w[2]] * bounds[w[3]];
+            float w2 = bounds[w[4]] * bounds[w[5]], w3 = bounds[w[6]] * bounds[w[7]];
+            int hi, lo;
+
+            out->color[vt[i]] = ca[0] * w0 + ca[1] * w1 + ca[2] * w2 + ca[3] * w3;
+            hi = (int)((float)(cl[0] >> 16 & 255) * w0 + (float)(cl[1] >> 16 & 255) * w1 + (float)(cl[2] >> 16 & 255) * w2
+                + (float)(cl[3] >> 16 & 255) * w3) & 255;
+            lo = (int)((float)(cl[0] & 255) * w0 + (float)(cl[1] & 255) * w1 + (float)(cl[2] & 255) * w2 + (float)(cl[3] & 255) * w3) & 255;
+            out->light[vt[i]] = hi << 16 | lo;
+        }
+    } else for (int i = 0; i < 4; i++) { out->color[vt[i]] = ca[i]; out->light[vt[i]] = cl[i]; }
+}
+
+/* A packed brightness as the two light bytes of a vertex: the shader samples the light map at
+ * (byte / 255 * 15 + 0.5) / 16, the game at (brightness + 8) / 256. */
+static uint8_t r1_light_byte(int brightness) { return to_byte((float)(brightness & 255) * 17.0f / 16.0f); }
+
+/* A packed atlas coordinate between the edges of the tile at `at` texels, `size` long. Rounding to 16 bits can undo the
+ * inset of the sprite, and the last mip measures a 256th of its 16 times larger texels: one step (a 16th of a texel)
+ * inside, the sampler never reads the tile next to it. */
+static uint16_t r1_clamp_uv(uint16_t packed, int at, int size)
+{
+    int lo = at * 65535 / ATLAS_SIZE + 2, hi = (at + size) * 65535 / ATLAS_SIZE - 1;
+
+    return (uint16_t)(packed < lo ? lo : packed > hi ? hi : packed);
+}
+
+static void r1_vertex(const HVertexBuf *b, HVertex *v, double x, double y, double z, const Sprite *s, float u, float t,
+    uint32_t rgb, int light)
+{
+    hv_set(b, v, x, y, z, s->u0 + (s->u1 - s->u0) * u / 16.0f, s->v0 + (s->v1 - s->v0) * t / 16.0f,
+        (float)(rgb >> 16 & 255U), (float)(rgb >> 8 & 255U), (float)(rgb & 255U), 255, 0.0f, 0.0f);
+    v->u = r1_clamp_uv(v->u, s->x, s->w);
+    v->v = r1_clamp_uv(v->v, s->y, s->h);
+    v->sky = r1_light_byte(light >> 16);
+    v->blk = r1_light_byte(light);
+}
+
+/* Block.EnumOffsetType in renderModelAmbientOcclusionQuads (`full` position) and renderModelStandardQuads (x and z only) */
+static void r1_offset(int kind, int x, int y, int z, bool full, double out[3])
+{
+    int64_t r = r1_position_random(x, full ? y : 0, z);
+
+    out[0] = out[1] = out[2] = 0.0;
+    if (kind == R188_OFFSET_NONE) return;
+    out[0] = ((double)((float)(r >> 16 & 15) / 15.0f) - 0.5) * 0.5;
+    out[2] = ((double)((float)(r >> 24 & 15) / 15.0f) - 0.5) * 0.5;
+    if (kind == R188_OFFSET_XYZ) out[1] = ((double)((float)(r >> 20 & 15) / 15.0f) - 1.0) * 0.2;
+}
+
+typedef void (*R188QuadFn)(void *ctx, const R188Quad *q, const double at[3], const uint32_t rgb[4], const int light[4]);
+
+/* BlockModelRenderer.renderModel */
+static void r1_render_model(R188Cache *c, const R188Model *md, int st, int x, int y, int z, bool check_sides, R188QuadFn emit, void *ctx)
+{
+    const R188Block *b = r1_block(st);
+    bool ao = md->ao && b->light == 0, full = (b->flags & R188_FULL_CUBE) != 0U;
+    int wx = c->x0 + x, wy = c->y0 + y, wz = c->z0 + z;
+    int64_t tint = -1;
+    double at[3];
+
+    r1_offset(b->offset, wx, wy, wz, ao, at);
+    at[0] += wx;
+    at[1] += wy;
+    at[2] += wz;
+    for (int pass = 0; pass < 7; pass++) {
+        int side_light = 0;
+
+        if (md->start[pass] == md->start[pass + 1]) continue;
+        if (pass < 6) {
+            if (check_sides && !r1_side(c, x, y, z, pass)) continue;
+            if (!ao) side_light = r1_mixed(c, x + DV[pass][0], y + DV[pass][1], z + DV[pass][2]);
+        }
+        for (int i = md->start[pass]; i < md->start[pass + 1]; i++) {
+            const R188Quad *q = &md->q[i];
+            float bounds[12];
+            uint32_t rgb[4];
+            int light[4];
+            R188Ao a;
+
+            if (ao) r1_ao(c, x, y, z, q, bounds, r1_quad_bounds(q, full, bounds), &a);
+            else {
+                int l = side_light;
+
+                if (pass == 6) l = (r1_quad_bounds(q, full, NULL) & 1) != 0
+                    ? r1_mixed(c, x + DV[q->face][0], y + DV[q->face][1], z + DV[q->face][2]) : r1_mixed(c, x, y, z);
+                for (int v = 0; v < 4; v++) { a.color[v] = 1.0f; a.light[v] = l; }
+            }
+            if (q->tint >= 0 && tint < 0) tint = r1_tint_of(c, b, st, x, y, z) & 0xFFFFFFU;
+            for (int v = 0; v < 4; v++) {
+                /* WorldRenderer.putColorMultiplier */
+                float m = a.color[v], mr = m, mg = m, mb = m;
+
+                if (q->tint >= 0) {
+                    mr = m * ((float)(tint >> 16 & 255) / 255.0f);
+                    mg = m * ((float)(tint >> 8 & 255) / 255.0f);
+                    mb = m * ((float)(tint & 255) / 255.0f);
+                }
+                rgb[v] = (uint32_t)(int)((float)q->shade * mr) << 16 | (uint32_t)(int)((float)q->shade * mg) << 8 | (uint32_t)(int)((float)q->shade * mb);
+                light[v] = a.light[v];
+            }
+            emit(ctx, q, at, rgb, light);
+        }
+    }
+}
+
+typedef struct { const HMesher *m; HVertexBuf *buf; } R188Sink;
+
+static void r1_sink_quad(void *ctx, const R188Quad *q, const double at[3], const uint32_t rgb[4], const int light[4])
+{
+    const R188Sink *k = ctx;
+    const Sprite *s = &k->m->sprites[q->sprite];
+    HVertex v[4];
+
+    for (int i = 0; i < 4; i++)
+        r1_vertex(k->buf, &v[i], at[0] + (double)q->p[i][0], at[1] + (double)q->p[i][1], at[2] + (double)q->p[i][2], s, q->uv[i][0], q->uv[i][1], rgb[i], light[i]);
+    vbuf_push(k->buf, v);
+}
+
+/* ---- BlockFluidRenderer ---- */
+
+static float r1_liquid_percent(int level) { return (float)((level >= 8 ? 0 : level) + 1) / 9.0f; }
+
+/* BlockFluidRenderer.getFluidHeight */
+static float r1_fluid_height(const R188Cache *c, int x, int y, int z, int material)
+{
+    float sum = 0.0f;
+    int n = 0;
+
+    for (int i = 0; i < 4; i++) {
+        int px = x - (i & 1), pz = z - (i >> 1 & 1), st = c->st[RI(px, y, pz)];
+        const R188Block *b = r1_block(st);
+
+        if (r1_block(c->st[RI(px, y + 1, pz)])->material == material) return 1.0f;
+        if (b->material == material) {
+            int level = st & 15;
+
+            if (level >= 8 || level == 0) { sum += r1_liquid_percent(level) * 10.0f; n += 10; }
+            sum += r1_liquid_percent(level);
+            n++;
+        } else if ((b->flags & R188_SOLID) == 0U) { sum++; n++; }
+    }
+    return 1.0f - sum / (float)n;
+}
+
+static int r1_flow_decay(const R188Cache *c, int x, int y, int z, int material)
+{
+    int st = c->st[RI(x, y, z)];
+
+    if (r1_block(st)->material != material) return -1;
+    return (st & 15) >= 8 ? 0 : st & 15;
+}
+
+/* BlockLiquid.getFlowDirection. The falling case of getFlowVector only adds to y, before a last normalize. */
+static double r1_flow_direction(const R188Cache *c, int x, int y, int z, int material)
+{
+    int own = r1_flow_decay(c, x, y, z, material);
+    double vx = 0.0, vz = 0.0;
+
+    for (int s = 0; s < 4; s++) {
+        const int *d = DV[R1_SIDE_DIR[s]];
+        int nx = x + d[0], nz = z + d[2], near = r1_flow_decay(c, nx, y, nz, material), w = 0;
+
+        if (near < 0) {
+            if (r1_is(c->st[RI(nx, y, nz)], R188_BLOCKS_MOVEMENT)) continue;
+            near = r1_flow_decay(c, nx, y - 1, nz, material);
+            if (near >= 0) w = near - (own - 8);
+        } else w = near - own;
+        vx += d[0] * w;
+        vz += d[2] * w;
+    }
+    return vx == 0.0 && vz == 0.0 ? -1000.0 : atan2(vz, vx) - M_PI / 2.0;
+}
+
+/* BlockLiquid.func_176364_g: the surface shows from below when a column beside it is open */
+static bool r1_open_above(const R188Cache *c, int x, int y, int z, int material)
+{
+    for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+        const R188Block *b = r1_block(c->st[RI(x + dx, y, z + dz)]);
+
+        if (b->material != material && (b->flags & R188_FULL_BLOCK) == 0U) return true;
+    }
+    return false;
+}
+
+/* BlockLiquid.getMixedBrightnessForBlock */
+static int r1_liquid_light(const R188Cache *c, int x, int y, int z)
+{
+    int a = r1_combined(c, x, y, z, 0), b = r1_combined(c, x, y + 1, z, 0);
+    int blk = (a & 255) > (b & 255) ? a & 255 : b & 255, sky = (a >> 16 & 255) > (b >> 16 & 255) ? a >> 16 & 255 : b >> 16 & 255;
+
+    return sky << 16 | blk;
+}
+
+/* MathHelper.sin and cos: a table of 65536 steps */
+static float r1_sin(float v) { return (float)sin((double)((int)(v * 10430.378f) & 65535) * M_PI * 2.0 / 65536.0); }
+static float r1_cos(float v) { return (float)sin((double)((int)(v * 10430.378f + 16384.0f) & 65535) * M_PI * 2.0 / 65536.0); }
+
+static uint32_t r1_rgb(float shade, uint32_t tint)
+{
+    float r = shade * ((float)(tint >> 16 & 255U) / 255.0f), g = shade * ((float)(tint >> 8 & 255U) / 255.0f), b = shade * ((float)(tint & 255U) / 255.0f);
+
+    return (uint32_t)(int)(r * 255.0f) << 16 | (uint32_t)(int)(g * 255.0f) << 8 | (uint32_t)(int)(b * 255.0f);
+}
+
+/* BlockFluidRenderer.renderFluid */
+static void r1_render_fluid(R188Mesher *r, R188Cache *c, int st, int x, int y, int z, HVertexBuf *buf)
+{
+    const R188Block *b = r1_block(st);
+    int mat = b->material, light;
+    bool lava = mat == R188_MAT_LAVA, sides[6], any = false;
+    const Sprite *still = &r->m->sprites[lava ? r->lava_still : r->water_still], *flow = &r->m->sprites[lava ? r->lava_flow : r->water_flow];
+    uint32_t tint = r1_tint_of(c, b, st, x, y, z), rgb;
+    float h[4];      /* (0,0), (0,1), (1,1), (1,0) */
+    double wx = c->x0 + x, wy = c->y0 + y, wz = c->z0 + z;
+    HVertex v[4];
+
+    for (int d = 0; d < 6; d++) { sides[d] = r1_side(c, x, y, z, d); any = any || sides[d]; }
+    if (!any) return;
+    h[0] = r1_fluid_height(c, x, y, z, mat);
+    h[1] = r1_fluid_height(c, x, y, z + 1, mat);
+    h[2] = r1_fluid_height(c, x + 1, y, z + 1, mat);
+    h[3] = r1_fluid_height(c, x + 1, y, z, mat);
+    if (sides[D_UP]) {
+        static const int cx[4] = {0, 0, 1, 1}, cz[4] = {0, 1, 1, 0};
+        float dir = (float)r1_flow_direction(c, x, y, z, mat), u[4], t[4];
+        const Sprite *s = dir > -999.0f ? flow : still;
+
+        for (int i = 0; i < 4; i++) h[i] -= 0.001f;
+        if (dir < -999.0f) {
+            for (int i = 0; i < 4; i++) { u[i] = cx[i] ? 16.0f : 0.0f; t[i] = cz[i] ? 16.0f : 0.0f; }
+        } else {
+            /* the 32 px flowing sprite, read around its middle: getInterpolatedU(8) is the centre of 16 */
+            float sn = r1_sin(dir) * 0.25f, cs = r1_cos(dir) * 0.25f;
+
+            u[0] = 8.0f + (-cs - sn) * 16.0f; t[0] = 8.0f + (-cs + sn) * 16.0f;
+            u[1] = 8.0f + (-cs + sn) * 16.0f; t[1] = 8.0f + (cs + sn) * 16.0f;
+            u[2] = 8.0f + (cs + sn) * 16.0f; t[2] = 8.0f + (cs - sn) * 16.0f;
+            u[3] = 8.0f + (cs - sn) * 16.0f; t[3] = 8.0f + (-cs - sn) * 16.0f;
+        }
+        light = r1_liquid_light(c, x, y, z);
+        rgb = r1_rgb(1.0f, tint);
+        for (int i = 0; i < 4; i++) r1_vertex(buf, &v[i], wx + cx[i], wy + (double)h[i], wz + cz[i], s, u[i], t[i], rgb, light);
+        vbuf_push(buf, v);
+        if (r1_open_above(c, x, y + 1, z, mat)) {
+            HVertex back[4] = {v[0], v[3], v[2], v[1]};
+
+            vbuf_push(buf, back);
+        }
+    }
+    if (sides[D_DOWN]) {
+        light = r1_liquid_light(c, x, y - 1, z);
+        rgb = r1_rgb(0.5f, 0xFFFFFFU);
+        r1_vertex(buf, &v[0], wx, wy, wz + 1.0, still, 0.0f, 16.0f, rgb, light);
+        r1_vertex(buf, &v[1], wx, wy, wz, still, 0.0f, 0.0f, rgb, light);
+        r1_vertex(buf, &v[2], wx + 1.0, wy, wz, still, 16.0f, 0.0f, rgb, light);
+        r1_vertex(buf, &v[3], wx + 1.0, wy, wz + 1.0, still, 16.0f, 16.0f, rgb, light);
+        vbuf_push(buf, v);
+    }
+    for (int s = 0; s < 4; s++) {
+        static const int dirs[4] = {D_NORTH, D_SOUTH, D_WEST, D_EAST};
+        /* the two corners of each side, from the left as seen from outside */
+        static const int left[4] = {0, 2, 1, 3}, right[4] = {3, 1, 0, 2};
+        static const float x1[4] = {0.0f, 1.0f, 0.001f, 1.0f - 0.001f}, x2[4] = {1.0f, 0.0f, 0.001f, 1.0f - 0.001f};
+        static const float z1[4] = {0.001f, 1.0f - 0.001f, 1.0f, 0.0f}, z2[4] = {0.001f, 1.0f - 0.001f, 0.0f, 1.0f};
+        int d = dirs[s];
+        float a = h[left[s]], e = h[right[s]];
+
+        if (!sides[d]) continue;
+        light = r1_liquid_light(c, x + DV[d][0], y, z + DV[d][2]);
+        rgb = r1_rgb(s < 2 ? 0.8f : 0.6f, tint);
+        r1_vertex(buf, &v[0], wx + (double)x1[s], wy + (double)a, wz + (double)z1[s], flow, 0.0f, (1.0f - a) * 16.0f * 0.5f, rgb, light);
+        r1_vertex(buf, &v[1], wx + (double)x2[s], wy + (double)e, wz + (double)z2[s], flow, 8.0f, (1.0f - e) * 16.0f * 0.5f, rgb, light);
+        r1_vertex(buf, &v[2], wx + (double)x2[s], wy, wz + (double)z2[s], flow, 8.0f, 8.0f, rgb, light);
+        r1_vertex(buf, &v[3], wx + (double)x1[s], wy, wz + (double)z1[s], flow, 0.0f, 8.0f, rgb, light);
+        vbuf_push(buf, v);
+        {
+            HVertex back[4] = {v[3], v[2], v[1], v[0]};
+
+            vbuf_push(buf, back);
+        }
+    }
+}
+
+/* RenderChunk.rebuildChunk: may run on a worker thread, under the mesher lock */
+static void r188_mesh_cache(R188Mesher *r, R188Cache *c, HMesh *out)
+{
+    pthread_mutex_lock(&r->m->lock);
+    hm_mesh_clear(out);
+    for (int i = 0; i < HM_LAYERS; i++) {
+        out->layer[i].origin[0] = c->x0;
+        out->layer[i].origin[1] = c->y0;
+        out->layer[i].origin[2] = c->z0;
+    }
+    for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+        int st = c->st[RI(x, y, z)];
+        const R188Block *b = r1_block(st);
+        R188Sink sink = {r->m, &out->layer[b->layer]};
+
+        if (b->render == 1) r1_render_fluid(r, c, st, x, y, z, sink.buf);
+        else if (b->render == 3) {
+            const R188Model *md;
+
+            if ((b->flags & R188_OPAQUE) != 0U) {
+                /* a block buried in opaque ones draws nothing: skip its model */
+                bool seen = false;
+
+                for (int d = 0; d < 6 && !seen; d++) seen = !r1_is(c->st[RI(x + DV[d][0], y + DV[d][1], z + DV[d][2])], R188_OPAQUE);
+                if (!seen && b->side == R188_SIDE_BLOCK) continue;
+            }
+            md = r1_pick(r188_baked(r, r1_id(st), r1_actual(c, x, y, z)), c->x0 + x, c->y0 + y, c->z0 + z);
+            if (md != NULL && md->q != NULL) {
+                size_t from = sink.buf->count;
+
+                r1_render_model(c, md, st, x, y, z, true, r1_sink_quad, &sink);
+                /* the CUTOUT layer is drawn without mipmaps, CUTOUT_MIPPED with them: alpha 0 tells the shader */
+                if (b->layer == HM_CUTOUT && (b->flags & R188_MIPPED) == 0U) for (size_t i = from; i < sink.buf->count; i++) sink.buf->v[i].a = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&r->m->lock);
+}
+
+static uint32_t *r1_load_colormap(const HMesher *m, const char *rel)
+{
+    size_t n = 0;
+    uint8_t *data = read_asset(m, rel, &n);
+    uint32_t *out = NULL;
+    HImage img = {0};
+
+    if (data != NULL && hpng_decode(data, n, &img) == 0 && img.width == 256 && img.height == 256) {
+        out = malloc(65536U * sizeof(*out));
+        for (int i = 0; out != NULL && i < 65536; i++)
+            out[i] = (uint32_t)img.rgba[i * 4] << 16 | (uint32_t)img.rgba[i * 4 + 1] << 8 | img.rgba[i * 4 + 2];
+        himage_free(&img);
+    }
+    free(data);
+    return out;
+}
+
+static R188Mesher *r188_mesher_create(const char *assets_root)
+{
+    const HBlocks *blocks = r188_blocks();
+    R188Mesher *r = calloc(1, sizeof(*r));
+
+    if (r == NULL || blocks == NULL || (r->m = hm_create(assets_root, blocks)) == NULL) { free(r); return NULL; }
+    if (r1_colormap[0] == NULL) r1_colormap[0] = r1_load_colormap(r->m, "textures/colormap/grass.png");
+    if (r1_colormap[1] == NULL) r1_colormap[1] = r1_load_colormap(r->m, "textures/colormap/foliage.png");
+    r->water_still = r1_sprite(r->m, "blocks/water_still");
+    r->water_flow = r1_sprite(r->m, "blocks/water_flow");
+    r->lava_still = r1_sprite(r->m, "blocks/lava_still");
+    r->lava_flow = r1_sprite(r->m, "blocks/lava_flow");
+    return r;
+}
+
+static void r188_mesher_destroy(R188Mesher *r)
+{
+    if (r == NULL) return;
+    for (int id = 0; id < 256; id++) {
+        for (int i = 0; r->baked[id] != NULL && i < r1_props[id].total; i++) {
+            for (int a = 0; a < r->baked[id][i].nalt; a++) { free(r->baked[id][i].alt[a].q); free(r->baked[id][i].alt[a].name); }
+            free(r->baked[id][i].alt);
+        }
+        free(r->baked[id]);
+        free(r->done[id]);
+    }
+    for (int i = 0; i < r->nfiles; i++) { free(r->file_name[i]); hjson_free(r->file_json[i]); }
+    hm_destroy(r->m);
+    free(r);
+}
+
+/* ---- offline scene ----
+ * A world built with mc188_world_set_block, so that everything can be drawn without a server
+ * (--version 1.8.8 --scene). Its light is flooded here: no packet carries it. */
+
+typedef struct {
+    Mc188World *world;
+    R188SceneLight light;
+    double pos[3];
+    float yaw, pitch;
+} R188Scene;
+
+static void r1_scene_light(R188Scene *s, int x0, int y0, int z0, int nx, int ny, int nz)
+{
+    R188SceneLight *l = &s->light;
+    size_t total = (size_t)nx * (size_t)ny * (size_t)nz;
+    int *queue = malloc(total * 12U * sizeof(*queue));
+
+    *l = (R188SceneLight){x0, y0, z0, nx, ny, nz, calloc(total, 1), calloc(total, 1), 4};
+    if (queue == NULL || l->sky == NULL || l->blk == NULL) { free(queue); return; }
+    for (int kind = 0; kind < 2; kind++) {
+        uint8_t *map = kind == 0 ? l->sky : l->blk;
+        size_t head = 0, tail = 0;
+
+        for (int z = 0; z < nz; z++) for (int x = 0; x < nx; x++) {
+            int level = 15;
+
+            for (int y = ny - 1; y >= 0; y--) {
+                const R188Block *b = r1_block(mc188_world_get_block(s->world, x0 + x, y0 + y, z0 + z));
+                size_t i = ((size_t)y * (size_t)nz + (size_t)z) * (size_t)nx + (size_t)x;
+
+                if (kind == 0) {
+                    level -= b->opacity;
+                    if (level < 0) level = 0;
+                    map[i] = (uint8_t)level;
+                } else map[i] = b->light;
+                if (map[i] > 1) queue[tail++] = (int)i;
+            }
+        }
+        while (head < tail) {
+            int i = queue[head++], x = i % nx, z = i / nx % nz, y = i / nx / nz;
+
+            for (int d = 0; d < 6; d++) {
+                int ax = x + DV[d][0], ay = y + DV[d][1], az = z + DV[d][2], drop, next;
+                size_t j;
+
+                if (ax < 0 || ay < 0 || az < 0 || ax >= nx || ay >= ny || az >= nz) continue;
+                j = ((size_t)ay * (size_t)nz + (size_t)az) * (size_t)nx + (size_t)ax;
+                drop = r1_block(mc188_world_get_block(s->world, x0 + ax, y0 + ay, z0 + az))->opacity;
+                next = map[i] - (drop < 1 ? 1 : drop);
+                if (next > map[j] && tail < total * 12U) { map[j] = (uint8_t)next; if (next > 1) queue[tail++] = (int)j; }
+            }
+        }
+    }
+    free(queue);
+}
+
+static void r1_put(R188Scene *s, int x, int y, int z, int id, int meta)
+{
+    McError err;
+
+    (void)mc188_world_set_block(s->world, x, y, z, id << 4 | meta, &err);
+}
+
+static void r1_fill(R188Scene *s, int x0, int y0, int z0, int x1, int y1, int z1, int id, int meta)
+{
+    for (int y = y0; y <= y1; y++) for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) r1_put(s, x, y, z, id, meta);
+}
+
+static void r1_scene_tree(R188Scene *s, int x, int y, int z, int kind)
+{
+    r1_fill(s, x - 2, y + 3, z - 2, x + 2, y + 4, z + 2, 18, kind);
+    r1_fill(s, x - 1, y + 5, z - 1, x + 1, y + 6, z + 1, 18, kind);
+    r1_fill(s, x, y, z, x, y + 5, z, 17, kind);
+}
+
+/* "blocks": one of every kind of shape on a lawn, with water, lava and trees */
+static void r1_scene_blocks(R188Scene *s)
+{
+    int x;
+
+    r1_fill(s, -40, 60, -40, 39, 62, 39, 3, 0);
+    r1_fill(s, -40, 63, -40, 39, 63, 39, R1_GRASS, 0);
+    /* a pond with a spring that flows into it, and a lava pit */
+    r1_fill(s, -14, 62, -14, -6, 63, -8, 9, 0);
+    r1_fill(s, -14, 61, -14, -6, 61, -8, 12, 0);
+    r1_fill(s, -16, 64, -16, -15, 66, -8, 1, 0);
+    r1_put(s, -15, 67, -12, 9, 0);
+    for (int i = 1; i < 5; i++) r1_put(s, -15 + i, 64, -12, 8, i);
+    for (int y = 64; y < 68; y++) r1_put(s, -14, y, -12, 8, 8);
+    r1_fill(s, 8, 63, -14, 11, 63, -11, 11, 0);
+    r1_fill(s, 7, 63, -15, 12, 63, -15, 49, 0);
+    /* a row of blocks with a model of their own */
+    {
+        static const uint8_t row[][2] = {{1, 0}, {1, 1}, {1, 3}, {1, 5}, {4, 0}, {5, 0}, {5, 1}, {5, 5}, {14, 0}, {16, 0}, {22, 0}, {23, 3}, {24, 1}, {24, 2}, {25, 0},
+            {35, 0}, {35, 14}, {41, 0}, {45, 0}, {46, 0}, {47, 0}, {48, 0}, {54, 2}, {57, 0}, {58, 0}, {61, 3}, {62, 3}, {73, 0}, {79, 0}, {80, 0}, {82, 0},
+            {86, 2}, {89, 0}, {91, 2}, {98, 3}, {103, 0}, {129, 0}, {155, 2}, {155, 3}, {159, 4}, {165, 0}, {168, 1}, {169, 0}, {170, 4}, {179, 1}};
+
+        for (size_t i = 0; i < sizeof(row) / sizeof(row[0]); i++) r1_put(s, -22 + (int)i, 64, 12, row[i][0], row[i][1]);
+    }
+    /* stairs: every corner shape of both halves */
+    for (int half = 0; half < 2; half++) {
+        int y = 64 + half * 2, m = half * 4;
+
+        r1_fill(s, -20, y, 0, -17, y, 0, 53, 2 + m);
+        r1_fill(s, -20, y, 3, -17, y, 3, 53, 3 + m);
+        r1_fill(s, -21, y, 1, -21, y, 2, 53, 0 + m);
+        r1_fill(s, -16, y, 1, -16, y, 2, 53, 1 + m);
+        r1_put(s, -21, y, 0, 53, 2 + m);
+        r1_put(s, -16, y, 0, 53, 1 + m);
+        r1_put(s, -21, y, 3, 53, 0 + m);
+        r1_put(s, -16, y, 3, 53, 3 + m);
+    }
+    /* slabs, fences, panes, walls, gates */
+    for (x = 0; x < 8; x++) { r1_put(s, -13 + x, 64, 4, 44, x); r1_put(s, -13 + x, 64, 5, 44, x | 8); }
+    r1_fill(s, -12, 64, 0, -8, 64, 0, 85, 0);
+    r1_put(s, -10, 64, 1, 85, 0);
+    r1_put(s, -9, 64, -1, 107, 0);
+    r1_put(s, -8, 64, 0, 107, 1);
+    r1_put(s, -12, 65, 0, 171, 14);
+    r1_fill(s, -5, 64, 0, -1, 65, 0, 102, 0);
+    r1_fill(s, -3, 64, 1, -3, 65, 3, 160, 11);
+    r1_put(s, -6, 64, 0, 1, 0);
+    r1_fill(s, 1, 64, 0, 5, 64, 0, R1_WALL, 0);
+    r1_fill(s, 3, 64, 1, 3, 64, 2, R1_WALL, 1);
+    r1_put(s, 3, 65, 0, 50, 5);
+    /* redstone, rails, doors, trapdoor, bed, buttons */
+    r1_fill(s, 7, 64, 0, 11, 64, 0, R1_WIRE, 15);
+    r1_put(s, 9, 64, 1, R1_WIRE, 13);
+    r1_put(s, 9, 64, 2, R1_WIRE, 8);
+    r1_put(s, 12, 64, 0, 1, 0);
+    r1_put(s, 12, 65, 0, R1_WIRE, 0);
+    r1_put(s, 9, 64, 3, R1_REPEATER_ON, 0);
+    r1_put(s, 6, 64, 0, 76, 5);
+    r1_put(s, 11, 64, 2, R1_COMPARATOR, 1);
+    for (x = 0; x < 5; x++) r1_put(s, 7 + x, 64, 5, 66, 1);
+    r1_put(s, 12, 64, 5, 66, 6);
+    r1_put(s, 12, 64, 4, 66, 0);
+    r1_put(s, 14, 64, 0, 64, 1); r1_put(s, 14, 65, 0, 64, 8);
+    r1_put(s, 15, 64, 0, 64, 1); r1_put(s, 15, 65, 0, 64, 9);
+    r1_put(s, 17, 64, 0, 96, 4);
+    r1_put(s, 18, 64, 0, 26, 0); r1_put(s, 18, 64, 1, 26, 8);
+    r1_put(s, 20, 64, 0, 145, 0);
+    r1_put(s, 21, 64, 0, 116, 0);
+    r1_put(s, 22, 64, 0, 118, 2);
+    r1_put(s, 23, 64, 0, 117, 7);
+    r1_put(s, 24, 64, 0, R1_HOPPER, 0);
+    /* plants, farmland */
+    for (x = 0; x < 9; x++) r1_put(s, 0 + x, 64, 8, 38, x);
+    r1_put(s, 9, 64, 8, 37, 0);
+    r1_put(s, 10, 64, 8, 31, 1);
+    r1_put(s, 11, 64, 8, 31, 2);
+    r1_put(s, 12, 64, 8, 32, 0);
+    r1_put(s, 13, 64, 8, 39, 0);
+    r1_put(s, 14, 64, 8, 40, 0);
+    for (x = 0; x < 6; x++) { r1_put(s, 15 + x, 64, 8, R1_DOUBLE_PLANT, x); r1_put(s, 15 + x, 65, 8, R1_DOUBLE_PLANT, 8); }
+    for (int i = 0; i < 40; i++) r1_put(s, -24 + (i * 7) % 46, 64, -20 + (i * 5) % 9 - 4, 31, 1);
+    for (x = 0; x < 8; x++) { r1_put(s, -22 + x, 63, 8, R1_FARMLAND, 7); r1_put(s, -22 + x, 64, 8, 59, x); }
+    r1_put(s, -13, 63, 8, R1_FARMLAND, 7); r1_put(s, -13, 64, 8, R1_PUMPKIN_STEM, 7); r1_put(s, -12, 64, 8, R1_PUMPKIN, 0);
+    r1_fill(s, -10, 64, 8, -10, 66, 8, 81, 0); r1_put(s, -10, 63, 8, 12, 0);
+    r1_fill(s, -8, 64, 8, -8, 66, 8, 83, 0);
+    /* glass house corner, ice, snow, vines, torches */
+    r1_fill(s, 15, 64, -12, 19, 66, -12, R1_GLASS, 0);
+    r1_fill(s, 19, 64, -11, 19, 66, -8, R1_STAINED_GLASS, 3);
+    r1_fill(s, 20, 63, -20, 28, 63, -12, R1_SNOW, 0);
+    for (x = 0; x < 8; x++) r1_put(s, 20 + x, 64, -14, R1_SNOW_LAYER, x);
+    r1_fill(s, 22, 63, -19, 26, 63, -16, 79, 0);
+    r1_fill(s, -24, 64, -10, -24, 68, -4, 98, 0);
+    r1_fill(s, -23, 65, -9, -23, 67, -6, 106, 2);
+    r1_put(s, -23, 66, -5, 50, 1);
+    r1_put(s, -23, 67, -10, 65, 5);
+    /* a portal */
+    r1_fill(s, -30, 64, 2, -30, 68, 5, 49, 0);
+    r1_fill(s, -30, 65, 3, -30, 67, 4, R1_PORTAL, 2);
+    r1_put(s, -28, 64, 8, 87, 0); r1_put(s, -28, 65, 8, R1_FIRE, 0);
+    r1_scene_tree(s, -20, 64, -22, 0);
+    r1_scene_tree(s, 0, 64, -24, 1);
+    r1_scene_tree(s, 12, 64, -26, 2);
+    r1_scene_tree(s, 30, 64, -4, 3);
+    s->pos[0] = -1.0; s->pos[1] = 67.0; s->pos[2] = -6.0;
+    s->yaw = 0.0f; s->pitch = 18.0f;
+}
+
+/* the empty lawn of the entity scenes, with the blocks that only a block entity renderer draws */
+static void r1_scene_lawn(R188Scene *s, bool tiles)
+{
+    r1_fill(s, -40, 60, -40, 39, 62, 39, 3, 0);
+    r1_fill(s, -40, 63, -40, 39, 63, 39, R1_GRASS, 0);
+    if (tiles) {
+        r1_fill(s, -12, 64, 15, 12, 68, 15, 98, 0);
+        r1_put(s, 0, 64, 14, R1_CHEST, 2); r1_put(s, 1, 64, 14, R1_CHEST, 2);
+        r1_put(s, 3, 64, 14, R1_ENDER_CHEST, 2);
+        r1_put(s, 5, 64, 13, R1_SIGN, 8); r1_put(s, 5, 66, 14, R1_WALL_SIGN, 2);
+        r1_put(s, 7, 64, 13, R1_SKULL, 1); r1_put(s, 7, 66, 14, R1_SKULL, 2);
+        r1_put(s, 9, 64, 13, R1_BANNER, 8); r1_put(s, 10, 66, 14, R1_WALL_BANNER, 2);
+    }
+    s->pos[0] = 0.0; s->pos[1] = 65.5; s->pos[2] = -5.5;
+    s->yaw = 0.0f; s->pitch = 8.0f;
+}
+
+static bool r188_scene_create(R188Scene *s, const char *name)
+{
+    McError err;
+
+    memset(s, 0, sizeof(*s));
+    s->world = mc188_world_create(&err);
+    if (s->world == NULL) return false;
+    for (int cz = -4; cz < 4; cz++) for (int cx = -4; cx < 4; cx++) (void)mc188_world_set_chunk_loaded(s->world, cx, cz, true, &err);
+    if (name == NULL || (strstr(name, "players") == NULL && strstr(name, "mobs") == NULL && strstr(name, "objects") == NULL)) r1_scene_blocks(s);
+    else r1_scene_lawn(s, strstr(name, "objects") != NULL);
+    r1_scene_light(s, -48, 48, -48, 96, 48, 96);
+    return true;
+}
+
+static void r188_scene_destroy(R188Scene *s)
+{
+    mc188_world_destroy(s->world);
+    free(s->light.sky);
+    free(s->light.blk);
+    memset(s, 0, sizeof(*s));
+}
+
+/* ---- the 1.8.8 frame as a list of draws ----
+ * Everything but the terrain is built here as plain vertices, in the order of EntityRenderer.renderWorldPass, with a
+ * matrix that is used the way the Java code uses the GL one. The Metal side plays the list. */
+
+typedef struct { float m[16]; } R1Mtx;    /* column major, as GL */
+
+static const R1Mtx R1MTX_IDENT = {{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
+
+static void r1m_mul(R1Mtx *m, const R1Mtx *b)
+{
+    R1Mtx r;
+
+    for (int c = 0; c < 4; c++) for (int k = 0; k < 4; k++) {
+        float s = 0.0f;
+
+        for (int i = 0; i < 4; i++) s += m->m[i * 4 + k] * b->m[c * 4 + i];
+        r.m[c * 4 + k] = s;
+    }
+    *m = r;
+}
+
+static void r1m_translate(R1Mtx *m, double x, double y, double z)
+{
+    for (int k = 0; k < 4; k++) m->m[12 + k] += m->m[k] * (float)x + m->m[4 + k] * (float)y + m->m[8 + k] * (float)z;
+}
+
+static void r1m_scale(R1Mtx *m, float x, float y, float z)
+{
+    for (int k = 0; k < 4; k++) { m->m[k] *= x; m->m[4 + k] *= y; m->m[8 + k] *= z; }
+}
+
+/* glRotatef */
+static void r1m_rotate(R1Mtx *m, float deg, float x, float y, float z)
+{
+    float n = sqrtf(x * x + y * y + z * z), a = deg * (float)M_PI / 180.0f, s = sinf(a), c = cosf(a), t = 1.0f - c;
+    R1Mtx r = R1MTX_IDENT;
+
+    if (n == 0.0f) return;
+    x /= n; y /= n; z /= n;
+    r.m[0] = x * x * t + c; r.m[4] = x * y * t - z * s; r.m[8] = x * z * t + y * s;
+    r.m[1] = y * x * t + z * s; r.m[5] = y * y * t + c; r.m[9] = y * z * t - x * s;
+    r.m[2] = z * x * t - y * s; r.m[6] = z * y * t + x * s; r.m[10] = z * z * t + c;
+    r1m_mul(m, &r);
+}
+
+static void r1m_apply(const R1Mtx *m, float x, float y, float z, float out[3])
+{
+    for (int k = 0; k < 3; k++) out[k] = m->m[k] * x + m->m[4 + k] * y + m->m[8 + k] * z + m->m[12 + k];
+}
+
+static void r1m_direction(const R1Mtx *mt, float x, float y, float z, float out[3])
+{
+    const float *m = mt->m;
+    /* normals go with the inverse transpose; its determinant only matters for the sign */
+    float c[9] = {m[5] * m[10] - m[6] * m[9], m[6] * m[8] - m[4] * m[10], m[4] * m[9] - m[5] * m[8], m[2] * m[9] - m[1] * m[10], m[0] * m[10] - m[2] * m[8],
+        m[1] * m[8] - m[0] * m[9], m[1] * m[6] - m[2] * m[5], m[2] * m[4] - m[0] * m[6], m[0] * m[5] - m[1] * m[4]};
+    float det = m[0] * c[0] + m[1] * c[1] + m[2] * c[2], n;
+
+    for (int k = 0; k < 3; k++) out[k] = (c[k] * x + c[3 + k] * y + c[6 + k] * z) * (det < 0.0f ? -1.0f : 1.0f);
+    n = sqrtf(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+    if (n > 0.0f) for (int k = 0; k < 3; k++) out[k] /= n;
+}
+
+typedef struct {
+    float x, y, z, u, v;
+    uint8_t rgba[4];
+    uint8_t blk, sky;        /* light, 0..255 for 0..15; not used when the draw is unlit */
+    uint8_t overlay, pad;    /* RendererLivingEntity.setBrightness: 0 none, 1 hurt, 2.. white flash */
+} R1Vert;
+
+enum { R1P_PLAIN, R1P_BLEND, R1P_ADD, R1P_CRUMBLE, R1P_INVERT, R1P_DEPTH, R1P_DARKEN, R1P_GLINT, R1P_COUNT,     /* blend state; DARKEN is (0, 1 - src), GLINT (src, 1) */
+       R1P_TERRAIN, R1P_TRANSLUCENT };                                                     /* markers: the section buffers */
+enum { R1Z_NONE, R1Z_TEST, R1Z_WRITE, R1Z_CLEAR, R1Z_EQUAL, R1Z_COUNT };                   /* depth */
+enum { R1V_WORLD, R1V_HAND, R1V_GUI, R1V_COUNT };                                          /* projection */
+enum { R1F_NONE, R1F_WORLD, R1F_SKY };                                                     /* fog */
+enum { R1X_ATLAS, R1X_RAIN, R1X_SNOW, R1X_CLOUDS, R1X_OVERLAY, R1X_GLINT, R1X_COUNT };                 /* texture: the others repeat */
+
+typedef struct {
+    uint8_t blend, depth, view, fog, tex;
+    bool lit, cull, bias;
+    float cutoff;            /* alphaFunc(GREATER, cutoff) */
+    size_t first, count;     /* vertices, quads */
+} R1Cmd;
+
+typedef struct {
+    R1Vert *v;
+    size_t n, cap;
+    R1Cmd *cmd;
+    int ncmd, capcmd;
+    R1Cmd st;                /* the state of the next draw */
+    R1Mtx m, stack[16];
+    int depth;
+    uint8_t rgba[4];
+    uint8_t blk, sky, overlay;
+    bool lighting;           /* GL_LIGHTING */
+    float light[2][3];       /* the two light directions, in the space the matrix leads to */
+    const Sprite *tex;       /* &texs, or NULL for plain colour */
+    Sprite texs;             /* a copy: the sprite table moves when it grows */
+    float tw, th;            /* the texture size the coordinates of the model count in */
+    R1Mtx texm;              /* GL_TEXTURE, for the glint */
+    double ms;               /* Minecraft.getSystemTime */
+    int gw, gh;              /* ScaledResolution */
+    HMesher *mesher;
+    R188Mesher *r;           /* for the blocks that entities carry; may be NULL */
+} R1Batch;
+
+static void r1b_reset(R1Batch *b, HMesher *m)
+{
+    b->n = 0;
+    b->ncmd = 0;
+    b->depth = 0;
+    b->m = R1MTX_IDENT;
+    b->mesher = m;
+    b->st = (R1Cmd){.depth = R1Z_WRITE, .cutoff = 0.1f};
+    memset(b->rgba, 255, 4);
+    b->blk = b->sky = 255;
+    b->overlay = 0;
+    b->lighting = false;
+    b->tex = NULL;
+}
+
+static void r1b_push(R1Batch *b) { if (b->depth < 16) b->stack[b->depth] = b->m; b->depth++; }
+static void r1b_pop(R1Batch *b) { b->depth--; if (b->depth < 16) b->m = b->stack[b->depth]; }
+
+static void r1b_color(R1Batch *b, float r, float g, float bl, float a)
+{
+    const float c[4] = {r, g, bl, a};
+
+    for (int k = 0; k < 4; k++) b->rgba[k] = (uint8_t)(c[k] <= 0.0f ? 0 : c[k] >= 1.0f ? 255 : (int)(c[k] * 255.0f + 0.5f));
+}
+
+static void r1b_light(R1Batch *b, int sky, int blk)     /* levels 0..15 */
+{
+    b->sky = (uint8_t)(sky * 17);
+    b->blk = (uint8_t)(blk * 17);
+}
+
+/* RenderHelper.enableStandardItemLighting with the light positions turned by m */
+static void r1b_lights(R1Batch *b, const R1Mtx *m)
+{
+    r1m_direction(m, 0.2f, 1.0f, -0.7f, b->light[0]);
+    r1m_direction(m, -0.2f, 1.0f, 0.7f, b->light[1]);
+    b->lighting = true;
+}
+
+static void r1b_texture(R1Batch *b, const char *name, float tw, float th)
+{
+    b->texs = *get_sprite(b->mesher, name);
+    b->tex = &b->texs;
+    b->tw = tw;
+    b->th = th;
+}
+
+/* The state goes into a new draw when it differs from the last one. */
+static R1Vert *r1b_quad(R1Batch *b)
+{
+    R1Cmd *c = b->ncmd > 0 ? &b->cmd[b->ncmd - 1] : NULL;
+    R1Vert *v;
+
+    if (b->n + 4 > b->cap) {
+        size_t cap = b->cap == 0 ? 16384 : b->cap * 2;
+        R1Vert *g = realloc(b->v, cap * sizeof(*g));
+
+        if (g == NULL) return NULL;
+        b->v = g;
+        b->cap = cap;
+    }
+    if (c == NULL || c->blend != b->st.blend || c->depth != b->st.depth || c->view != b->st.view || c->fog != b->st.fog
+        || c->tex != b->st.tex || c->lit != b->st.lit || c->cull != b->st.cull || c->bias != b->st.bias || c->cutoff != b->st.cutoff
+        || c->first + c->count != b->n) {
+        if (b->ncmd == b->capcmd) {
+            int cap = b->capcmd == 0 ? 256 : b->capcmd * 2;
+            R1Cmd *g = realloc(b->cmd, (size_t)cap * sizeof(*g));
+
+            if (g == NULL) return NULL;
+            b->cmd = g;
+            b->capcmd = cap;
+        }
+        c = &b->cmd[b->ncmd++];
+        *c = b->st;
+        c->first = b->n;
+        c->count = 0;
+    }
+    c->count += 4;
+    v = &b->v[b->n];
+    b->n += 4;
+    for (int i = 0; i < 4; i++) v[i] = (R1Vert){.rgba = {b->rgba[0], b->rgba[1], b->rgba[2], b->rgba[3]}, .blk = b->blk, .sky = b->sky, .overlay = b->overlay};
+    return v;
+}
+
+/* A marker in the list: the section buffers are drawn here. */
+static void r1b_mark(R1Batch *b, int what)
+{
+    R1Cmd keep = b->st;
+    size_t n = b->n;
+
+    b->st.blend = (uint8_t)what;
+    if (r1b_quad(b) != NULL) b->cmd[b->ncmd - 1].count = 0;
+    b->n = n;
+    b->st = keep;
+}
+
+/* glClear(GL_DEPTH_BUFFER_BIT): a quad over the whole screen at the far plane, in GUI pixels */
+static void r1b_clear_depth(R1Batch *b)
+{
+    R1Cmd keep = b->st;
+    R1Vert *v;
+
+    b->st = (R1Cmd){.blend = R1P_DEPTH, .depth = R1Z_CLEAR, .view = R1V_GUI, .cutoff = -1.0f};
+    v = r1b_quad(b);
+    if (v != NULL) {
+        static const uint8_t at[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+
+        for (int i = 0; i < 4; i++) { v[i].x = at[i][0] != 0 ? (float)b->gw : 0.0f; v[i].y = at[i][1] != 0 ? (float)b->gh : 0.0f; v[i].z = -1000.0f; }
+    }
+    b->st = keep;
+}
+
+/* atlas coordinates of (s, t) in 0..1 of the sprite, kept off its edge so that point sampling stays inside */
+static void r1_atlas_uv(const Sprite *sp, float s, float t, float *u, float *v)
+{
+    const float e = 0.02f;
+    float x = s * (float)sp->w, y = t * (float)sp->h;
+
+    if (x < e) x = e;
+    if (x > (float)sp->w - e) x = (float)sp->w - e;
+    if (y < e) y = e;
+    if (y > (float)sp->h - e) y = (float)sp->h - e;
+    *u = ((float)sp->x + x) / (float)ATLAS_SIZE;
+    *v = ((float)sp->y + y) / (float)ATLAS_SIZE;
+}
+
+/* GL_LIGHTING with GL_COLOR_MATERIAL: ambient 0.4 and two lights of 0.6 */
+static float r1b_lit(const R1Batch *b, const float n[3])
+{
+    float l = 0.4f;
+
+    if (!b->lighting) return 1.0f;
+    for (int i = 0; i < 2; i++) {
+        float d = n[0] * b->light[i][0] + n[1] * b->light[i][1] + n[2] * b->light[i][2];
+
+        if (d > 0.0f) l += 0.6f * d;
+    }
+    return l;
+}
+
+/* four corners through the matrix, uv in texels of (tw, th) */
+static void r1b_face(R1Batch *b, const float p[4][3], const float uv[4][2], const float normal[3])
+{
+    R1Vert *v;
+    float n[3], l = 1.0f, wrap = 0.0f;
+
+    if (b->tex != NULL && uv != NULL) {
+        /* GL_REPEAT: the boxes of the minecart run past the edge of their texture */
+        float lo = fminf(fminf(uv[0][0], uv[1][0]), fminf(uv[2][0], uv[3][0])) / b->tw, hi = fmaxf(fmaxf(uv[0][0], uv[1][0]), fmaxf(uv[2][0], uv[3][0])) / b->tw;
+
+        if (lo >= 1.0f && hi > 1.0f) wrap = floorf(lo) * b->tw;
+        else if (lo >= 0.0f && lo < 0.999f && hi > 1.001f && hi <= 2.0f) {
+            float f = (1.0f - lo) / (hi - lo), cut[2][4][3], coord[2][4][2];
+
+            memcpy(cut[0], p, sizeof(cut[0])); memcpy(cut[1], p, sizeof(cut[1]));
+            memcpy(coord[0], uv, sizeof(coord[0])); memcpy(coord[1], uv, sizeof(coord[1]));
+            for (int i = 0; i < 4; i++) {
+                int high = uv[i][0] > b->tw ? 1 : 0, o = (uv[(i + 1) & 3][0] > b->tw ? 1 : 0) != high ? (i + 1) & 3 : (i + 3) & 3;
+
+                coord[1 - high][i][0] = b->tw;
+                for (int k = 0; k < 3; k++) cut[1 - high][i][k] = p[i][k] + (p[o][k] - p[i][k]) * (high != 0 ? 1.0f - f : f);
+            }
+            for (int i = 0; i < 2; i++) r1b_face(b, (const float (*)[3])cut[i], (const float (*)[2])coord[i], normal);
+            return;
+        }
+    }
+    if ((v = r1b_quad(b)) == NULL) return;
+    if (normal != NULL) {
+        r1m_direction(&b->m, normal[0], normal[1], normal[2], n);
+        l = r1b_lit(b, n);
+    }
+    for (int i = 0; i < 4; i++) {
+        float o[3];
+
+        r1m_apply(&b->m, p[i][0], p[i][1], p[i][2], o);
+        v[i].x = o[0]; v[i].y = o[1]; v[i].z = o[2];
+        if (b->tex != NULL && uv != NULL) r1_atlas_uv(b->tex, (uv[i][0] - wrap) / b->tw, uv[i][1] / b->th, &v[i].u, &v[i].v);
+        else if (b->st.tex == R1X_GLINT && uv != NULL) { v[i].u = uv[i][0] / b->tw; v[i].v = uv[i][1] / b->th; }
+        else if (b->st.tex != R1X_ATLAS && uv != NULL) { v[i].u = uv[i][0]; v[i].v = uv[i][1]; }
+        else hm_white_uv(b->mesher, &v[i].u, &v[i].v);
+        if (b->st.tex == R1X_GLINT) { r1m_apply(&b->texm, v[i].u, v[i].v, 0.0f, o); v[i].u = o[0]; v[i].v = o[1]; }
+        /* OpenGL clamps the colour, not the light: two lights make a tinted surface brighter than its tint */
+        for (int k = 0; k < 3; k++) { float c = (float)v[i].rgba[k] * l + 0.5f; v[i].rgba[k] = c > 255.0f ? 255 : (uint8_t)c; }
+    }
+}
+
+/* ModelBox with its TexturedQuads, at a scale of 1/16 */
+static void r1b_box(R1Batch *b, int tu, int tv, float x, float y, float z, int w, int h, int d, float grow, bool mirror)
+{
+    const float s = 0.0625f, fw = (float)w, fh = (float)h, fd = (float)d, u = (float)tu, v = (float)tv;
+    float x0 = (x - grow) * s, y0 = (y - grow) * s, z0 = (z - grow) * s;
+    float x1 = (x + fw + grow) * s, y1 = (y + fh + grow) * s, z1 = (z + fd + grow) * s;
+    const float rect[6][4] = {
+        {u + fd + fw, v + fd, u + fd + fw + fd, v + fd + fh}, {u, v + fd, u + fd, v + fd + fh},
+        {u + fd, v, u + fd + fw, v + fd}, {u + fd + fw, v + fd, u + fd + fw + fw, v},
+        {u + fd, v + fd, u + fd + fw, v + fd + fh}, {u + fd + fw + fd, v + fd, u + fd + fw + fd + fw, v + fd + fh}
+    };
+    static const uint8_t corner[6][4] = {{5, 1, 2, 6}, {0, 4, 7, 3}, {5, 4, 0, 1}, {2, 3, 7, 6}, {1, 0, 3, 2}, {4, 5, 6, 7}};
+    static const float normal[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+
+    if (mirror) { float t = x1; x1 = x0; x0 = t; }
+    {
+        const float at[8][3] = {{x0, y0, z0}, {x1, y0, z0}, {x1, y1, z0}, {x0, y1, z0}, {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}};
+
+        for (int f = 0; f < 6; f++) {
+            const float *r = rect[f], uv[4][2] = {{r[2], r[1]}, {r[0], r[1]}, {r[0], r[3]}, {r[2], r[3]}};
+            float p[4][3], t[4][2], n[3] = {mirror ? -normal[f][0] : normal[f][0], normal[f][1], normal[f][2]};
+
+            for (int i = 0; i < 4; i++) {
+                int k = mirror ? 3 - i : i;     /* flipFace */
+
+                memcpy(p[i], at[corner[f][k]], sizeof(p[i]));
+                memcpy(t[i], uv[k], sizeof(t[i]));
+            }
+            r1b_face(b, p, t, n);
+        }
+    }
+}
+
+/* ---- environment: World, WorldProvider, EntityRenderer ---- */
+
+typedef struct {
+    int dimension;
+    bool flat;
+    int64_t time;            /* world time */
+    float rain, thunder;     /* getRainStrength(partial), getThunderStrength(partial) */
+    int flash;               /* lastLightningBolt */
+    float partial;
+    float night_vision;      /* getNightVisionBrightness, 0 without the effect */
+    int blindness;           /* ticks left, 0 without */
+    bool water_breathing;
+    int respiration;
+    float gamma;
+    int distance;            /* chunks */
+} R1Env;
+
+static float r1_clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* WorldProvider.calculateCelestialAngle */
+static float r1_celestial_angle(const R1Env *e)
+{
+    float a, c;
+
+    if (e->dimension == -1) return 0.5f;
+    if (e->dimension == 1) return 0.0f;
+    a = ((float)(int)(e->time % 24000) + e->partial) / 24000.0f - 0.25f;
+    if (a < 0.0f) a += 1.0f;
+    if (a > 1.0f) a -= 1.0f;
+    c = 1.0f - (float)((cos((double)a * M_PI) + 1.0) / 2.0);
+    return a + (c - a) / 3.0f;
+}
+
+static float r1_day(const R1Env *e, float add) { return r1_clampf(r1_cos(r1_celestial_angle(e) * (float)M_PI * 2.0f) * 2.0f + add, 0.0f, 1.0f); }
+
+static void r1_fade(float c[3], float strength, float keep, float gray)
+{
+    float g = (c[0] * 0.3f + c[1] * 0.59f + c[2] * 0.11f) * gray, k = 1.0f - strength * keep;
+
+    if (strength > 0.0f) for (int i = 0; i < 3; i++) c[i] = c[i] * k + g * (1.0f - k);
+}
+
+/* World.getSunBrightness */
+static float r1_sun_brightness(const R1Env *e)
+{
+    float v = 1.0f - r1_clampf(1.0f - (r1_cos(r1_celestial_angle(e) * (float)M_PI * 2.0f) * 2.0f + 0.2f), 0.0f, 1.0f);
+
+    v = (float)((double)v * (1.0 - (double)(e->rain * 5.0f) / 16.0));
+    v = (float)((double)v * (1.0 - (double)(e->thunder * 5.0f) / 16.0));
+    return v * 0.8f + 0.2f;
+}
+
+/* MathHelper.hsvToRGB */
+static void r1_hsv(float h, float s, float v, float out[3])
+{
+    int i = (int)(h * 6.0f) % 6;
+    float f = h * 6.0f - (float)i, p = v * (1.0f - s), q = v * (1.0f - f * s), t = v * (1.0f - (1.0f - f) * s);
+    const float c[6][3] = {{v, t, p}, {q, v, p}, {p, v, t}, {p, q, v}, {t, p, v}, {v, p, q}};
+
+    if (i < 0) i = 0;
+    for (int k = 0; k < 3; k++) out[k] = (float)(int)r1_clampf(c[i][k] * 255.0f, 0.0f, 255.0f) / 255.0f;
+}
+
+/* World.getSkyColor at a position */
+static void r1_sky_color(const R1Env *e, int biome, int x, int y, int z, float c[3])
+{
+    const R188Biome *b = &R188_BIOMES[biome & 255];
+    float t = r1_temperature(b->temp, x, y, z) / 3.0f, day = r1_day(e, 0.5f);
+
+    t = r1_clampf(t, -1.0f, 1.0f);
+    if (e->dimension == 1) memset(c, 0, 3 * sizeof(*c));       /* BiomeGenEnd.getSkyColorByTemp */
+    else r1_hsv(0.62222224f - t * 0.05f, 0.5f + t * 0.1f, 1.0f, c);
+    for (int i = 0; i < 3; i++) c[i] *= day;
+    r1_fade(c, e->rain, 0.75f, 0.6f);
+    r1_fade(c, e->thunder, 0.75f, 0.2f);
+    if (e->flash > 0) {
+        float f = (float)e->flash - e->partial;
+
+        f = (f > 1.0f ? 1.0f : f) * 0.45f;
+        c[0] = c[0] * (1.0f - f) + 0.8f * f;
+        c[1] = c[1] * (1.0f - f) + 0.8f * f;
+        c[2] = c[2] * (1.0f - f) + f;
+    }
+}
+
+/* World.getCloudColour */
+static void r1_cloud_color(const R1Env *e, float c[3])
+{
+    float day = r1_day(e, 0.5f);
+
+    c[0] = c[1] = c[2] = 1.0f;
+    r1_fade(c, e->rain, 0.95f, 0.6f);
+    c[0] *= day * 0.9f + 0.1f;
+    c[1] *= day * 0.9f + 0.1f;
+    c[2] *= day * 0.85f + 0.15f;
+    r1_fade(c, e->thunder, 0.95f, 0.2f);
+}
+
+/* WorldProvider.calcSunriseSunsetColors */
+static bool r1_sunrise(const R1Env *e, float c[4])
+{
+    float a = r1_cos(r1_celestial_angle(e) * (float)M_PI * 2.0f), t, s;
+
+    if (e->dimension == 1 || !(a >= -0.4f && a <= 0.4f)) return false;
+    t = a / 0.4f * 0.5f + 0.5f;
+    s = 1.0f - (1.0f - r1_sin(t * (float)M_PI)) * 0.99f;
+    c[0] = t * 0.3f + 0.7f;
+    c[1] = t * t * 0.7f + 0.2f;
+    c[2] = 0.2f;
+    c[3] = s * s;
+    return true;
+}
+
+/* EntityRenderer.updateLightmap: 16x16 RGBA, u block and v sky */
+static void r1_lightmap(const R1Env *e, float flicker, float boss, uint8_t out[1024])
+{
+    float sun = r1_sun_brightness(e), base = e->dimension == -1 ? 0.1f : 0.0f, table[16];
+
+    for (int i = 0; i < 16; i++) {
+        float d = 1.0f - (float)i / 15.0f;
+
+        table[i] = (1.0f - d) / (d * 3.0f + 1.0f) * (1.0f - base) + base;
+    }
+    for (int i = 0; i < 256; i++) {
+        float sky = table[i / 16] * (sun * 0.95f + 0.05f), blk = table[i % 16] * (flicker * 0.1f + 1.5f), c[3];
+        float bg = blk * ((blk * 0.6f + 0.4f) * 0.6f + 0.4f), bb = blk * (blk * blk * 0.6f + 0.4f);
+
+        if (e->flash > 0) sky = table[i / 16];
+        c[0] = (sky * (sun * 0.65f + 0.35f) + blk) * 0.96f + 0.03f;
+        c[1] = (sky * (sun * 0.65f + 0.35f) + bg) * 0.96f + 0.03f;
+        c[2] = (sky + bb) * 0.96f + 0.03f;
+        if (boss > 0.0f) {
+            c[0] = c[0] * (1.0f - boss) + c[0] * 0.7f * boss;
+            c[1] = c[1] * (1.0f - boss) + c[1] * 0.6f * boss;
+            c[2] = c[2] * (1.0f - boss) + c[2] * 0.6f * boss;
+        }
+        if (e->dimension == 1) { c[0] = 0.22f + blk * 0.75f; c[1] = 0.28f + bg * 0.75f; c[2] = 0.25f + bb * 0.75f; }
+        if (e->night_vision > 0.0f) {
+            float top = fminf(1.0f / c[0], fminf(1.0f / c[1], 1.0f / c[2]));
+
+            for (int k = 0; k < 3; k++) c[k] = c[k] * (1.0f - e->night_vision) + c[k] * top * e->night_vision;
+        }
+        for (int k = 0; k < 3; k++) {
+            float v = c[k] > 1.0f ? 1.0f : c[k], g = 1.0f - v;
+
+            g = 1.0f - g * g * g * g;
+            v = (v * (1.0f - e->gamma) + g * e->gamma) * 0.96f + 0.03f;
+            out[i * 4 + k] = (uint8_t)(int)(r1_clampf(v, 0.0f, 1.0f) * 255.0f);
+        }
+        out[i * 4 + 3] = 255;
+    }
+}
+
+typedef struct { float rgb[3]; float start, end, density; } R1Fog;     /* density > 0: GL_EXP */
+
+enum { R1_IN_AIR, R1_IN_WATER, R1_IN_LAVA };
+
+/* EntityRenderer.updateFogColor; look is the view direction, bright the smoothed light at the player (fogColor1) */
+static void r1_fog_color(const R1Env *e, const float sky[3], const float look[3], double y, int in, float bright, float boss, float c[3])
+{
+    float day = r1_day(e, 0.5f), far = 0.25f + 0.75f * (float)e->distance / 32.0f, rise[4];
+    double depth = y * (e->flat ? 1.0 : 0.03125);
+
+    far = 1.0f - (float)pow((double)far, 0.25);
+    if (e->dimension == -1) { c[0] = 0.2f; c[1] = c[2] = 0.03f; }
+    else if (e->dimension == 1) { c[0] = 160.0f / 255.0f * 0.15f; c[1] = 128.0f / 255.0f * 0.15f; c[2] = c[0]; }
+    else {
+        c[0] = 0.7529412f * (day * 0.94f + 0.06f);
+        c[1] = 0.84705883f * (day * 0.94f + 0.06f);
+        c[2] = day * 0.91f + 0.09f;
+    }
+    if (e->distance >= 4) {
+        float d = r1_sin(r1_celestial_angle(e) * (float)M_PI * 2.0f) > 0.0f ? -look[0] : look[0];
+
+        if (d > 0.0f && r1_sunrise(e, rise)) for (int k = 0; k < 3; k++) c[k] = c[k] * (1.0f - d * rise[3]) + rise[k] * (d * rise[3]);
+    }
+    for (int k = 0; k < 3; k++) c[k] += (sky[k] - c[k]) * far;
+    if (e->rain > 0.0f) { c[0] *= 1.0f - e->rain * 0.5f; c[1] *= 1.0f - e->rain * 0.5f; c[2] *= 1.0f - e->rain * 0.4f; }
+    if (e->thunder > 0.0f) for (int k = 0; k < 3; k++) c[k] *= 1.0f - e->thunder * 0.5f;
+    if (in == R1_IN_WATER) {
+        float v = (float)e->respiration * 0.2f;
+
+        if (e->water_breathing) v = v * 0.3f + 0.6f;
+        c[0] = c[1] = 0.02f + v;
+        c[2] = 0.2f + v;
+    } else if (in == R1_IN_LAVA) { c[0] = 0.6f; c[1] = 0.1f; c[2] = 0.0f; }
+    for (int k = 0; k < 3; k++) c[k] *= bright;
+    if (e->blindness > 0) depth *= e->blindness < 20 ? 1.0 - (double)((float)e->blindness / 20.0f) : 0.0;
+    if (depth < 1.0) {
+        if (depth < 0.0) depth = 0.0;
+        for (int k = 0; k < 3; k++) c[k] = (float)((double)c[k] * depth * depth);
+    }
+    if (boss > 0.0f) { c[0] *= 1.0f - 0.3f * boss; c[1] *= 1.0f - 0.4f * boss; c[2] *= 1.0f - 0.4f * boss; }
+    if (e->night_vision > 0.0f && c[0] > 0.0f && c[1] > 0.0f && c[2] > 0.0f) {
+        float top = fminf(1.0f / c[0], fminf(1.0f / c[1], 1.0f / c[2]));
+
+        for (int k = 0; k < 3; k++) c[k] = c[k] * (1.0f - e->night_vision) + c[k] * top * e->night_vision;
+    }
+    for (int k = 0; k < 3; k++) c[k] = r1_clampf(c[k], 0.0f, 1.0f);
+}
+
+/* EntityRenderer.setupFog; sky is its -1 pass */
+static R1Fog r1_fog(const R1Env *e, const float rgb[3], int in, bool sky)
+{
+    float far = (float)(e->distance * 16);
+    R1Fog f = {{rgb[0], rgb[1], rgb[2]}, sky ? 0.0f : far * 0.75f, far, 0.0f};
+
+    if (e->blindness > 0) {
+        float end = e->blindness < 20 ? 5.0f + (far - 5.0f) * (1.0f - (float)e->blindness / 20.0f) : 5.0f;
+
+        f.start = sky ? 0.0f : end * 0.25f;
+        f.end = sky ? end * 0.8f : end;
+    } else if (in == R1_IN_WATER) f.density = e->water_breathing ? 0.01f : 0.1f - (float)e->respiration * 0.03f;
+    else if (in == R1_IN_LAVA) f.density = 2.0f;
+    else if (e->dimension == -1) {                   /* WorldProviderHell.doesXZShowFog */
+        f.start = far * 0.05f;
+        f.end = fminf(far, 192.0f) * 0.5f;
+    }
+    return f;
+}
+
+/* ---- RenderGlobal.renderSky ---- */
+
+static void r1b_flat(R1Batch *b, float y, bool down)
+{
+    for (int x = -384; x <= 384; x += 64) for (int z = -384; z <= 384; z += 64) {
+        float x0 = (float)(down ? x + 64 : x), x1 = (float)(down ? x : x + 64), z0 = (float)z, z1 = (float)(z + 64);
+        const float p[4][3] = {{x0, y, z0}, {x1, y, z0}, {x1, y, z1}, {x0, y, z1}};
+
+        r1b_face(b, p, NULL, NULL);
+    }
+}
+
+static void r1b_stars(R1Batch *b)
+{
+    static float star[1500][4][3];
+    static int n = -1;
+
+    if (n < 0) {
+        uint64_t rnd = (10842ULL ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1);
+
+        n = 0;
+        for (int i = 0; i < 1500; i++) {
+            double v[3], size, l;
+
+            for (int k = 0; k < 3; k++) v[k] = (double)((float)r1_random_next(&rnd, 24) / 16777216.0f * 2.0f - 1.0f);
+            size = (double)(0.15f + (float)r1_random_next(&rnd, 24) / 16777216.0f * 0.1f);
+            l = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if (!(l < 1.0 && l > 0.01)) continue;
+            l = 1.0 / sqrt(l);
+            for (int k = 0; k < 3; k++) v[k] *= l;
+            {
+                double a = atan2(v[0], v[2]), p = atan2(sqrt(v[0] * v[0] + v[2] * v[2]), v[1]), r = r1_random_double(&rnd) * M_PI * 2.0;
+
+                for (int c = 0; c < 4; c++) {
+                    double s = (double)((c & 2) - 1) * size, t = (double)(((c + 1) & 2) - 1) * size;
+                    double d = s * cos(r) - t * sin(r), e = t * cos(r) + s * sin(r), up = d * sin(p), f = -d * cos(p);
+
+                    star[n][c][0] = (float)(v[0] * 100.0 + f * sin(a) - e * cos(a));
+                    star[n][c][1] = (float)(v[1] * 100.0 + up);
+                    star[n][c][2] = (float)(v[2] * 100.0 + e * sin(a) + f * cos(a));
+                }
+                n++;
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) r1b_face(b, star[i], NULL, NULL);
+}
+
+/* eye_y is the height of the eyes */
+static void r1_render_sky(R1Batch *b, const R1Env *e, const float sky[3], double eye_y)
+{
+    R1Cmd keep = b->st;
+    float rise[4], angle = r1_celestial_angle(e), clear = 1.0f - e->rain, stars;
+    double above = eye_y - (e->flat ? 0.0 : 63.0);
+
+    b->st = (R1Cmd){.depth = R1Z_NONE, .view = R1V_WORLD, .fog = R1F_SKY, .cutoff = -1.0f};
+    b->tex = NULL;
+    b->lighting = false;
+    if (e->dimension == 1) {
+        /* renderSkyEnd: six sheets of end_sky, 16 times repeated */
+        b->st.fog = R1F_NONE;
+        r1b_texture(b, "environment/end_sky", 1.0f, 1.0f);
+        r1b_color(b, 40.0f / 255.0f, 40.0f / 255.0f, 40.0f / 255.0f, 1.0f);
+        for (int s = 0; s < 6; s++) {
+            static const float turn[6][4] = {{0, 1, 0, 0}, {90, 1, 0, 0}, {-90, 1, 0, 0}, {180, 1, 0, 0}, {90, 0, 0, 1}, {-90, 0, 0, 1}};
+
+            r1b_push(b);
+            r1m_rotate(&b->m, turn[s][0], turn[s][1], turn[s][2], turn[s][3]);
+            for (int i = 0; i < 16; i++) for (int j = 0; j < 16; j++) {
+                float x = -100.0f + (float)i * 12.5f, z = -100.0f + (float)j * 12.5f;
+                const float p[4][3] = {{x, -100, z}, {x, -100, z + 12.5f}, {x + 12.5f, -100, z + 12.5f}, {x + 12.5f, -100, z}};
+                static const float uv[4][2] = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+
+                r1b_face(b, p, uv, NULL);
+            }
+            r1b_pop(b);
+        }
+        r1b_color(b, 1, 1, 1, 1);
+        b->st = keep;
+        return;
+    }
+    if (e->dimension != 0) { b->st = keep; return; }
+    r1b_color(b, sky[0], sky[1], sky[2], 1.0f);
+    r1b_flat(b, 16.0f, false);
+    b->st.fog = R1F_NONE;
+    if (r1_sunrise(e, rise)) {
+        b->st.blend = R1P_BLEND;
+        r1b_push(b);
+        r1m_rotate(&b->m, 90.0f, 1, 0, 0);
+        r1m_rotate(&b->m, r1_sin(angle * (float)M_PI * 2.0f) < 0.0f ? 180.0f : 0.0f, 0, 0, 1);
+        r1m_rotate(&b->m, 90.0f, 0, 0, 1);
+        r1b_color(b, rise[0], rise[1], rise[2], rise[3]);
+        for (int i = 0; i < 16; i++) {
+            float a0 = (float)i * (float)M_PI * 2.0f / 16.0f, a1 = (float)(i + 1) * (float)M_PI * 2.0f / 16.0f;
+            const float p[4][3] = {{0, 100, 0}, {r1_sin(a0) * 120.0f, r1_cos(a0) * 120.0f, -r1_cos(a0) * 40.0f * rise[3]},
+                {r1_sin(a1) * 120.0f, r1_cos(a1) * 120.0f, -r1_cos(a1) * 40.0f * rise[3]}, {0, 100, 0}};
+
+            r1b_face(b, p, NULL, NULL);
+            if (b->n >= 4) b->v[b->n - 3].rgba[3] = b->v[b->n - 2].rgba[3] = 0;
+        }
+        r1b_pop(b);
+    }
+    b->st.blend = R1P_ADD;
+    r1b_push(b);
+    r1b_color(b, 1, 1, 1, clear);
+    r1m_rotate(&b->m, -90.0f, 0, 1, 0);
+    r1m_rotate(&b->m, angle * 360.0f, 1, 0, 0);
+    {
+        static const float sun[4][3] = {{-30, 100, -30}, {30, 100, -30}, {30, 100, 30}, {-30, 100, 30}};
+        static const float moon[4][3] = {{-20, -100, 20}, {20, -100, 20}, {20, -100, -20}, {-20, -100, -20}};
+        static const float uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        int phase = (int)(e->time / 24000 % 8 + 8) % 8;
+        float u0 = (float)(phase % 4), v0 = (float)(phase / 4 % 2);
+        const float muv[4][2] = {{u0 + 1, v0 + 1}, {u0, v0 + 1}, {u0, v0}, {u0 + 1, v0}};
+
+        r1b_texture(b, "environment/sun", 1.0f, 1.0f);
+        if (!b->tex->missing) r1b_face(b, sun, uv, NULL);
+        r1b_texture(b, "environment/moon_phases", 4.0f, 2.0f);
+        if (!b->tex->missing) r1b_face(b, moon, muv, NULL);
+    }
+    b->tex = NULL;
+    stars = 1.0f - r1_day(e, 0.25f);       /* World.getStarBrightness */
+    stars = stars * stars * 0.5f * clear;
+    if (stars > 0.0f) { r1b_color(b, stars, stars, stars, stars); r1b_stars(b); }
+    r1b_pop(b);
+    b->st.blend = R1P_PLAIN;
+    b->st.fog = R1F_SKY;
+    r1b_color(b, 0, 0, 0, 1);
+    if (above < 0.0) {
+        float top = -((float)(above + 65.0));
+        const float p[5][4][3] = {
+            {{-1, top, 1}, {1, top, 1}, {1, -1, 1}, {-1, -1, 1}}, {{-1, -1, -1}, {1, -1, -1}, {1, top, -1}, {-1, top, -1}},
+            {{1, -1, -1}, {1, -1, 1}, {1, top, 1}, {1, top, -1}}, {{-1, top, -1}, {-1, top, 1}, {-1, -1, 1}, {-1, -1, -1}},
+            {{-1, -1, -1}, {-1, -1, 1}, {1, -1, 1}, {1, -1, -1}}
+        };
+
+        r1b_push(b);
+        r1m_translate(&b->m, 0.0, 12.0, 0.0);
+        r1b_flat(b, -16.0f, true);
+        r1b_pop(b);
+        for (int i = 0; i < 5; i++) r1b_face(b, p[i], NULL, NULL);
+    }
+    r1b_color(b, sky[0] * 0.2f + 0.04f, sky[1] * 0.2f + 0.04f, sky[2] * 0.6f + 0.1f, 1.0f);
+    r1b_push(b);
+    r1m_translate(&b->m, 0.0, -(above - 16.0), 0.0);
+    r1b_flat(b, -16.0f, true);
+    r1b_pop(b);
+    r1b_color(b, 1, 1, 1, 1);
+    b->st = keep;
+}
+
+/* RenderGlobal.renderCloudsFancy: a depth pass, then the colour; cam is the render view entity without its eye height */
+static void r1_render_clouds(R1Batch *b, const R1Env *e, long tick, const double cam[3], double eye)
+{
+    R1Cmd keep = b->st;
+    double x = (cam[0] + ((double)tick + (double)e->partial) * (double)0.03f) / 12.0, z = cam[2] / 12.0 + (double)0.33f;
+    float y = 128.0f - (float)cam[1] + 0.33f - (float)eye, c[3], fx, fz, u0, v0;
+    const float s = 0.00390625f, g = 9.765625e-4f;
+
+    if (e->dimension != 0) return;
+    x -= floor(x / 2048.0) * 2048.0;
+    z -= floor(z / 2048.0) * 2048.0;
+    u0 = (float)floor(x) * s;
+    v0 = (float)floor(z) * s;
+    fx = (float)(x - floor(x));
+    fz = (float)(z - floor(z));
+    r1_cloud_color(e, c);
+    b->tex = NULL;
+    b->lighting = false;
+    r1b_push(b);
+    r1m_scale(&b->m, 12.0f, 1.0f, 12.0f);
+    for (int pass = 0; pass < 2; pass++) {
+        b->st = (R1Cmd){.blend = pass == 0 ? R1P_DEPTH : R1P_BLEND, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .tex = R1X_CLOUDS, .cutoff = 0.1f};
+        for (int i = -3; i <= 4; i++) for (int j = -3; j <= 4; j++) {
+            float a = (float)(i * 8), d = (float)(j * 8), px = a - fx, pz = d - fz;
+
+#define R1_CLOUD(shade, X0, Y0, Z0, U0, V0, X1, Y1, Z1, U1, V1, X2, Y2, Z2, U2, V2, X3, Y3, Z3, U3, V3) do { \
+            const float p_[4][3] = {{px + (X0), y + (Y0), pz + (Z0)}, {px + (X1), y + (Y1), pz + (Z1)}, {px + (X2), y + (Y2), pz + (Z2)}, {px + (X3), y + (Y3), pz + (Z3)}}; \
+            const float t_[4][2] = {{(a + (U0)) * s + u0, (d + (V0)) * s + v0}, {(a + (U1)) * s + u0, (d + (V1)) * s + v0}, {(a + (U2)) * s + u0, (d + (V2)) * s + v0}, {(a + (U3)) * s + u0, (d + (V3)) * s + v0}}; \
+            r1b_color(b, c[0] * (shade), c[1] * (shade), c[2] * (shade), 0.8f); \
+            r1b_face(b, p_, t_, NULL); } while (0)
+            if (y > -5.0f) R1_CLOUD(0.7f, 0, 0, 8, 0, 8, 8, 0, 8, 8, 8, 8, 0, 0, 8, 0, 0, 0, 0, 0, 0);
+            if (y <= 5.0f) R1_CLOUD(1.0f, 0, 4 - g, 8, 0, 8, 8, 4 - g, 8, 8, 8, 8, 4 - g, 0, 8, 0, 0, 4 - g, 0, 0, 0);
+            for (int k = 0; k < 8; k++) {
+                float q = (float)k;
+
+                if (i > -1) R1_CLOUD(0.9f, q, 0, 8, q + 0.5f, 8, q, 4, 8, q + 0.5f, 8, q, 4, 0, q + 0.5f, 0, q, 0, 0, q + 0.5f, 0);
+                if (i <= 1) R1_CLOUD(0.9f, q + 1 - g, 0, 8, q + 0.5f, 8, q + 1 - g, 4, 8, q + 0.5f, 8, q + 1 - g, 4, 0, q + 0.5f, 0, q + 1 - g, 0, 0, q + 0.5f, 0);
+                if (j > -1) R1_CLOUD(0.8f, 0, 4, q, 0, q + 0.5f, 8, 4, q, 8, q + 0.5f, 8, 0, q, 8, q + 0.5f, 0, 0, q, 0, q + 0.5f);
+                if (j <= 1) R1_CLOUD(0.8f, 0, 4, q + 1 - g, 0, q + 0.5f, 8, 4, q + 1 - g, 8, q + 0.5f, 8, 0, q + 1 - g, 8, q + 0.5f, 0, 0, q + 1 - g, 0, q + 0.5f);
+            }
+#undef R1_CLOUD
+        }
+    }
+    r1b_pop(b);
+    r1b_color(b, 1, 1, 1, 1);
+    b->st = keep;
+}
+
+/* ---- FontRenderer ----
+ * Text is a UTF-8 string with section sign codes, as the 1.8 client keeps it. */
+
+enum { R1T_HEIGHT = 9 };
+
+/* the characters of textures/font/ascii.png, cell by cell */
+static const uint16_t R1T_CELLS[256] = {
+    192, 193, 194, 200, 202, 203, 205, 211, 212, 213, 218, 223, 227, 245, 287, 304, 305, 338, 339, 350, 351, 372, 373, 382, 519, 0, 0, 0, 0, 0, 0, 0,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+    70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105,
+    106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 0, 199, 252, 233, 226, 228, 224, 229, 231,
+    234, 235, 232, 239, 238, 236, 196, 197, 201, 230, 198, 244, 246, 242, 251, 249, 255, 214, 220, 248, 163, 216, 215, 402, 225, 237, 243, 250, 241, 209,
+    170, 186, 191, 174, 172, 189, 188, 161, 171, 187, 9617, 9618, 9619, 9474, 9508, 9569, 9570, 9558, 9557, 9571, 9553, 9559, 9565, 9564, 9563, 9488,
+    9492, 9524, 9516, 9500, 9472, 9532, 9566, 9567, 9562, 9556, 9577, 9574, 9568, 9552, 9580, 9575, 9576, 9572, 9573, 9561, 9560, 9554, 9555, 9579, 9578,
+    9496, 9484, 9608, 9604, 9612, 9616, 9600, 945, 946, 915, 960, 931, 963, 956, 964, 934, 920, 937, 948, 8734, 8709, 8712, 8745, 8801, 177, 8805, 8804,
+    8992, 8993, 247, 8776, 176, 8729, 183, 8730, 8319, 178, 9632, 0
+};
+
+static struct {
+    HMesher *m;
+    uint8_t width[256];
+    uint8_t *glyph;          /* font/glyph_sizes.bin, 65536 bytes or NULL */
+    uint64_t random;
+} r1t;
+
+/* FontRenderer.readFontTexture */
+static void r1t_init(HMesher *m)
+{
+    const Sprite *s;
+    size_t n = 0;
+    int cell;
+
+    if (r1t.m == m) return;
+    free(r1t.glyph);
+    r1t.m = m;
+    r1t.glyph = read_asset(m, "font/glyph_sizes.bin", &n);
+    if (n != 65536U) { free(r1t.glyph); r1t.glyph = NULL; }
+    s = get_sprite(m, "font/ascii");
+    cell = s->w / 16;
+    for (int i = 0; i < 256; i++) {
+        int x;
+
+        if (s->missing) { r1t.width[i] = 6; continue; }
+        for (x = cell - 1; x >= 0; x--) {
+            bool used = false;
+
+            for (int y = 0; y < s->h / 16 && !used; y++)
+                used = m->atlas[((size_t)(s->y + i / 16 * cell + y) * ATLAS_SIZE + (size_t)(s->x + i % 16 * cell + x)) * 4U + 3U] != 0;
+            if (used) break;
+        }
+        r1t.width[i] = (uint8_t)((int)(0.5 + (double)((float)(x + 1) * (8.0f / (float)cell))) + 1);
+    }
+}
+
+static int r1t_cell(int c)
+{
+    if (c >= 32 && c < 127) return c;
+    for (int i = 0; i < 256; i++) if (R1T_CELLS[i] == c && c != 0) return i;
+    return -1;
+}
+
+/* FontRenderer.getCharWidth */
+static int r1t_char(int c)
+{
+    int cell;
+
+    if (c == 167) return -1;
+    if (c == ' ') return 4;
+    cell = r1t_cell(c);
+    if (cell >= 0) return r1t.width[cell];
+    if (r1t.glyph != NULL && c < 65536 && r1t.glyph[c] != 0) {
+        int a = r1t.glyph[c] >> 4, b = r1t.glyph[c] & 15;
+
+        if (b > 7) { b = 15; a = 0; }
+        return (b + 1 - a) / 2 + 1;
+    }
+    return 0;
+}
+
+static int r1t_next(const char **s)
+{
+    int c = 0;
+
+    if (**s == '\0') return 0;
+    *s += hf_utf8((const unsigned char *)*s, strlen(*s), &c);
+    return c == 0 ? 0xFFFD : c;
+}
+
+/* FontRenderer.getStringWidth */
+static int r1t_width(const char *s)
+{
+    int w = 0, c;
+    bool bold = false;
+
+    while ((c = r1t_next(&s)) != 0) {
+        int n = r1t_char(c);
+
+        if (n < 0) {
+            c = r1t_next(&s);
+            if (c == 0) break;
+            if (c == 'l' || c == 'L') bold = true;
+            else if (c == 'r' || c == 'R') bold = false;
+            continue;
+        }
+        w += n;
+        if (bold && n > 0) w++;
+    }
+    return w;
+}
+
+static void r1g_rect(R1Batch *b, float x0, float y0, float x1, float y1, uint32_t argb)
+{
+    const float p[4][3] = {{x0, y0, 0}, {x0, y1, 0}, {x1, y1, 0}, {x1, y0, 0}};
+    const Sprite *keep = b->tex;
+
+    b->tex = NULL;
+    b->rgba[0] = (uint8_t)(argb >> 16); b->rgba[1] = (uint8_t)(argb >> 8); b->rgba[2] = (uint8_t)argb; b->rgba[3] = (uint8_t)(argb >> 24);
+    r1b_face(b, p, NULL, NULL);
+    b->tex = keep;
+}
+
+/* renderDefaultChar, renderUnicodeChar */
+static float r1t_glyph(R1Batch *b, int c, float x, float y, bool italic)
+{
+    int cell = r1t_cell(c);
+    float lean = italic ? 1.0f : 0.0f, w, u, v, right, tw;
+
+    if (c == ' ') return 4.0f;
+    if (cell >= 0) {
+        r1b_texture(b, "font/ascii", 128.0f, 128.0f);
+        w = (float)r1t.width[cell];
+        u = (float)(cell % 16 * 8);
+        v = (float)(cell / 16 * 8);
+        right = tw = w - 0.01f - 1.0f;
+    } else {
+        char name[40];
+        int a, e;
+
+        if (r1t.glyph == NULL || c >= 65536 || r1t.glyph[c] == 0) return 0.0f;
+        snprintf(name, sizeof(name), "font/unicode_page_%02x", c >> 8);
+        r1b_texture(b, name, 256.0f, 256.0f);
+        if (b->tex->missing) return (float)r1t_char(c);
+        a = r1t.glyph[c] >> 4;
+        e = (r1t.glyph[c] & 15) + 1;
+        u = (float)(c % 16 * 16 + a);
+        v = (float)((c & 255) / 16 * 16);
+        tw = (float)(e - a) - 0.02f;
+        right = tw / 2.0f;
+        w = (float)(e - a) / 2.0f + 1.0f;
+    }
+    if (tw > 0.0f) {
+        float th = cell >= 0 ? 7.99f : 15.98f;
+        const float p[4][3] = {{x + lean, y, 0}, {x - lean, y + 7.99f, 0}, {x + right - lean, y + 7.99f, 0}, {x + right + lean, y, 0}};
+        const float uv[4][2] = {{u, v}, {u, v + th}, {u + tw, v + th}, {u + tw, v}};
+
+        r1b_face(b, p, uv, NULL);
+    }
+    return w;
+}
+
+static uint32_t r1t_color(int code, bool shadow)
+{
+    int base = (code >> 3 & 1) * 85, r = (code >> 2 & 1) * 170 + base, g = (code >> 1 & 1) * 170 + base, bl = (code & 1) * 170 + base;
+
+    if (code == 6) r += 85;
+    if (shadow) { r /= 4; g /= 4; bl /= 4; }
+    return (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)bl;
+}
+
+/* renderStringAtPos: one pass */
+static float r1t_pass(R1Batch *b, const char *s, float x, float y, uint32_t argb, bool shadow)
+{
+    bool rnd = false, bold = false, italic = false, under = false, strike = false;
+    uint32_t color = argb;
+    int c;
+
+    while ((c = r1t_next(&s)) != 0) {
+        float w, off;
+        int cell;
+
+        if (c == 167 && *s != '\0') {
+            static const char codes[] = "0123456789abcdefklmnor";
+            int k = r1t_next(&s);
+            const char *hit = k < 128 ? strchr(codes, k >= 'A' && k <= 'Z' ? k + 32 : k) : NULL;
+            int n = hit != NULL && *hit != '\0' ? (int)(hit - codes) : -1;
+
+            if (n < 16) {
+                rnd = bold = italic = under = strike = false;
+                color = (argb & 0xFF000000U) | r1t_color(n < 0 ? 15 : n, shadow);
+            } else if (n == 16) rnd = true;
+            else if (n == 17) bold = true;
+            else if (n == 18) strike = true;
+            else if (n == 19) under = true;
+            else if (n == 20) italic = true;
+            else { rnd = bold = italic = under = strike = false; color = argb; }
+            continue;
+        }
+        cell = r1t_cell(c);
+        if (rnd && cell >= 0) {
+            int want = r1t_char(c), tries = 0;
+
+            do { cell = r1_random_int(&r1t.random, 256); } while ((R1T_CELLS[cell] == 0 || r1t.width[cell] != want) && ++tries < 2000);
+            if (tries < 2000) c = R1T_CELLS[cell];
+        }
+        b->rgba[0] = (uint8_t)(color >> 16); b->rgba[1] = (uint8_t)(color >> 8); b->rgba[2] = (uint8_t)color; b->rgba[3] = (uint8_t)(color >> 24);
+        off = 1.0f;
+        {
+            /* the glyphs of the unicode pages keep the half pixel grid of their shadow at one pixel */
+            float back = cell < 0 && shadow ? off : 0.0f;
+
+            w = r1t_glyph(b, c, x - back, y - back, italic);
+            if (bold) { (void)r1t_glyph(b, c, x + off - back, y - back, italic); w += 1.0f; }
+        }
+        if (strike) r1g_rect(b, x, y + 3.0f, x + w, y + 4.0f, color);
+        if (under) r1g_rect(b, x - 1.0f, y + 8.0f, x + w, y + 9.0f, color);
+        x += (float)(int)w;
+    }
+    return x;
+}
+
+/* FontRenderer.drawString; returns the x after the last character */
+static float r1t_draw(R1Batch *b, const char *s, float x, float y, uint32_t argb, bool shadow)
+{
+    uint8_t keep[4];
+    float end;
+
+    r1t_init(b->mesher);
+    memcpy(keep, b->rgba, 4);
+    if ((argb & 0xFC000000U) == 0U) argb |= 0xFF000000U;
+    if (shadow) (void)r1t_pass(b, s, x + 1.0f, y + 1.0f, (argb & 0xFCFCFCU) >> 2 | (argb & 0xFF000000U), true);
+    end = r1t_pass(b, s, x, y, argb, false);
+    memcpy(b->rgba, keep, 4);
+    return end;
+}
+
+/* FontRenderer.sizeStringToWidth: the bytes of s that fit in a line */
+static size_t r1t_fit(const char *s, int width)
+{
+    const char *p = s, *space = NULL;
+    int w = 0, c;
+    bool bold = false;
+
+    for (;;) {
+        const char *at = p;
+
+        c = r1t_next(&p);
+        if (c == 0) return (size_t)(at - s);
+        if (c == '\n') return (size_t)(at - s);
+        if (c == 167) {
+            int k = r1t_next(&p);
+
+            if (k == 'l' || k == 'L') bold = true;
+            else if (k == 'r' || k == 'R' || (k >= '0' && k <= '9') || (k >= 'a' && k <= 'f') || (k >= 'A' && k <= 'F')) bold = false;
+            continue;
+        }
+        if (c == ' ') space = at;
+        w += r1t_char(c) + (bold ? 1 : 0);
+        if (w > width) return space != NULL && space > s ? (size_t)(space - s) : at > s ? (size_t)(at - s) : (size_t)(p - s);
+    }
+}
+
+/* getFormatFromString: the codes that still hold at the end of n bytes */
+static void r1t_format(const char *s, size_t n, char out[16])
+{
+    size_t k = 0;
+    char color = 0, style[5];
+    int ns = 0;
+
+    for (size_t i = 0; i + 2U < n + 0U; i++) {
+        if ((uint8_t)s[i] != 0xC2 || (uint8_t)s[i + 1] != 0xA7) continue;
+        {
+            char c = (char)(s[i + 2] >= 'A' && s[i + 2] <= 'Z' ? s[i + 2] + 32 : s[i + 2]);
+
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { color = c; ns = 0; }
+            else if (c >= 'k' && c <= 'o' && ns < 4) style[ns++] = c;
+            else if (c == 'r') { color = 0; ns = 0; }
+        }
+        i += 2;
+    }
+    if (color != 0) { out[k++] = (char)0xC2; out[k++] = (char)0xA7; out[k++] = color; }
+    for (int i = 0; i < ns && k + 4U < 16U; i++) { out[k++] = (char)0xC2; out[k++] = (char)0xA7; out[k++] = style[i]; }
+    out[k] = '\0';
+}
+
+/* ---- lang/en_US.lang ---- */
+
+static struct { HMesher *m; char *text; char **line; int n; } r1l;
+
+static int r1l_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static const char *r1_lang(HMesher *m, const char *key)
+{
+    size_t n = 0, len = strlen(key);
+    int lo = 0, hi;
+
+    if (r1l.m != m) {
+        uint8_t *data = read_asset(m, "lang/en_US.lang", &n);
+
+        free(r1l.text); free(r1l.line);
+        r1l.m = m; r1l.n = 0; r1l.line = NULL;
+        r1l.text = calloc(n + 1U, 1);
+        if (data != NULL && r1l.text != NULL) {
+            int cap = 1;
+            char *save = NULL;
+
+            memcpy(r1l.text, data, n);
+            for (size_t i = 0; i < n; i++) cap += r1l.text[i] == '\n';
+            r1l.line = calloc((size_t)cap, sizeof(char *));
+            for (char *p = strtok_r(r1l.text, "\r\n", &save); p != NULL && r1l.line != NULL; p = strtok_r(NULL, "\r\n", &save)) {
+                char *eq = strchr(p, '=');
+
+                if (p[0] == '#' || eq == NULL || r1l.n >= cap) continue;
+                *eq = '\0';         /* "key\0value" */
+                r1l.line[r1l.n++] = p;
+            }
+            if (r1l.line != NULL) qsort(r1l.line, (size_t)r1l.n, sizeof(char *), r1l_cmp);
+        }
+        free(data);
+    }
+    hi = r1l.n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2, d = strcmp(r1l.line[mid], key);
+
+        if (d == 0) return r1l.line[mid] + len + 1;
+        if (d < 0) lo = mid + 1; else hi = mid - 1;
+    }
+    return NULL;
+}
+
+/* ---- chat components: IChatComponent.getFormattedText ---- */
+
+typedef struct { char *p; size_t n, cap; bool plain; } R1Str;      /* plain: getUnformattedText */
+
+static void r1s_add(R1Str *s, const char *t, size_t len)
+{
+    if (s->n + len + 1U > s->cap) return;
+    memcpy(s->p + s->n, t, len);
+    s->n += len;
+    s->p[s->n] = '\0';
+}
+
+typedef struct { int color; uint8_t set; } R1Style;       /* color 0..15 or -1; set: bold, italic, underline, obfuscated, strike */
+
+static const char *const R1_COLOR_NAMES[16] = {"black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray",
+    "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white"};
+
+static void r1_chat_piece(R1Str *out, const R1Style *st, const char *t, size_t len)
+{
+    char code[4] = {(char)0xC2, (char)0xA7, 0, 0};
+
+    if (len == 0U) return;
+    if (out->plain) { r1s_add(out, t, len); return; }
+    if (st->color >= 0) { code[2] = "0123456789abcdef"[st->color]; r1s_add(out, code, 3); }
+    for (int i = 0; i < 5; i++) if ((st->set >> i & 1) != 0) { code[2] = "lonkm"[i]; r1s_add(out, code, 3); }
+    r1s_add(out, t, len);
+    code[2] = 'r';
+    r1s_add(out, code, 3);
+}
+
+static void r1_chat_walk(HMesher *m, const HJson *j, R1Style st, R1Str *out, int depth)
+{
+    static const char *const keys[5] = {"bold", "italic", "underlined", "obfuscated", "strikethrough"};
+    const HJson *v;
+    const char *s;
+
+    if (j == NULL || depth > 16) return;
+    if (j->type == HJ_STR) { s = hjson_str(j, ""); r1_chat_piece(out, &st, s, strlen(s)); return; }
+    if (j->type == HJ_ARR) {
+        for (size_t i = 0; i < j->count; i++) r1_chat_walk(m, j->items[i], st, out, depth + 1);
+        return;
+    }
+    if (j->type != HJ_OBJ) {
+        char num[32];
+
+        if (j->type == HJ_BOOL) snprintf(num, sizeof(num), "%s", j->num != 0.0 ? "true" : "false");
+        else snprintf(num, sizeof(num), "%g", hjson_num(j, 0.0));
+        r1_chat_piece(out, &st, num, strlen(num));
+        return;
+    }
+    s = hjson_str(hjson_get(j, "color"), NULL);
+    if (s != NULL) {
+        if (strcmp(s, "reset") == 0) st.color = -1;
+        for (int i = 0; i < 16; i++) if (strcmp(s, R1_COLOR_NAMES[i]) == 0) st.color = i;
+    }
+    for (int i = 0; i < 5; i++) {
+        v = hjson_get(j, keys[i]);
+        if (v != NULL) st.set = (uint8_t)((st.set & ~(1U << i)) | (hjson_num(v, 0.0) != 0.0 ? 1U << i : 0U));
+    }
+    s = hjson_str(hjson_get(j, "text"), NULL);
+    if (s != NULL) r1_chat_piece(out, &st, s, strlen(s));
+    s = hjson_str(hjson_get(j, "translate"), NULL);
+    if (s != NULL) {
+        const char *fmt = r1_lang(m, s), *p, *from;
+        const HJson *with = hjson_get(j, "with");
+        size_t arg = 0;
+
+        if (fmt == NULL) fmt = s;
+        for (p = from = fmt; *p != '\0'; p++) {
+            size_t which, skip;
+
+            if (*p != '%') continue;
+            if (p[1] == '%') { r1_chat_piece(out, &st, from, (size_t)(p + 1 - from)); p++; from = p + 1; continue; }
+            if (p[1] == 's' || p[1] == 'd') { which = arg++; skip = 2; }
+            else if (p[1] >= '1' && p[1] <= '9' && p[2] == '$') { which = (size_t)(p[1] - '1'); skip = 4; }
+            else continue;
+            r1_chat_piece(out, &st, from, (size_t)(p - from));
+            r1_chat_walk(m, hjson_at(with, which), st, out, depth + 1);
+            from = p + skip;
+            p = from - 1;
+        }
+        r1_chat_piece(out, &st, from, strlen(from));
+    }
+    v = hjson_get(j, "score");
+    if (v != NULL) { s = hjson_str(hjson_get(v, "value"), hjson_str(hjson_get(v, "name"), "")); r1_chat_piece(out, &st, s, strlen(s)); }
+    r1_chat_walk(m, hjson_get(j, "extra"), st, out, depth + 1);
+}
+
+/* A chat JSON to the string the 1.8 client draws. */
+static void r1_chat_to(HMesher *m, const char *json, size_t size, char *out, size_t cap, bool plain)
+{
+    R1Str s = {out, 0, cap, plain};
+    R1Style st = {-1, 0};
+    HJson *j = hjson_parse(json, size);
+
+    out[0] = '\0';
+    if (j == NULL) { r1s_add(&s, json, size < cap - 1U ? size : cap - 1U); return; }
+    r1_chat_walk(m, j, st, &s, 0);
+    hjson_free(j);
+}
+
+static void r1_chat_text(HMesher *m, const char *json, size_t size, char *out, size_t cap) { r1_chat_to(m, json, size, out, cap, false); }
+
+/* ---- Gui ---- */
+
+static void r1g_begin(R1Batch *b, int w, int h)
+{
+    b->gw = w;
+    b->gh = h;
+    b->m = R1MTX_IDENT;
+    b->depth = 0;
+    b->lighting = false;
+    b->overlay = 0;
+    b->st = (R1Cmd){.blend = R1P_BLEND, .depth = R1Z_NONE, .view = R1V_GUI, .cutoff = 0.0f};
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+static void r1g_gradient(R1Batch *b, float x0, float y0, float x1, float y1, uint32_t top, uint32_t bottom)
+{
+    size_t n = b->n;
+
+    r1g_rect(b, x0, y0, x1, y1, top);
+    if (b->n == n + 4U) for (int i = 1; i <= 2; i++) {
+        uint8_t *c = b->v[n + (size_t)i].rgba;
+
+        c[0] = (uint8_t)(bottom >> 16); c[1] = (uint8_t)(bottom >> 8); c[2] = (uint8_t)bottom; c[3] = (uint8_t)(bottom >> 24);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+/* Gui.drawScaledCustomSizeModalRect; nothing without the texture */
+static bool r1g_blit_sized(R1Batch *b, const char *tex, float x, float y, float w, float h, float u, float v, float uw, float vh, float tw, float th)
+{
+    const float p[4][3] = {{x, y, 0}, {x, y + h, 0}, {x + w, y + h, 0}, {x + w, y, 0}};
+    const float uv[4][2] = {{u, v}, {u, v + vh}, {u + uw, v + vh}, {u + uw, v}};
+
+    r1b_texture(b, tex, tw, th);
+    if (b->tex->missing) return false;
+    r1b_face(b, p, uv, NULL);
+    return true;
+}
+
+/* Gui.drawTexturedModalRect */
+static bool r1g_blit(R1Batch *b, const char *tex, int x, int y, int u, int v, int w, int h)
+{
+    return r1g_blit_sized(b, tex, (float)x, (float)y, (float)w, (float)h, (float)u, (float)v, (float)w, (float)h, 256.0f, 256.0f);
+}
+
+/* ---- item models: ItemModelMesher, ItemCameraTransforms ---- */
+
+enum { R1D_THIRD, R1D_FIRST, R1D_GUI, R1D_HEAD, R1D_GROUND, R1D_FIXED, R1D_COUNT, R1D_NONE };
+static const char *const R1D_NAME[R1D_COUNT] = {"thirdperson", "firstperson", "gui", "head", "ground", "fixed"};
+
+typedef struct { bool set; float rot[3], tr[3], sc[3]; } R1Display;
+
+typedef struct {
+    char *name;
+    R188Model md;
+    bool gui3d, entity;      /* entity: builtin/entity, a chest, a skull or a banner */
+    R1Display disp[R1D_COUNT];
+} R1ItemModel;
+
+typedef struct {
+    int id, count, damage;   /* id -1: nothing */
+    bool glint;
+    uint32_t color;          /* display.color of leather armour, or the first colour of the stack */
+    const unsigned char *nbt;
+    size_t nbt_size;
+} R1Stack;
+
+static struct { HMesher *m; R1ItemModel *model; int n, cap; } r1i;
+
+/* ModelBlock.getThirdPersonTransform and its sisters: the nearest model that has one */
+static void r1i_display(HMesher *m, const char *name, R1Display disp[R1D_COUNT], int depth)
+{
+    char rel[200];
+    HJson *j;
+    const HJson *dj;
+    const char *parent;
+
+    snprintf(rel, sizeof(rel), "models/%s.json", strip_ns(name));
+    if (depth > 8 || strncmp(strip_ns(name), "builtin/", 8) == 0 || (j = load_json(m, rel)) == NULL) return;
+    dj = hjson_get(j, "display");
+    for (int k = 0; k < R1D_COUNT; k++) {
+        const HJson *e = hjson_get(dj, R1D_NAME[k]);
+
+        if (e == NULL || disp[k].set) continue;
+        disp[k].set = true;
+        for (size_t c = 0; c < 3; c++) {
+            disp[k].rot[c] = (float)hjson_num(hjson_at(hjson_get(e, "rotation"), c), 0.0);
+            disp[k].tr[c] = r1_clampf((float)hjson_num(hjson_at(hjson_get(e, "translation"), c), 0.0) * 0.0625f, -1.5f, 1.5f);
+            disp[k].sc[c] = r1_clampf((float)hjson_num(hjson_at(hjson_get(e, "scale"), c), 1.0), -4.0f, 4.0f);
+        }
+    }
+    parent = hjson_str(hjson_get(j, "parent"), NULL);
+    if (parent != NULL) r1i_display(m, parent, disp, depth + 1);
+    hjson_free(j);
+}
+
+/* ItemModelGenerator: the sprite twice, and along every row and column of it one strip per side from the first
+ * to the last pixel with an edge there (the holes in between are transparent) */
+static void r1i_extrude(HMesher *m, const Model *md, R188Model *out)
+{
+    static const int8_t side[4][3] = {{D_UP, 0, -1}, {D_DOWN, 0, 1}, {D_EAST, -1, 0}, {D_WEST, 1, 0}};
+    int cap = 0;
+
+    out->name = str_dup(md->name);
+    for (int layer = 0; layer < 5; layer++) {
+        char key[16];
+        const char *tex;
+        MElem e = {.from = {0.0f, 0.0f, 7.5f}, .to = {16.0f, 16.0f, 8.5f}};
+        int at, w, h;
+        const uint8_t *px;
+
+        snprintf(key, sizeof(key), "layer%d", layer);
+        tex = resolve_tex(md, model_tex(md, key));
+        if (tex == NULL) break;
+        at = r1_sprite(m, tex[0] == '!' ? tex + 1 : tex);
+        w = m->sprites[at].w;
+        h = m->sprites[at].h;
+        px = m->atlas + ((size_t)m->sprites[at].y * ATLAS_SIZE + (size_t)m->sprites[at].x) * 4U;
+        if (out->n + 2 + 2 * (w + h) > cap) {
+            R188Quad *g = realloc(out->q, (size_t)(cap = out->n + 2 + 2 * (w + h) + 64) * sizeof(*g));
+
+            if (g == NULL) return;
+            out->q = g;
+        }
+        for (int d = 0; d < 6; d++) e.face[d] = (MFace){.has_uv = 1, .cull = -1, .tint = layer, .present = 1};
+        memcpy(e.face[D_SOUTH].uv, (const float[4]){0.0f, 0.0f, 16.0f, 16.0f}, sizeof(e.face[0].uv));
+        memcpy(e.face[D_NORTH].uv, (const float[4]){16.0f, 0.0f, 0.0f, 16.0f}, sizeof(e.face[0].uv));
+        for (int d = D_NORTH; d <= D_SOUTH; d++) {
+            r1_make_quad(&out->q[out->n], &e, d, 0, 0, false);
+            out->q[out->n++].sprite = at;
+        }
+        for (int d = 0; d < 4; d++) for (int line = 0; line < (d < 2 ? h : w); line++) {
+            float a = (float)line, *uv = e.face[side[d][0]].uv, fw = 16.0f / (float)w, fh = 16.0f / (float)h;
+            int first = -1, last = -1;
+
+            for (int i = 0; i < (d < 2 ? w : h); i++) {
+                int x = d < 2 ? i : line, y = d < 2 ? line : i, nx = x + side[d][1], ny = y + side[d][2];
+
+                if (px[((size_t)y * ATLAS_SIZE + (size_t)x) * 4U + 3U] == 0U) continue;
+                if (nx >= 0 && ny >= 0 && nx < w && ny < h && px[((size_t)ny * ATLAS_SIZE + (size_t)nx) * 4U + 3U] != 0U) continue;
+                if (first < 0) first = i;
+                last = i;
+            }
+            if (first < 0) continue;
+            if (d < 2) {
+                e.from[0] = (float)first * fw;
+                e.to[0] = (float)(last + 1) * fw;
+                e.from[1] = e.to[1] = 16.0f - (a + (float)d) * fh;
+                uv[0] = (float)first * fw;
+                uv[2] = (float)(last + 1) * fw;
+                uv[1] = uv[3] = a * (16.0f / ((float)h - 1.0f));
+            } else {
+                e.from[0] = e.to[0] = (a + (float)(d - 2)) * fw;
+                e.from[1] = 16.0f - (float)first * fh;             /* upside down: EAST turns into WEST */
+                e.to[1] = 16.0f - (float)(last + 1) * fh;
+                uv[0] = uv[2] = a * (16.0f / ((float)w - 1.0f));
+                uv[1] = (float)(last + 1) * fh;
+                uv[3] = (float)first * fh;
+            }
+            r1_make_quad(&out->q[out->n], &e, side[d][0], 0, 0, false);
+            out->q[out->n++].sprite = at;
+        }
+    }
+}
+
+static const R1ItemModel *r1i_model(HMesher *m, const char *name)
+{
+    R1ItemModel *im;
+    char rel[160];
+    Model *md;
+
+    if (r1i.m != m) { r1i.m = m; r1i.n = 0; }
+    for (int i = 0; i < r1i.n; i++) if (strcmp(r1i.model[i].name, name) == 0) return &r1i.model[i];
+    if (r1i.n == r1i.cap) {
+        int cap = r1i.cap == 0 ? 64 : r1i.cap * 2;
+        R1ItemModel *g = realloc(r1i.model, (size_t)cap * sizeof(*g));
+
+        if (g == NULL) return NULL;
+        r1i.model = g;
+        r1i.cap = cap;
+    }
+    im = &r1i.model[r1i.n++];
+    memset(im, 0, sizeof(*im));
+    im->name = str_dup(name);
+    snprintf(rel, sizeof(rel), "item/%s", name);
+    md = model_get(m, rel, 0);
+    if (md == NULL) return im;
+    r1i_display(m, rel, im->disp, 0);
+    if (md->generated) r1i_extrude(m, md, &im->md);
+    else if (md->nel > 0) {
+        im->gui3d = true;
+        r1_bake_model(m, md, 0, 0, false, &im->md);
+    } else im->gui3d = im->entity = md->builtin != 0;
+    return im;
+}
+
+static const R188Item *r1i_item(int id)
+{
+    static int16_t at[512];
+    static bool ready;
+
+    if (!ready) {
+        memset(at, 0xff, sizeof(at));
+        for (size_t i = 0; i < sizeof(R188_ITEMS) / sizeof(R188_ITEMS[0]); i++) if (R188_ITEMS[i].id >= 0 && R188_ITEMS[i].id < 512) at[R188_ITEMS[i].id] = (int16_t)i;
+        ready = true;
+    }
+    return id > 0 && id < 512 && at[id] >= 0 ? &R188_ITEMS[at[id]] : NULL;
+}
+
+/* "0:stone|1:granite": the model of a damage value (ItemModelMesher.getItemModel); damageable items ignore it */
+static const R1ItemModel *r1i_of(HMesher *m, const R1Stack *s, const char *instead)
+{
+    const R188Item *it = r1i_item(s->id);
+    char name[64];
+    const char *p;
+    int want = s->damage;
+
+    if (instead != NULL) return r1i_model(m, instead);
+    if (it == NULL || it->models[0] == '\0') return NULL;
+    if (it->max_damage > 0) want = 0;
+    if (s->id == 373) want = (s->damage & 16384) != 0 ? 16384 : 0;        /* ItemMeshDefinition of potions */
+    for (p = it->models; p != NULL; p = strchr(p, '|') != NULL ? strchr(p, '|') + 1 : NULL) {
+        const char *colon = strchr(p, ':'), *end = strchr(p, '|');
+
+        if (colon == NULL) break;
+        if (atoi(p) != want && strchr(it->models, '|') != NULL) continue;
+        if (end == NULL) end = p + strlen(p);
+        snprintf(name, sizeof(name), "%.*s", (int)(end - colon - 1), colon + 1);
+        return r1i_model(m, name);
+    }
+    return NULL;
+}
+
+/* EntityList: the two colours of the eggs */
+static const struct { int16_t id; uint32_t a, b; } R1_EGGS[] = {
+    {50, 894731, 0}, {51, 12698049, 4802889}, {52, 3419431, 11013646}, {54, 44975, 7969893}, {55, 5349438, 8306542}, {56, 16382457, 12369084},
+    {57, 15373203, 5009705}, {58, 1447446, 0}, {59, 803406, 11013646}, {60, 7237230, 3158064}, {61, 16167425, 16775294}, {62, 3407872, 16579584},
+    {65, 4996656, 986895}, {66, 3407872, 5349438}, {67, 1447446, 7237230}, {68, 5931634, 15826224}, {90, 15771042, 14377823}, {91, 15198183, 16758197},
+    {92, 4470310, 10592673}, {93, 10592673, 16711680}, {94, 2243405, 7375001}, {95, 14144467, 13545366}, {96, 10489616, 12040119}, {98, 15720061, 5653556},
+    {100, 12623485, 15656192}, {101, 10051392, 7555121}, {120, 5651507, 12422002}
+};
+
+/* Item.getColorFromItemStack */
+static uint32_t r1i_color(const R1Stack *s, int layer)
+{
+    const R188Item *it = r1i_item(s->id);
+    const char *p;
+    int n = 1, want;
+    uint32_t c;
+
+    if (it == NULL) return 0xFFFFFFU;
+    if (s->id == 383) {
+        for (size_t i = 0; i < sizeof(R1_EGGS) / sizeof(R1_EGGS[0]); i++) if (R1_EGGS[i].id == s->damage) return layer == 0 ? R1_EGGS[i].a : R1_EGGS[i].b;
+        return 0xFFFFFFU;
+    }
+    if (it->armor >= 0 && s->id >= 298 && s->id <= 301) return layer > 0 ? 0xFFFFFFU : s->color != 0 ? s->color : 10511680U;
+    if (it->colors[0] == '\0' || (layer > 0 && it->block < 0)) return 0xFFFFFFU;
+    for (p = it->colors; *p != '\0'; p++) n += *p == '|' || *p == ',';
+    want = s->damage & (n - 1);
+    for (p = it->colors; want > 0 && *p != '\0'; p++) if (*p == '|' || *p == ',') want--;
+    c = (uint32_t)strtoul(p, NULL, 16);
+    if (c == 0x010203U) return r1_colorizer(0, 0.5, 1.0);      /* ColorizerGrass.getGrassColor(0.5, 1.0) */
+    return c;
+}
+
+static void r1e_item_entity(R1Batch *b, const R1Stack *s);      /* TileEntityItemStackRenderer */
+
+/* RenderItem.renderItem with its transform: the matrix is at the point the item hangs from */
+/* RenderItem.renderModel; as the glint: the second and third time, over the same pixels */
+static void r1i_quads(R1Batch *b, const R1Stack *s, const R1ItemModel *im, bool glint)
+{
+    for (int i = 0; i < im->md.n; i++) {
+        const R188Quad *q = &im->md.q[i];
+        uint32_t c = glint ? 0x8040CCU : q->tint >= 0 ? r1i_color(s, q->tint) : 0xFFFFFFU;
+        const float n[3] = {(float)DV[q->face][0], (float)DV[q->face][1], (float)DV[q->face][2]};
+        uint8_t keep[4];
+
+        memcpy(keep, b->rgba, 4);
+        b->rgba[0] = (uint8_t)((c >> 16 & 255) * keep[0] / 255); b->rgba[1] = (uint8_t)((c >> 8 & 255) * keep[1] / 255); b->rgba[2] = (uint8_t)((c & 255) * keep[2] / 255);
+        b->texs = b->mesher->sprites[q->sprite];
+        b->tex = &b->texs;
+        b->tw = b->th = 16.0f;
+        r1b_face(b, q->p, q->uv, n);
+        memcpy(b->rgba, keep, 4);
+    }
+}
+
+static void r1i_draw(R1Batch *b, const R1Stack *s, int where, const char *instead)
+{
+    const R1ItemModel *im = r1i_of(b->mesher, s, instead);
+    const R1Display *d;
+
+    if (im == NULL || (im->md.n == 0 && !im->entity)) return;
+    r1b_push(b);
+    if (where != R1D_GUI && !im->gui3d) r1m_scale(&b->m, 2.0f, 2.0f, 2.0f);        /* preTransform */
+    d = where < R1D_COUNT ? &im->disp[where] : NULL;
+    if (d != NULL && d->set) {
+        r1m_translate(&b->m, (double)d->tr[0], (double)d->tr[1], (double)d->tr[2]);
+        r1m_rotate(&b->m, d->rot[1], 0, 1, 0);
+        r1m_rotate(&b->m, d->rot[0], 1, 0, 0);
+        r1m_rotate(&b->m, d->rot[2], 0, 0, 1);
+        r1m_scale(&b->m, d->sc[0], d->sc[1], d->sc[2]);
+    }
+    r1m_scale(&b->m, 0.5f, 0.5f, 0.5f);
+    if (im->entity) {
+        r1m_rotate(&b->m, 180.0f, 0, 1, 0);
+        r1m_translate(&b->m, -0.5, -0.5, -0.5);
+        r1e_item_entity(b, s);
+        r1b_pop(b);
+        return;
+    }
+    r1m_translate(&b->m, -0.5, -0.5, -0.5);
+    r1i_quads(b, s, im, false);
+    if (s->glint) {
+        /* RenderItem.renderEffect; the atlas of the game is 512 wide, this one ATLAS_SIZE */
+        R1Cmd keep = b->st;
+        bool lighting = b->lighting;
+
+        b->st.blend = R1P_GLINT;
+        b->st.depth = R1Z_EQUAL;
+        b->st.tex = R1X_GLINT;
+        b->lighting = false;
+        for (int pass = 0; pass < 2; pass++) {
+            double period = pass == 0 ? 3000.0 : 4873.0, at = fmod(b->ms, period) / period / 8.0;
+
+            b->texm = R1MTX_IDENT;
+            r1m_scale(&b->texm, 8.0f, 8.0f, 8.0f);
+            r1m_translate(&b->texm, pass == 0 ? at : -at, 0.0, 0.0);
+            r1m_rotate(&b->texm, pass == 0 ? -50.0f : 10.0f, 0, 0, 1);
+            r1m_scale(&b->texm, (float)ATLAS_SIZE / 512.0f, (float)ATLAS_SIZE / 512.0f, 1.0f);
+            r1i_quads(b, s, im, true);
+        }
+        b->st = keep;
+        b->lighting = lighting;
+    }
+    r1b_pop(b);
+}
+
+static bool r1i_gui3d(HMesher *m, const R1Stack *s)
+{
+    const R1ItemModel *im = r1i_of(m, s, NULL);
+
+    return im != NULL && im->gui3d;
+}
+
+/* RenderItem.renderItemIntoGUI */
+static void r1i_gui(R1Batch *b, const R1Stack *s, float x, float y)
+{
+    R1Cmd keep = b->st;
+    R1Mtx lights = R1MTX_IDENT;
+    const R1ItemModel *im;
+
+    if (s->id < 0 || (im = r1i_of(b->mesher, s, NULL)) == NULL) return;
+    b->st.blend = R1P_BLEND;
+    b->st.depth = R1Z_WRITE;
+    b->st.cutoff = 0.1f;
+    b->st.cull = im->gui3d && !im->entity;
+    r1b_push(b);
+    r1m_translate(&b->m, (double)x + 8.0, (double)y + 8.0, 150.0);
+    r1m_scale(&b->m, 0.5f, 0.5f, -0.5f);
+    if (im->gui3d) {
+        r1m_scale(&b->m, 40.0f, 40.0f, 40.0f);
+        r1m_rotate(&b->m, 210.0f, 1, 0, 0);
+        r1m_rotate(&b->m, -135.0f, 0, 1, 0);
+        /* RenderHelper.enableGUIStandardItemLighting */
+        r1m_rotate(&lights, -30.0f, 0, 1, 0);
+        r1m_rotate(&lights, 165.0f, 1, 0, 0);
+        r1b_lights(b, &lights);
+    } else {
+        r1m_scale(&b->m, 64.0f, 64.0f, 64.0f);
+        r1m_rotate(&b->m, 180.0f, 1, 0, 0);
+        b->lighting = false;
+    }
+    r1i_draw(b, s, R1D_GUI, NULL);
+    b->lighting = false;
+    r1b_pop(b);
+    b->st = keep;
+}
+
+/* RenderItem.renderItemOverlayIntoGUI */
+static void r1i_overlay(R1Batch *b, const R1Stack *s, int x, int y)
+{
+    const R188Item *it = r1i_item(s->id);
+
+    if (s->id < 0) return;
+    if (s->count != 1) {
+        char n[16];
+
+        snprintf(n, sizeof(n), "%s%d", s->count < 1 ? "\xC2\xA7" "c" : "", s->count);
+        (void)r1t_draw(b, n, (float)(x + 17 - r1t_width(n)), (float)(y + 9), 0xFFFFFF, true);
+    }
+    if (it != NULL && it->max_damage > 0 && s->damage > 0) {
+        int w = (int)floor(13.0 - (double)s->damage * 13.0 / (double)it->max_damage + 0.5), g = (int)floor(255.0 - (double)s->damage * 255.0 / (double)it->max_damage + 0.5);
+
+        g = g < 0 ? 0 : g;
+        r1g_rect(b, (float)(x + 2), (float)(y + 13), (float)(x + 15), (float)(y + 15), 0xFF000000U);
+        r1g_rect(b, (float)(x + 2), (float)(y + 13), (float)(x + 14), (float)(y + 14), 0xFF000000U | (uint32_t)(255 - g) / 4U << 16 | 64U << 8);
+        if (w > 0) r1g_rect(b, (float)(x + 2), (float)(y + 13), (float)(x + 2 + w), (float)(y + 14), 0xFF000000U | (uint32_t)(255 - g) << 16 | (uint32_t)g << 8);
+        r1b_color(b, 1, 1, 1, 1);
+    }
+}
+
+static int r1_potion_of(int damage, int *duration, int *amplifier);
+
+/* Item.hasEffect */
+static bool r1i_foil(int id, int damage)
+{
+    int a, b;
+
+    return id == 322 ? damage > 0 : id == 373 ? r1_potion_of(damage, &a, &b) > 0 : id == 384 || id == 387 || id == 399 || id == 403;
+}
+
+static void r1i_stack(R1Stack *out, const Mc188ItemStack *in)
+{
+    HcNbt root;
+
+    *out = (R1Stack){.id = -1};
+    if (in == NULL || in->id < 0) return;
+    *out = (R1Stack){.id = in->id, .count = in->count, .damage = in->damage, .nbt = in->nbt, .nbt_size = in->nbt_size};
+    out->glint = r1i_foil(in->id, in->damage);
+    if (in->nbt_size > 0 && r1_nbt_parse(in->nbt, in->nbt_size, &root)) {
+        const HcNbt *d = hc_nbt_get(&root, "display"), *c = d != NULL ? hc_nbt_get(d, "color") : NULL;
+
+        if (c != NULL) out->color = (uint32_t)c->num & 0xFFFFFFU;
+        if (hc_nbt_get(&root, "ench") != NULL || (in->id == 373 && hc_nbt_get(&root, "CustomPotionEffects") != NULL)) out->glint = true;
+        hc_nbt_free(&root);
+    }
+}
+
+/* ItemStack.getDisplayName; *custom tells whether the stack has a name of its own */
+/* Potion.potionTypes: the name, the icon in the inventory texture, whether it is a bad effect */
+typedef struct { const char *key, *name; int8_t icon; bool bad; float effectiveness; } R1Potion;
+static const R1Potion R1_POTION[24] = {{NULL, NULL, -1, false, 0.0f},
+    {"moveSpeed", "Speed", 0, false, 1.0f}, {"moveSlowdown", "Slowness", 1, true, 0.5f}, {"digSpeed", "Haste", 2, false, 1.5f}, {"digSlowDown", "Mining Fatigue", 3, true, 0.5f},
+    {"damageBoost", "Strength", 4, false, 1.0f}, {"heal", "Instant Health", -1, false, 1.0f}, {"harm", "Instant Damage", -1, true, 0.5f}, {"jump", "Jump Boost", 10, false, 1.0f},
+    {"confusion", "Nausea", 11, true, 0.25f}, {"regeneration", "Regeneration", 7, false, 0.25f}, {"resistance", "Resistance", 14, false, 1.0f}, {"fireResistance", "Fire Resistance", 15, false, 1.0f},
+    {"waterBreathing", "Water Breathing", 16, false, 1.0f}, {"invisibility", "Invisibility", 8, false, 1.0f}, {"blindness", "Blindness", 13, true, 0.25f}, {"nightVision", "Night Vision", 12, false, 1.0f},
+    {"hunger", "Hunger", 9, true, 0.5f}, {"weakness", "Weakness", 5, true, 0.5f}, {"poison", "Poison", 6, true, 0.25f}, {"wither", "Wither", 17, true, 0.25f},
+    {"healthBoost", "Health Boost", 18, false, 1.0f}, {"absorption", "Absorption", 18, false, 1.0f}, {"saturation", "Saturation", -1, false, 1.0f}};
+
+/* PotionHelper.getPotionEffects for the damage of a bottle: at most one effect. */
+static int r1_potion_of(int damage, int *duration, int *amplifier)
+{
+    static const uint8_t by[16] = {0, 10, 1, 12, 19, 6, 16, 0, 18, 5, 2, 8, 7, 13, 14, 0};
+    int e = by[damage & 15], grade = (damage & 64) != 0 ? 2 : 1;
+
+    *amplifier = (damage & 32) != 0 && (e == 1 || e == 5 || e == 10 || e == 7 || e == 6 || e == 19 || e == 8) ? 1 : 0;
+    *duration = 1;
+    if (e == 0 || e == 6 || e == 7) return e;
+    *duration = (int)lround((double)(1200 * (grade * 3 + (grade - 1) * 2) >> *amplifier) * (double)R1_POTION[e].effectiveness);
+    if ((damage & 16384) != 0) *duration = (int)lround((double)*duration * 0.75 + 0.5);
+    return e;
+}
+
+static void r1i_name(HMesher *m, const R1Stack *s, char *out, size_t cap, bool *custom)
+{
+    const R188Item *it = r1i_item(s->id);
+    HcNbt root;
+    const char *p, *t;
+    char key[96];
+    int want = s->damage, n = 1;
+
+    out[0] = '\0';
+    if (custom != NULL) *custom = false;
+    if (s->nbt_size > 0 && r1_nbt_parse(s->nbt, s->nbt_size, &root)) {
+        const HcNbt *d = hc_nbt_get(&root, "display"), *c = d != NULL ? hc_nbt_get(d, "Name") : NULL;
+
+        if (c != NULL && c->str != NULL) { snprintf(out, cap, "%s", c->str); if (custom != NULL) *custom = true; }
+        hc_nbt_free(&root);
+        if (out[0] != '\0') return;
+    }
+    if (it == NULL) { snprintf(out, cap, "#%d", s->id); return; }
+    if (s->id == 373) {
+        /* ItemPotion.getItemStackDisplayName */
+        int e = r1_potion_of(s->damage, &n, &want);
+
+        if (s->damage == 0) { t = r1_lang(m, "item.emptyPotion.name"); snprintf(out, cap, "%s", t != NULL ? t : "Water Bottle"); return; }
+        if (e > 0) {
+            snprintf(key, sizeof(key), "potion.%s.postfix", R1_POTION[e].key);
+            t = r1_lang(m, key);
+            if (t != NULL) snprintf(out, cap, "%s%s", (s->damage & 16384) != 0 ? "Splash " : "", t);
+            else snprintf(out, cap, "%sPotion of %s", (s->damage & 16384) != 0 ? "Splash " : "", R1_POTION[e].name);
+            return;
+        }
+        want = 0;
+    }
+    for (p = it->lang; *p != '\0'; p++) n += *p == '|';
+    if (want < 0 || want >= n) want = 0;
+    for (p = it->lang; want > 0 && *p != '\0'; p++) if (*p == '|') want--;
+    snprintf(key, sizeof(key), "%.*s.name", (int)strcspn(p, "|"), p);
+    t = r1_lang(m, key);
+    if (t != NULL) { snprintf(out, cap, "%s", t); return; }
+    /* without the language file: the item id in words */
+    for (n = 0; it->name[n] != '\0' && (size_t)n + 1U < cap; n++) out[n] = (char)(it->name[n] == '_' ? ' ' : (n == 0 || it->name[n - 1] == '_') && it->name[n] >= 'a' ? it->name[n] - 32 : it->name[n]);
+    out[n] = '\0';
+}
+
+/* ---- the user's own 1.8.8 jar ----
+ * The gui, the sky, the armour and the language file are not in the assets folder. When the player has the
+ * game installed they are read from its jar, in place; without it these parts are left out. */
+typedef struct {
+    McBytes zip;
+    HfZipIndex index;
+    char *other;             /* the 26.3 assets: its ascii.png has the same cells */
+} R188Extra;
+
+static uint8_t *r188_extra_read(void *ctx, const char *rel, size_t *size)
+{
+    R188Extra *e = ctx;
+    char path[400];
+    uint8_t *data = NULL;
+
+    if (e->zip.size > 0U) {
+        snprintf(path, sizeof(path), "assets/minecraft/%s", rel);
+        data = (uint8_t *)hf_zip_entry(e->zip, &e->index, path, size);
+    }
+    if (data == NULL && e->other != NULL && strcmp(rel, "textures/font/ascii.png") == 0) {
+        snprintf(path, sizeof(path), "%s/minecraft/%s", e->other, rel);
+        data = (uint8_t *)read_file(path, size);
+    }
+    return data;
+}
+
+/* ---- entity models ---- */
+
+enum { R1E_PARTS = 80 };
+typedef struct {
+    const R188Skeleton *sk;
+    float at[R1E_PARTS][3], rot[R1E_PARTS][3];
+    uint8_t show[R1E_PARTS];
+    float sneak;             /* how far ModelBiped.render moves a sneaking body */
+    float grow, hat;         /* every box larger; the box of the head higher (ModelZombieVillager as armour) */
+} R1Pose;
+
+/* how a model draws its young: the size of the head and where it goes, in pixels. The body is half as large. */
+typedef enum { R1Y_NONE, R1Y_BIPED, R1Y_COW, R1Y_PIG, R1Y_SHEEP, R1Y_SMALL, R1Y_OCELOT, R1Y_COUNT } R1Young;
+static const struct { float size, y, z; } R1_YOUNG[R1Y_COUNT] = {{1, 0, 0}, {0.75f, 16, 0}, {1, 8, 6}, {1, 4, 4}, {1, 8, 4}, {1, 5, 2}, {0.75f, 10, 4}};
+
+static void r1e_pose(R1Pose *p, const char *name)
+{
+    p->sk = &R188_SKELETONS[0];
+    p->grow = p->hat = p->sneak = 0.0f;
+    for (size_t i = 0; i < sizeof(R188_SKELETONS) / sizeof(R188_SKELETONS[0]); i++) if (strcmp(R188_SKELETONS[i].name, name) == 0) p->sk = &R188_SKELETONS[i];
+    for (int i = 0; i < p->sk->nparts && i < R1E_PARTS; i++) {
+        const R188Part *q = &R188_PARTS[p->sk->part + i];
+
+        memcpy(p->at[i], q->at, sizeof(p->at[i]));
+        memcpy(p->rot[i], q->rot, sizeof(p->rot[i]));
+        p->show[i] = q->show;
+    }
+}
+
+static int r1e_part(const R1Pose *p, const char *name)
+{
+    for (int i = 0; i < p->sk->nparts; i++) if (strcmp(R188_PARTS[p->sk->part + i].name, name) == 0) return i;
+    return -1;
+}
+
+static void r1e_show(R1Pose *p, const char *name, bool on)
+{
+    int i = r1e_part(p, name);
+
+    if (i >= 0) p->show[i] = on;
+}
+
+static void r1e_copy(R1Pose *p, const char *to, const char *from)
+{
+    int a = r1e_part(p, to), b = r1e_part(p, from);
+
+    if (a < 0 || b < 0) return;
+    memcpy(p->at[a], p->at[b], sizeof(p->at[a]));
+    memcpy(p->rot[a], p->rot[b], sizeof(p->rot[a]));
+}
+
+/* ModelRenderer.postRender */
+static void r1e_joint(R1Batch *b, const float at[3], const float rot[3])
+{
+    const float deg = 180.0f / (float)M_PI;
+
+    r1m_translate(&b->m, (double)(at[0] * 0.0625f), (double)(at[1] * 0.0625f), (double)(at[2] * 0.0625f));
+    if (rot[2] != 0.0f) r1m_rotate(&b->m, rot[2] * deg, 0, 0, 1);
+    if (rot[1] != 0.0f) r1m_rotate(&b->m, rot[1] * deg, 0, 1, 0);
+    if (rot[0] != 0.0f) r1m_rotate(&b->m, rot[0] * deg, 1, 0, 0);
+}
+
+/* ModelRenderer.render */
+static void r1e_draw_part(R1Batch *b, const R1Pose *p, int i)
+{
+    const R188Part *q = &R188_PARTS[p->sk->part + i];
+
+    if (!p->show[i]) return;
+    r1b_push(b);
+    r1e_joint(b, p->at[i], p->rot[i]);
+    b->tw = (float)q->tw;
+    b->th = (float)q->th;
+    for (int k = 0; k < q->nbox; k++) {
+        const R188Box *x = &R188_MODEL_BOXES[q->box + k];
+
+        r1b_box(b, x->tu, x->tv, x->x, x->y - (strcmp(q->name, "bipedHead") == 0 ? p->hat : 0.0f), x->z, x->w, x->h, x->d, x->grow + p->grow, x->mirror != 0);
+    }
+    for (int k = i + 1; k < p->sk->nparts; k++) if (R188_PARTS[p->sk->part + k].parent == i) r1e_draw_part(b, p, k);
+    r1b_pop(b);
+}
+
+static bool r1e_is_head(const char *name)
+{
+    static const char *const part[6] = {"ead", "Ear", "Nose", "bill", "chin", ""};
+
+    if (strstr(name, "wear") != NULL) return false;      /* ModelBiped draws the hat of a child with its body */
+    for (int i = 0; part[i][0] != '\0'; i++) if (strstr(name, part[i]) != NULL) return true;
+    return false;
+}
+
+/* ModelBase.render: the parts that hang from no other. Babies have a big head on a small body. */
+static void r1e_draw(R1Batch *b, const R1Pose *p, R1Young young)
+{
+    for (int pass = 0; pass < (young != R1Y_NONE ? 2 : 1); pass++) {
+        r1b_push(b);
+        if (young != R1Y_NONE) {
+            float size = pass == 0 ? R1_YOUNG[young].size : 0.5f;
+
+            r1m_scale(&b->m, size, size, size);
+            r1m_translate(&b->m, 0.0, pass == 0 ? (double)R1_YOUNG[young].y / 16.0 : 1.5, pass == 0 ? (double)R1_YOUNG[young].z / 16.0 : 0.0);
+        }
+        if (young == R1Y_NONE && p->sneak != 0.0f) r1m_translate(&b->m, 0.0, (double)p->sneak, 0.0);
+        for (int i = 0; i < p->sk->nparts; i++) {
+            const R188Part *q = &R188_PARTS[p->sk->part + i];
+
+            if (q->parent >= 0 || (young != R1Y_NONE && r1e_is_head(q->name) != (pass == 0))) continue;
+            r1e_draw_part(b, p, i);
+        }
+        r1b_pop(b);
+    }
+}
+
+/* ---- entities ---- */
+
+typedef struct {
+    Mc188EntityState s;
+    R1Stack gear[5];         /* held, boots, leggings, chestplate, helmet; gear[0] of a dropped item is the stack */
+    int32_t meta[24];        /* DataWatcher integers */
+    uint32_t has;
+    float health;            /* DataWatcher 6, without it the most it can have */
+    float rot[6][3];         /* armour stand poses: head, body, left arm, right arm, left leg, right leg */
+    char name[300];          /* the name tag, formatted; empty for none */
+    char skin[64], cape[64]; /* sprites of the skin and the cape */
+    bool slim, local;        /* local: EntityPlayerSP */
+    bool tagged;             /* the name shows over it: a boss has one for its bar only */
+    int bed;                 /* 1 + BlockBed.FACING of the bed the player sleeps in, 0 out of bed */
+    float chase[2][3];       /* where the cape hangs: before and after the last tick */
+    bool has_chase;
+    int age;                 /* ticks of EntityItem.age, the fuse of TNT */
+    float anim;              /* what the client would animate on its own: wing beat of the dragon, tentacles of the
+                              * squid, spines of the guardian (1 out), where the side heads of the wither look */
+    float tail;              /* the same for the tail of the guardian */
+} R1Ent;
+
+typedef struct {
+    float limb, amount, age, yaw, pitch, swing;
+    bool riding, sneak, bow;
+    int held;                /* heldItemRight: 0 empty, 1 something, 3 blocking */
+    double eye[3];           /* from the eyes of the mob to the viewer's (the eye of the guardian) */
+} R1Anim;
+
+static float r1_rad(float deg) { return deg / (180.0f / (float)M_PI); }
+
+static float r1_lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+/* RendererLivingEntity.interpolateRotation */
+static float r1_lerp_angle(float a, float b, float t)
+{
+    float d = b - a;
+
+    while (d < -180.0f) d += 360.0f;
+    while (d >= 180.0f) d -= 360.0f;
+    return a + t * d;
+}
+
+/* ModelBiped.setRotationAngles */
+static void r1e_biped(R1Pose *p, const R1Anim *a)
+{
+    const float pi = (float)M_PI;
+    int head = r1e_part(p, "bipedHead"), body = r1e_part(p, "bipedBody"), ra = r1e_part(p, "bipedRightArm"), la = r1e_part(p, "bipedLeftArm");
+    int rl = r1e_part(p, "bipedRightLeg"), ll = r1e_part(p, "bipedLeftLeg");
+    float s, t, u, idle_z = r1_cos(a->age * 0.09f) * 0.05f + 0.05f, idle_x = r1_sin(a->age * 0.067f) * 0.05f;
+
+    if (head < 0 || body < 0 || ra < 0 || la < 0 || rl < 0 || ll < 0) return;
+    p->rot[head][1] = r1_rad(a->yaw);
+    p->rot[head][0] = r1_rad(a->pitch);
+    p->rot[ra][0] = r1_cos(a->limb * 0.6662f + pi) * 2.0f * a->amount * 0.5f;
+    p->rot[la][0] = r1_cos(a->limb * 0.6662f) * 2.0f * a->amount * 0.5f;
+    p->rot[ra][2] = p->rot[la][2] = 0.0f;
+    p->rot[rl][0] = r1_cos(a->limb * 0.6662f) * 1.4f * a->amount;
+    p->rot[ll][0] = r1_cos(a->limb * 0.6662f + pi) * 1.4f * a->amount;
+    p->rot[rl][1] = p->rot[ll][1] = 0.0f;
+    if (a->riding) {
+        p->rot[ra][0] += (float)(-M_PI / 5.0);
+        p->rot[la][0] += (float)(-M_PI / 5.0);
+        p->rot[rl][0] = p->rot[ll][0] = (float)(-M_PI * 2.0 / 5.0);
+        p->rot[rl][1] = (float)(M_PI / 10.0);
+        p->rot[ll][1] = (float)(-M_PI / 10.0);
+    }
+    p->rot[ra][1] = p->rot[la][1] = 0.0f;
+    if (a->held == 1 || a->held == 3) p->rot[ra][0] = p->rot[ra][0] * 0.5f - (float)(M_PI / 10.0) * (float)a->held;
+    if (a->held == 3) p->rot[ra][1] = (float)(-M_PI / 6.0);
+    p->rot[body][1] = r1_sin(sqrtf(a->swing) * pi * 2.0f) * 0.2f;
+    p->at[ra][2] = r1_sin(p->rot[body][1]) * 5.0f;
+    p->at[ra][0] = -r1_cos(p->rot[body][1]) * 5.0f;
+    p->at[la][2] = -r1_sin(p->rot[body][1]) * 5.0f;
+    p->at[la][0] = r1_cos(p->rot[body][1]) * 5.0f;
+    p->rot[ra][1] += p->rot[body][1];
+    p->rot[la][1] += p->rot[body][1];
+    p->rot[la][0] += p->rot[body][1];
+    s = 1.0f - a->swing;
+    s *= s;
+    s *= s;
+    s = 1.0f - s;
+    t = r1_sin(s * pi);
+    u = r1_sin(a->swing * pi) * -(p->rot[head][0] - 0.7f) * 0.75f;
+    p->rot[ra][0] = (float)((double)p->rot[ra][0] - ((double)t * 1.2 + (double)u));
+    p->rot[ra][1] += p->rot[body][1] * 2.0f;
+    p->rot[ra][2] += r1_sin(a->swing * pi) * -0.4f;
+    p->rot[body][0] = a->sneak ? 0.5f : 0.0f;
+    if (a->sneak) { p->rot[ra][0] += 0.4f; p->rot[la][0] += 0.4f; }
+    p->at[rl][2] = p->at[ll][2] = a->sneak ? 4.0f : 0.1f;
+    p->at[rl][1] = p->at[ll][1] = a->sneak ? 9.0f : 12.0f;
+    p->at[head][1] = a->sneak ? 1.0f : 0.0f;
+    p->rot[ra][2] += idle_z;
+    p->rot[la][2] -= idle_z;
+    p->rot[ra][0] += idle_x;
+    p->rot[la][0] -= idle_x;
+    if (a->bow) {
+        p->rot[ra][2] = idle_z;
+        p->rot[la][2] = -idle_z;
+        p->rot[ra][1] = -0.1f + p->rot[head][1];
+        p->rot[la][1] = 0.1f + p->rot[head][1] + 0.4f;
+        p->rot[ra][0] = (float)(-M_PI / 2.0) + p->rot[head][0] + idle_x;
+        p->rot[la][0] = (float)(-M_PI / 2.0) + p->rot[head][0] - idle_x;
+    }
+    p->sneak = a->sneak ? 0.2f : 0.0f;
+    r1e_copy(p, "bipedHeadwear", "bipedHead");
+    /* ModelPlayer.setRotationAngles */
+    r1e_copy(p, "bipedLeftLegwear", "bipedLeftLeg");
+    r1e_copy(p, "bipedRightLegwear", "bipedRightLeg");
+    r1e_copy(p, "bipedLeftArmwear", "bipedLeftArm");
+    r1e_copy(p, "bipedRightArmwear", "bipedRightArm");
+    r1e_copy(p, "bipedBodyWear", "bipedBody");
+}
+
+/* ModelZombie.setRotationAngles after ModelBiped's */
+static void r1e_zombie(R1Pose *p, const R1Anim *a)
+{
+    const float pi = (float)M_PI;
+    int ra = r1e_part(p, "bipedRightArm"), la = r1e_part(p, "bipedLeftArm");
+    float s = r1_sin(a->swing * pi), t = r1_sin((1.0f - (1.0f - a->swing) * (1.0f - a->swing)) * pi);
+    float idle_z = r1_cos(a->age * 0.09f) * 0.05f + 0.05f, idle_x = r1_sin(a->age * 0.067f) * 0.05f;
+
+    if (ra < 0 || la < 0) return;
+    p->rot[ra][1] = -(0.1f - s * 0.6f);
+    p->rot[la][1] = 0.1f - s * 0.6f;
+    p->rot[ra][0] = (float)(-M_PI / 2.0) - (s * 1.2f - t * 0.4f) + idle_x;
+    p->rot[la][0] = (float)(-M_PI / 2.0) - (s * 1.2f - t * 0.4f) - idle_x;
+    p->rot[ra][2] = idle_z;
+    p->rot[la][2] = -idle_z;
+}
+
+/* ModelEnderman.setRotationAngles after ModelBiped's */
+static void r1e_enderman(R1Pose *p, bool carry, bool scream)
+{
+    static const char *const limbs[4] = {"bipedRightArm", "bipedLeftArm", "bipedRightLeg", "bipedLeftLeg"};
+    int head = r1e_part(p, "bipedHead"), body = r1e_part(p, "bipedBody"), k[4];
+
+    for (int i = 0; i < 4; i++) {
+        k[i] = r1e_part(p, limbs[i]);
+        if (k[i] < 0) return;
+        p->rot[k[i]][0] = r1_clampf((float)((double)p->rot[k[i]][0] * 0.5), -0.4f, 0.4f);
+        p->at[k[i]][2] = 0.0f;
+    }
+    p->rot[body][0] = 0.0f;
+    p->at[body][1] = -14.0f;
+    p->at[body][2] = 0.0f;
+    if (carry) {
+        p->rot[k[0]][0] = p->rot[k[1]][0] = -0.5f;
+        p->rot[k[0]][2] = 0.05f;
+        p->rot[k[1]][2] = -0.05f;
+    }
+    p->at[k[2]][1] = p->at[k[3]][1] = -5.0f;
+    p->at[head][2] = 0.0f;
+    p->at[head][1] = -13.0f;
+    r1e_copy(p, "bipedHeadwear", "bipedHead");
+    if (scream) p->at[head][1] -= 5.0f;
+}
+
+/* setRotationAngles of the other mobs */
+static void r1e_mob_angles(R1Pose *p, const char *kind, const R1Anim *a, const R1Ent *e)
+{
+    const float pi = (float)M_PI, walk = r1_cos(a->limb * 0.6662f) * 1.4f * a->amount, back = r1_cos(a->limb * 0.6662f + pi) * 1.4f * a->amount;
+    int i;
+
+#define R1_SET(part, axis, value) do { i = r1e_part(p, part); if (i >= 0) p->rot[i][axis] = (value); } while (0)
+#define R1_HEAD(part) do { R1_SET(part, 1, r1_rad(a->yaw)); R1_SET(part, 0, r1_rad(a->pitch)); } while (0)
+    if (strcmp(kind, "quadruped") == 0) {
+        R1_HEAD("head");
+        R1_SET("leg1", 0, walk); R1_SET("leg2", 0, back); R1_SET("leg3", 0, back); R1_SET("leg4", 0, walk);
+    } else if (strcmp(kind, "chicken") == 0) {
+        R1_HEAD("head"); R1_HEAD("bill"); R1_HEAD("chin");
+        R1_SET("rightLeg", 0, walk); R1_SET("leftLeg", 0, back);
+        R1_SET("rightWing", 2, e->s.on_ground ? 0.0f : (r1_sin(a->age * 1.5f) + 1.0f)); R1_SET("leftWing", 2, e->s.on_ground ? 0.0f : -(r1_sin(a->age * 1.5f) + 1.0f));
+    } else if (strcmp(kind, "spider") == 0) {
+        static const float rest_z[4] = {1.0f, 0.74f, 0.74f, 1.0f}, rest_y[4] = {2.0f, 1.0f, -1.0f, -2.0f};
+        static const double phase[4] = {0.0, M_PI, M_PI / 2.0, M_PI * 3.0 / 2.0};
+
+        R1_HEAD("spiderHead");
+        for (int k = 0; k < 4; k++) {
+            float turn = -(r1_cos(a->limb * 0.6662f * 2.0f + (float)phase[k]) * 0.4f) * a->amount, lift = fabsf(r1_sin(a->limb * 0.6662f + (float)phase[k]) * 0.4f) * a->amount;
+            char leg[16];
+
+            snprintf(leg, sizeof(leg), "spiderLeg%d", k * 2 + 1);
+            R1_SET(leg, 2, -(float)(M_PI / 4.0) * rest_z[k] + lift); R1_SET(leg, 1, (float)(M_PI / 8.0) * rest_y[k] + turn);
+            snprintf(leg, sizeof(leg), "spiderLeg%d", k * 2 + 2);
+            R1_SET(leg, 2, (float)(M_PI / 4.0) * rest_z[k] - lift); R1_SET(leg, 1, -(float)(M_PI / 8.0) * rest_y[k] - turn);
+        }
+    } else if (strcmp(kind, "villager") == 0) {
+        R1_HEAD("villagerHead");
+        R1_SET("rightVillagerLeg", 0, walk * 0.5f); R1_SET("leftVillagerLeg", 0, back * 0.5f);
+        if (e->s.type == 66) {
+            /* ModelWitch.setRotationAngles */
+            float w = 0.01f * (float)(e->s.id % 10) * (float)e->s.ticks_existed;
+
+            R1_SET("villagerNose", 0, r1_sin(w) * 4.5f * pi / 180.0f); R1_SET("villagerNose", 2, r1_cos(w) * 2.5f * pi / 180.0f);
+            if (e->gear[0].id >= 0) {
+                i = r1e_part(p, "villagerNose");
+                if (i >= 0) { p->rot[i][0] = -0.9f; p->at[i][2] -= 1.5f; p->at[i][1] += 3.0f; }
+            }
+        }
+    } else if (strcmp(kind, "golem") == 0) {
+        /* func_78172_a: a triangle wave */
+        float w = (fabsf(fmodf(a->limb, 13.0f) - 6.5f) - 3.25f) / 3.25f;
+
+        R1_HEAD("ironGolemHead");
+        R1_SET("ironGolemLeftLeg", 0, -1.5f * w * a->amount); R1_SET("ironGolemRightLeg", 0, 1.5f * w * a->amount);
+        R1_SET("ironGolemRightArm", 0, (-0.2f + 1.5f * w) * a->amount); R1_SET("ironGolemLeftArm", 0, (-0.2f - 1.5f * w) * a->amount);
+    } else if (strcmp(kind, "snowman") == 0) {
+        float y = r1_rad(a->yaw) * 0.25f, s = r1_sin(y), c = r1_cos(y);
+
+        R1_HEAD("head");
+        R1_SET("body", 1, y);
+        R1_SET("rightHand", 2, 1.0f); R1_SET("leftHand", 2, -1.0f); R1_SET("rightHand", 1, y); R1_SET("leftHand", 1, pi + y);
+        i = r1e_part(p, "rightHand"); if (i >= 0) { p->at[i][0] = c * 5.0f; p->at[i][2] = -s * 5.0f; }
+        i = r1e_part(p, "leftHand"); if (i >= 0) { p->at[i][0] = -c * 5.0f; p->at[i][2] = s * 5.0f; }
+    } else if (strcmp(kind, "wolf") == 0) {
+        bool sit = (e->meta[16] & 1) != 0, angry = (e->meta[16] & 2) != 0;
+
+        R1_HEAD("wolfHeadMain");
+        R1_SET("wolfTail", 1, angry ? 0.0f : walk);
+        /* EntityWolf.getTailRotation */
+        R1_SET("wolfTail", 0, angry ? 1.5393804f : (e->meta[16] & 4) != 0 ? (0.55f - (20.0f - ((e->has >> 18 & 1U) != 0U ? (float)e->meta[18] : 20.0f)) * 0.02f) * pi : (float)(M_PI / 5.0));
+        if (sit) {
+            static const struct { const char *part; float at[3], x; } pose[7] = {{"wolfMane", {-1, 16, -3}, 1.2566371f}, {"wolfBody", {0, 18, 0}, 0.7853982f},
+                {"wolfTail", {-1, 21, 6}, 99.0f}, {"wolfLeg1", {-2.5f, 22, 2}, 4.712389f}, {"wolfLeg2", {0.5f, 22, 2}, 4.712389f},
+                {"wolfLeg3", {-2.49f, 17, -4}, 5.811947f}, {"wolfLeg4", {0.51f, 17, -4}, 5.811947f}};
+
+            for (int k = 0; k < 7; k++) {
+                i = r1e_part(p, pose[k].part);
+                if (i < 0) continue;
+                memcpy(p->at[i], pose[k].at, sizeof(p->at[i]));
+                if (pose[k].x < 90.0f) p->rot[i][0] = pose[k].x;
+            }
+        } else {
+            R1_SET("wolfLeg1", 0, walk); R1_SET("wolfLeg2", 0, back); R1_SET("wolfLeg3", 0, back); R1_SET("wolfLeg4", 0, walk);
+            R1_SET("wolfBody", 0, (float)(M_PI / 2.0)); R1_SET("wolfMane", 0, (float)(M_PI / 2.0));
+            i = r1e_part(p, "wolfMane"); if (i >= 0) p->at[i][2] = -3.0f;
+        }
+    } else if (strcmp(kind, "ocelot") == 0) {
+        R1_HEAD("ocelotHead");
+        R1_SET("ocelotBody", 0, (float)(M_PI / 2.0));
+        R1_SET("ocelotBackLeftLeg", 0, r1_cos(a->limb * 0.6662f) * a->amount); R1_SET("ocelotBackRightLeg", 0, r1_cos(a->limb * 0.6662f + pi) * a->amount);
+        R1_SET("ocelotFrontLeftLeg", 0, r1_cos(a->limb * 0.6662f + pi) * a->amount); R1_SET("ocelotFrontRightLeg", 0, r1_cos(a->limb * 0.6662f) * a->amount);
+        R1_SET("ocelotTail", 0, 0.9f);
+        R1_SET("ocelotTail2", 0, 1.7278761f + (float)(M_PI / 4.0) * r1_cos(a->limb) * a->amount);
+        if ((e->meta[0] & 2) != 0 || (e->meta[0] & 8) != 0 || (e->meta[16] & 1) != 0) {
+            /* sneaking, sprinting, sitting: how far every part moves and its angle, 99 for the walk */
+            static const char *const part[8] = {"ocelotBody", "ocelotHead", "ocelotTail", "ocelotTail2", "ocelotFrontLeftLeg", "ocelotFrontRightLeg", "ocelotBackLeftLeg", "ocelotBackRightLeg"};
+            static const float pose[3][8][3] = {
+                {{1, 0, 99}, {2, 0, 99}, {1, 0, 1.5707964f}, {-4, 2, 99}, {0, 0, 99}, {0, 0, 99}, {0, 0, 99}, {0, 0, 99}},
+                {{0, 0, 99}, {0, 0, 99}, {0, 0, 1.5707964f}, {-5, 2, 99}, {0, 0, 99}, {0, 0, 99}, {0, 0, 99}, {0, 0, 99}},
+                {{-4, 5, 0.7853982f}, {-3.3f, 1, 99}, {8, -2, 1.7278761f}, {2, -0.8f, 2.670354f}, {2, -2, -0.15707964f}, {2, -2, -0.15707964f}, {3, -4, -1.5707964f}, {3, -4, -1.5707964f}}};
+            int which = (e->meta[0] & 2) != 0 ? 0 : (e->meta[0] & 8) != 0 ? 1 : 2;
+
+            for (int k = 0; k < 8; k++) {
+                i = r1e_part(p, part[k]);
+                if (i < 0) continue;
+                p->at[i][1] += pose[which][k][0];
+                p->at[i][2] += pose[which][k][1];
+                if (pose[which][k][2] < 90.0f) p->rot[i][0] = pose[which][k][2];
+            }
+            if (which == 0) R1_SET("ocelotTail2", 0, 1.7278761f + 0.47123894f * r1_cos(a->limb) * a->amount);
+            if (which == 1) {
+                R1_SET("ocelotBackRightLeg", 0, r1_cos(a->limb * 0.6662f + 0.3f) * a->amount); R1_SET("ocelotFrontLeftLeg", 0, r1_cos(a->limb * 0.6662f + pi + 0.3f) * a->amount);
+                R1_SET("ocelotFrontRightLeg", 0, r1_cos(a->limb * 0.6662f + pi) * a->amount);
+                R1_SET("ocelotTail2", 0, 1.7278761f + (float)(M_PI / 10.0) * r1_cos(a->limb) * a->amount);
+            }
+        }
+    } else if (strcmp(kind, "bat") == 0) {
+        bool hang = (e->meta[16] & 1) != 0;
+
+        R1_SET("batHead", 0, r1_rad(a->pitch)); R1_SET("batHead", 1, hang ? pi - r1_rad(a->yaw) : r1_rad(a->yaw)); R1_SET("batHead", 2, hang ? pi : 0.0f);
+        if (hang) {
+            i = r1e_part(p, "batHead"); if (i >= 0) p->at[i][1] = -2.0f;
+            i = r1e_part(p, "batRightWing"); if (i >= 0) { p->at[i][0] = -3.0f; p->at[i][2] = 3.0f; }
+            i = r1e_part(p, "batLeftWing"); if (i >= 0) { p->at[i][0] = 3.0f; p->at[i][2] = 3.0f; }
+            R1_SET("batBody", 0, pi);
+            R1_SET("batRightWing", 0, (float)(-M_PI / 20.0)); R1_SET("batRightWing", 1, (float)(-M_PI * 2.0 / 5.0)); R1_SET("batOuterRightWing", 1, -1.7278761f);
+            R1_SET("batLeftWing", 0, (float)(-M_PI / 20.0)); R1_SET("batLeftWing", 1, (float)(M_PI * 2.0 / 5.0)); R1_SET("batOuterLeftWing", 1, 1.7278761f);
+        } else {
+            float flap = r1_cos(a->age * 1.3f) * pi * 0.25f;
+
+            R1_SET("batBody", 0, (float)(M_PI / 4.0) + r1_cos(a->age * 0.1f) * 0.15f);
+            R1_SET("batRightWing", 1, flap); R1_SET("batLeftWing", 1, -flap); R1_SET("batOuterRightWing", 1, flap * 0.5f); R1_SET("batOuterLeftWing", 1, -flap * 0.5f);
+        }
+    } else if (strcmp(kind, "rabbit") == 0) {
+        static const char *const face[4] = {"rabbitNose", "rabbitHead", "rabbitRightEar", "rabbitLeftEar"};
+
+        for (int k = 0; k < 4; k++) { R1_SET(face[k], 0, a->pitch * (float)(M_PI / 180.0)); R1_SET(face[k], 1, a->yaw * (float)(M_PI / 180.0) + (k == 2 ? -0.2617994f : k == 3 ? 0.2617994f : 0.0f)); }
+        R1_SET("rabbitLeftThigh", 0, -21.0f * (float)(M_PI / 180.0)); R1_SET("rabbitRightThigh", 0, -21.0f * (float)(M_PI / 180.0));
+        R1_SET("rabbitLeftFoot", 0, 0.0f); R1_SET("rabbitRightFoot", 0, 0.0f);
+        R1_SET("rabbitLeftArm", 0, -11.0f * (float)(M_PI / 180.0)); R1_SET("rabbitRightArm", 0, -11.0f * (float)(M_PI / 180.0));
+    } else if (strcmp(kind, "squid") == 0) {
+        for (int k = 0; k < 8; k++) {
+            char t[20];
+
+            snprintf(t, sizeof(t), "squidTentacles%d", k);
+            R1_SET(t, 0, e->anim);
+        }
+    } else if (strcmp(kind, "guardian") == 0) {
+        static const float turn[12][3] = {{1.75f, 0, 0}, {0.25f, 0, 0}, {0, 0, 0.25f}, {0, 0, 1.75f}, {0.5f, 0.25f, 0}, {0.5f, 1.75f, 0}, {0.5f, 1.25f, 0}, {0.5f, 0.75f, 0}, {1.25f, 0, 0}, {0.75f, 0, 0}, {0, 0, 0.75f}, {0, 0, 1.25f}};
+        static const int8_t at[12][3] = {{0, -8, 8}, {0, -8, -8}, {8, -8, 0}, {-8, -8, 0}, {-8, 0, -8}, {8, 0, -8}, {8, 0, 8}, {-8, 0, 8}, {0, 8, 8}, {0, 8, -8}, {8, 8, 0}, {-8, 8, 0}};
+        static const float tail[3][3] = {{0, 0, 0}, {-1.5f, 0.5f, 14}, {0.5f, 0.5f, 6}};
+        double n = sqrt(a->eye[0] * a->eye[0] + a->eye[2] * a->eye[2]);
+
+        R1_HEAD("guardianBody");
+        for (int k = 0; k < 12; k++) {
+            char t[20];
+            float out = 1.0f + r1_cos(a->age * 1.5f + (float)k) * 0.01f - (1.0f - e->anim) * 0.55f;
+
+            snprintf(t, sizeof(t), "guardianSpines%d", k);
+            i = r1e_part(p, t);
+            if (i < 0) continue;
+            for (int c = 0; c < 3; c++) { p->rot[i][c] = pi * turn[k][c]; p->at[i][c] = (float)at[k][c] * out + (c == 1 ? 16.0f : 0.0f); }
+        }
+        i = r1e_part(p, "guardianEye");
+        if (i >= 0) {
+            float look = -e->s.prev_head_yaw * (float)(M_PI / 180.0) - pi, flat = -r1_cos(-e->s.prev_pitch * (float)(M_PI / 180.0));
+            /* its view times the direction of the viewer, a quarter turn on */
+            double side = n < 1.0e-4 ? 0.0 : (double)(r1_sin(look) * flat) * (-a->eye[2] / n) + (double)(r1_cos(look) * flat) * (a->eye[0] / n);
+
+            p->at[i][2] = -8.25f;
+            p->at[i][1] = a->eye[1] > 0.0 ? 0.0f : 1.0f;
+            p->at[i][0] = sqrtf((float)fabs(side)) * 2.0f * (side > 0.0 ? 1.0f : side < 0.0 ? -1.0f : 0.0f);
+        }
+        for (int k = 1; k < 3; k++) {
+            i = r1e_part(p, k == 1 ? "guardianTail1" : "guardianTail2");
+            if (i >= 0) memcpy(p->at[i], tail[k], sizeof(p->at[i]));
+        }
+        R1_SET("guardianTail0", 1, r1_sin(e->tail) * pi * 0.05f); R1_SET("guardianTail1", 1, r1_sin(e->tail) * pi * 0.1f); R1_SET("guardianTail2", 1, r1_sin(e->tail) * pi * 0.15f);
+    } else if (strcmp(kind, "wither") == 0) {
+        float c = r1_cos(a->age * 0.1f), lean = (0.065f + 0.05f * c) * pi;
+
+        R1_SET("field_82905_a1", 0, lean);
+        i = r1e_part(p, "field_82905_a2");
+        if (i >= 0) { p->at[i][0] = -2.0f; p->at[i][1] = 6.9f + r1_cos(lean) * 10.0f; p->at[i][2] = -0.5f + r1_sin(lean) * 10.0f; p->rot[i][0] = (0.265f + 0.1f * c) * pi; }
+        R1_HEAD("field_82904_b0");
+        R1_SET("field_82904_b1", 1, r1_rad(e->anim - e->s.body_yaw)); R1_SET("field_82904_b2", 1, r1_rad(e->anim - e->s.body_yaw));
+        R1_SET("field_82904_b1", 0, 0.0f); R1_SET("field_82904_b2", 0, 0.0f);
+    } else if (strcmp(kind, "blaze") == 0) {
+        float w = a->age * pi * -0.1f;
+
+        R1_HEAD("blazeHead");
+        for (int k = 0; k < 12; k++) {
+            char stick[16];
+            float r = k < 4 ? 9.0f : k < 8 ? 7.0f : 5.0f;
+
+            if (k == 4) w = (float)(M_PI / 4.0) + a->age * pi * 0.03f;
+            if (k == 8) w = 0.47123894f + a->age * pi * -0.05f;
+            snprintf(stick, sizeof(stick), "blazeSticks%d", k);
+            i = r1e_part(p, stick);
+            if (i >= 0) {
+                p->at[i][1] = k < 4 ? -2.0f + r1_cos(((float)(k * 2) + a->age) * 0.25f) : k < 8 ? 2.0f + r1_cos(((float)(k * 2) + a->age) * 0.25f) : 11.0f + r1_cos(((float)k * 1.5f + a->age) * 0.5f);
+                p->at[i][0] = r1_cos(w) * r;
+                p->at[i][2] = r1_sin(w) * r;
+            }
+            w += 1.5707964f;
+        }
+    } else if (strcmp(kind, "ghast") == 0) {
+        for (int k = 0; k < 9; k++) {
+            char t[16];
+
+            snprintf(t, sizeof(t), "tentacles%d", k);
+            R1_SET(t, 0, 0.2f * r1_sin(a->age * 0.3f + (float)k) + 0.4f);
+        }
+    } else if (strcmp(kind, "silverfish") == 0 || strcmp(kind, "endermite") == 0) {
+        bool mite = kind[0] == 'e';
+
+        static const int8_t wing[3] = {2, 4, 1};
+
+        for (int k = 0; k < 7; k++) {
+            char t[32];
+            float w = a->age * 0.9f + (float)k * 0.15f * pi;
+
+            snprintf(t, sizeof(t), mite ? "field_178713_d%d" : "silverfishBodyParts%d", k);
+            i = r1e_part(p, t);
+            if (i < 0) continue;
+            p->rot[i][1] = r1_cos(w) * pi * (mite ? 0.01f : 0.05f) * (float)(1 + abs(k - 2));
+            p->at[i][0] = r1_sin(w) * pi * (mite ? 0.1f : 0.2f) * (float)abs(k - 2);
+        }
+        for (int k = 0; k < 3 && !mite; k++) {
+            char from[32], to[32];
+            int f, g;
+
+            snprintf(from, sizeof(from), "silverfishBodyParts%d", wing[k]);
+            snprintf(to, sizeof(to), "silverfishWings%d", k);
+            f = r1e_part(p, from);
+            g = r1e_part(p, to);
+            if (f < 0 || g < 0) continue;
+            p->rot[g][1] = p->rot[f][1];
+            if (k > 0) p->at[g][0] = p->at[f][0];
+        }
+    }
+#undef R1_SET
+#undef R1_HEAD
+}
+
+/* ---- tables ---- */
+
+typedef struct {
+    int16_t type;
+    const char *model, *kind, *texture;
+    float shadow, scale;
+} R1Mob;
+
+static const R1Mob R1_MOBS[] = {
+    {50, "creeper", "quadruped", "entity/creeper/creeper", 0.5f, 1.0f}, {51, "skeleton", "zombie", "entity/skeleton/skeleton", 0.5f, 1.0f},
+    {52, "spider", "spider", "entity/spider/spider", 1.0f, 1.0f}, {53, "zombie", "zombie", "entity/zombie/zombie", 3.0f, 6.0f},
+    {54, "zombie", "zombie", "entity/zombie/zombie", 0.5f, 1.0f}, {55, "slime", "slime", "entity/slime/slime", 0.25f, 1.0f},
+    {56, "ghast", "ghast", "entity/ghast/ghast", 0.5f, 4.5f}, {57, "zombie", "zombie", "entity/zombie_pigman", 0.5f, 1.0f},
+    {58, "enderman", "enderman", "entity/enderman/enderman", 0.5f, 1.0f}, {59, "spider", "spider", "entity/spider/cave_spider", 0.7f, 0.7f},
+    {60, "silverfish", "silverfish", "entity/silverfish", 0.3f, 1.0f}, {61, "blaze", "blaze", "entity/blaze", 0.5f, 1.0f},
+    {62, "magma_cube", "slime", "entity/slime/magmacube", 0.25f, 1.0f}, {63, "dragon", "dragon", "entity/enderdragon/dragon", 0.5f, 1.0f},
+    {64, "wither", "wither", "entity/wither/wither", 1.0f, 2.0f}, {65, "bat", "bat", "entity/bat", 0.25f, 0.35f},
+    {66, "witch", "villager", "entity/witch", 0.5f, 0.9375f}, {67, "endermite", "endermite", "entity/endermite", 0.3f, 1.0f},
+    {68, "guardian", "guardian", "entity/guardian", 0.5f, 1.0f}, {90, "pig", "quadruped", "entity/pig/pig", 0.7f, 1.0f},
+    {91, "sheep", "quadruped", "entity/sheep/sheep", 0.7f, 1.0f}, {92, "cow", "quadruped", "entity/cow/cow", 0.7f, 1.0f},
+    {93, "chicken", "chicken", "entity/chicken", 0.3f, 1.0f}, {94, "squid", "squid", "entity/squid", 0.7f, 1.0f},
+    {95, "wolf", "wolf", "entity/wolf/wolf", 0.5f, 1.0f}, {96, "cow", "quadruped", "entity/cow/mooshroom", 0.7f, 1.0f},
+    {97, "snowman", "snowman", "entity/snowman", 0.5f, 1.0f}, {98, "ocelot", "ocelot", "entity/cat/ocelot", 0.4f, 1.0f},
+    {99, "iron_golem", "golem", "entity/iron_golem", 0.5f, 1.0f}, {100, "horse", "horse", "entity/horse/horse_brown", 0.75f, 1.0f},
+    {101, "rabbit", "rabbit", "entity/rabbit/brown", 0.3f, 1.0f}, {120, "villager", "villager", "entity/villager/villager", 0.5f, 0.9375f}
+};
+
+static const char *const R1_ARMOR_TEX[] = {"leather", "chainmail", "iron", "gold", "diamond"};
+/* EntitySheep.func_175513_a */
+static const float R1_FLEECE[16][3] = {{1, 1, 1}, {0.85f, 0.5f, 0.2f}, {0.7f, 0.3f, 0.85f}, {0.4f, 0.6f, 0.85f}, {0.9f, 0.9f, 0.2f}, {0.5f, 0.8f, 0.1f},
+    {0.95f, 0.5f, 0.65f}, {0.3f, 0.3f, 0.3f}, {0.6f, 0.6f, 0.6f}, {0.3f, 0.5f, 0.6f}, {0.5f, 0.25f, 0.7f}, {0.2f, 0.3f, 0.7f}, {0.4f, 0.3f, 0.2f},
+    {0.4f, 0.5f, 0.2f}, {0.6f, 0.2f, 0.2f}, {0.1f, 0.1f, 0.1f}};
+
+/* what the entity pass looks at */
+typedef struct {
+    const R188View *view;
+    double cam[3];           /* feet of the render view entity: everything is drawn relative to them */
+    double eye;
+    float view_yaw, view_pitch;
+    float partial;
+    int ticks;
+    const R1Ent *all;        /* to find vehicles */
+    size_t count;
+    int boxes;               /* entities drawn as a plain box this frame */
+    float bright;            /* Entity.getBrightness of the entity being drawn */
+} R1Scene;
+
+/* World.getCombinedLight at a block */
+static void r1_light_at(const R188View *v, int x, int y, int z, int *sky, int *blk)
+{
+    if ((r1_block(r188_state(v, x, y, z))->flags & R188_NEIGHBOR_LIGHT) != 0U) {
+        static const int8_t d[5][3] = {{0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}};
+
+        *sky = *blk = 0;
+        for (int i = 0; i < 5; i++) {
+            int s = r188_light(v, x + d[i][0], y + d[i][1], z + d[i][2], true), b = r188_light(v, x + d[i][0], y + d[i][1], z + d[i][2], false);
+
+            if (s > *sky) *sky = s;
+            if (b > *blk) *blk = b;
+        }
+        return;
+    }
+    *sky = r188_light(v, x, y, z, true);
+    *blk = r188_light(v, x, y, z, false);
+}
+
+/* World.getLightBrightness: the light the player sees, 0..1 */
+static float r1_brightness(const R188View *v, double x, double y, double z, int dimension, int dark)
+{
+    int s, b, l;
+    float d, base = dimension == -1 ? 0.1f : 0.0f;
+
+    r1_light_at(v, (int)floor(x), (int)floor(y), (int)floor(z), &s, &b);
+    s -= dark;
+    l = s > b ? s : b;
+    if (l < 0) l = 0;
+    d = 1.0f - (float)l / 15.0f;
+    return (1.0f - d) / (d * 3.0f + 1.0f) * (1.0f - base) + base;
+}
+
+/* BlockModelRenderer.renderModelBrightness: a block in an item or an entity, its corner at the origin.
+ * world: BlockModelRenderer.renderModel instead, with the shade of the faces and the tint of the place. */
+static void r1e_block(R1Batch *b, int state, float bright, const uint32_t *world)
+{
+    const R188Baked *bk = b->r == NULL ? NULL : r188_baked(b->r, r1_id(state), r1_block(state)->meta[state & 15]);
+    const R1Stack item = {.id = r1_id(state), .count = 1, .damage = state & 15};
+    uint8_t first[4], keep[4];
+
+    if (bk == NULL || bk->nalt == 0) return;
+    memcpy(first, b->rgba, 4);
+    for (int i = 0; i < bk->alt[0].n; i++) {
+        const R188Quad *q = &bk->alt[0].q[i];
+        const float n[3] = {(float)DV[q->face][0], (float)DV[q->face][1], (float)DV[q->face][2]};
+        float p[4][3], light = world != NULL ? (float)q->shade / 255.0f : bright;
+
+        for (int k = 0; k < 4; k++) for (int a = 0; a < 3; a++) p[k][a] = (float)q->p[k][a];
+        b->texs = b->mesher->sprites[q->sprite];
+        b->tex = &b->texs;
+        b->tw = b->th = 16.0f;
+        for (int k = 0; k < 4; k++) keep[k] = k < 3 ? (uint8_t)((float)first[k] * light + 0.5f) : first[k];
+        memcpy(b->rgba, keep, 4);
+        if (q->tint >= 0) {
+            uint32_t c = world != NULL ? *world : r1i_color(&item, 0);          /* Block.getRenderColor */
+
+            b->rgba[0] = (uint8_t)((c >> 16 & 255) * keep[0] / 255); b->rgba[1] = (uint8_t)((c >> 8 & 255) * keep[1] / 255); b->rgba[2] = (uint8_t)((c & 255) * keep[2] / 255);
+        }
+        r1b_face(b, p, q->uv, n);
+    }
+    memcpy(b->rgba, first, 4);
+}
+
+/* Block.colorMultiplier for a block on its way down. All leaves get the colour of the biome:
+ * BlockOldLeaf looks for the wood type in the world, where there is none. */
+static uint32_t r1e_falling_tint(const R188View *v, int state, int x, int y, int z)
+{
+    int tint = r1_block(state)->tint;
+    uint32_t sum[3] = {0};
+
+    if (tint != R188_TINT_BLOCK_GRASS && tint != R188_TINT_BLOCK_OLD_LEAF && tint != R188_TINT_BLOCK_LEAVES) return 0xFFFFFFU;
+    for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
+        int biome = r188_biome(v, x + dx, z + dz);
+        uint32_t c = tint == R188_TINT_BLOCK_GRASS ? r1_grass_color(biome, x + dx, y, z + dz) : r1_foliage_color(biome, x + dx, y, z + dz);
+
+        for (int k = 0; k < 3; k++) sum[k] += c >> (16 - 8 * k) & 255U;
+    }
+    return sum[0] / 9U << 16 | sum[1] / 9U << 8 | sum[2] / 9U;
+}
+
+/* RenderTNTPrimed and RenderTntMinecart: white added to what is there. The vertices bring their own colour,
+ * so the fading alpha the renderer sets is lost and the flash is always full. */
+static void r1e_flash(R1Batch *b)
+{
+    R1Cmd keep = b->st;
+
+    b->tex = NULL;
+    b->st.blend = R1P_ADD;
+    b->st.bias = true;
+    b->lighting = false;
+    r1b_color(b, 1, 1, 1, 1);
+    for (int f = 0; f < 6; f++) {
+        static const float c[6][4][3] = {{{0, 0, 1}, {0, 0, 0}, {1, 0, 0}, {1, 0, 1}}, {{0, 1, 0}, {0, 1, 1}, {1, 1, 1}, {1, 1, 0}}, {{1, 1, 0}, {1, 0, 0}, {0, 0, 0}, {0, 1, 0}},
+            {{0, 1, 1}, {0, 0, 1}, {1, 0, 1}, {1, 1, 1}}, {{0, 1, 0}, {0, 0, 0}, {0, 0, 1}, {0, 1, 1}}, {{1, 1, 1}, {1, 0, 1}, {1, 0, 0}, {1, 1, 0}}};
+
+        r1b_face(b, c[f], NULL, NULL);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+    b->lighting = true;
+    b->st = keep;
+}
+
+/* Render.renderLivingLabel and the sneaking one of RendererLivingEntity.renderName */
+static void r1e_label(R1Batch *b, const R1Scene *sc, const char *text, double x, double y, double z, bool sneak)
+{
+    R1Cmd keep = b->st;
+    float w = (float)(r1t_width(text) / 2);
+
+    r1b_push(b);
+    r1m_translate(&b->m, x, y + 0.5, z);
+    r1m_rotate(&b->m, -sc->view_yaw, 0, 1, 0);
+    r1m_rotate(&b->m, sc->view_pitch, 1, 0, 0);
+    r1m_scale(&b->m, -0.02666667f, -0.02666667f, 0.02666667f);
+    if (sneak) r1m_translate(&b->m, 0.0, 9.374999, 0.0);
+    b->st.blend = R1P_BLEND;
+    b->st.depth = sneak ? R1Z_TEST : R1Z_NONE;
+    b->st.lit = false;
+    b->st.cull = false;
+    b->lighting = false;
+    b->overlay = 0;
+    r1g_rect(b, -w - 1.0f, -1.0f, w + 1.0f, 8.0f, 0x40000000U);
+    (void)r1t_draw(b, text, (float)(-r1t_width(text) / 2), 0.0f, 0x20FFFFFFU, false);
+    if (!sneak) { b->st.depth = R1Z_WRITE; (void)r1t_draw(b, text, (float)(-r1t_width(text) / 2), 0.0f, 0xFFFFFFFFU, false); }
+    r1b_color(b, 1, 1, 1, 1);
+    r1b_pop(b);
+    b->st = keep;
+}
+
+/* Render.renderShadow */
+static void r1e_shadow(R1Batch *b, const R1Scene *sc, double x, double y, double z, float size, float opaque)
+{
+    R1Cmd keep = b->st;
+    double wx = x + sc->cam[0], wy = y + sc->cam[1], wz = z + sc->cam[2], dist = x * x + y * y + z * z;
+    float alpha = (float)((1.0 - dist / 256.0) * (double)opaque);
+
+    if (alpha <= 0.0f || size <= 0.0f) return;
+    r1b_texture(b, "misc/shadow", 1.0f, 1.0f);
+    if (b->tex->missing) return;
+    b->st.blend = R1P_BLEND;
+    b->st.depth = R1Z_TEST;
+    b->st.lit = false;
+    b->st.cull = true;
+    b->lighting = false;
+    b->overlay = 0;
+    for (int by = (int)floor(wy - (double)size); by <= (int)floor(wy); by++) for (int bz = (int)floor(wz - (double)size); bz <= (int)floor(wz + (double)size); bz++)
+        for (int bx = (int)floor(wx - (double)size); bx <= (int)floor(wx + (double)size); bx++) {
+            const R188Block *k = r1_block(r188_state(sc->view, bx, by - 1, bz));
+            int s, l;
+            double a;
+            float x0, x1, z0, z1, fy;
+
+            r1_light_at(sc->view, bx, by, bz, &s, &l);
+            if (k->render < 0 || (k->flags & R188_FULL_CUBE) == 0U || (s > l ? s : l) <= 3) continue;
+            a = ((double)alpha - (wy - (double)by) / 2.0) * 0.5 * (double)r1_brightness(sc->view, bx, by, bz, 0, 0);
+            if (a < 0.0) continue;
+            if (a > 1.0) a = 1.0;
+            x0 = (float)((double)bx - sc->cam[0]); x1 = x0 + 1.0f;
+            z0 = (float)((double)bz - sc->cam[2]); z1 = z0 + 1.0f;
+            fy = (float)((double)by - sc->cam[1]) + 0.015625f;
+            {
+                float u0 = ((float)x - x0) / 2.0f / size + 0.5f, u1 = ((float)x - x1) / 2.0f / size + 0.5f;
+                float v0 = ((float)z - z0) / 2.0f / size + 0.5f, v1 = ((float)z - z1) / 2.0f / size + 0.5f;
+                float cx0 = x0, cx1 = x1, cz0 = z0, cz1 = z1;
+                const float lo = 0.0f, hi = 1.0f;
+
+                /* the texture clamps at its edge, where it is clear: cut the quad there */
+                if (u0 > hi) { cx0 = (float)x - size; u0 = hi; }
+                if (u1 < lo) { cx1 = (float)x + size; u1 = lo; }
+                if (v0 > hi) { cz0 = (float)z - size; v0 = hi; }
+                if (v1 < lo) { cz1 = (float)z + size; v1 = lo; }
+                if (cx0 >= cx1 || cz0 >= cz1) continue;
+                {
+                    const float p[4][3] = {{cx0, fy, cz0}, {cx0, fy, cz1}, {cx1, fy, cz1}, {cx1, fy, cz0}};
+                    const float uv[4][2] = {{u0, v0}, {u0, v1}, {u1, v1}, {u1, v0}};
+
+                    r1b_color(b, 1, 1, 1, (float)a);
+                    r1b_face(b, p, uv, NULL);
+                }
+            }
+        }
+    r1b_color(b, 1, 1, 1, 1);
+    b->st = keep;
+}
+
+/* Render.renderEntityOnFire */
+static void r1e_fire(R1Batch *b, const R1Scene *sc, double x, double y, double z, float width, float height)
+{
+    float w = width * 1.4f, half = 0.5f, up = height / w, off = 0.0f, depth = 0.0f;
+    bool lit = b->lighting;
+
+    b->lighting = false;
+    b->overlay = 0;
+    r1b_color(b, 1, 1, 1, 1);
+    r1b_push(b);
+    r1m_translate(&b->m, x, y, z);
+    r1m_scale(&b->m, w, w, w);
+    r1m_rotate(&b->m, -sc->view_yaw, 0, 1, 0);
+    r1m_translate(&b->m, 0.0, 0.0, (double)(-0.3f + (float)(int)up * 0.02f));
+    for (int i = 0; up > 0.0f; i++) {
+        float u0 = i / 2 % 2 == 0 ? 1.0f : 0.0f;
+        const float p[4][3] = {{half, off, depth}, {-half, off, depth}, {-half, 1.4f + off, depth}, {half, 1.4f + off, depth}};
+        const float uv[4][2] = {{1.0f - u0, 1}, {u0, 1}, {u0, 0}, {1.0f - u0, 0}};
+
+        r1b_texture(b, i % 2 == 0 ? "blocks/fire_layer_0" : "blocks/fire_layer_1", 1.0f, 1.0f);
+        r1b_face(b, p, uv, NULL);
+        up -= 0.45f;
+        off += 0.45f;
+        half *= 0.9f;
+        depth += 0.03f;
+    }
+    r1b_pop(b);
+    b->lighting = lit;
+}
+
+/* ---- heads, chests, signs: the block entity renderers ---- */
+
+/* TileEntitySkullRenderer.renderSkull at the origin of a block; side 1 is a head on the floor */
+static void r1e_skull(R1Batch *b, int side, float turn, int type, const char *skin)
+{
+    static const char *const tex[5] = {"entity/skeleton/skeleton", "entity/skeleton/wither_skeleton", "entity/zombie/zombie", "entity/steve", "entity/creeper/creeper"};
+    static const float at[4][2] = {{0.5f, 0.74f}, {0.5f, 0.26f}, {0.74f, 0.5f}, {0.26f, 0.5f}}, angle[4] = {0.0f, 180.0f, 270.0f, 90.0f};
+    bool cull = b->st.cull;
+    R1Pose p;
+
+    if (type < 0 || type > 4) type = 0;
+    r1e_pose(&p, type == 2 || type == 3 ? "head" : "skull");
+    r1b_texture(b, type == 3 && skin != NULL && skin[0] != '\0' ? skin : tex[type], 64.0f, 32.0f);
+    b->st.cull = false;
+    r1b_push(b);
+    if (side < 2) r1m_translate(&b->m, 0.5, 0.0, 0.5);
+    else { r1m_translate(&b->m, (double)at[side - 2][0], 0.25, (double)at[side - 2][1]); if (side > 2) turn = angle[side - 2]; }
+    r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
+    for (int i = 0; i < p.sk->nparts; i++) p.rot[i][1] = r1_rad(turn);
+    r1e_draw(b, &p, R1Y_NONE);
+    r1b_pop(b);
+    b->st.cull = cull;
+}
+
+/* TileEntityChestRenderer: meta is the facing, pair 1 for a double chest */
+static void r1e_chest(R1Batch *b, int id, int meta, bool pair, float lid)
+{
+    char tex[48];
+    R1Pose p;
+    float f = 1.0f - lid, turn = meta == 2 ? 180.0f : meta == 4 ? 90.0f : meta == 5 ? -90.0f : 0.0f;
+    int i;
+
+    snprintf(tex, sizeof(tex), "entity/chest/%s%s", id == R1_ENDER_CHEST ? "ender" : id == R1_TRAPPED_CHEST ? "trapped" : "normal", pair ? "_double" : "");
+    r1b_texture(b, tex, 64.0f, 64.0f);
+    r1e_pose(&p, pair ? "large_chest" : "chest");
+    r1b_push(b);
+    r1m_translate(&b->m, 0.0, 1.0, 1.0);
+    r1m_scale(&b->m, 1.0f, -1.0f, -1.0f);
+    r1m_translate(&b->m, 0.5, 0.5, 0.5);
+    if (pair && meta == 2) r1m_translate(&b->m, 1.0, 0.0, 0.0);
+    if (pair && meta == 5) r1m_translate(&b->m, 0.0, 0.0, -1.0);
+    r1m_rotate(&b->m, turn, 0, 1, 0);
+    r1m_translate(&b->m, -0.5, -0.5, -0.5);
+    f = 1.0f - f * f * f;
+    i = r1e_part(&p, "chestLid");
+    if (i >= 0) p.rot[i][0] = -(f * (float)M_PI / 2.0f);
+    r1e_copy(&p, "chestKnob", "chestKnob");
+    if (i >= 0 && r1e_part(&p, "chestKnob") >= 0) p.rot[r1e_part(&p, "chestKnob")][0] = p.rot[i][0];
+    r1e_draw(b, &p, R1Y_NONE);
+    r1b_pop(b);
+}
+
+/* TileEntitySignRenderer; text holds the four lines, edited is lineBeingEdited or -1 */
+static void r1e_sign(R1Batch *b, bool standing, int meta, const char text[4][200], int edited)
+{
+    const float f = 0.6666667f;
+    float turn = standing ? (float)(meta * 360) / 16.0f : meta == 2 ? 180.0f : meta == 4 ? 90.0f : meta == 5 ? -90.0f : 0.0f;
+    bool lit = b->lighting;
+    uint8_t depth = b->st.depth;
+    R1Pose p;
+
+    r1b_texture(b, "entity/sign", 64.0f, 32.0f);
+    r1e_pose(&p, "sign");
+    r1e_show(&p, "signStick", standing);
+    r1b_push(b);
+    r1m_translate(&b->m, 0.5, (double)(0.75f * f), 0.5);
+    r1m_rotate(&b->m, -turn, 0, 1, 0);
+    if (!standing) r1m_translate(&b->m, 0.0, -0.3125, -0.4375);
+    r1b_push(b);
+    r1m_scale(&b->m, f, -f, -f);
+    r1e_draw(b, &p, R1Y_NONE);
+    r1b_pop(b);
+    if (text != NULL) {
+        float s = 0.015625f * f;
+
+        r1m_translate(&b->m, 0.0, (double)(0.5f * f), (double)(0.07f * f));
+        r1m_scale(&b->m, s, -s, s);
+        b->lighting = false;
+        b->st.depth = R1Z_TEST;
+        for (int i = 0; i < 4; i++) {
+            char line[210];
+            size_t n;
+
+            r1t_init(b->mesher);
+            n = r1t_fit(text[i], 90);
+            snprintf(line, sizeof(line), i == edited ? "> %.*s <" : "%.*s", (int)n, text[i]);
+            if (line[0] != '\0') (void)r1t_draw(b, line, (float)(-r1t_width(line) / 2), (float)(i * 10 - 20), 0, false);
+        }
+        b->lighting = lit;
+        b->st.depth = depth;
+    }
+    r1b_pop(b);
+}
+
+/* TileEntityItemStackRenderer.renderByItem */
+static void r1e_item_entity(R1Batch *b, const R1Stack *s)
+{
+    if (s->id == 397) {
+        r1b_push(b);
+        r1m_translate(&b->m, -0.5, 0.0, -0.5);
+        r1m_scale(&b->m, 2.0f, 2.0f, 2.0f);
+        r1e_skull(b, 1, 0.0f, s->damage, NULL);
+        r1b_pop(b);
+    }
+    else if (s->id == R1_CHEST || s->id == R1_TRAPPED_CHEST || s->id == R1_ENDER_CHEST) r1e_chest(b, s->id, 0, false, 0.0f);
+    else if (s->id == 425) {
+        static const uint32_t dye[16] = {0x191919, 0x993333, 0x667F33, 0x664C33, 0x334CB2, 0x7F3FB2, 0x4C7F99, 0x999999, 0x4C4C4C, 0xF27FA5, 0x7FCC19, 0xE5E533, 0x6699D8, 0xB24CD8, 0xD87F33, 0xFFFFFF};
+        R1Pose p;
+        uint32_t c = dye[s->damage & 15];
+
+        /* TileEntityBannerRenderer without its patterns: the cloth in the base colour */
+        r1b_texture(b, "entity/banner_base", 64.0f, 64.0f);
+        r1e_pose(&p, "banner");
+        r1b_push(b);
+        r1m_translate(&b->m, 0.5, 0.5, 0.5);
+        r1m_scale(&b->m, 0.6666667f, -0.6666667f, -0.6666667f);
+        b->rgba[0] = (uint8_t)(c >> 16); b->rgba[1] = (uint8_t)(c >> 8); b->rgba[2] = (uint8_t)c;
+        r1e_draw(b, &p, R1Y_NONE);
+        r1b_color(b, 1, 1, 1, 1);
+        r1b_pop(b);
+    }
+}
+
+/* ---- living entities ---- */
+
+/* ModelArmorStandArmor and ModelArmorStand.setRotationAngles */
+static void r1e_stand(R1Pose *p, const R1Ent *e, bool armor)
+{
+    static const char *const limb[9] = {"bipedHead", "bipedBody", "bipedLeftArm", "bipedRightArm", "bipedLeftLeg", "bipedRightLeg", "standRightSide", "standLeftSide", "standWaist"};
+    static const float at[6][3] = {{0, 1, 0}, {0, 0, 0}, {5, 2, 0}, {-5, 2, 0}, {1.9f, 12, 0}, {-1.9f, 12, 0}};
+    int k;
+
+    for (int i = 0; i < 9; i++) {
+        k = r1e_part(p, limb[i]);
+        if (k < 0) continue;
+        for (int c = 0; c < 3; c++) p->rot[k][c] = (float)(M_PI / 180.0) * e->rot[i < 6 ? i : 1][c];
+        if (i < 6) memcpy(p->at[k], at[i], sizeof(p->at[k]));
+        if (armor && i > 3) p->at[k][1] = 11.0f;
+    }
+    p->sneak = 0.0f;
+    r1e_copy(p, "bipedHeadwear", "bipedHead");
+    if (armor) return;
+    k = r1e_part(p, "standBase");
+    if (k >= 0) p->rot[k][1] = (float)(M_PI / 180.0) * -e->s.yaw;
+    r1e_show(p, "bipedRightArm", (e->meta[10] & 4) != 0);
+    r1e_show(p, "bipedLeftArm", (e->meta[10] & 4) != 0);
+    r1e_show(p, "standBase", (e->meta[10] & 8) == 0);
+}
+
+static void r1e_place(R1Pose *p, const char *part, float y, float z, float x_rot, float y_rot)
+{
+    int i = r1e_part(p, part);
+
+    if (i < 0) return;
+    if (y < 900.0f) p->at[i][1] = y;
+    if (z < 900.0f) p->at[i][2] = z;
+    p->rot[i][0] = x_rot;
+    p->rot[i][1] = y_rot;
+}
+
+/* ModelHorse.setLivingAnimations and render; eating, rearing and neighing go from 0 to 1 without the steps between */
+static void r1e_horse(R1Batch *b, R1Pose *p, const R1Anim *a, const R1Ent *e, bool young, bool ridden)
+{
+    static const char *const saddle[12] = {"horseSaddleBottom", "horseSaddleFront", "horseSaddleBack", "horseLeftSaddleRope", "horseLeftSaddleMetal", "horseRightSaddleRope", "horseRightSaddleMetal",
+        "horseFaceRopes", "horseLeftFaceMetal", "horseRightFaceMetal", "horseLeftRein", "horseRightRein"};
+    static const char *const face[7] = {"head", "horseLeftEar", "horseRightEar", "muleLeftEar", "muleRightEar", "neck", "mane"};
+    static const char *const legs[4][3] = {{"backLeftLeg", "backLeftShin", "backLeftHoof"}, {"backRightLeg", "backRightShin", "backRightHoof"}, {"frontLeftLeg", "frontLeftShin", "frontLeftHoof"}, {"frontRightLeg", "frontRightShin", "frontRightHoof"}};
+    const float pi = (float)M_PI, sixty = (float)(-M_PI / 3.0), keep = 999.0f;
+    int flags = e->meta[16], type = e->meta[19], i;
+    float eat = (flags & 32) != 0 ? 1.0f : 0.0f, rear = (flags & 64) != 0 ? 1.0f : 0.0f, down = 1.0f - rear, most = rear > eat ? rear : eat, mouth = (flags & 128) != 0 ? 1.0f : 0.0f;
+    float turn = r1_clampf(a->yaw, -20.0f, 20.0f) / (180.0f / pi), nod = r1_rad(a->pitch), stride = r1_cos(a->limb * 0.6662f + pi), step = stride * 0.8f * a->amount;
+    float hx, hy, hpy, hpz, paw = r1_cos(a->age * 0.6f + pi), lift = (float)(M_PI / 12.0) * rear, tail = -1.3089f + a->amount * 1.5f, body = rear * r1_rad(-45.0f), fore[2], saddle_y = rear * 0.5f + down * 2.0f, saddle_z = rear * 11.0f + down * 2.0f;
+    bool tacked = (flags & 4) != 0, mule = type == 1 || type == 2;
+
+    if (a->amount > 0.2f) nod += r1_cos(a->limb * 0.4f) * 0.15f * a->amount;
+    hx = rear * ((float)(M_PI / 12.0) + nod) + eat * 2.18166f + (1.0f - most) * ((float)(M_PI / 6.0) + nod);
+    hy = rear * turn + (1.0f - most) * turn;
+    hpy = rear * -6.0f + eat * 11.0f + (1.0f - most) * 4.0f;
+    hpz = rear * -1.0f + eat * -10.0f + (1.0f - most) * -10.0f;
+    for (int k = 0; k < 7; k++) r1e_place(p, face[k], hpy, hpz, hx, hy);
+    r1e_place(p, "field_178711_b", 0.02f, 0.02f - mouth, -0.09424778f * mouth, 0.0f);
+    r1e_place(p, "field_178712_c", 0.0f, mouth, (float)(M_PI / 20.0) * mouth, 0.0f);
+    r1e_place(p, "body", keep, keep, body, 0.0f);
+    i = r1e_part(p, "muleLeftChest"); if (i >= 0) p->rot[i][0] = step / 5.0f;
+    i = r1e_part(p, "muleRightChest"); if (i >= 0) { p->rot[i][0] = -step / 5.0f; p->at[i][1] = rear * 5.5f + down * 3.0f; p->at[i][2] = rear * 15.0f + down * 10.0f; }
+    fore[0] = (sixty + paw) * rear + step * down;
+    fore[1] = (sixty - paw) * rear - step * down;
+    for (int k = 0; k < 4; k++) {
+        bool front = k > 1;
+        float side = (k & 1) == 0 ? 1.0f : -1.0f, half = side * stride * 0.5f * a->amount, hip, knee, y, z;
+
+        i = r1e_part(p, legs[k][0]);
+        if (i < 0) continue;
+        if (front) { p->at[i][1] = -2.0f * rear + 9.0f * down; p->at[i][2] = -2.0f * rear + -8.0f * down; }
+        hip = front ? fore[k & 1] : lift + -half * down;
+        knee = front ? (hip + pi * fmaxf(0.0f, 0.2f + side * paw * 0.2f)) * rear + (side * step + fmaxf(0.0f, half)) * down : -0.08726646f * rear + (-half - fmaxf(0.0f, half)) * down;
+        p->rot[i][0] = hip;
+        y = p->at[i][1] + r1_sin((float)(M_PI / 2.0) + hip) * 7.0f;
+        z = p->at[i][2] + r1_cos((float)(M_PI * 3.0 / 2.0) + hip) * 7.0f;
+        r1e_place(p, legs[k][1], y, z, knee, 0.0f);
+        r1e_place(p, legs[k][2], y, z, knee, 0.0f);
+    }
+    if (tacked) {
+        for (int k = 0; k < 7; k++) r1e_place(p, saddle[k], saddle_y, saddle_z, k < 3 ? body : ridden ? sixty : step / 3.0f, 0.0f);
+        for (int k = 3; k < 7; k++) { i = r1e_part(p, saddle[k]); if (i >= 0) p->rot[i][2] = ridden ? 0.0f : (k < 5 ? step : -step) / 5.0f; }
+        for (int k = 7; k < 12; k++) r1e_place(p, saddle[k], hpy, hpz, k < 10 ? hx : nod, hy);
+        i = r1e_part(p, "muleRightChest");
+        if (i >= 0) r1e_place(p, "muleLeftChest", p->at[i][1], p->at[i][2], step / 5.0f, p->rot[r1e_part(p, "muleLeftChest")][1]);
+    }
+    if (tail > 0.0f) tail = 0.0f;
+    for (int k = 0; k < 3; k++) r1e_place(p, k == 0 ? "tailBase" : k == 1 ? "tailMiddle" : "tailTip", rear * 9.0f + down * 3.0f, k == 0 ? keep : p->at[r1e_part(p, "tailBase")][2], k == 2 ? -0.2618f + tail : tail, 0.0f);
+    for (int pass = 0; pass < 4; pass++) {
+        /* 0 the saddle and the chests, 1 the legs, 2 the body, 3 the head */
+        float size = young ? 0.5f : 1.0f, s = pass == 3 ? 0.5f + size * size * 0.5f : size;
+
+        r1b_push(b);
+        if (young && pass > 0) {
+            r1m_scale(&b->m, s, pass == 1 ? 0.5f + size * 0.5f : s, s);
+            r1m_translate(&b->m, 0.0, pass == 1 ? (double)(0.95f * (1.0f - size)) : pass == 3 && eat > 0.0f ? (double)(0.9f * (1.0f - size) * eat + 1.35f * (1.0f - size) * (1.0f - eat)) : (double)(1.35f * (1.0f - size)),
+                pass == 3 && eat > 0.0f ? (double)(0.15f * (1.0f - size) * eat) : 0.0);
+        }
+        for (int k = 0; k < p->sk->nparts; k++) {
+            const R188Part *q = &R188_PARTS[p->sk->part + k];
+            const char *n = q->name;
+            bool rope = false, chest = strstr(n, "Chest") != NULL;
+            int group = chest ? 0 : strstr(n, "Leg") != NULL || strstr(n, "Shin") != NULL || strstr(n, "Hoof") != NULL ? 1 : strcmp(n, "head") == 0 || strstr(n, "Ear") != NULL ? 3 : 2;
+
+            for (int j = 0; j < 12; j++) if (strcmp(n, saddle[j]) == 0) rope = true;
+            if (rope) group = 0;
+            if (q->parent >= 0 || group != pass) continue;
+            if (rope && (young || !tacked || (strstr(n, "Rein") != NULL && !ridden))) continue;
+            if (chest && (young || (flags & 8) == 0)) continue;
+            if (strstr(n, "Ear") != NULL && (n[0] == 'm') != mule) continue;
+            r1e_draw_part(b, p, k);
+        }
+        r1b_pop(b);
+    }
+}
+
+/* ModelDragon.render; the positions of the last ticks (getMovementOffsets) are not kept: the neck and the tail are straight */
+static void r1e_dragon(R1Batch *b, R1Pose *p, float beat)
+{
+    const float pi = (float)M_PI;
+    float w = beat * pi * 2.0f, bob = (float)(sin((double)(w - 1.0f)) + 1.0), y = 20.0f, z = -12.0f, lean = 0.0f;
+    int spine = r1e_part(p, "spine"), head = r1e_part(p, "head"), body = r1e_part(p, "body");
+    const char *const limb[8] = {"wingTip", "rearLeg", "rearLegTip", "rearFoot", "frontLeg", "frontLegTip", "frontFoot", "jaw"};
+    float angle[8];
+
+    if (spine < 0 || head < 0 || body < 0) return;
+    bob = (bob * bob + bob * 2.0f) * 0.05f;
+    r1b_push(b);
+    r1m_translate(&b->m, 0.0, (double)(bob - 2.0f), -3.0);
+    r1m_rotate(&b->m, bob * 2.0f, 1, 0, 0);
+    angle[0] = -((float)(sin((double)(w + 2.0f)) + 0.5)) * 0.75f;
+    angle[1] = 1.0f + bob * 0.1f; angle[2] = 0.5f + bob * 0.1f; angle[3] = 0.75f + bob * 0.1f;
+    angle[4] = 1.3f + bob * 0.1f; angle[5] = -0.5f - bob * 0.1f; angle[6] = 0.75f + bob * 0.1f;
+    angle[7] = (float)(sin((double)w) + 1.0) * 0.2f;
+    for (int i = 0; i < 8; i++) { int k = r1e_part(p, limb[i]); if (k >= 0) p->rot[k][i == 0 ? 2 : 0] = angle[i]; }
+    for (int i = 0; i < 17; i++) {
+        if (i == 5) {
+            p->at[head][0] = 0.0f; p->at[head][1] = y; p->at[head][2] = z;
+            p->rot[head][1] = p->rot[head][2] = 0.0f;
+            r1e_draw_part(b, p, head);
+            y = 10.0f;
+            z = 60.0f;
+        }
+        if (i >= 5) lean = (float)((double)lean + sin((double)((float)(i - 5) * 0.45f + w)) * (double)0.05f);
+        p->rot[spine][0] = i < 5 ? (float)cos((double)((float)i * 0.45f + w)) * 0.15f : lean;
+        p->rot[spine][1] = i < 5 ? 0.0f : 180.0f * pi / 180.0f;
+        p->rot[spine][2] = 0.0f;
+        p->at[spine][0] = 0.0f; p->at[spine][1] = y; p->at[spine][2] = z;
+        y = (float)((double)y + sin((double)p->rot[spine][0]) * 10.0);
+        z = (float)((double)z - cos((double)p->rot[spine][1]) * cos((double)p->rot[spine][0]) * 10.0);
+        r1e_draw_part(b, p, spine);
+    }
+    r1e_draw_part(b, p, body);
+    for (int side = 0; side < 2; side++) {
+        int wing = r1e_part(p, "wing");
+
+        if (wing >= 0) { p->rot[wing][0] = 0.125f - (float)cos((double)w) * 0.2f; p->rot[wing][1] = 0.25f; p->rot[wing][2] = (float)(sin((double)w) + 0.125) * 0.8f; r1e_draw_part(b, p, wing); }
+        for (int k = 0; k < 2; k++) { int leg = r1e_part(p, k == 0 ? "frontLeg" : "rearLeg"); if (leg >= 0) r1e_draw_part(b, p, leg); }
+        r1m_scale(&b->m, -1.0f, 1.0f, 1.0f);
+    }
+    r1b_pop(b);
+}
+
+/* LayerBipedArmor and LayerCustomHead; model names the body the layers copy their pose from */
+/* LayerArmorBase.renderGlint */
+static void r1e_glint(R1Batch *b, const R1Pose *p, R1Young young, float age)
+{
+    R1Cmd keep = b->st;
+    bool lighting = b->lighting;
+
+    b->st.blend = R1P_GLINT;
+    b->st.depth = R1Z_EQUAL;
+    b->st.tex = R1X_GLINT;
+    b->lighting = false;
+    b->tex = NULL;
+    r1b_color(b, 0.38f, 0.19f, 0.608f, 1.0f);
+    for (int pass = 0; pass < 2; pass++) {
+        b->texm = R1MTX_IDENT;
+        r1m_scale(&b->texm, 0.33333334f, 0.33333334f, 0.33333334f);
+        r1m_rotate(&b->texm, 30.0f - (float)pass * 60.0f, 0, 0, 1);
+        r1m_translate(&b->texm, 0.0, (double)(age * (0.001f + (float)pass * 0.003f) * 20.0f), 0.0);
+        r1e_draw(b, p, young);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+    b->st = keep;
+    b->lighting = lighting;
+}
+
+static void r1e_armor(R1Batch *b, const R1Ent *e, const R1Anim *a, bool zombie, R1Young young, float t)
+{
+    for (int slot = 4; slot >= 1; slot--) {
+        const R1Stack *s = &e->gear[slot];
+        const R188Item *it = s->id < 0 ? NULL : r1i_item(s->id);
+        char tex[64];
+        bool legs = slot == 2, leather;
+        R1Pose p;
+
+        if (it == NULL || it->armor < 0 || it->armor_mat < 0 || it->armor_mat > 4) continue;
+        leather = it->armor_mat == 0;
+        snprintf(tex, sizeof(tex), "models/armor/%s_layer_%d", R1_ARMOR_TEX[it->armor_mat], legs ? 2 : 1);
+        r1b_texture(b, tex, 64.0f, 32.0f);
+        if (b->tex->missing) continue;
+        r1e_pose(&p, zombie ? (legs ? "zombie_armor_inner" : "zombie_armor_outer") : legs ? "armor_inner" : "armor_outer");
+        r1e_biped(&p, a);
+        if (zombie) r1e_zombie(&p, a);
+        if (e->s.type == 54 && e->s.kind == MC188_ENTITY_MOB && e->meta[13] == 1) p.hat = 2.0f;
+        if (e->s.kind == MC188_ENTITY_OBJECT) r1e_stand(&p, e, true);
+        r1e_show(&p, "bipedHead", slot == 4);
+        r1e_show(&p, "bipedHeadwear", slot == 4);
+        r1e_show(&p, "bipedBody", slot == 3 || slot == 2);
+        r1e_show(&p, "bipedRightArm", slot == 3);
+        r1e_show(&p, "bipedLeftArm", slot == 3);
+        r1e_show(&p, "bipedRightLeg", slot <= 2);
+        r1e_show(&p, "bipedLeftLeg", slot <= 2);
+        if (leather) {
+            uint32_t c = s->color != 0 ? s->color : 10511680U;
+
+            b->rgba[0] = (uint8_t)(c >> 16); b->rgba[1] = (uint8_t)(c >> 8); b->rgba[2] = (uint8_t)c;
+        }
+        r1e_draw(b, &p, young);
+        r1b_color(b, 1, 1, 1, 1);
+        if (leather) {
+            snprintf(tex, sizeof(tex), "models/armor/leather_layer_%d_overlay", legs ? 2 : 1);
+            r1b_texture(b, tex, 64.0f, 32.0f);
+            if (!b->tex->missing) r1e_draw(b, &p, young);
+        }
+        if (s->glint) r1e_glint(b, &p, young, (float)e->s.ticks_existed + t);
+    }
+}
+
+/* LayerHeldItem and LayerCustomHead on a biped pose */
+static void r1e_worn(R1Batch *b, const R1Ent *e, const R1Pose *p, bool child, bool sneak)
+{
+    const R1Stack *h = &e->gear[0], *hat = &e->gear[4];
+    int arm = r1e_part(p, "bipedRightArm"), head = r1e_part(p, "bipedHead");
+
+    if (h->id >= 0 && arm >= 0) {
+        const R188Item *it = r1i_item(h->id);
+        const char *instead = NULL;
+
+        r1b_push(b);
+        if (child) {
+            r1m_translate(&b->m, 0.0, 0.625, 0.0);
+            r1m_rotate(&b->m, -20.0f, -1, 0, 0);
+            r1m_scale(&b->m, 0.5f, 0.5f, 0.5f);
+        }
+        {
+            float at[3] = {p->at[arm][0] + (e->slim ? 1.0f : 0.0f), p->at[arm][1], p->at[arm][2]};      /* ModelPlayer.postRenderArm */
+
+            r1e_joint(b, at, p->rot[arm]);
+        }
+        r1m_translate(&b->m, -0.0625, 0.4375, 0.0625);
+        if (it != NULL && it->block >= 0 && R188_BLOCKS[it->block & 255].render == 2) {
+            r1m_translate(&b->m, 0.0, 0.1875, -0.3125);
+            r1m_rotate(&b->m, 20.0f, 1, 0, 0);
+            r1m_rotate(&b->m, 45.0f, 0, 1, 0);
+            r1m_scale(&b->m, -0.375f, -0.375f, 0.375f);
+        }
+        if (sneak) r1m_translate(&b->m, 0.0, 0.203125, 0.0);
+        if (r1i_gui3d(b->mesher, h)) r1m_scale(&b->m, 2.0f, 2.0f, 2.0f);
+        if (h->id == 261 && e->s.using_item) instead = "bow_pulling_2";
+        r1i_draw(b, h, R1D_THIRD, instead);
+        r1b_pop(b);
+    }
+    if (hat->id >= 0 && head >= 0) {
+        const R188Item *it = r1i_item(hat->id);
+        bool villager = e->s.kind == MC188_ENTITY_MOB && e->s.type == 54 && e->meta[13] == 1;
+
+        if (it == NULL || (it->block < 0 && hat->id != 397)) return;
+        r1b_push(b);
+        if (sneak) r1m_translate(&b->m, 0.0, 0.2, 0.0);
+        if (child && !villager) { r1m_scale(&b->m, 0.7f, 0.7f, 0.7f); r1m_translate(&b->m, 0.0, 1.0, 0.0); }
+        r1e_joint(b, p->at[head], p->rot[head]);
+        if (e->s.hurt_time > 0 || e->s.death_time > 0) b->overlay = 1;       /* shouldCombineTextures */
+        if (hat->id == 397) {
+            r1m_scale(&b->m, 1.1875f, -1.1875f, -1.1875f);
+            r1m_translate(&b->m, -0.5, villager ? 0.0625 : 0.0, -0.5);
+            r1e_skull(b, 1, 180.0f, hat->damage, NULL);
+        } else {
+            r1m_translate(&b->m, 0.0, -0.25, 0.0);
+            r1m_rotate(&b->m, 180.0f, 0, 1, 0);
+            r1m_scale(&b->m, 0.625f, -0.625f, -0.625f);
+            if (villager) r1m_translate(&b->m, 0.0, 0.1875, 0.0);
+            if (r1i_gui3d(b->mesher, hat)) r1m_scale(&b->m, 2.0f, 2.0f, 2.0f);
+            r1i_draw(b, hat, R1D_HEAD, NULL);
+        }
+        b->overlay = 0;
+        r1b_pop(b);
+    }
+}
+
+/* LayerCape */
+static void r1e_cape(R1Batch *b, const R1Ent *e, const R1Pose *p, float t)
+{
+    double d[3], s, c, lift, fwd, side;
+    float body = r1_lerp(e->s.prev_body_yaw, e->s.body_yaw, t);
+    int i = r1e_part(p, "bipedCape");
+
+    if (e->cape[0] == '\0' || i < 0) return;
+    r1b_texture(b, e->cape, 64.0f, 32.0f);
+    if (b->tex->missing) return;
+    for (int k = 0; k < 3; k++) {
+        double prev = k == 0 ? e->s.prev_x : k == 1 ? e->s.prev_y : e->s.prev_z, now = k == 0 ? e->s.x : k == 1 ? e->s.y : e->s.z;
+
+        d[k] = e->has_chase ? (double)r1_lerp(e->chase[0][k], e->chase[1][k], t) - (prev + (now - prev) * (double)t) : 0.0;
+    }
+    s = (double)r1_sin(body * (float)M_PI / 180.0f);
+    c = (double)-r1_cos(body * (float)M_PI / 180.0f);
+    lift = (double)r1_clampf((float)d[1] * 10.0f, -6.0f, 32.0f);
+    fwd = (d[0] * s + d[2] * c) * 100.0;
+    side = (d[0] * c - d[2] * s) * 100.0;
+    if (fwd < 0.0) fwd = 0.0;
+    if (e->s.sneaking) lift += 25.0;
+    r1b_push(b);
+    r1m_translate(&b->m, 0.0, 0.0, 0.125);
+    r1m_rotate(&b->m, 6.0f + (float)fwd / 2.0f + (float)lift, 1, 0, 0);
+    r1m_rotate(&b->m, (float)side / 2.0f, 0, 0, 1);
+    r1m_rotate(&b->m, -(float)side / 2.0f, 0, 1, 0);
+    r1m_rotate(&b->m, 180.0f, 0, 1, 0);
+    {
+        R1Pose q = *p;
+
+        q.show[i] = 1;
+        r1e_draw_part(b, &q, i);
+    }
+    r1b_pop(b);
+}
+
+static void r1e_mushroom(R1Batch *b)
+{
+    r1m_translate(&b->m, -0.5, -0.5, 0.5);
+    r1m_rotate(&b->m, 90.0f, 0, 1, 0);
+    r1e_block(b, 40 << 4, 1.0f, NULL);
+}
+
+/* LayerHeldBlock, LayerMooshroomMushroom, LayerSnowmanHead, LayerSaddle, LayerHeldItemWitch */
+static void r1e_layers(R1Batch *b, const R1Ent *e, const R1Mob *mob, const R1Pose *p, bool child)
+{
+    bool hidden = e->s.invisible;
+    uint8_t hurt = e->s.hurt_time > 0 || e->s.death_time > 0;
+    int head = r1e_part(p, "head");
+
+    if (mob->type == 58 && (e->meta[16] & 0xFFF) != 0) {
+        r1b_push(b);
+        r1m_translate(&b->m, 0.0, 0.6875, -0.75);
+        r1m_rotate(&b->m, 20.0f, 1, 0, 0);
+        r1m_rotate(&b->m, 45.0f, 0, 1, 0);
+        r1m_translate(&b->m, 0.25, 0.1875, 0.25);
+        r1m_scale(&b->m, -0.5f, -0.5f, 0.5f);
+        r1m_rotate(&b->m, 90.0f, 0, 1, 0);
+        r1e_block(b, (e->meta[16] & 0xFFF) << 4 | (e->meta[16] >> 12 & 15), 1.0f, NULL);
+        r1b_pop(b);
+    }
+    if (mob->type == 96 && !child && !hidden && head >= 0) {
+        b->overlay = hurt;       /* shouldCombineTextures */
+        r1b_push(b);
+        r1m_scale(&b->m, 1.0f, -1.0f, 1.0f);
+        r1m_translate(&b->m, (double)0.2f, (double)0.35f, 0.5);
+        r1m_rotate(&b->m, 42.0f, 0, 1, 0);
+        r1b_push(b);
+        r1e_mushroom(b);
+        r1b_pop(b);
+        r1m_translate(&b->m, (double)0.1f, 0.0, (double)-0.6f);
+        r1m_rotate(&b->m, 42.0f, 0, 1, 0);
+        r1e_mushroom(b);
+        r1b_pop(b);
+        r1b_push(b);
+        r1e_joint(b, p->at[head], p->rot[head]);
+        r1m_scale(&b->m, 1.0f, -1.0f, 1.0f);
+        r1m_translate(&b->m, 0.0, (double)0.7f, (double)-0.2f);
+        r1m_rotate(&b->m, 12.0f, 0, 1, 0);
+        r1e_mushroom(b);
+        r1b_pop(b);
+    }
+    if (mob->type == 97 && !hidden && head >= 0) {
+        const R1Stack pumpkin = {.id = 86, .count = 1};
+
+        b->overlay = hurt;
+        r1b_push(b);
+        r1e_joint(b, p->at[head], p->rot[head]);
+        r1m_translate(&b->m, 0.0, -0.34375, 0.0);
+        r1m_rotate(&b->m, 180.0f, 0, 1, 0);
+        r1m_scale(&b->m, 0.625f, -0.625f, -0.625f);
+        r1m_scale(&b->m, 2.0f, 2.0f, 2.0f);          /* ItemRenderer.renderItem of a block */
+        r1i_draw(b, &pumpkin, R1D_HEAD, NULL);
+        r1b_pop(b);
+    }
+    b->overlay = 0;
+    if (mob->type == 90 && (e->meta[16] & 1) != 0) {
+        R1Pose q = *p;
+
+        q.grow = 0.5f;
+        r1b_texture(b, "entity/pig/pig_saddle", 64.0f, 32.0f);
+        r1e_draw(b, &q, child ? R1Y_PIG : R1Y_NONE);
+    }
+    if (mob->type == 66 && e->gear[0].id >= 0) {
+        int nose = r1e_part(p, "villagerNose");
+
+        /* postRender of the nose alone, as the original does; only for the flat items a witch holds */
+        r1b_push(b);
+        if (nose >= 0) {
+            float at[3] = {p->at[nose][0], p->at[nose][1] - 3.0f, p->at[nose][2] + 1.5f};
+
+            r1e_joint(b, at, p->rot[nose]);
+        }
+        r1m_translate(&b->m, -0.0625, 0.53125, 0.21875);
+        r1m_translate(&b->m, 0.1875, 0.1875, 0.0);
+        r1m_scale(&b->m, 0.875f, 0.875f, 0.875f);
+        r1m_rotate(&b->m, -20.0f, 0, 0, 1);
+        r1m_rotate(&b->m, -60.0f, 1, 0, 0);
+        r1m_rotate(&b->m, -30.0f, 0, 0, 1);
+        r1m_rotate(&b->m, -15.0f, 1, 0, 0);
+        r1m_rotate(&b->m, 40.0f, 0, 0, 1);
+        r1i_draw(b, &e->gear[0], R1D_THIRD, NULL);
+        r1b_pop(b);
+    }
+}
+
+/* RendererLivingEntity.doRender */
+static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob, double x, double y, double z)
+{
+    bool player = e->s.kind == MC188_ENTITY_PLAYER, stand = e->s.kind == MC188_ENTITY_OBJECT;
+    bool child = stand ? (e->meta[10] & 1) != 0 : !player && (e->meta[12] < 0 || ((e->s.type == 54 || e->s.type == 57) && e->meta[12] == 1));
+    bool biped = player || stand || strcmp(mob->kind, "zombie") == 0 || strcmp(mob->kind, "enderman") == 0, zombie = biped && !player && !stand && e->s.type != 58;
+    float t = sc->partial, body = r1_lerp_angle(e->s.prev_body_yaw, e->s.body_yaw, t), head = r1_lerp_angle(e->s.prev_head_yaw, e->s.head_yaw, t), scale = mob->scale;
+    const char *tex = player && e->skin[0] != '\0' ? e->skin : mob->texture, *model = player && e->slim ? "player_slim" : mob->model;
+    R1Anim a = {.age = (float)e->s.ticks_existed + t, .pitch = r1_lerp(e->s.prev_pitch, e->s.pitch, t), .sneak = player && e->s.sneaking};
+    bool hurt = e->s.hurt_time > 0 || e->s.death_time > 0, ridden = false, lying = player && e->bed > 0 && e->health > 0.0f;
+    R1Young young = R1Y_NONE;
+    R1Pose p;
+
+    if (e->s.prev_swing_progress > e->s.swing_progress) a.swing = e->s.prev_swing_progress + (e->s.swing_progress + 1.0f - e->s.prev_swing_progress) * t;
+    else a.swing = r1_lerp(e->s.prev_swing_progress, e->s.swing_progress, t);
+    if (a.swing > 1.0f) a.swing = 1.0f;
+    a.amount = fminf(r1_lerp(e->s.prev_limb_swing_amount, e->s.limb_swing_amount, t), 1.0f);
+    a.limb = (e->s.limb_swing - e->s.limb_swing_amount * (1.0f - t)) * (child ? 3.0f : 1.0f);
+    if (e->s.vehicle_id >= 0) {
+        a.riding = true;
+        for (size_t i = 0; i < sc->count; i++) if (sc->all[i].s.id == e->s.vehicle_id && sc->all[i].s.max_health > 0.0f) {
+            float d;
+
+            body = r1_lerp_angle(sc->all[i].s.prev_body_yaw, sc->all[i].s.body_yaw, t);
+            d = r1_clampf(r1_lerp_angle(0.0f, head - body, 1.0f), -85.0f, 85.0f);
+            body = head - d;
+            if (d * d > 2500.0f) body += d * 0.2f;
+        }
+    }
+    a.yaw = r1_lerp_angle(0.0f, head - body, 1.0f);
+    if (e->gear[0].id >= 0) {
+        const R188Item *it = r1i_item(e->gear[0].id);
+
+        a.held = 1;
+        if (e->s.using_item && it != NULL && it->use == R188_USE_BLOCK) a.held = 3;
+        if (e->s.using_item && it != NULL && it->use == R188_USE_BOW) a.bow = true;
+    }
+    if (!player && e->s.type == 51 && e->meta[13] == 1) { tex = "entity/skeleton/wither_skeleton"; scale = 1.2f; }
+    if (!player && e->s.type == 54 && e->meta[13] == 1) { tex = "entity/zombie/zombie_villager"; model = "zombie_villager"; }
+    if (mob->type == 120) {
+        static const char *const job[5] = {"farmer", "librarian", "priest", "smith", "butcher"};
+        static char name[40];
+
+        snprintf(name, sizeof(name), "entity/villager/%s", e->meta[16] >= 0 && e->meta[16] < 5 ? job[e->meta[16]] : "villager");
+        tex = name;
+    }
+    if (mob->type == 95) tex = (e->meta[16] & 4) != 0 ? "entity/wolf/wolf_tame" : (e->meta[16] & 2) != 0 ? "entity/wolf/wolf_angry" : "entity/wolf/wolf";
+    if (mob->type == 98) tex = e->meta[18] == 1 ? "entity/cat/black" : e->meta[18] == 2 ? "entity/cat/red" : e->meta[18] == 3 ? "entity/cat/siamese" : "entity/cat/ocelot";
+    if (mob->type == 101) {
+        static const char *const fur[6] = {"brown", "white", "black", "white_splotched", "gold", "salt"};
+        static char name[40];
+
+        snprintf(name, sizeof(name), "entity/rabbit/%s", e->meta[18] >= 0 && e->meta[18] < 6 ? fur[e->meta[18]] : e->meta[18] == 99 ? "caerbannog" : "brown");
+        tex = name;
+    }
+    if (mob->type == 100) {
+        static const char *const coat[7] = {"white", "creamy", "chestnut", "brown", "black", "gray", "darkbrown"};
+        static char name[48];
+
+        if (e->meta[19] == 0) snprintf(name, sizeof(name), "entity/horse/horse_%s", coat[(e->meta[20] & 255) % 7]);
+        else snprintf(name, sizeof(name), "entity/horse/%s", e->meta[19] == 3 ? "horse_zombie" : e->meta[19] == 4 ? "horse_skeleton" : e->meta[19] == 2 ? "mule" : "donkey");
+        tex = name;
+    }
+    if (mob->type == 56 && (e->meta[16] & 1) != 0) tex = "entity/ghast/ghast_shooting";
+    if (mob->type == 68) { if ((e->meta[16] & 4) != 0) { tex = "entity/guardian_elder"; scale = 2.35f; } }
+    if (mob->type == 64) {
+        int wait = e->meta[20];          /* getInvulTime */
+
+        if (wait > 0) scale = 2.0f - ((float)wait - t) / 220.0f * 0.5f;
+        if (wait > 0 && (wait > 80 || wait / 5 % 2 != 1)) tex = "entity/wither/wither_invulnerable";
+    }
+    if (mob->type == 98 && (e->meta[16] & 4) != 0) scale = 0.8f;
+    if (mob->type == 100) {
+        scale = e->meta[19] == 1 ? 0.87f : e->meta[19] == 2 ? 0.92f : 1.0f;
+        ridden = e->s.rider_id >= 0;
+    }
+    if (mob->type == 120 && child) scale *= 0.5f;
+    if (child) young = biped ? R1Y_BIPED : mob->type == 90 ? R1Y_PIG : mob->type == 91 ? R1Y_SHEEP : mob->type == 92 || mob->type == 96 ? R1Y_COW : mob->type == 98 ? R1Y_OCELOT : mob->type == 120 || mob->type == 100 ? R1Y_NONE : R1Y_SMALL;
+    if (mob->type == 68) {
+        a.eye[0] = sc->cam[0] - e->s.prev_x;
+        a.eye[1] = sc->cam[1] + sc->eye - (e->s.prev_y + (double)(e->s.height * 0.5f));
+        a.eye[2] = sc->cam[2] - e->s.prev_z;
+    }
+    if (mob->type == 55 || mob->type == 62) scale = (float)(e->meta[16] > 0 ? e->meta[16] : 1);
+    b->st.cull = false;
+    r1b_push(b);
+    r1m_translate(&b->m, x, y - (a.sneak && !e->local ? 0.125 : 0.0), z);
+    /* rotateCorpse */
+    if (mob->type == 94) r1m_translate(&b->m, 0.0, 0.5, 0.0);
+    if (mob->type == 65) r1m_translate(&b->m, 0.0, (e->meta[16] & 1) != 0 ? (double)-0.1f : (double)(r1_cos(a.age * 0.3f) * 0.1f), 0.0);
+    if (mob->type == 63) {
+        /* RenderDragon.rotateCorpse */
+        r1m_rotate(&b->m, -r1_lerp_angle(e->s.prev_yaw, e->s.yaw, t), 0, 1, 0);
+        r1m_translate(&b->m, 0.0, 0.0, 1.0);
+    } else if (lying) {
+        /* RenderPlayer.renderLivingAt and rotateCorpse: the feet are 1.8 blocks from the pillow */
+        static const struct { float x, z, turn; } lie[4] = {{0.0f, -1.8f, 90.0f}, {1.8f, 0.0f, 0.0f}, {0.0f, 1.8f, 270.0f}, {-1.8f, 0.0f, 180.0f}};
+        const int way = (e->bed - 1) & 3;
+
+        /* renderOffsetY: EntityOtherPlayerMP starts with it and clears it in its first tick */
+        r1m_translate(&b->m, (double)lie[way].x, !e->local && e->s.ticks_existed == 0 ? 0.25 : 0.0, (double)lie[way].z);
+        r1m_rotate(&b->m, lie[way].turn, 0, 1, 0);
+        r1m_rotate(&b->m, 90.0f, 0, 0, 1);
+        r1m_rotate(&b->m, 270.0f, 0, 1, 0);
+    } else r1m_rotate(&b->m, 180.0f - body - (mob->type == 54 && e->meta[14] == 1 ? (float)(cos((double)e->s.ticks_existed * 3.25) * M_PI * 0.25) : 0.0f), 0, 1, 0);
+    if (mob->type == 94) r1m_translate(&b->m, 0.0, (double)-1.2f, 0.0);
+    else if (e->s.death_time > 0 && !stand && !lying) {
+        bool over = mob->type == 52 || mob->type == 59 || mob->type == 60 || mob->type == 67;
+
+        r1m_rotate(&b->m, fminf(sqrtf(((float)e->s.death_time + t - 1.0f) / 20.0f * 1.6f), 1.0f) * (over ? 180.0f : 90.0f), 0, 0, 1);
+    }
+    if (mob->type == 99 && e->s.limb_swing_amount >= 0.01f) {
+        float w = e->s.limb_swing - e->s.limb_swing_amount * (1.0f - t) + 6.0f;
+
+        r1m_rotate(&b->m, 6.5f * ((fabsf(fmodf(w, 13.0f) - 6.5f) - 3.25f) / 3.25f), 0, 0, 1);
+    }
+    r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
+    if (player) scale = 0.9375f;
+    r1m_scale(&b->m, scale, scale, scale);
+    r1m_translate(&b->m, 0.0, -1.5078125, 0.0);
+    if (mob->type == 56) r1m_translate(&b->m, 0.0, (double)0.6f, 0.0);
+    r1e_pose(&p, model);
+    if (biped) r1e_biped(&p, &a);
+    if (zombie) r1e_zombie(&p, &a);
+    if (strcmp(mob->kind, "enderman") == 0) r1e_enderman(&p, (e->meta[16] & 0xFFFF) != 0, e->meta[18] != 0);
+    if (!biped) r1e_mob_angles(&p, mob->kind, &a, e);
+    if (mob->type == 50) r1e_show(&p, "creeperArmor", false);
+    if (mob->type == 91) { int k = r1e_part(&p, "head"); if (k >= 0) p.rot[k][0] = r1_rad(e->s.pitch); }
+    if (player) {
+        static const char *const wear[6] = {"bipedBodyWear", "bipedLeftArmwear", "bipedRightArmwear", "bipedLeftLegwear", "bipedRightLegwear", "bipedHeadwear"};
+        int parts = (e->has >> 10 & 1U) != 0U ? e->meta[10] : 127;
+
+        for (int i = 0; i < 6; i++) r1e_show(&p, wear[i], (parts >> (i + 1) & 1) != 0);
+        r1e_show(&p, "bipedCape", false);
+        r1e_show(&p, "bipedDeadmau5Head", false);
+    }
+    if (stand) r1e_stand(&p, e, false);
+    if (!e->s.invisible) {
+        r1b_texture(b, tex, 64.0f, 32.0f);
+        b->overlay = hurt ? 1 : 0;
+        if (mob->type == 100) r1e_horse(b, &p, &a, e, child, ridden);
+        else if (mob->type == 63) r1e_dragon(b, &p, e->anim);
+        else r1e_draw(b, &p, young);
+        if (mob->type == 91 && (e->meta[16] & 16) == 0) {
+            const float *f = R1_FLEECE[e->meta[16] & 15];
+            R1Pose wool;
+
+            r1b_texture(b, "entity/sheep/sheep_fur", 64.0f, 32.0f);
+            r1b_color(b, f[0], f[1], f[2], 1.0f);
+            r1e_pose(&wool, "sheep_wool");
+            r1e_mob_angles(&wool, "quadruped", &a, e);
+            { int k = r1e_part(&wool, "head"); if (k >= 0) wool.rot[k][0] = r1_rad(e->s.pitch); }
+            r1e_draw(b, &wool, young);
+            r1b_color(b, 1, 1, 1, 1);
+        }
+        if (mob->type == 55) {
+            b->st.blend = R1P_BLEND;
+            r1e_pose(&p, "slime_outer");
+            r1e_draw(b, &p, R1Y_NONE);
+            b->st.blend = R1P_PLAIN;
+        }
+        b->overlay = 0;
+        if (mob->type == 52 || mob->type == 59 || mob->type == 58 || mob->type == 63) {
+            uint8_t sky = b->sky, blk = b->blk;
+
+            r1b_texture(b, mob->type == 58 ? "entity/enderman/enderman_eyes" : mob->type == 63 ? "entity/enderdragon/dragon_eyes" : "entity/spider_eyes", 64.0f, 32.0f);
+            b->st.blend = R1P_ADD;
+            if (mob->type == 63) b->st.depth = R1Z_EQUAL;
+            b->sky = b->blk = 255;
+            if (mob->type == 63) r1e_dragon(b, &p, e->anim);
+            else r1e_draw(b, &p, young);
+            b->st.blend = R1P_PLAIN;
+            b->st.depth = R1Z_WRITE;
+            b->sky = sky;
+            b->blk = blk;
+        }
+        if (mob->type == 95 && (e->meta[16] & 4) != 0) {
+            const float *f = R1_FLEECE[15 - (e->meta[20] & 15)];
+
+            r1b_texture(b, "entity/wolf/wolf_collar", 64.0f, 32.0f);
+            b->overlay = hurt ? 1 : 0;
+            r1b_color(b, f[0], f[1], f[2], 1.0f);
+            r1e_draw(b, &p, young);
+            r1b_color(b, 1, 1, 1, 1);
+            b->overlay = 0;
+        }
+    }
+    r1e_layers(b, e, mob, &p, child);
+    b->overlay = 0;
+    if (biped && mob->type != 58) {
+        r1e_armor(b, e, &a, zombie, young, t);
+        r1e_worn(b, e, &p, child, a.sneak);
+        if (player && !e->s.invisible) r1e_cape(b, e, &p, t);
+    }
+    r1b_pop(b);
+    b->st.cull = true;
+}
+
+/* EntityPainting.EnumArt: the pictures of paintings_kristoffer_zetterstrand.png */
+static const struct { const char *name; uint8_t w, h, u, v; } R1_ART[] = {
+    {"Kebab", 16, 16, 0, 0}, {"Aztec", 16, 16, 16, 0}, {"Alban", 16, 16, 32, 0}, {"Aztec2", 16, 16, 48, 0}, {"Bomb", 16, 16, 64, 0}, {"Plant", 16, 16, 80, 0},
+    {"Wasteland", 16, 16, 96, 0}, {"Pool", 32, 16, 0, 32}, {"Courbet", 32, 16, 32, 32}, {"Sea", 32, 16, 64, 32}, {"Sunset", 32, 16, 96, 32}, {"Creebet", 32, 16, 128, 32},
+    {"Wanderer", 16, 32, 0, 64}, {"Graham", 16, 32, 16, 64}, {"Match", 32, 32, 0, 128}, {"Bust", 32, 32, 32, 128}, {"Stage", 32, 32, 64, 128}, {"Void", 32, 32, 96, 128},
+    {"SkullAndRoses", 32, 32, 128, 128}, {"Wither", 32, 32, 160, 128}, {"Fighters", 64, 32, 0, 96}, {"Pointer", 64, 64, 0, 192}, {"Pigscene", 64, 64, 64, 192},
+    {"BurningSkull", 64, 64, 128, 192}, {"Skeleton", 64, 48, 192, 64}, {"DonkeyKong", 64, 48, 192, 112}
+};
+
+/* A sprite that faces the viewer: RenderFireball, RenderXPOrb */
+static void r1e_billboard(R1Batch *b, const R1Scene *sc, float scale, float u0, float v0, float u1, float v1)
+{
+    static const float p[4][3] = {{-0.5f, -0.25f, 0}, {0.5f, -0.25f, 0}, {0.5f, 0.75f, 0}, {-0.5f, 0.75f, 0}};
+    const float uv[4][2] = {{u0, v1}, {u1, v1}, {u1, v0}, {u0, v0}};
+    static const float up[3] = {0, 1, 0};
+
+    r1m_rotate(&b->m, 180.0f - sc->view_yaw, 0, 1, 0);
+    r1m_rotate(&b->m, -sc->view_pitch, 1, 0, 0);
+    r1m_scale(&b->m, scale, scale, scale);
+    r1b_face(b, p, uv, up);
+}
+
+/* The renderers of the objects of S0E, of orbs and of paintings. False when there is none. */
+static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, double y, double z)
+{
+    float t = sc->partial, yaw = r1_lerp(e->s.prev_yaw, e->s.yaw, t), pitch = r1_lerp(e->s.prev_pitch, e->s.pitch, t);
+    int type = e->s.kind == MC188_ENTITY_XP_ORB ? -1 : e->s.kind == MC188_ENTITY_PAINTING ? -2 : e->s.type, item = 0;
+    bool done = true;
+    R1Pose p;
+
+    r1b_push(b);
+    switch (type) {
+    case -1: {
+        static const int step[10] = {2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3};
+        int n = 0, k = (int)(((float)e->s.ticks_existed + t) / 2.0f * 1000.0f);
+        float w = (float)k / 1000.0f, u, v;
+
+        while (n < 10 && e->s.data < step[n]) n++;
+        n = 10 - n;
+        u = (float)(n % 4 * 16);
+        v = (float)(n / 4 * 16);
+        r1m_translate(&b->m, x, y, z);
+        r1b_texture(b, "entity/experience_orb", 64.0f, 64.0f);
+        b->st.blend = R1P_BLEND;
+        r1b_color(b, (r1_sin(w) + 1.0f) * 0.5f, 1.0f, (r1_sin(w + 4.1887903f) + 1.0f) * 0.1f, 0.5f);
+        r1e_billboard(b, sc, 0.3f, u, v, u + 16.0f, v + 16.0f);
+        b->st.blend = R1P_PLAIN;
+        break;
+    }
+    case -2: {
+        size_t a = 0;
+
+        for (size_t i = 0; i < sizeof(R1_ART) / sizeof(R1_ART[0]); i++) if (e->s.title != NULL && strcmp(R1_ART[i].name, e->s.title) == 0) a = i;
+        r1b_texture(b, "painting/paintings_kristoffer_zetterstrand", 256.0f, 256.0f);
+        if (b->tex->missing) { r1b_pop(b); return false; }
+        r1m_translate(&b->m, x, y, z);
+        r1m_rotate(&b->m, 180.0f - (float)(e->s.data & 3) * 90.0f, 0, 1, 0);
+        r1m_scale(&b->m, 0.0625f, 0.0625f, 0.0625f);
+        for (int i = 0; i < R1_ART[a].w / 16; i++) for (int j = 0; j < R1_ART[a].h / 16; j++) {
+            float x0 = -(float)R1_ART[a].w / 2.0f + (float)i * 16.0f, y0 = -(float)R1_ART[a].h / 2.0f + (float)j * 16.0f, x1 = x0 + 16.0f, y1 = y0 + 16.0f;
+            float u1 = (float)(R1_ART[a].u + R1_ART[a].w - i * 16), v1 = (float)(R1_ART[a].v + R1_ART[a].h - j * 16), u0 = u1 - 16.0f, v0 = v1 - 16.0f;
+            const float at[6][4][3] = {{{x1, y0, -0.5f}, {x0, y0, -0.5f}, {x0, y1, -0.5f}, {x1, y1, -0.5f}}, {{x1, y1, 0.5f}, {x0, y1, 0.5f}, {x0, y0, 0.5f}, {x1, y0, 0.5f}},
+                {{x1, y1, -0.5f}, {x0, y1, -0.5f}, {x0, y1, 0.5f}, {x1, y1, 0.5f}}, {{x1, y0, 0.5f}, {x0, y0, 0.5f}, {x0, y0, -0.5f}, {x1, y0, -0.5f}},
+                {{x1, y1, 0.5f}, {x1, y0, 0.5f}, {x1, y0, -0.5f}, {x1, y1, -0.5f}}, {{x0, y1, -0.5f}, {x0, y0, -0.5f}, {x0, y0, 0.5f}, {x0, y1, 0.5f}}};
+            const float front[4][2] = {{u0, v1}, {u1, v1}, {u1, v0}, {u0, v0}};
+            static const float back[4][2] = {{192, 0}, {208, 0}, {208, 16}, {192, 16}}, edge[4][2] = {{192, 0.5f}, {208, 0.5f}, {208, 0.5f}, {192, 0.5f}}, side[4][2] = {{192.5f, 0}, {192.5f, 16}, {192.5f, 16}, {192.5f, 0}};
+            static const float normal[6][3] = {{0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, -1, 0}, {-1, 0, 0}, {1, 0, 0}};
+
+            for (int f = 0; f < 6; f++) r1b_face(b, at[f], f == 0 ? front : f == 1 ? back : f < 4 ? edge : side, normal[f]);
+        }
+        break;
+    }
+    case 1:
+        r1m_translate(&b->m, x, y + 0.25, z);
+        r1m_rotate(&b->m, 180.0f - yaw, 0, 1, 0);
+        r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
+        r1b_texture(b, "entity/boat", 64.0f, 32.0f);
+        r1e_pose(&p, "boat");
+        r1e_draw(b, &p, R1Y_NONE);
+        break;
+    case 2: {
+        const R1Stack *s = &e->gear[0];
+        const R1ItemModel *im;
+        uint64_t rnd = (187ULL ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1U);
+        int n = s->count > 48 ? 5 : s->count > 32 ? 4 : s->count > 16 ? 3 : s->count > 1 ? 2 : 1;
+        float hover = (float)(e->s.id % 63) / 10.0f, ground;
+
+        if (s->id < 0 || (im = r1i_of(b->mesher, s, NULL)) == NULL) break;
+        ground = im->disp[R1D_GROUND].set ? im->disp[R1D_GROUND].sc[1] : 1.0f;
+        r1m_translate(&b->m, x, y + (double)(r1_sin(((float)e->age + t) / 10.0f + hover) * 0.1f + 0.1f) + (double)(0.25f * ground), z);
+        r1m_rotate(&b->m, (((float)e->age + t) / 20.0f + hover) * (180.0f / (float)M_PI), 0, 1, 0);
+        if (!im->gui3d) r1m_translate(&b->m, 0.0, 0.0, (double)(-0.046875f * (float)(n - 1) * 0.5f));
+        for (int i = 0; i < n; i++) {
+            r1b_push(b);
+            if (im->gui3d) {
+                if (i > 0) {
+                    float d[3];
+
+                    for (int k = 0; k < 3; k++) d[k] = ((float)r1_random_next(&rnd, 24) / 16777216.0f * 2.0f - 1.0f) * 0.15f;
+                    r1m_translate(&b->m, (double)d[0], (double)d[1], (double)d[2]);
+                }
+                r1m_scale(&b->m, 0.5f, 0.5f, 0.5f);
+            } else {
+                r1m_translate(&b->m, 0.0, 0.0, (double)(0.046875f * (float)i * ground));
+                r1m_scale(&b->m, 0.5f, 0.5f, 0.5f);      /* r1i_draw doubles a flat item */
+            }
+            r1i_draw(b, s, R1D_GROUND, NULL);
+            r1b_pop(b);
+        }
+        break;
+    }
+    case 10: {
+        static const int16_t inside[7] = {0, R1_CHEST << 4, 61 << 4 | 2, 46 << 4, 52 << 4, R1_HOPPER << 4, 137 << 4};
+        int tile = (e->has >> 22 & 1U) != 0U && e->meta[22] != 0 ? (e->meta[20] & 0xFFF) << 4 | (e->meta[20] >> 12 & 15) : inside[e->s.data >= 0 && e->s.data < 7 ? e->s.data : 0];
+        int off = (e->has >> 22 & 1U) != 0U && e->meta[22] != 0 ? e->meta[21] : e->s.data == 1 ? 8 : e->s.data == 5 ? 1 : 6;
+
+        int64_t seed = (int64_t)e->s.id * 493286711;
+
+        if (e->s.data == 2 && (e->meta[16] & 1) != 0 && tile >> 4 == 61) tile = 62 << 4 | 2;
+        seed = (int64_t)((uint64_t)seed * (uint64_t)seed * 4392167121U + (uint64_t)seed * 98761U);
+        /* carts in one place are a little apart */
+        r1m_translate(&b->m, (double)((((float)(seed >> 16 & 7) + 0.5f) / 8.0f - 0.5f) * 0.004f), (double)((((float)(seed >> 20 & 7) + 0.5f) / 8.0f - 0.5f) * 0.004f), (double)((((float)(seed >> 24 & 7) + 0.5f) / 8.0f - 0.5f) * 0.004f));
+        r1m_translate(&b->m, x, y + 0.375, z);
+        r1m_rotate(&b->m, 180.0f - yaw, 0, 1, 0);
+        r1m_rotate(&b->m, -pitch, 0, 0, 1);
+        if (tile != 0) {
+            r1b_push(b);
+            r1m_scale(&b->m, 0.75f, 0.75f, 0.75f);
+            r1m_translate(&b->m, -0.5, (double)(off - 8) / 16.0, 0.5);
+            r1m_rotate(&b->m, 90.0f, 0, 1, 0);
+            if (tile >> 4 == R1_CHEST) r1e_chest(b, R1_CHEST, 0, false, 0.0f);
+            else r1e_block(b, tile, sc->bright, NULL);
+            r1b_pop(b);
+        }
+        r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
+        r1b_texture(b, "entity/minecart", 64.0f, 32.0f);
+        r1e_pose(&p, "minecart");
+        if (r1e_part(&p, "sideModels5") >= 0) p.at[r1e_part(&p, "sideModels5")][1] = 4.1f;
+        r1e_draw(b, &p, R1Y_NONE);
+        break;
+    }
+    case 50: {
+        float left = (float)(80 - e->s.ticks_existed) - t + 1.0f;
+
+        r1m_translate(&b->m, x, y + 0.5, z);
+        if (left < 10.0f) {
+            float g = r1_clampf(1.0f - left / 10.0f, 0.0f, 1.0f);
+
+            g *= g;
+            g *= g;
+            r1m_scale(&b->m, 1.0f + g * 0.3f, 1.0f + g * 0.3f, 1.0f + g * 0.3f);
+        }
+        r1m_translate(&b->m, -0.5, -0.5, 0.5);
+        r1m_rotate(&b->m, 90.0f, 0, 1, 0);
+        r1e_block(b, 46 << 4, sc->bright, NULL);
+        if ((80 - e->s.ticks_existed) / 5 % 2 == 0) r1e_flash(b);
+        break;
+    }
+    case 51:
+        r1m_translate(&b->m, x, y, z);
+        r1b_texture(b, "entity/endercrystal/endercrystal", 128.0f, 64.0f);
+        r1m_scale(&b->m, 2.0f, 2.0f, 2.0f);
+        r1m_translate(&b->m, 0.0, -0.5, 0.0);
+        r1e_pose(&p, "ender_crystal");
+        {
+            /* ModelEnderCrystal.render: two frames and the cube turn inside each other */
+            float spin = ((float)e->s.ticks_existed + t) * 3.0f, bob = r1_sin(((float)e->s.ticks_existed + t) * 0.2f) / 2.0f + 0.5f;
+            int glass = r1e_part(&p, "glass"), cube = r1e_part(&p, "cube"), base = r1e_part(&p, "base");
+
+            if (base >= 0) r1e_draw_part(b, &p, base);
+            r1m_rotate(&b->m, spin, 0, 1, 0);
+            r1m_translate(&b->m, 0.0, 0.8 + (double)((bob * bob + bob) * 0.2f), 0.0);
+            r1m_rotate(&b->m, 60.0f, 0.7071f, 0.0f, 0.7071f);
+            if (glass >= 0) r1e_draw_part(b, &p, glass);
+            for (int i = 0; i < 2; i++) {
+                r1m_scale(&b->m, 0.875f, 0.875f, 0.875f);
+                r1m_rotate(&b->m, 60.0f, 0.7071f, 0.0f, 0.7071f);
+                r1m_rotate(&b->m, spin, 0, 1, 0);
+                if ((i == 0 ? glass : cube) >= 0) r1e_draw_part(b, &p, i == 0 ? glass : cube);
+            }
+        }
+        break;
+    case 60: {
+        static const float n0[3] = {1, 0, 0}, n1[3] = {-1, 0, 0}, n2[3] = {0, 0, 1};
+        static const float a0[4][3] = {{-7, -2, -2}, {-7, -2, 2}, {-7, 2, 2}, {-7, 2, -2}}, a1[4][3] = {{-7, 2, -2}, {-7, 2, 2}, {-7, -2, 2}, {-7, -2, -2}};
+        static const float a2[4][3] = {{-8, -2, 0}, {8, -2, 0}, {8, 2, 0}, {-8, 2, 0}}, u0[4][2] = {{0, 5}, {5, 5}, {5, 10}, {0, 10}}, u2[4][2] = {{0, 0}, {16, 0}, {16, 5}, {0, 5}};
+
+        r1b_texture(b, "entity/arrow", 32.0f, 32.0f);
+        r1m_translate(&b->m, x, y, z);
+        r1m_rotate(&b->m, yaw - 90.0f, 0, 1, 0);
+        r1m_rotate(&b->m, pitch, 0, 0, 1);
+        r1m_rotate(&b->m, 45.0f, 1, 0, 0);
+        r1m_scale(&b->m, 0.05625f, 0.05625f, 0.05625f);
+        r1m_translate(&b->m, -4.0, 0.0, 0.0);
+        r1b_face(b, a0, u0, n0);
+        r1b_face(b, a1, u0, n1);
+        for (int i = 0; i < 4; i++) { r1m_rotate(&b->m, 90.0f, 1, 0, 0); r1b_face(b, a2, u2, n2); }
+        break;
+    }
+    case 63: case 64: case 66: case 90:
+        r1m_translate(&b->m, x, y, z);
+        if (type == 90) { r1b_texture(b, "particle/particles", 128.0f, 128.0f); r1e_billboard(b, sc, 0.5f, 8, 16, 16, 24); }
+        else if (type == 66) {
+            r1b_texture(b, e->meta[10] == 1 ? "entity/wither/wither_invulnerable" : "entity/wither/wither", 64.0f, 64.0f);
+            r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
+            r1e_pose(&p, "wither_skull");
+            for (int i = 0; i < p.sk->nparts; i++) { p.rot[i][0] = r1_rad(pitch); p.rot[i][1] = r1_rad(r1_lerp_angle(e->s.prev_yaw, e->s.yaw, t)); }
+            b->st.cull = false;
+            r1e_draw(b, &p, R1Y_NONE);
+        } else { r1b_texture(b, "items/fireball", 1.0f, 1.0f); r1e_billboard(b, sc, type == 63 ? 2.0f : 0.5f, 0, 0, 1, 1); }
+        break;
+    case 61: item = 332; break;
+    case 62: item = 344; break;
+    case 65: item = 368; break;
+    case 72: item = 381; break;
+    case 73: item = 373; break;
+    case 75: item = 384; break;
+    case 76: item = 401; break;
+    case 70: {
+        int st = (e->s.data & 0xFFF) << 4 | (e->s.data >> 12 & 15);
+        uint32_t tint;
+
+        if (r1_block(st)->render != 3) break;
+        r1m_translate(&b->m, x - 0.5, y, z - 0.5);
+        b->lighting = false;
+        tint = r1e_falling_tint(sc->view, st, (int)floor(x + sc->cam[0]), (int)floor(y + sc->cam[1]), (int)floor(z + sc->cam[2]));
+        r1e_block(b, st, 1.0f, &tint);
+        b->lighting = true;
+        break;
+    }
+    case 71: {
+        int side = e->s.data & 3;         /* EnumFacing.getHorizontal: south, west, north, east */
+        const Model *frame = model_get(b->mesher, "block/item_frame_normal", 0);
+        static R188Model baked;
+        static const Model *of;
+
+        if (frame == NULL) frame = model_get(b->mesher, "block/item_frame", 0);
+        if (frame == NULL) { done = false; break; }
+        if (of != frame) { memset(&baked, 0, sizeof(baked)); r1_bake_model(b->mesher, frame, 0, 0, false, &baked); of = frame; }
+        /* the middle of the block it is in, whatever its own position says */
+        r1m_translate(&b->m, floor(x + sc->cam[0]) + 0.5 - sc->cam[0], floor(y + sc->cam[1]) + 0.5 - sc->cam[1], floor(z + sc->cam[2]) + 0.5 - sc->cam[2]);
+        r1m_rotate(&b->m, 180.0f - (float)(side * 90), 0, 1, 0);
+        r1b_push(b);
+        r1m_translate(&b->m, -0.5, -0.5, -0.5);
+        for (int i = 0; i < baked.n; i++) {
+            const R188Quad *q = &baked.q[i];
+            const float n[3] = {(float)DV[q->face][0], (float)DV[q->face][1], (float)DV[q->face][2]};
+            float c[4][3];
+
+            for (int k = 0; k < 4; k++) for (int a = 0; a < 3; a++) c[k][a] = (float)q->p[k][a];
+            b->texs = b->mesher->sprites[q->sprite];
+            b->tex = &b->texs;
+            b->tw = b->th = 16.0f;
+            r1b_face(b, c, q->uv, n);
+        }
+        r1b_pop(b);
+        if (e->gear[0].id >= 0) {
+            r1m_translate(&b->m, 0.0, 0.0, 0.4375);
+            r1m_rotate(&b->m, (float)(e->meta[9] % 8) * 360.0f / 8.0f, 0, 0, 1);
+            r1m_scale(&b->m, 0.5f, 0.5f, 0.5f);
+            if (!r1i_gui3d(b->mesher, &e->gear[0]) || e->gear[0].id == 397) r1m_rotate(&b->m, 180.0f, 0, 1, 0);
+            r1b_lights(b, &b->m);        /* the lights turn with the item */
+            r1i_draw(b, &e->gear[0], R1D_FIXED, NULL);
+            r1b_lights(b, &R1MTX_IDENT);
+        }
+        break;
+    }
+    case 77:
+        r1m_translate(&b->m, x, y, z);
+        r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
+        r1b_texture(b, "entity/lead_knot", 32.0f, 32.0f);
+        r1e_pose(&p, "leash_knot");
+        r1e_draw(b, &p, R1Y_NONE);
+        break;
+    default: done = false; break;
+    }
+    if (item != 0) {
+        R1Stack s = {.id = item, .count = 1, .damage = type == 73 ? e->s.data : 0};
+
+        r1m_translate(&b->m, x, y, z);
+        r1m_scale(&b->m, 0.5f, 0.5f, 0.5f);
+        r1m_rotate(&b->m, -sc->view_yaw, 0, 1, 0);
+        r1m_rotate(&b->m, sc->view_pitch, 1, 0, 0);
+        s.glint = r1i_foil(s.id, s.damage);
+        r1i_draw(b, &s, R1D_GROUND, NULL);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+    r1b_pop(b);
+    b->st.cull = true;
+    return done;
+}
+
+/* RenderManager.doRenderEntity with the shadow, the fire and the name. tags: the name tags wait for the solid pass */
+static void r1e_entity(R1Batch *b, R1Scene *sc, const R1Ent *e)
+{
+    static const R1Mob player = {0, "player", "player", "entity/steve", 0.5f, 1.0f}, stand = {78, "armor_stand", "stand", "entity/armorstand/wood", 0.0f, 1.0f};
+    const R1Mob *mob = e->s.kind == MC188_ENTITY_PLAYER ? &player : e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 78 ? &stand : NULL;
+    double t = (double)sc->partial, x = e->s.prev_x + (e->s.x - e->s.prev_x) * t - sc->cam[0], y = e->s.prev_y + (e->s.y - e->s.prev_y) * t - sc->cam[1];
+    double z = e->s.prev_z + (e->s.z - e->s.prev_z) * t - sc->cam[2], dist = x * x + y * y + z * z;
+    int sky, blk;
+    float shadow = 0.0f, opaque = 1.0f;
+
+    if (e->s.kind == MC188_ENTITY_LIGHTNING) return;
+    if (e->s.kind == MC188_ENTITY_MOB) for (size_t i = 0; i < sizeof(R1_MOBS) / sizeof(R1_MOBS[0]); i++) if (R1_MOBS[i].type == e->s.type) mob = &R1_MOBS[i];
+    r1_light_at(sc->view, (int)floor(x + sc->cam[0]), (int)floor(y + sc->cam[1] + (double)(e->s.height * 0.85f)), (int)floor(z + sc->cam[2]), &sky, &blk);
+    if (e->s.burning) sky = blk = 15;
+    r1b_light(b, sky, blk);
+    sc->bright = r1_brightness(sc->view, x + sc->cam[0], y + sc->cam[1] + (double)(e->s.height * 0.85f), z + sc->cam[2], 0, 0);
+    r1b_color(b, 1, 1, 1, 1);
+    b->overlay = 0;
+    b->st = (R1Cmd){.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .lit = true, .cull = true, .cutoff = 0.1f};
+    r1b_lights(b, &R1MTX_IDENT);
+    if (mob != NULL) {
+        r1e_living(b, sc, e, mob, x, y, z);
+        shadow = mob->shadow;
+        if (mob->type == 55 || mob->type == 62) shadow = 0.25f * (float)(e->meta[16] > 0 ? e->meta[16] : 1);
+    } else if (!r1e_object(b, sc, e, x, y, z)) {
+        float w = e->s.width / 2.0f;
+
+        b->tex = NULL;
+        r1b_color(b, 0.7f, 0.7f, 0.7f, 1);
+        r1b_push(b);
+        r1m_translate(&b->m, x, y, z);
+        r1m_scale(&b->m, w * 2.0f, e->s.height, w * 2.0f);
+        r1b_box(b, 0, 0, -8, 0, -8, 16, 16, 16, 0.0f, false);
+        r1b_pop(b);
+        r1b_color(b, 1, 1, 1, 1);
+        sc->boxes++;
+    } else if (e->s.kind == MC188_ENTITY_XP_ORB || (e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 2)) { shadow = 0.15f; opaque = 0.75f; }
+    else if (e->s.kind == MC188_ENTITY_OBJECT && (e->s.type == 1 || e->s.type == 10 || e->s.type == 50 || e->s.type == 70)) shadow = 0.5f;
+    if (!e->s.invisible && shadow > 0.0f) r1e_shadow(b, sc, x, y, z, shadow, opaque);
+    b->st = (R1Cmd){.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .lit = true, .cull = false, .cutoff = 0.1f};
+    if (e->s.burning) r1e_fire(b, sc, x, y, z, e->s.width, e->s.height);
+    if (e->tagged && e->name[0] != '\0' && !e->s.invisible && e->s.rider_id < 0) {
+        double far = e->s.sneaking ? 32.0 : 64.0;
+
+        if (dist < far * far) r1e_label(b, sc, e->name, x, y + (double)e->s.height, z, e->s.sneaking);
+    }
+}
+
+/* The local player's view of the hand, ItemRenderer.renderItemInFirstPerson */
+typedef struct {
+    R1Stack item;            /* itemToRender */
+    float equip, prev_equip; /* equippedProgress */
+    float swing;             /* getSwingProgress(partial) */
+    float yaw, pitch;        /* interpolated */
+    float arm_yaw, arm_pitch;/* renderArmYaw, renderArmPitch, interpolated */
+    int use_count, use_max;  /* getItemInUseCount, getMaxItemUseDuration */
+    char skin[64];
+    bool slim, invisible;
+    int sky, blk;
+} R1Hand;
+
+static void r1_hand(R1Batch *b, const R1Hand *h, float t)
+{
+    const float pi = (float)M_PI;
+    float equip = 1.0f - r1_lerp(h->prev_equip, h->equip, t), swing = h->swing, root = r1_sin(sqrtf(swing) * pi), square = r1_sin(swing * swing * pi);
+    const R188Item *it = h->item.id < 0 ? NULL : r1i_item(h->item.id);
+    const char *instead = NULL;
+    R1Mtx lights = b->m;
+
+    /* func_178101_a */
+    r1m_rotate(&lights, h->pitch, 1, 0, 0);
+    r1m_rotate(&lights, h->yaw, 0, 1, 0);
+    r1b_lights(b, &lights);
+    r1b_light(b, h->sky, h->blk);
+    r1b_color(b, 1, 1, 1, 1);
+    b->st = (R1Cmd){.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_HAND, .lit = true, .cutoff = 0.1f, .cull = true};
+    r1b_push(b);
+    r1m_rotate(&b->m, (h->pitch - h->arm_pitch) * 0.1f, 1, 0, 0);
+    r1m_rotate(&b->m, (h->yaw - h->arm_yaw) * 0.1f, 0, 1, 0);
+    if (it == NULL) {
+        /* func_178095_a: the bare arm */
+        R1Pose p;
+        R1Anim a = {0};
+        int arm, sleeve;
+
+        if (h->invisible) { r1b_pop(b); return; }
+        r1m_translate(&b->m, (double)(-0.3f * root), (double)(0.4f * r1_sin(sqrtf(swing) * pi * 2.0f)), (double)(-0.4f * r1_sin(swing * pi)));
+        r1m_translate(&b->m, 0.64000005, -0.6, -0.71999997);
+        r1m_translate(&b->m, 0.0, (double)(equip * -0.6f), 0.0);
+        r1m_rotate(&b->m, 45.0f, 0, 1, 0);
+        r1m_rotate(&b->m, root * 70.0f, 0, 1, 0);
+        r1m_rotate(&b->m, square * -20.0f, 0, 0, 1);
+        r1m_translate(&b->m, -1.0, 3.6, 3.5);
+        r1m_rotate(&b->m, 120.0f, 0, 0, 1);
+        r1m_rotate(&b->m, 200.0f, 1, 0, 0);
+        r1m_rotate(&b->m, -135.0f, 0, 1, 0);
+        r1m_translate(&b->m, 5.6, 0.0, 0.0);
+        b->st.cull = false;
+        r1b_texture(b, h->skin[0] != '\0' ? h->skin : "entity/steve", 64.0f, 64.0f);
+        r1e_pose(&p, h->slim ? "player_slim" : "player");
+        r1e_biped(&p, &a);
+        arm = r1e_part(&p, "bipedRightArm");
+        sleeve = r1e_part(&p, "bipedRightArmwear");
+        if (arm >= 0) r1e_draw_part(b, &p, arm);
+        if (sleeve >= 0) r1e_draw_part(b, &p, sleeve);
+        r1b_pop(b);
+        return;
+    }
+    if (h->use_count > 0) {
+        if (it->use == R188_USE_EAT || it->use == R188_USE_DRINK) {
+            /* func_178104_a */
+            float left = (float)h->use_count - t + 1.0f, part = left / (float)(h->use_max > 0 ? h->use_max : 32), bob = part >= 0.8f ? 0.0f : fabsf(r1_cos(left / 4.0f * pi) * 0.1f), in = 1.0f - (float)pow((double)part, 27.0);
+
+            r1m_translate(&b->m, 0.0, (double)bob, 0.0);
+            r1m_translate(&b->m, (double)(in * 0.6f), (double)(in * -0.5f), 0.0);
+            r1m_rotate(&b->m, in * 90.0f, 0, 1, 0);
+            r1m_rotate(&b->m, in * 10.0f, 1, 0, 0);
+            r1m_rotate(&b->m, in * 30.0f, 0, 0, 1);
+        }
+        swing = root = square = 0.0f;
+    } else r1m_translate(&b->m, (double)(-0.4f * root), (double)(0.2f * r1_sin(sqrtf(swing) * pi * 2.0f)), (double)(-0.2f * r1_sin(swing * pi)));
+    /* transformFirstPersonItem */
+    r1m_translate(&b->m, 0.56, -0.52, -0.71999997);
+    r1m_translate(&b->m, 0.0, (double)(equip * -0.6f), 0.0);
+    r1m_rotate(&b->m, 45.0f, 0, 1, 0);
+    r1m_rotate(&b->m, square * -20.0f, 0, 1, 0);
+    r1m_rotate(&b->m, root * -20.0f, 0, 0, 1);
+    r1m_rotate(&b->m, root * -80.0f, 1, 0, 0);
+    r1m_scale(&b->m, 0.4f, 0.4f, 0.4f);
+    if (h->use_count > 0 && it->use == R188_USE_BLOCK) {
+        r1m_translate(&b->m, -0.5, 0.2, 0.0);
+        r1m_rotate(&b->m, 30.0f, 0, 1, 0);
+        r1m_rotate(&b->m, -80.0f, 1, 0, 0);
+        r1m_rotate(&b->m, 60.0f, 0, 1, 0);
+    } else if (h->use_count > 0 && it->use == R188_USE_BOW) {
+        /* func_178098_a */
+        float held = (float)h->use_max - ((float)h->use_count - t + 1.0f), pull = held / 20.0f;
+
+        r1m_rotate(&b->m, -18.0f, 0, 0, 1);
+        r1m_rotate(&b->m, -12.0f, 0, 1, 0);
+        r1m_rotate(&b->m, -8.0f, 1, 0, 0);
+        r1m_translate(&b->m, -0.9, 0.2, 0.0);
+        pull = fminf((pull * pull + pull * 2.0f) / 3.0f, 1.0f);
+        if (pull > 0.1f) r1m_translate(&b->m, 0.0, (double)(r1_sin((held - 0.1f) * 1.3f) * (pull - 0.1f) * 0.01f), 0.0);
+        r1m_translate(&b->m, 0.0, 0.0, (double)(pull * 0.1f));
+        r1m_scale(&b->m, 1.0f, 1.0f, 1.0f + pull * 0.2f);
+        /* RenderItem.renderItemModelForEntity */
+        instead = h->use_max - h->use_count >= 18 ? "bow_pulling_2" : h->use_max - h->use_count > 13 ? "bow_pulling_1" : h->use_max - h->use_count > 0 ? "bow_pulling_0" : NULL;
+    }
+    if (r1i_gui3d(b->mesher, &h->item)) {
+        const R188Block *k = it->block >= 0 ? &R188_BLOCKS[it->block & 255] : NULL;
+
+        r1m_scale(&b->m, 2.0f, 2.0f, 2.0f);
+        if (k != NULL && k->layer == HM_TRANSLUCENT) b->st.depth = R1Z_TEST;
+    }
+    b->st.blend = R1P_BLEND;
+    r1i_draw(b, &h->item, R1D_FIRST, instead);
+    r1b_pop(b);
+}
+
+/* ---- what the 1.8.8 client keeps besides the world ----
+ * Chat, tab list, scoreboard, titles and signs reach the application only as packets: they are decoded here
+ * with the LOW readers. The animations of the local player are the library's (mc188_player_view). */
+
+enum { R1_CHAT_LINES = 100, R1_TAB_MAX = 400, R1_SCORES = 512, R1_TEAMS = 256, R1_MEMBERS = 2048, R1_OBJECTIVES = 32, R1_SIGNS = 1024, R1_LIDS = 64 };
+
+typedef struct { McUuid id; char name[24], display[160]; int mode, ping; char skin[64], cape[64]; bool slim; char *textures; } R1Tab;
+typedef struct { char owner[44], objective[20]; int value; } R1Score;
+typedef struct { char name[20], prefix[40], suffix[40], tag[36]; int color; bool used; } R1Team;
+typedef struct { char name[20], title[68]; bool hearts; } R1Objective;
+typedef struct { int x, y, z; char text[4][200]; } R1Sign;
+typedef struct { int x, y, z, open; float lid, prev; } R1Lid;
+typedef struct { float min[3], size; float pos[3], prev[3], motion[3]; int age, life, kind, tex, sprite; float u, v, scale, gravity; uint8_t rgb[3]; bool ground; } R1Dust;
+
+typedef struct {
+    HMesher *m;
+    R188Mesher *r;
+    int ticks;                       /* GuiIngame.updateCounter */
+    /* the player */
+    int32_t id;
+    char user[24];
+    bool flat_world, dead, spectator;
+    double pos[3], prev[3];
+    float walked, prev_walked, cam_yaw, prev_cam_yaw, cam_pitch, prev_cam_pitch;
+    float arm_yaw, prev_arm_yaw, arm_pitch, prev_arm_pitch, swing, prev_swing, fov, prev_fov, equip, prev_equip, portal, prev_portal;
+    int hurt_time, hurt_resistant, death_time, use_count, use_max, flags;
+    R1Stack hand_view;               /* ItemRenderer.itemToRender; without its tag */
+    Mc188Effect effect[MC188_EFFECT_IDS + 1]; /* by id, which is 0 without */
+    uint8_t effects[MC188_EFFECT_IDS]; /* their ids, as the inventory lists them */
+    int neffect;
+    Mc188MountState mount;
+    int bed;                         /* BlockBed.FACING of the bed the player is in */
+    /* BossStatus, and EntityRenderer.bossColorModifier */
+    char boss_name[300];
+    float boss_health, boss_tint, prev_boss_tint;
+    int boss_time;                   /* frames left, as vanilla counts them */
+    bool boss_tints;
+    /* the environment */
+    float fog1, prev_fog1, flicker, flicker_dx;
+    int flash, rain_ticks;
+    uint64_t random;
+    /* GuiIngame */
+    int health_seen, health_old, health_flash;
+    int64_t health_ms;
+    int highlight;
+    int32_t highlight_id, highlight_damage;
+    uint64_t highlight_tag;
+    char highlight_name[200];
+    char action[400];
+    int action_ticks;
+    char title[400], subtitle[400];
+    int title_ticks, title_in, title_stay, title_out;
+    struct { char text[400]; int tick; } chat[R1_CHAT_LINES];
+    int nchat, chat_scroll;
+    char header[800], footer[800];
+    R1Tab *tab;
+    int ntab;
+    R1Score score[R1_SCORES];
+    int nscore;
+    R1Team team[R1_TEAMS];
+    struct { char name[44]; int16_t team; } member[R1_MEMBERS];
+    int nmember;
+    R1Objective objective[R1_OBJECTIVES];
+    int nobjective;
+    char display[20][20];            /* the objective of every display slot */
+    R1Sign *sign;
+    int nsign;
+    bool sign_open;          /* GuiEditSign writes the one at sign_at: S33 does not */
+    int sign_at[3];
+    R1Lid lid[R1_LIDS];
+    int nlid;
+    struct { int32_t who, x, y, z, stage, tick; } crack[16];
+    R1Dust *dust;
+    int ndust, capdust;
+} R1Client;
+
+static void r1c_string(McReader *rd, char *out, size_t cap)
+{
+    McBytes s = {0};
+
+    out[0] = '\0';
+    if (mc_reader_string(rd, &s)) snprintf(out, cap, "%.*s", (int)s.size, (const char *)s.data);
+}
+
+static void r1c_chat_component(R1Client *c, McReader *rd, char *out, size_t cap)
+{
+    McBytes s = {0};
+
+    out[0] = '\0';
+    if (mc_reader_string(rd, &s)) r1_chat_text(c->m, (const char *)s.data, s.size, out, cap);
+}
+
+/* GuiNewChat.setChatLine: split at 320 pixels, the newest first */
+static void r1c_print(R1Client *c, const char *text)
+{
+    char format[16] = "", line[400];
+
+    r1t_init(c->m);
+    while (*text != '\0') {
+        size_t n = r1t_fit(text, 320);
+
+        if (n == 0U && *text != '\n') n = 1;
+        snprintf(line, sizeof(line), "%s%.*s", format, (int)n, text);
+        r1t_format(line, strlen(line), format);
+        memmove(&c->chat[1], &c->chat[0], sizeof(c->chat[0]) * (R1_CHAT_LINES - 1));
+        snprintf(c->chat[0].text, sizeof(c->chat[0].text), "%s", line);
+        c->chat[0].tick = c->ticks;
+        if (c->nchat < R1_CHAT_LINES) c->nchat++;
+        text += n;
+        if (*text == ' ' || *text == '\n') text++;
+    }
+}
+
+static R1Tab *r1c_tab(R1Client *c, const McUuid *id, bool add)
+{
+    for (int i = 0; i < c->ntab; i++) if (memcmp(&c->tab[i].id, id, sizeof(*id)) == 0) return &c->tab[i];
+    if (!add || c->ntab >= R1_TAB_MAX) return NULL;
+    if (c->tab == NULL) c->tab = calloc(R1_TAB_MAX, sizeof(*c->tab));
+    if (c->tab == NULL) return NULL;
+    memset(&c->tab[c->ntab], 0, sizeof(c->tab[0]));
+    c->tab[c->ntab].id = *id;
+    return &c->tab[c->ntab++];
+}
+
+static const R1Tab *r1c_tab_by_name(const R1Client *c, const char *name)
+{
+    for (int i = 0; i < c->ntab; i++) if (strcmp(c->tab[i].name, name) == 0) return &c->tab[i];
+    return NULL;
+}
+
+static const R1Team *r1c_team_of(const R1Client *c, const char *name)
+{
+    for (int i = 0; i < c->nmember; i++) if (strcmp(c->member[i].name, name) == 0) return &c->team[c->member[i].team];
+    return NULL;
+}
+
+/* ScorePlayerTeam.formatPlayerName */
+static void r1c_team_name(const R1Client *c, const char *name, char *out, size_t cap)
+{
+    const R1Team *t = r1c_team_of(c, name);
+
+    if (t == NULL) snprintf(out, cap, "%s", name);
+    else snprintf(out, cap, "%s%s%s", t->prefix, name, t->suffix);
+}
+
+static void r1c_player_list(R1Client *c, McReader *rd)
+{
+    int32_t action, count;
+
+    if (!mc_reader_varint(rd, &action) || !mc_reader_varint(rd, &count)) return;
+    for (int32_t i = 0; i < count; i++) {
+        McUuid id;
+        R1Tab *t;
+        bool flag = false;
+
+        if (!mc_reader_uuid(rd, &id)) return;
+        t = r1c_tab(c, &id, action == 0);
+        if (action == 0) {
+            char name[24] = "", key[64];
+            int32_t props = 0, mode = 0, ping = 0;
+            McBytes value, sign;
+
+            r1c_string(rd, name, sizeof(name));
+            if (!mc_reader_varint(rd, &props)) return;
+            for (int32_t k = 0; k < props; k++) {
+                r1c_string(rd, key, sizeof(key));
+                if (!mc_reader_string(rd, &value) || !mc_reader_bool(rd, &flag)) return;
+                if (flag && !mc_reader_string(rd, &sign)) return;
+                if (t != NULL && strcmp(key, "textures") == 0) {
+                    free(t->textures);
+                    t->textures = calloc(value.size + 1U, 1);
+                    if (t->textures != NULL) memcpy(t->textures, value.data, value.size);
+                }
+            }
+            if (!mc_reader_varint(rd, &mode) || !mc_reader_varint(rd, &ping) || !mc_reader_bool(rd, &flag)) return;
+            if (t != NULL) { snprintf(t->name, sizeof(t->name), "%s", name); t->mode = mode; t->ping = ping; t->display[0] = '\0'; }
+            if (flag) { char text[160]; r1c_chat_component(c, rd, text, sizeof(text)); if (t != NULL) memcpy(t->display, text, sizeof(text)); }
+            if (t != NULL && t->skin[0] == '\0') {
+                /* DefaultPlayerSkin: UUID.hashCode picks Steve or Alex */
+                const uint8_t *b = (const uint8_t *)&id;
+                uint8_t h = 0;
+
+                for (int k = 3; k < 16; k += 4) h ^= b[k];
+                t->slim = (h & 1) != 0;
+                snprintf(t->skin, sizeof(t->skin), "%s", t->slim ? "entity/alex" : "entity/steve");
+            }
+        } else if (action == 1 || action == 2) {
+            int32_t v;
+
+            if (!mc_reader_varint(rd, &v)) return;
+            if (t != NULL) { if (action == 1) t->mode = v; else t->ping = v; }
+        } else if (action == 3) {
+            char text[160] = "";
+
+            if (!mc_reader_bool(rd, &flag)) return;
+            if (flag) r1c_chat_component(c, rd, text, sizeof(text));
+            if (t != NULL) memcpy(t->display, text, sizeof(text));
+        } else if (action == 4 && t != NULL) {
+            free(t->textures);
+            *t = c->tab[--c->ntab];
+        }
+    }
+}
+
+static void r1c_leave(R1Client *c, const char *name)
+{
+    for (int i = 0; i < c->nmember; i++) if (strcmp(c->member[i].name, name) == 0) { c->member[i] = c->member[--c->nmember]; i--; }
+}
+
+static void r1c_teams(R1Client *c, McReader *rd)
+{
+    char name[20];
+    int8_t mode = 0;
+    int at = -1, spare = -1;
+
+    r1c_string(rd, name, sizeof(name));
+    if (!mc_reader_i8(rd, &mode)) return;
+    for (int i = 0; i < R1_TEAMS; i++) {
+        if (c->team[i].used && strcmp(c->team[i].name, name) == 0) at = i;
+        if (!c->team[i].used && spare < 0) spare = i;
+    }
+    if (at < 0) {
+        if (mode != 0 || spare < 0) return;
+        at = spare;
+        memset(&c->team[at], 0, sizeof(c->team[at]));
+        snprintf(c->team[at].name, sizeof(c->team[at].name), "%s", name);
+        c->team[at].used = true;
+    }
+    if (mode == 1) {
+        c->team[at].used = false;
+        for (int i = 0; i < c->nmember; i++) if (c->member[i].team == at) { c->member[i] = c->member[--c->nmember]; i--; }
+        return;
+    }
+    if (mode == 0 || mode == 2) {
+        char title[68];
+        int8_t flags = 0, color = 0;
+
+        r1c_string(rd, title, sizeof(title));
+        r1c_string(rd, c->team[at].prefix, sizeof(c->team[at].prefix));
+        r1c_string(rd, c->team[at].suffix, sizeof(c->team[at].suffix));
+        if (!mc_reader_i8(rd, &flags)) return;
+        r1c_string(rd, c->team[at].tag, sizeof(c->team[at].tag));
+        if (!mc_reader_i8(rd, &color)) return;
+        c->team[at].color = color;
+    }
+    if (mode == 0 || mode == 3 || mode == 4) {
+        int32_t n = 0;
+
+        if (!mc_reader_varint(rd, &n)) return;
+        for (int32_t i = 0; i < n; i++) {
+            char who[44];
+
+            r1c_string(rd, who, sizeof(who));
+            if (who[0] == '\0') return;
+            r1c_leave(c, who);
+            if (mode != 4 && c->nmember < R1_MEMBERS) { snprintf(c->member[c->nmember].name, sizeof(c->member[0].name), "%s", who); c->member[c->nmember++].team = (int16_t)at; }
+        }
+    }
+}
+
+static void r1c_dig_effect(R1Client *c, const R188View *v, int x, int y, int z, int state);
+
+/* One clientbound PLAY packet. The payload lives only during the call. */
+/* what TileEntitySign.signText is here, NULL without memory */
+static R1Sign *r1c_sign(R1Client *c, int x, int y, int z)
+{
+    R1Sign *s = NULL;
+
+    for (int i = 0; i < c->nsign; i++) if (c->sign[i].x == x && c->sign[i].y == y && c->sign[i].z == z) return &c->sign[i];
+    if (c->sign == NULL) c->sign = calloc(R1_SIGNS, sizeof(*c->sign));
+    if (c->sign == NULL) return NULL;
+    s = &c->sign[c->nsign < R1_SIGNS ? c->nsign++ : (int)((uint32_t)x % R1_SIGNS)];
+    *s = (R1Sign){.x = x, .y = y, .z = z};
+    return s;
+}
+
+static void r1c_packet(R1Client *c, const R188View *view, int id, const uint8_t *data, size_t size)
+{
+    McReader rd;
+    char text[1200];
+    int32_t a = 0, v = 0;
+    int8_t k = 0;
+
+    mc_reader_init(&rd, data, size);
+    switch (id) {
+    case 0x01: {
+        uint8_t u = 0;
+        char kind[40];
+
+        (void)mc_reader_i32(&rd, &c->id); (void)mc_reader_u8(&rd, &u); (void)mc_reader_i8(&rd, &k); (void)mc_reader_u8(&rd, &u); (void)mc_reader_u8(&rd, &u);
+        r1c_string(&rd, kind, sizeof(kind));
+        c->flat_world = strcmp(kind, "flat") == 0;
+        for (int i = 0; i < c->ntab; i++) free(c->tab[i].textures);
+        c->ntab = c->nscore = c->nmember = c->nobjective = c->nsign = c->nlid = 0;
+        memset(c->team, 0, sizeof(c->team));
+        memset(c->display, 0, sizeof(c->display));
+        break;
+    }
+    case 0x07: c->nsign = c->nlid = 0; break;
+    case 0x02:
+        r1c_chat_component(c, &rd, text, sizeof(text));
+        (void)mc_reader_i8(&rd, &k);
+        if (k == 2) { snprintf(c->action, sizeof(c->action), "%s", text); c->action_ticks = 60; }
+        else r1c_print(c, text);
+        break;
+    case 0x24: {
+        McPosition p;
+        uint8_t act = 0, param = 0;
+
+        if (!mc_reader_position(&rd, MC188_PROTOCOL, &p) || !mc_reader_u8(&rd, &act) || !mc_reader_u8(&rd, &param) || !mc_reader_varint(&rd, &a)) break;
+        if ((a != R1_CHEST && a != R1_TRAPPED_CHEST && a != R1_ENDER_CHEST) || act != 1) break;
+        for (int i = 0; i <= c->nlid && i < R1_LIDS; i++) {
+            if (i == c->nlid) { c->lid[i] = (R1Lid){p.x, p.y, p.z, 0, 0.0f, 0.0f}; c->nlid++; }
+            if (c->lid[i].x == p.x && c->lid[i].y == p.y && c->lid[i].z == p.z) { c->lid[i].open = param; break; }
+        }
+        break;
+    }
+    case 0x25: {
+        McPosition p;
+        int slot = -1;
+
+        if (!mc_reader_varint(&rd, &a) || !mc_reader_position(&rd, MC188_PROTOCOL, &p) || !mc_reader_i8(&rd, &k)) break;
+        for (int i = 0; i < 16; i++) if (c->crack[i].tick > 0 && c->crack[i].who == a) slot = i;
+        if (k < 0 || k > 9) { if (slot >= 0) c->crack[slot].tick = 0; break; }
+        for (int i = 0; i < 16 && slot < 0; i++) if (c->crack[i].tick <= 0) slot = i;
+        if (slot < 0) slot = 0;
+        c->crack[slot].who = a; c->crack[slot].x = p.x; c->crack[slot].y = p.y; c->crack[slot].z = p.z; c->crack[slot].stage = k; c->crack[slot].tick = 400;
+        break;
+    }
+    case 0x28: {
+        McPosition p;
+
+        if (mc_reader_i32(&rd, &a) && mc_reader_position(&rd, MC188_PROTOCOL, &p) && mc_reader_i32(&rd, &v) && a == 2001 && view != NULL)
+            r1c_dig_effect(c, view, p.x, p.y, p.z, (v & 4095) << 4 | (v >> 12 & 15));
+        break;
+    }
+    case 0x2C: {
+        if (mc_reader_varint(&rd, &a) && mc_reader_i8(&rd, &k) && k == 1) c->flash = 2;
+        break;
+    }
+    case 0x33: {
+        McPosition p;
+        R1Sign *s;
+
+        if (!mc_reader_position(&rd, MC188_PROTOCOL, &p)) break;
+        if (c->sign_open && p.x == c->sign_at[0] && p.y == c->sign_at[1] && p.z == c->sign_at[2]) break;
+        s = r1c_sign(c, p.x, p.y, p.z);
+        for (int i = 0; s != NULL && i < 4; i++) r1c_chat_component(c, &rd, s->text[i], sizeof(s->text[i]));
+        break;
+    }
+    case 0x36: {
+        McPosition p;
+
+        if (!mc_reader_position(&rd, MC188_PROTOCOL, &p)) break;
+        c->sign_open = true;
+        c->sign_at[0] = p.x; c->sign_at[1] = p.y; c->sign_at[2] = p.z;
+        break;
+    }
+    case 0x38: r1c_player_list(c, &rd); break;
+    case 0x3B: {
+        char name[20], title[68], kind[20];
+        int at = -1;
+
+        r1c_string(&rd, name, sizeof(name));
+        if (!mc_reader_i8(&rd, &k)) break;
+        for (int i = 0; i < c->nobjective; i++) if (strcmp(c->objective[i].name, name) == 0) at = i;
+        if (k == 1) {
+            if (at >= 0) c->objective[at] = c->objective[--c->nobjective];
+            for (int i = 0; i < c->nscore; i++) if (strcmp(c->score[i].objective, name) == 0) { c->score[i] = c->score[--c->nscore]; i--; }
+            for (int i = 0; i < 20; i++) if (strcmp(c->display[i], name) == 0) c->display[i][0] = '\0';
+            break;
+        }
+        r1c_string(&rd, title, sizeof(title));
+        r1c_string(&rd, kind, sizeof(kind));
+        if (at < 0) { if (c->nobjective >= R1_OBJECTIVES) break; at = c->nobjective++; }
+        snprintf(c->objective[at].name, sizeof(c->objective[at].name), "%s", name);
+        snprintf(c->objective[at].title, sizeof(c->objective[at].title), "%s", title);
+        c->objective[at].hearts = strcmp(kind, "hearts") == 0;
+        break;
+    }
+    case 0x3C: {
+        char who[44], name[20];
+        int at = -1;
+
+        r1c_string(&rd, who, sizeof(who));
+        if (!mc_reader_varint(&rd, &a)) break;
+        r1c_string(&rd, name, sizeof(name));
+        for (int i = 0; i < c->nscore; i++) {
+            if (strcmp(c->score[i].owner, who) != 0 || (name[0] != '\0' && strcmp(c->score[i].objective, name) != 0)) continue;
+            if (a == 1) { c->score[i] = c->score[--c->nscore]; i--; } else at = i;
+        }
+        if (a == 1 || !mc_reader_varint(&rd, &v)) break;
+        if (at < 0) { if (c->nscore >= R1_SCORES) break; at = c->nscore++; }
+        snprintf(c->score[at].owner, sizeof(c->score[at].owner), "%s", who);
+        snprintf(c->score[at].objective, sizeof(c->score[at].objective), "%s", name);
+        c->score[at].value = v;
+        break;
+    }
+    case 0x3D: if (mc_reader_i8(&rd, &k) && k >= 0 && k < 20) r1c_string(&rd, c->display[k], sizeof(c->display[k])); break;
+    case 0x3E: r1c_teams(c, &rd); break;
+    case 0x45:
+        if (!mc_reader_varint(&rd, &a)) break;
+        /* GuiIngame.displayTitle */
+        if (c->title_in == 0 && c->title_stay == 0 && c->title_out == 0) { c->title_in = 10; c->title_stay = 70; c->title_out = 20; }
+        if (a == 0) { r1c_chat_component(c, &rd, c->title, sizeof(c->title)); c->title_ticks = c->title_in + c->title_stay + c->title_out; }
+        else if (a == 1) r1c_chat_component(c, &rd, c->subtitle, sizeof(c->subtitle));
+        else if (a == 2) {
+            int32_t t[3] = {0, 0, 0};
+
+            for (int i = 0; i < 3; i++) (void)mc_reader_i32(&rd, &t[i]);
+            if (t[0] >= 0) c->title_in = t[0];
+            if (t[1] >= 0) c->title_stay = t[1];
+            if (t[2] >= 0) c->title_out = t[2];
+            if (c->title_ticks > 0) c->title_ticks = c->title_in + c->title_stay + c->title_out;
+        } else { c->title[0] = c->subtitle[0] = '\0'; c->title_ticks = 0; if (a == 4) { c->title_in = 10; c->title_stay = 70; c->title_out = 20; } }
+        break;
+    case 0x47: r1c_chat_component(c, &rd, c->header, sizeof(c->header)); r1c_chat_component(c, &rd, c->footer, sizeof(c->footer)); break;
+    default: break;
+    }
+}
+
+/* ---- particles of a broken block: EffectRenderer.addBlockDestroyEffects, EntityDiggingFX ---- */
+
+static float r1c_float(R1Client *c) { return (float)r1_random_next(&c->random, 24) / 16777216.0f; }
+
+static R1Dust *r1c_dust(R1Client *c)
+{
+    if (c->ndust == c->capdust) {
+        int cap = c->capdust == 0 ? 256 : c->capdust * 2;
+        R1Dust *g = cap > 8192 ? NULL : realloc(c->dust, (size_t)cap * sizeof(*g));
+
+        if (g == NULL) return NULL;
+        c->dust = g;
+        c->capdust = cap;
+    }
+    memset(&c->dust[c->ndust], 0, sizeof(c->dust[0]));
+    return &c->dust[c->ndust++];
+}
+
+/* BlockModelShapes.getTexture: the particle texture of a state */
+static int r1_particle_sprite(R188Mesher *r, int state)
+{
+    char file[80], variant[256], model[128];
+    const HJson *choice;
+    const Model *md;
+    const char *tex;
+    const R188Baked *bk;
+
+    if (r1_id(state) == 8 || r1_id(state) == 9) return r->water_still;
+    if (r1_id(state) == 10 || r1_id(state) == 11) return r->lava_still;
+    if (r188_model_location(r1_id(state), r1_block(state)->meta[state & 15], file, sizeof(file), variant, sizeof(variant))) {
+        choice = hjson_get(hjson_get(r1_blockstate(r, file), "variants"), variant);
+        if (choice != NULL && choice->type == HJ_ARR) choice = hjson_at(choice, 0);
+        snprintf(model, sizeof(model), "block/%s", strip_ns(hjson_str(hjson_get(choice, "model"), "")));
+        md = model_get(r->m, model, 0);
+        tex = md != NULL ? resolve_tex(md, model_tex(md, "particle")) : NULL;
+        if (tex != NULL) return (int)(get_sprite(r->m, tex) - r->m->sprites);
+    }
+    bk = r188_baked(r, r1_id(state), r1_block(state)->meta[state & 15]);
+    return bk != NULL && bk->nalt > 0 && bk->alt[0].n > 0 ? bk->alt[0].q[0].sprite : 0;
+}
+
+/* EntityFX(World, x, y, z, vx, vy, vz) with the colour and the scale of EntityDiggingFX */
+static void r1c_dig(R1Client *c, const R188View *v, double x, double y, double z, double vx, double vy, double vz, int state, float speed, float size)
+{
+    R1Dust *d = r1c_dust(c);
+    const R188Block *b = r1_block(state);
+    float f, n;
+    uint32_t tint = 0xFFFFFF;
+
+    if (d == NULL) return;
+    d->motion[0] = (float)vx + (r1c_float(c) * 2.0f - 1.0f) * 0.4f;
+    d->motion[1] = (float)vy + (r1c_float(c) * 2.0f - 1.0f) * 0.4f;
+    d->motion[2] = (float)vz + (r1c_float(c) * 2.0f - 1.0f) * 0.4f;
+    f = (r1c_float(c) + r1c_float(c) + 1.0f) * 0.15f;
+    n = sqrtf(d->motion[0] * d->motion[0] + d->motion[1] * d->motion[1] + d->motion[2] * d->motion[2]);
+    for (int i = 0; i < 3; i++) d->motion[i] = d->motion[i] / n * f * 0.4f;
+    d->motion[1] += 0.1f;
+    /* multiplyVelocity */
+    d->motion[0] *= speed;
+    d->motion[1] = (d->motion[1] - 0.1f) * speed + 0.1f;
+    d->motion[2] *= speed;
+    d->u = r1c_float(c) * 3.0f;
+    d->v = r1c_float(c) * 3.0f;
+    d->scale = (r1c_float(c) * 0.5f + 0.5f) * 2.0f / 2.0f * size;
+    d->life = (int)(4.0f / (r1c_float(c) * 0.9f + 0.1f));
+    d->gravity = 1.0f;       /* Block.blockParticleGravity */
+    d->sprite = r1_particle_sprite(c->r, state);
+    d->pos[0] = d->prev[0] = (float)x;
+    d->pos[1] = d->prev[1] = (float)y;
+    d->pos[2] = d->prev[2] = (float)z;
+    if (v != NULL && b->tint != 0 && r1_id(state) != R1_GRASS) tint = r1_colorizer(1, 0.5, 1.0);
+    for (int i = 0; i < 3; i++) d->rgb[i] = (uint8_t)((float)(tint >> (16 - 8 * i) & 255) * 0.6f);
+}
+
+static void r1c_dig_effect(R1Client *c, const R188View *v, int x, int y, int z, int state)
+{
+    if (r1_id(state) == 0) return;
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) for (int k = 0; k < 4; k++) {
+        double px = (double)x + ((double)i + 0.5) / 4.0, py = (double)y + ((double)j + 0.5) / 4.0, pz = (double)z + ((double)k + 0.5) / 4.0;
+
+        r1c_dig(c, v, px, py, pz, px - (double)x - 0.5, py - (double)y - 0.5, pz - (double)z - 0.5, state, 1.0f, 1.0f);
+    }
+}
+
+/* EntityFX.onUpdate; the collision is the cell the particle falls into */
+static void r1c_dust_tick(R1Client *c, const R188View *v)
+{
+    for (int i = 0; i < c->ndust; i++) {
+        R1Dust *d = &c->dust[i];
+
+        memcpy(d->prev, d->pos, sizeof(d->prev));
+        if (d->age++ >= d->life) { *d = c->dust[--c->ndust]; i--; continue; }
+        d->motion[1] -= 0.04f * d->gravity;
+        d->ground = false;
+        for (int a = 0; a < 3; a++) {
+            float to[3] = {d->pos[0], d->pos[1], d->pos[2]};
+
+            to[a] += d->motion[a];
+            if (r1_is(r188_state(v, (int)floorf(to[0]), (int)floorf(to[1]), (int)floorf(to[2])), R188_NORMAL_CUBE)) {
+                if (a == 1) d->ground = d->motion[1] < 0.0f;
+                d->motion[a] = 0.0f;
+            } else d->pos[a] = to[a];
+            d->motion[a] *= 0.98f;
+        }
+        if (d->ground) { d->motion[0] *= 0.7f; d->motion[2] *= 0.7f; }
+    }
+}
+
+/* EntityDiggingFX.renderParticle */
+static void r1c_dust_draw(R1Batch *b, const R1Client *c, const R1Scene *sc)
+{
+    float yaw = r1_rad(sc->view_yaw), pitch = r1_rad(sc->view_pitch);
+    float rx = r1_cos(yaw), rz = r1_sin(yaw), ux = -rz * r1_sin(pitch), uz = rx * r1_sin(pitch), uy = r1_cos(pitch);
+
+    b->st = (R1Cmd){.blend = R1P_BLEND, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .lit = true, .cutoff = 0.003921569f};
+    b->lighting = false;
+    b->overlay = 0;
+    for (int i = 0; i < c->ndust; i++) {
+        const R1Dust *d = &c->dust[i];
+        const Sprite *s = &b->mesher->sprites[d->sprite];
+        float at[3], h = 0.1f * d->scale, p[4][3], w = (float)s->w / 16.0f;
+        const float uv[4][2] = {{(d->u + 1.0f) * 4.0f * w, (d->v + 1.0f) * 4.0f * w}, {(d->u + 1.0f) * 4.0f * w, d->v * 4.0f * w}, {d->u * 4.0f * w, d->v * 4.0f * w}, {d->u * 4.0f * w, (d->v + 1.0f) * 4.0f * w}};
+        int sky, blk;
+
+        for (int a = 0; a < 3; a++) at[a] = (float)((double)r1_lerp(d->prev[a], d->pos[a], sc->partial) - sc->cam[a]);
+        for (int k = 0; k < 4; k++) {
+            float r = k < 2 ? -h : h, u = k == 0 || k == 3 ? -h : h;
+
+            p[k][0] = at[0] + rx * r + ux * u;
+            p[k][1] = at[1] + uy * u;
+            p[k][2] = at[2] + rz * r + uz * u;
+        }
+        r1_light_at(sc->view, (int)floorf(d->pos[0]), (int)floorf(d->pos[1]), (int)floorf(d->pos[2]), &sky, &blk);
+        r1b_light(b, sky, blk);
+        b->texs = *s;
+        b->tex = &b->texs;
+        b->tw = b->th = (float)s->w;
+        memcpy(b->rgba, d->rgb, 3);
+        b->rgba[3] = 255;
+        r1b_face(b, p, uv, NULL);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+/* ---- one tick of what the client keeps ---- */
+
+typedef struct {
+    const Mc188Player *player; /* NULL in a scene where nobody walks */
+    double from[3];          /* where the tick began: Entity.prevPos */
+    Mc188State s;
+    Mc188SessionInfo info;
+    const Mc188ItemStack *held;
+    int slot;
+    int distance;
+    int dark;                /* World.skylightSubtracted */
+} R1Tick;
+
+static int64_t r1_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void r1c_add_effect(R1Client *c, const Mc188Effect *e)
+{
+    if (e->id < 1 || e->id > MC188_EFFECT_IDS || c->neffect >= MC188_EFFECT_IDS) return;
+    c->effect[e->id] = *e;
+    c->effects[c->neffect++] = (uint8_t)e->id;
+}
+
+/* the local player as the library has him after its tick */
+static void r1c_player(R1Client *c, const Mc188Player *p)
+{
+    Mc188PlayerInfo info;
+    Mc188PlayerView w;
+    Mc188Effect e;
+    int32_t left = 0;
+    const Mc188ItemStack *used = mc188_player_item_in_use(p, &left);
+    const R188Item *it = used != NULL ? r1i_item(used->id) : NULL;
+
+    mc188_player_info(p, &info);
+    mc188_player_view(p, &w);
+    mc188_player_mount(p, &c->mount);
+    c->hurt_time = info.hurt_time;
+    c->hurt_resistant = info.hurt_resistant_time;
+    c->death_time = info.death_time;
+    c->flags = info.flags;
+    c->neffect = 0;
+    memset(c->effect, 0, sizeof(c->effect));
+    for (size_t i = 0; mc188_player_effect_at(p, i, &e); i++) r1c_add_effect(c, &e);
+    c->use_count = it != NULL ? left : 0;
+    c->use_max = it != NULL ? it->use_ticks : 0;
+    c->swing = w.swing_progress; c->prev_swing = w.prev_swing_progress;
+    c->walked = w.walked; c->prev_walked = w.prev_walked;
+    c->cam_yaw = w.camera_yaw; c->prev_cam_yaw = w.prev_camera_yaw;
+    c->cam_pitch = w.camera_pitch; c->prev_cam_pitch = w.prev_camera_pitch;
+    c->arm_yaw = w.arm_yaw; c->prev_arm_yaw = w.prev_arm_yaw;
+    c->arm_pitch = w.arm_pitch; c->prev_arm_pitch = w.prev_arm_pitch;
+    c->fov = w.fov; c->prev_fov = w.prev_fov;
+    c->equip = w.equipped; c->prev_equip = w.prev_equipped;
+    c->portal = w.portal; c->prev_portal = w.prev_portal;
+    r1i_stack(&c->hand_view, w.in_hand);
+    c->hand_view.nbt = NULL;     /* borrowed until the next packet */
+    c->hand_view.nbt_size = 0U;
+}
+
+static uint64_t r1c_tag(const Mc188ItemStack *s)
+{
+    uint64_t h = 1469598103934665603ULL ^ s->nbt_size;
+
+    for (size_t i = 0; i < s->nbt_size; i++) h = (h ^ s->nbt[i]) * 1099511628211ULL;
+    return h;
+}
+
+static void r1c_tick(R1Client *c, const R188View *v, const R1Tick *t)
+{
+    float g, bright;
+    const R188Item *it = t->held != NULL && t->held->id >= 0 ? r1i_item(t->held->id) : NULL;
+
+    c->ticks++;
+    memcpy(c->prev, t->from, sizeof(c->prev));
+    c->pos[0] = t->s.x; c->pos[1] = t->s.y; c->pos[2] = t->s.z;
+    c->spectator = t->info.game_mode == 3;
+    c->dead = t->info.health <= 0.0f;
+    if (t->player != NULL) r1c_player(c, t->player);
+    if (c->mount.sleeping) {
+        int st = r188_state(v, c->mount.bed[0], c->mount.bed[1], c->mount.bed[2]);
+
+        c->bed = r1_id(st) == 26 ? st & 3 : 0;
+    }
+    /* GuiIngame.updateTick: the name over the hotbar */
+    if (t->held == NULL || t->held->id < 0) { c->highlight = 0; c->highlight_id = -1; }
+    else if (t->held->id == c->highlight_id && r1c_tag(t->held) == c->highlight_tag && ((it != NULL && it->max_damage > 0) || t->held->damage == c->highlight_damage)) { if (c->highlight > 0) c->highlight--; }
+    else {
+        R1Stack s;
+        bool custom;
+        char name[180];
+
+        c->highlight = 40;
+        c->highlight_id = t->held->id;
+        c->highlight_damage = t->held->damage;
+        c->highlight_tag = r1c_tag(t->held);
+        r1i_stack(&s, t->held);
+        r1i_name(c->m, &s, name, sizeof(name), &custom);
+        snprintf(c->highlight_name, sizeof(c->highlight_name), "%s%s", custom ? "\xC2\xA7" "o" : "", name);
+    }
+    if (c->action_ticks > 0) c->action_ticks--;
+    if (c->title_ticks > 0 && --c->title_ticks == 0) c->title[0] = c->subtitle[0] = '\0';
+    /* EntityRenderer.updateTorchFlicker, updateRenderer */
+    c->flicker_dx = (c->flicker_dx + (r1c_float(c) - r1c_float(c)) * r1c_float(c) * r1c_float(c)) * 0.9f;
+    c->flicker += c->flicker_dx - c->flicker;
+    bright = r1_brightness(v, c->pos[0], c->pos[1], c->pos[2], t->info.dimension, t->dark);
+    g = (float)t->distance / 32.0f;
+    c->prev_fog1 = c->fog1;
+    c->fog1 += (bright * (1.0f - g) + g - c->fog1) * 0.1f;
+    c->prev_boss_tint = c->boss_tint;
+    if (c->boss_tints) c->boss_tint = fminf(c->boss_tint + 0.05f, 1.0f);
+    else if (c->boss_tint > 0.0f) c->boss_tint -= 0.0125f;
+    c->boss_tints = false;
+    if (c->flash > 0) c->flash--;
+    for (int i = 0; i < 16; i++) if (c->crack[i].tick > 0) c->crack[i].tick--;
+    /* TileEntityChest.update */
+    for (int i = 0; i < c->nlid; i++) {
+        R1Lid *l = &c->lid[i];
+
+        l->prev = l->lid;
+        l->lid = r1_clampf(l->lid + (l->open > 0 ? 0.1f : -0.1f), 0.0f, 1.0f);
+        if (l->open == 0 && l->lid == 0.0f && l->prev == 0.0f) { *l = c->lid[--c->nlid]; i--; }
+    }
+    r1c_dust_tick(c, v);
+}
+
+static void r1c_init(R1Client *c, R188Mesher *r)
+{
+    memset(c, 0, sizeof(*c));
+    c->r = r;
+    c->m = r->m;
+    c->fov = c->prev_fov = c->equip = c->prev_equip = 1.0f;
+    c->mount.vehicle_id = -1;
+    c->random = (1234ULL ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1U);
+    c->highlight_id = -1;
+    c->hand_view.id = -1;
+    c->fog1 = c->prev_fog1 = 1.0f;
+    c->title_in = 10; c->title_stay = 70; c->title_out = 20;
+}
+
+static void r1c_free(R1Client *c)
+{
+    for (int i = 0; i < c->ntab; i++) free(c->tab[i].textures);
+    free(c->tab);
+    free(c->sign);
+    free(c->dust);
+    memset(c, 0, sizeof(*c));
+}
+
+/* ---- the HUD: GuiIngame ---- */
+
+typedef struct {
+    Mc188SessionInfo info;
+    R1Stack hotbar[9];
+    int slot;
+    bool under_water, riding, riding_living, pumpkin;
+    float mount_health, mount_max;
+    float portal;            /* timeInPortal, 0 with nausea, which shows no overlay */
+    bool show_crosshair, debug, tab_held, chat_open, vignette;
+    const char *chat_input;
+    bool cursor;
+    float brightness;        /* of the player, for the vignette */
+    const char *const *debug_lines;
+    int ndebug;
+    float partial;
+    bool hide;               /* F1 */
+} R1Hud;
+
+/* lines wrapped to a width, centred; returns how many */
+static int r1g_wrapped(const char *text, int width, char out[][400], int max)
+{
+    char format[16] = "";
+    int n = 0;
+
+    if (text[0] == '\0') return 0;
+    while (*text != '\0' && n < max) {
+        size_t len = r1t_fit(text, width);
+
+        snprintf(out[n], 400, "%s%.*s", format, (int)len, text);
+        r1t_format(out[n], strlen(out[n]), format);
+        n++;
+        text += len;
+        if (*text == ' ' || *text == '\n') text++;
+        else if (len == 0U) break;
+    }
+    return n;
+}
+
+static int r1_ceil(float v) { return (int)ceilf(v); }
+
+/* renderPlayerStats */
+static void r1h_stats(R1Batch *b, R1Client *c, const R1Hud *h)
+{
+    static const char icons[] = "gui/icons";
+    const Mc188SessionInfo *i = &h->info;
+    int health = r1_ceil(i->health), left = b->gw / 2 - 91, right = b->gw / 2 + 91, base = b->gh - 39, regen = -1, rows, step, top, old;
+    bool flash = c->health_flash > c->ticks && (c->health_flash - c->ticks) / 3 % 2 == 1;
+    float max = i->max_health > 0.0f ? i->max_health : 20.0f, absorb = i->absorption;
+    uint64_t rnd;
+    int64_t now = r1_ms();
+
+    if (health < c->health_seen && c->hurt_resistant > 0) { c->health_ms = now; c->health_flash = c->ticks + 20; }
+    else if (health > c->health_seen && c->hurt_resistant > 0) { c->health_ms = now; c->health_flash = c->ticks + 10; }
+    if (now - c->health_ms > 1000) { c->health_old = health; c->health_ms = now; }
+    c->health_seen = health;
+    old = c->health_old;
+    rnd = ((uint64_t)(int64_t)(c->ticks * 312871) ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1U);
+    rows = r1_ceil((max + absorb) / 2.0f / 10.0f);
+    step = 10 - (rows - 2) > 3 ? 10 - (rows - 2) : 3;
+    top = base - (rows - 1) * step - 10;
+    if (c->effect[10].id != 0) regen = c->ticks % r1_ceil(max + 5.0f);
+    get_sprite(b->mesher, icons);
+    if (get_sprite(b->mesher, icons)->missing) {
+        char text[80];
+
+        snprintf(text, sizeof(text), "HP %d  Food %d  Armor %d", health, i->food, i->armor);
+        (void)r1t_draw(b, text, (float)left, (float)base, 0xFFFFFF, true);
+        return;
+    }
+    if (i->armor > 0) for (int k = 0; k < 10; k++) (void)r1g_blit(b, icons, left + k * 8, top, k * 2 + 1 < i->armor ? 34 : k * 2 + 1 == i->armor ? 25 : 16, 9, 9, 9);
+    for (int k = r1_ceil((max + absorb) / 2.0f) - 1; k >= 0; k--) {
+        int tex = c->effect[19].id != 0 ? 52 : c->effect[20].id != 0 ? 88 : 16, row = r1_ceil((float)(k + 1) / 10.0f) - 1, x = left + k % 10 * 8, y = base - row * step, v = i->hardcore ? 45 : 0;
+
+        if (health <= 4) y += r1_random_int(&rnd, 2);
+        if (k == regen) y -= 2;
+        (void)r1g_blit(b, icons, x, y, 16 + (flash ? 9 : 0), v, 9, 9);
+        if (flash) {
+            if (k * 2 + 1 < old) (void)r1g_blit(b, icons, x, y, tex + 54, v, 9, 9);
+            if (k * 2 + 1 == old) (void)r1g_blit(b, icons, x, y, tex + 63, v, 9, 9);
+        }
+        if (absorb > 0.0f) {
+            (void)r1g_blit(b, icons, x, y, tex + (absorb == i->absorption && fmodf(absorb, 2.0f) == 1.0f ? 153 : 144), v, 9, 9);
+            absorb -= 2.0f;
+        } else {
+            if (k * 2 + 1 < health) (void)r1g_blit(b, icons, x, y, tex + 36, v, 9, 9);
+            if (k * 2 + 1 == health) (void)r1g_blit(b, icons, x, y, tex + 45, v, 9, 9);
+        }
+    }
+    if (!h->riding) for (int k = 0; k < 10; k++) {
+        int y = base, tex = 16, back = 0, x = right - k * 8 - 9;
+
+        if (c->effect[17].id != 0) { tex += 36; back = 13; }
+        if (i->saturation <= 0.0f && c->ticks % (i->food * 3 + 1) == 0) y += r1_random_int(&rnd, 3) - 1;
+        (void)r1g_blit(b, icons, x, y, 16 + back * 9, 27, 9, 9);
+        if (k * 2 + 1 < i->food) (void)r1g_blit(b, icons, x, y, tex + 36, 27, 9, 9);
+        if (k * 2 + 1 == i->food) (void)r1g_blit(b, icons, x, y, tex + 45, 27, 9, 9);
+    } else if (h->riding_living) {
+        int hearts = (int)(h->mount_max + 0.5f) / 2, y = base, hp = r1_ceil(h->mount_health);
+
+        if (hearts > 30) hearts = 30;
+        for (int done = 0; hearts > 0; done += 20, y -= 10) {
+            int n = hearts < 10 ? hearts : 10;
+
+            hearts -= n;
+            for (int k = 0; k < n; k++) {
+                int x = right - k * 8 - 9;
+
+                (void)r1g_blit(b, icons, x, y, 52, 9, 9, 9);
+                if (k * 2 + 1 + done < hp) (void)r1g_blit(b, icons, x, y, 88, 9, 9, 9);
+                if (k * 2 + 1 + done == hp) (void)r1g_blit(b, icons, x, y, 97, 9, 9, 9);
+            }
+        }
+    }
+    if (h->under_water) {
+        int full = (int)ceil((double)(i->air - 2) * 10.0 / 300.0), all = (int)ceil((double)i->air * 10.0 / 300.0);
+
+        for (int k = 0; k < all; k++) (void)r1g_blit(b, icons, right - k * 8 - 9, top, k < full ? 16 : 25, 18, 9, 9);
+    }
+}
+
+static int r1c_objective(const R1Client *c, int slot)
+{
+    for (int i = 0; i < c->nobjective; i++) if (c->display[slot][0] != '\0' && strcmp(c->objective[i].name, c->display[slot]) == 0) return i;
+    return -1;
+}
+
+static int r1h_score_cmp(const void *pa, const void *pb)
+{
+    const R1Score *a = *(const R1Score *const *)pa, *b = *(const R1Score *const *)pb;
+
+    /* Score.scoreComparator: by points, then the names backwards; drawn from the bottom up */
+    if (a->value != b->value) return a->value < b->value ? -1 : 1;
+    return strcasecmp(b->owner, a->owner);
+}
+
+/* renderScoreboard */
+static void r1h_sidebar(R1Batch *b, R1Client *c)
+{
+    const R1Team *mine = r1c_team_of(c, c->user);
+    int at = mine != NULL && mine->color >= 0 && mine->color < 16 ? r1c_objective(c, 3 + mine->color) : -1, n = 0, width, bottom, x0, x1;
+    const R1Score *list[R1_SCORES];
+    char line[200];
+
+    if (at < 0) at = r1c_objective(c, 1);
+    if (at < 0) return;
+    for (int i = 0; i < c->nscore; i++) if (strcmp(c->score[i].objective, c->objective[at].name) == 0 && c->score[i].owner[0] != '#') list[n++] = &c->score[i];
+    qsort(list, (size_t)n, sizeof(list[0]), r1h_score_cmp);
+    if (n > 15) { memmove(list, list + (n - 15), 15 * sizeof(list[0])); n = 15; }
+    width = r1t_width(c->objective[at].title);
+    for (int i = 0; i < n; i++) {
+        char full[240];
+        int w;
+
+        r1c_team_name(c, list[i]->owner, line, sizeof(line));
+        snprintf(full, sizeof(full), "%s: \xC2\xA7" "c%d", line, list[i]->value);
+        w = r1t_width(full);
+        if (w > width) width = w;
+    }
+    bottom = b->gh / 2 + n * R1T_HEIGHT / 3;
+    x0 = b->gw - width - 3;
+    x1 = b->gw - 1;
+    for (int i = 0; i < n; i++) {
+        int y = bottom - (i + 1) * R1T_HEIGHT;
+
+        r1g_rect(b, (float)(x0 - 2), (float)y, (float)x1, (float)(y + R1T_HEIGHT), 0x50000000U);
+        r1c_team_name(c, list[i]->owner, line, sizeof(line));
+        (void)r1t_draw(b, line, (float)x0, (float)y, 0xFFFFFFFFU, false);
+        snprintf(line, sizeof(line), "\xC2\xA7" "c%d", list[i]->value);
+        (void)r1t_draw(b, line, (float)(x1 - r1t_width(line)), (float)y, 0xFFFFFFFFU, false);
+        if (i == n - 1) {
+            r1g_rect(b, (float)(x0 - 2), (float)(y - R1T_HEIGHT - 1), (float)x1, (float)(y - 1), 0x60000000U);
+            r1g_rect(b, (float)(x0 - 2), (float)(y - 1), (float)x1, (float)y, 0x50000000U);
+            (void)r1t_draw(b, c->objective[at].title, (float)(x0 + width / 2 - r1t_width(c->objective[at].title) / 2), (float)(y - R1T_HEIGHT), 0xFFFFFFFFU, false);
+        }
+    }
+}
+
+static const R1Client *r1h_sorting;
+
+/* GuiPlayerTabOverlay.PlayerComparator */
+static int r1h_tab_cmp(const void *pa, const void *pb)
+{
+    const R1Tab *a = *(const R1Tab *const *)pa, *b = *(const R1Tab *const *)pb;
+    const R1Team *ta = r1c_team_of(r1h_sorting, a->name), *tb = r1c_team_of(r1h_sorting, b->name);
+    int d;
+
+    if ((a->mode == 3) != (b->mode == 3)) return a->mode == 3 ? 1 : -1;
+    d = strcmp(ta != NULL ? ta->name : "", tb != NULL ? tb->name : "");
+    return d != 0 ? d : strcmp(a->name, b->name);
+}
+
+/* GuiPlayerTabOverlay.renderPlayerlist. The faces are drawn on every connection: vanilla hides them on an
+ * unencrypted one, where it has no skins to show. */
+static void r1h_tab(R1Batch *b, R1Client *c)
+{
+    static char head[24][400], foot[24][400];
+    const R1Tab *list[R1_TAB_MAX];
+    int n = c->ntab, rows, cols = 1, names = 0, points = 0, width, total, x0, y = 10, nh, nf, obj = r1c_objective(c, 0);
+    char line[260];
+
+    if (n == 0) return;
+    for (int i = 0; i < n; i++) {
+        int w;
+
+        list[i] = &c->tab[i];
+        if (c->tab[i].display[0] != '\0') snprintf(line, sizeof(line), "%s", c->tab[i].display);
+        else r1c_team_name(c, c->tab[i].name, line, sizeof(line));
+        w = r1t_width(line);
+        if (w > names) names = w;
+    }
+    r1h_sorting = c;
+    qsort(list, (size_t)n, sizeof(list[0]), r1h_tab_cmp);
+    if (obj >= 0) {
+        if (c->objective[obj].hearts) points = 90;
+        else for (int i = 0; i < c->nscore; i++) if (strcmp(c->score[i].objective, c->objective[obj].name) == 0) {
+            int w;
+
+            snprintf(line, sizeof(line), " %d", c->score[i].value);
+            w = r1t_width(line);
+            if (w > points) points = w;
+        }
+    }
+    if (n > 80) n = 80;
+    for (rows = n; rows > 20; rows = (n + cols - 1) / cols) cols++;
+    width = cols * (9 + names + points + 13);
+    if (width > b->gw - 50) width = b->gw - 50;
+    width /= cols;
+    x0 = b->gw / 2 - (width * cols + (cols - 1) * 5) / 2;
+    total = width * cols + (cols - 1) * 5;
+    nh = r1g_wrapped(c->header, b->gw - 50, head, 24);
+    nf = r1g_wrapped(c->footer, b->gw - 50, foot, 24);
+    for (int i = 0; i < nh; i++) if (r1t_width(head[i]) > total) total = r1t_width(head[i]);
+    for (int i = 0; i < nf; i++) if (r1t_width(foot[i]) > total) total = r1t_width(foot[i]);
+    if (nh > 0) {
+        r1g_rect(b, (float)(b->gw / 2 - total / 2 - 1), (float)(y - 1), (float)(b->gw / 2 + total / 2 + 1), (float)(y + nh * R1T_HEIGHT), 0x80000000U);
+        for (int i = 0; i < nh; i++, y += R1T_HEIGHT) (void)r1t_draw(b, head[i], (float)(b->gw / 2 - r1t_width(head[i]) / 2), (float)y, 0xFFFFFFFFU, true);
+        y++;
+    }
+    r1g_rect(b, (float)(b->gw / 2 - total / 2 - 1), (float)(y - 1), (float)(b->gw / 2 + total / 2 + 1), (float)(y + rows * 9), 0x80000000U);
+    for (int i = 0; i < n; i++) {
+        const R1Tab *t = list[i];
+        int x = x0 + i / rows * (width + 5), ty = y + i % rows * 9, bars = t->ping < 0 ? 5 : t->ping < 150 ? 0 : t->ping < 300 ? 1 : t->ping < 600 ? 2 : t->ping < 1000 ? 3 : 4;
+
+        r1g_rect(b, (float)x, (float)ty, (float)(x + width), (float)(ty + 8), 0x20FFFFFFU);
+        r1b_color(b, 1, 1, 1, 1);
+        (void)r1g_blit_sized(b, t->skin, (float)x, (float)ty, 8, 8, 8, 8, 8, 8, 64, 64);
+        (void)r1g_blit_sized(b, t->skin, (float)x, (float)ty, 8, 8, 40, 8, 8, 8, 64, 64);
+        if (t->display[0] != '\0') snprintf(line, sizeof(line), "%s%s", t->mode == 3 ? "\xC2\xA7" "o" : "", t->display);
+        else { char full[200]; r1c_team_name(c, t->name, full, sizeof(full)); snprintf(line, sizeof(line), "%s%s", t->mode == 3 ? "\xC2\xA7" "o" : "", full); }
+        (void)r1t_draw(b, line, (float)(x + 9), (float)ty, t->mode == 3 ? 0x90FFFFFFU : 0xFFFFFFFFU, true);
+        if (obj >= 0 && t->mode != 3 && points > 5) {
+            int value = 0, sx = x + 9 + names + 1;
+
+            for (int k = 0; k < c->nscore; k++) if (strcmp(c->score[k].owner, t->name) == 0 && strcmp(c->score[k].objective, c->objective[obj].name) == 0) value = c->score[k].value;
+            if (c->objective[obj].hearts) {
+                float gap = fminf((float)(points - 4) / 10.0f, 9.0f);
+
+                for (int k = 0; k < 10; k++) (void)r1g_blit(b, "gui/icons", sx + (int)((float)k * gap), ty, 16, 0, 9, 9);
+                for (int k = 0; k < (value + 1) / 2 && k < 20; k++) (void)r1g_blit(b, "gui/icons", sx + (int)((float)k * gap), ty, k * 2 + 1 == value ? 61 : 52, 0, 9, 9);
+            } else {
+                snprintf(line, sizeof(line), "\xC2\xA7" "e%d", value);
+                (void)r1t_draw(b, line, (float)(sx + points - r1t_width(line)), (float)ty, 0xFFFFFF, true);
+            }
+        }
+        r1b_color(b, 1, 1, 1, 1);
+        (void)r1g_blit(b, "gui/icons", x + width - 11, ty, 0, 176 + bars * 8, 10, 8);
+    }
+    if (nf > 0) {
+        y += rows * 9 + 1;
+        r1g_rect(b, (float)(b->gw / 2 - total / 2 - 1), (float)(y - 1), (float)(b->gw / 2 + total / 2 + 1), (float)(y + nf * R1T_HEIGHT), 0x80000000U);
+        for (int i = 0; i < nf; i++, y += R1T_HEIGHT) (void)r1t_draw(b, foot[i], (float)(b->gw / 2 - r1t_width(foot[i]) / 2), (float)y, 0xFFFFFFFFU, true);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+/* GuiNewChat.drawChat and GuiChat.drawScreen */
+static void r1h_chat(R1Batch *b, R1Client *c, const R1Hud *h)
+{
+    int lines = h->chat_open ? 20 : 10, y = b->gh - 48 + 20;
+
+    for (int i = 0; i + c->chat_scroll < c->nchat && i < lines; i++) {
+        int age = c->ticks - c->chat[i + c->chat_scroll].tick, alpha = 255, at = y - i * 9;
+        double fade;
+
+        if (age >= 200 && !h->chat_open) continue;
+        fade = (1.0 - (double)age / 200.0) * 10.0;
+        fade = fade < 0.0 ? 0.0 : fade > 1.0 ? 1.0 : fade;
+        if (!h->chat_open) alpha = (int)(255.0 * fade * fade);
+        if (alpha <= 3) continue;
+        r1g_rect(b, 2.0f, (float)(at - 9), 2.0f + 320.0f + 4.0f, (float)at, (uint32_t)(alpha / 2) << 24);
+        (void)r1t_draw(b, c->chat[i + c->chat_scroll].text, 2.0f, (float)(at - 8), 0xFFFFFFU | (uint32_t)alpha << 24, true);
+    }
+    if (h->chat_open) {
+        const char *s = h->chat_input != NULL ? h->chat_input : "";
+        float end;
+
+        r1g_rect(b, 2.0f, (float)(b->gh - 14), (float)(b->gw - 2), (float)(b->gh - 2), 0x80000000U);
+        while (*s != '\0' && r1t_width(s) > b->gw - 12) (void)r1t_next(&s);
+        end = r1t_draw(b, s, 4.0f, (float)(b->gh - 12), 0xE0E0E0, true);
+        if (h->cursor) (void)r1t_draw(b, "_", end, (float)(b->gh - 12), 0xE0E0E0, true);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+/* GuiIngame.renderGameOverlay */
+static void r1_hud(R1Batch *b, R1Client *c, const R1Hud *h)
+{
+    static const char icons[] = "gui/icons", widgets[] = "gui/widgets";
+    int w = b->gw, hh = b->gh, left = w / 2 - 91;
+    bool survival = h->info.game_mode == 0 || h->info.game_mode == 2;
+    char text[400];
+
+    r1t_init(b->mesher);
+    if (h->vignette) {
+        float v = r1_clampf(1.0f - h->brightness, 0.0f, 1.0f);
+
+        b->st.blend = R1P_DARKEN;
+        r1b_color(b, v, v, v, 1);
+        (void)r1g_blit_sized(b, "misc/vignette", 0, 0, (float)w, (float)hh, 0, 0, 1, 1, 1, 1);
+        b->st.blend = R1P_BLEND;
+        r1b_color(b, 1, 1, 1, 1);
+    }
+    if (h->pumpkin) (void)r1g_blit_sized(b, "misc/pumpkinblur", 0, 0, (float)w, (float)hh, 0, 0, 1, 1, 1, 1);
+    if (h->portal > 0.0f) {
+        float a = h->portal;
+
+        if (a < 1.0f) { a *= a; a *= a; a = a * 0.8f + 0.2f; }
+        r1b_color(b, 1, 1, 1, a);
+        (void)r1g_blit_sized(b, "blocks/portal", 0, 0, (float)w, (float)hh, 0, 0, 1, 1, 1, 1);
+        r1b_color(b, 1, 1, 1, 1);
+    }
+    if (!c->spectator) {
+        if (!r1g_blit(b, widgets, left, hh - 22, 0, 0, 182, 22)) {
+            r1g_rect(b, (float)left, (float)(hh - 22), (float)(left + 182), (float)hh, 0x80000000U);
+            r1g_rect(b, (float)(left + 1 + h->slot * 20), (float)(hh - 21), (float)(left + 21 + h->slot * 20), (float)(hh - 1), 0x60FFFFFFU);
+            r1b_color(b, 1, 1, 1, 1);
+        } else (void)r1g_blit(b, widgets, left - 1 + h->slot * 20, hh - 23, 0, 22, 24, 22);
+        for (int i = 0; i < 9; i++) {
+            r1i_gui(b, &h->hotbar[i], (float)(w / 2 - 88 + i * 20), (float)(hh - 19));
+            r1i_overlay(b, &h->hotbar[i], w / 2 - 88 + i * 20, hh - 19);
+        }
+    }
+    r1b_color(b, 1, 1, 1, 1);
+    if (h->show_crosshair) {
+        b->st.blend = R1P_INVERT;
+        b->st.cutoff = 0.1f;
+        if (!r1g_blit(b, icons, w / 2 - 7, hh / 2 - 7, 0, 0, 16, 16)) {
+            r1g_rect(b, (float)(w / 2 - 4), (float)(hh / 2), (float)(w / 2 + 5), (float)(hh / 2 + 1), 0xFFFFFFFFU);
+            r1g_rect(b, (float)(w / 2), (float)(hh / 2 - 4), (float)(w / 2 + 1), (float)(hh / 2 + 5), 0xFFFFFFFFU);
+        }
+        b->st.blend = R1P_BLEND;
+        b->st.cutoff = 0.0f;
+    }
+    if (c->boss_time > 0) {          /* renderBossHealth */
+        int fill = (int)(c->boss_health * 183.0f);
+
+        c->boss_time--;
+        (void)r1g_blit(b, icons, left, 12, 0, 74, 182, 5);
+        if (fill > 0) (void)r1g_blit(b, icons, left, 12, 0, 79, fill, 5);
+        (void)r1t_draw(b, c->boss_name, (float)(w / 2 - r1t_width(c->boss_name) / 2), 2.0f, 0xFFFFFF, true);
+        r1b_color(b, 1, 1, 1, 1);
+    }
+    if (survival) r1h_stats(b, c, h);
+    if (c->mount.sleep_ticks > 0) {
+        float dark = (float)c->mount.sleep_ticks / 100.0f;
+
+        if (dark > 1.0f) dark = 1.0f - (float)(c->mount.sleep_ticks - 100) / 10.0f;
+        r1g_rect(b, 0, 0, (float)w, (float)hh, (uint32_t)(int)(220.0f * dark) << 24 | 0x101020U);
+        r1b_color(b, 1, 1, 1, 1);
+    }
+    if (c->mount.jump_bar) {         /* renderHorseJumpBar */
+        int bar = (int)(c->mount.horse_jump_power * 183.0f);
+
+        (void)r1g_blit(b, icons, left, hh - 29, 0, 84, 182, 5);
+        if (bar > 0) (void)r1g_blit(b, icons, left, hh - 29, 0, 89, bar, 5);
+    } else if (survival) {
+        int bar = (int)(h->info.xp_progress * 183.0f);
+
+        (void)r1g_blit(b, icons, left, hh - 29, 0, 64, 182, 5);
+        if (bar > 0) (void)r1g_blit(b, icons, left, hh - 29, 0, 69, bar, 5);
+        if (h->info.xp_level > 0) {
+            float x;
+
+            snprintf(text, sizeof(text), "%d", h->info.xp_level);
+            x = (float)((w - r1t_width(text)) / 2);
+            (void)r1t_draw(b, text, x + 1, (float)(hh - 35), 0, false);
+            (void)r1t_draw(b, text, x - 1, (float)(hh - 35), 0, false);
+            (void)r1t_draw(b, text, x, (float)(hh - 34), 0, false);
+            (void)r1t_draw(b, text, x, (float)(hh - 36), 0, false);
+            (void)r1t_draw(b, text, x, (float)(hh - 35), 8453920, false);
+        }
+    }
+    if (c->highlight > 0 && !c->spectator) {
+        int alpha = (int)((float)c->highlight * 256.0f / 10.0f);
+
+        if (alpha > 255) alpha = 255;
+        (void)r1t_draw(b, c->highlight_name, (float)((w - r1t_width(c->highlight_name)) / 2), (float)(hh - 59 + (survival ? 0 : 14)), 0xFFFFFFU | (uint32_t)alpha << 24, true);
+    }
+    if (h->debug) for (int i = 0; i < h->ndebug; i++) if (h->debug_lines[i][0] != '\0') {
+        int lw = r1t_width(h->debug_lines[i]);
+
+        r1g_rect(b, 1, (float)(1 + i * 9), (float)(3 + lw), (float)(10 + i * 9), 0x90505050U);
+        (void)r1t_draw(b, h->debug_lines[i], 2, (float)(2 + i * 9), 0xE0E0E0, false);
+    }
+    if (c->action_ticks > 0) {
+        int alpha = (int)(((float)c->action_ticks - h->partial) * 255.0f / 20.0f);
+
+        if (alpha > 255) alpha = 255;
+        if (alpha > 8) (void)r1t_draw(b, c->action, (float)(w / 2 - r1t_width(c->action) / 2), (float)(hh - 72), 0xFFFFFFU | (uint32_t)alpha << 24, false);
+    }
+    if (c->title_ticks > 0) {
+        float t = (float)c->title_ticks - h->partial;
+        int alpha = 255;
+
+        if (c->title_ticks > c->title_out + c->title_stay && c->title_in > 0) alpha = (int)(((float)(c->title_in + c->title_stay + c->title_out) - t) * 255.0f / (float)c->title_in);
+        if (c->title_ticks <= c->title_out && c->title_out > 0) alpha = (int)(t * 255.0f / (float)c->title_out);
+        alpha = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
+        if (alpha > 8) for (int i = 0; i < 2; i++) {
+            const char *s = i == 0 ? c->title : c->subtitle;
+
+            r1b_push(b);
+            r1m_translate(&b->m, (double)(w / 2), (double)(hh / 2), 0.0);
+            r1m_scale(&b->m, i == 0 ? 4.0f : 2.0f, i == 0 ? 4.0f : 2.0f, 1.0f);
+            (void)r1t_draw(b, s, (float)(-r1t_width(s) / 2), i == 0 ? -10.0f : 5.0f, 0xFFFFFFU | (uint32_t)alpha << 24, true);
+            r1b_pop(b);
+        }
+    }
+    r1b_color(b, 1, 1, 1, 1);
+    r1h_sidebar(b, c);
+    r1h_chat(b, c, h);
+    if (h->tab_held) r1h_tab(b, c);
+}
+
+/* ---- the screens of a dead and of a sleeping player, and the sign editor ---- */
+
+typedef struct {
+    Mc188Screen kind;        /* GAME_OVER, BED, SIGN or anything else for none */
+    bool hardcore, confirm;  /* confirm: GuiYesNo, "Are you sure you want to quit?" */
+    int ticks, score;
+    float mx, my;            /* the mouse, in GUI pixels */
+    int line, sign;          /* GuiEditSign: editLine, and the state of the block */
+    char text[4][200];       /* its lines as they are drawn */
+} R1Screen;
+
+typedef struct { int x, y, w; const char *key, *text; } R1Button;
+
+/* the buttons of initGui; their actions are the numbers of GuiGameOver: 0 respawns, 1 leaves */
+static int r1s_buttons(const R1Screen *s, int w, int h, R1Button out[2])
+{
+    if (s->kind == MC188_SCREEN_BED) {
+        out[0] = (R1Button){w / 2 - 100, h - 40, 200, "multiplayer.stopSleeping", "Leave Bed"};
+        return 1;
+    }
+    if (s->kind == MC188_SCREEN_SIGN) {
+        out[0] = (R1Button){w / 2 - 100, h / 4 + 120, 200, "gui.done", "Done"};
+        return 1;
+    }
+    if (s->kind != MC188_SCREEN_GAME_OVER) return 0;
+    if (s->confirm) {
+        out[0] = (R1Button){w / 2 + 5, h / 6 + 96, 150, "deathScreen.respawn", "Respawn"};
+        out[1] = (R1Button){w / 2 - 155, h / 6 + 96, 150, "deathScreen.titleScreen", "Title screen"};
+        return 2;
+    }
+    out[0] = (R1Button){w / 2 - 100, h / 4 + 72, 200, "deathScreen.respawn", "Respawn"};
+    out[1] = (R1Button){w / 2 - 100, h / 4 + 96, 200, s->hardcore ? "deathScreen.leaveServer" : "deathScreen.titleScreen", s->hardcore ? "Leave server" : "Title screen"};
+    return 2;
+}
+
+/* the button under the mouse, or -1. The death screen's work after 20 ticks. */
+static int r1s_at(const R1Screen *s, int w, int h)
+{
+    R1Button q[2];
+    int n = r1s_buttons(s, w, h, q);
+
+    for (int i = 0; i < n; i++) {
+        if (s->kind == MC188_SCREEN_GAME_OVER && (s->ticks < 20 || (s->hardcore && i == 0))) continue;
+        if (s->mx >= (float)q[i].x && s->mx < (float)(q[i].x + q[i].w) && s->my >= (float)q[i].y && s->my < (float)(q[i].y + 20)) return i;
+    }
+    return -1;
+}
+
+static const char *r1s_text(R1Batch *b, const char *key, const char *otherwise)
+{
+    const char *t = r1_lang(b->mesher, key);
+
+    return t != NULL ? t : otherwise;
+}
+
+static void r1s_centred(R1Batch *b, const char *s, float x, float y, uint32_t argb) { (void)r1t_draw(b, s, x - (float)(r1t_width(s) / 2), y, argb, true); }
+
+/* GuiButton.drawButton */
+static void r1s_button(R1Batch *b, const R1Button *q, bool enabled, bool over)
+{
+    int v = 46 + (!enabled ? 0 : over ? 2 : 1) * 20;
+
+    r1b_color(b, 1, 1, 1, 1);
+    if (!r1g_blit(b, "gui/widgets", q->x, q->y, 0, v, q->w / 2, 20)) r1g_rect(b, (float)q->x, (float)q->y, (float)(q->x + q->w), (float)(q->y + 20), enabled ? 0xFF707070U : 0xFF303030U);
+    else (void)r1g_blit(b, "gui/widgets", q->x + q->w / 2, q->y, 200 - q->w / 2, v, q->w / 2, 20);
+    r1s_centred(b, r1s_text(b, q->key, q->text), (float)(q->x + q->w / 2), (float)(q->y + 6), !enabled ? 0xA0A0A0U : over ? 0xFFFFA0U : 0xE0E0E0U);
+}
+
+/* GuiEditSign.drawScreen */
+static void r1s_sign(R1Batch *b, const R1Screen *s)
+{
+    const int id = s->sign >> 4, meta = s->sign & 15;
+    const float turn = id == R1_SIGN ? (float)(meta * 360) / 16.0f : meta == 2 ? 180.0f : meta == 4 ? 90.0f : meta == 5 ? -90.0f : 0.0f;
+    R1Cmd keep;
+
+    r1g_gradient(b, 0, 0, (float)b->gw, (float)b->gh, 0xC0101010U, 0xD0101010U);
+    r1s_centred(b, r1s_text(b, "sign.edit", "Edit sign message"), (float)(b->gw / 2), 40.0f, 0xFFFFFF);
+    keep = b->st;
+    r1b_color(b, 1, 1, 1, 1);
+    r1b_push(b);
+    r1m_translate(&b->m, (double)(b->gw / 2), 0.0, 50.0);
+    r1m_scale(&b->m, -93.75f, -93.75f, -93.75f);
+    r1m_rotate(&b->m, 180.0f, 0, 1, 0);
+    r1m_rotate(&b->m, turn, 0, 1, 0);
+    r1m_translate(&b->m, 0.0, -1.0625, 0.0);
+    r1m_translate(&b->m, -0.5, -0.75, -0.5);
+    b->st = (R1Cmd){.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_GUI, .cutoff = 0.1f};
+    r1e_sign(b, id == R1_SIGN, meta, s->text, s->ticks / 6 % 2 == 0 ? s->line : -1);
+    r1b_pop(b);
+    b->st = keep;
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+static void r1s_draw(R1Batch *b, const R1Screen *s)
+{
+    R1Button q[2];
+    int w = b->gw, h = b->gh, n = r1s_buttons(s, w, h, q), over = r1s_at(s, w, h);
+    char line[120];
+
+    if (n == 0) return;
+    if (s->kind == MC188_SCREEN_GAME_OVER && s->confirm) {
+        r1g_gradient(b, 0, 0, (float)w, (float)h, 0xC0101010U, 0xD0101010U);
+        r1s_centred(b, r1s_text(b, "deathScreen.quit.confirm", "Are you sure you want to quit?"), (float)(w / 2), 70.0f, 0xFFFFFF);
+    } else if (s->kind == MC188_SCREEN_GAME_OVER) {
+        r1g_gradient(b, 0, 0, (float)w, (float)h, 0x60500000U, 0xA0803030U);
+        r1b_push(b);
+        r1m_scale(&b->m, 2.0f, 2.0f, 2.0f);
+        r1s_centred(b, s->hardcore ? r1s_text(b, "deathScreen.title.hardcore", "Game over!") : r1s_text(b, "deathScreen.title", "You died!"), (float)(w / 2 / 2), 30.0f, 0xFFFFFF);
+        r1b_pop(b);
+        if (s->hardcore) r1s_centred(b, r1s_text(b, "deathScreen.hardcoreInfo", "You cannot respawn in hardcore mode!"), (float)(w / 2), 144.0f, 0xFFFFFF);
+        snprintf(line, sizeof(line), "%s: \xC2\xA7" "e%d", r1s_text(b, "deathScreen.score", "Score"), s->score);
+        r1s_centred(b, line, (float)(w / 2), 100.0f, 0xFFFFFF);
+    } else if (s->kind == MC188_SCREEN_SIGN) r1s_sign(b, s);
+    for (int i = 0; i < n; i++) {
+        if (s->kind == MC188_SCREEN_GAME_OVER && s->hardcore && i == 0) continue;
+        r1s_button(b, &q[i], s->kind != MC188_SCREEN_GAME_OVER || s->ticks >= 20, over == i);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+/* ---- container screens ---- */
+
+typedef struct { int16_t x, y; } R1SlotPos;
+typedef struct {
+    const char *texture;
+    int w, h, n;             /* slots of the container, before the 36 of the player */
+    R1SlotPos at[128];
+    int rows, shift;         /* shift: InventoryEffectRenderer moves the inventory for the list of effects */
+} R1Window;
+
+/* The Container constructors: where every slot is drawn. */
+static bool r1w_layout(R1Window *w, const char *type, int window_id, int slots)
+{
+    int own = slots - 36, n = 0, inv = 84, px = 8;
+
+#define R1_SLOT(sx, sy) do { if (n < 92) { w->at[n].x = (int16_t)(sx); w->at[n].y = (int16_t)(sy); n++; } } while (0)
+    memset(w, 0, sizeof(*w));
+    w->w = 176;
+    w->h = 166;
+    if (strncmp(type, "minecraft:", 10) == 0) type += 10;
+    if (window_id == 0) {
+        w->texture = "gui/container/inventory";
+        R1_SLOT(144, 36);
+        for (int i = 0; i < 4; i++) R1_SLOT(88 + i % 2 * 18, 26 + i / 2 * 18);
+        for (int i = 0; i < 4; i++) R1_SLOT(8, 8 + i * 18);
+    } else if (strcmp(type, "crafting_table") == 0) {
+        w->texture = "gui/container/crafting_table";
+        R1_SLOT(124, 35);
+        for (int i = 0; i < 9; i++) R1_SLOT(30 + i % 3 * 18, 17 + i / 3 * 18);
+    } else if (strcmp(type, "furnace") == 0) {
+        w->texture = "gui/container/furnace";
+        R1_SLOT(56, 17); R1_SLOT(56, 53); R1_SLOT(116, 35);
+    } else if (strcmp(type, "dispenser") == 0 || strcmp(type, "dropper") == 0) {
+        w->texture = "gui/container/dispenser";
+        for (int i = 0; i < 9; i++) R1_SLOT(62 + i % 3 * 18, 17 + i / 3 * 18);
+    } else if (strcmp(type, "hopper") == 0) {
+        w->texture = "gui/container/hopper";
+        w->h = 133;
+        inv = 51;
+        for (int i = 0; i < 5; i++) R1_SLOT(44 + i * 18, 20);
+    } else if (strcmp(type, "enchanting_table") == 0) {
+        w->texture = "gui/container/enchanting_table";
+        R1_SLOT(15, 47); R1_SLOT(35, 47);
+    } else if (strcmp(type, "anvil") == 0) {
+        w->texture = "gui/container/anvil";
+        R1_SLOT(27, 47); R1_SLOT(76, 47); R1_SLOT(134, 47);
+    } else if (strcmp(type, "brewing_stand") == 0) {
+        w->texture = "gui/container/brewing_stand";
+        R1_SLOT(56, 46); R1_SLOT(79, 53); R1_SLOT(102, 46); R1_SLOT(79, 17);
+    } else if (strcmp(type, "beacon") == 0) {
+        w->texture = "gui/container/beacon";
+        w->w = 230;
+        w->h = 219;
+        px = 36;
+        inv = 137;
+        R1_SLOT(136, 110);
+    } else if (strcmp(type, "villager") == 0) {
+        w->texture = "gui/container/villager";
+        R1_SLOT(36, 53); R1_SLOT(62, 53); R1_SLOT(120, 53);
+    } else if (strcmp(type, "EntityHorse") == 0) {
+        w->texture = "gui/container/horse";
+        R1_SLOT(8, 18); R1_SLOT(8, 36);
+        for (int i = 2; i < own; i++) R1_SLOT(80 + (i - 2) % 5 * 18, 18 + (i - 2) / 5 * 18);
+    } else {
+        /* chest, container: GuiChest */
+        w->texture = "gui/container/generic_54";
+        w->rows = own > 0 ? (own + 8) / 9 : 0;
+        if (w->rows > 6) w->rows = 6;
+        w->h = 114 + w->rows * 18;
+        inv = 103 + (w->rows - 4) * 18;
+        for (int i = 0; i < own; i++) R1_SLOT(8 + i % 9 * 18, 18 + i / 9 * 18);
+        inv += 0;
+    }
+    w->n = n;
+    for (int i = 0; i < 27; i++) R1_SLOT(px + i % 9 * 18, inv + i / 9 * 18);
+    for (int i = 0; i < 9; i++) R1_SLOT(px + i * 18, inv + 58);
+#undef R1_SLOT
+    return n >= slots;
+}
+
+static int r1w_left(const R1Window *w, int gw) { return w->shift != 0 ? 160 + (gw - w->w - 200) / 2 : (gw - w->w) / 2; }
+
+static int r1w_slot_at(const R1Window *w, int slots, int gw, int gh, float mx, float my)
+{
+    float x = mx - (float)r1w_left(w, gw), y = my - (float)((gh - w->h) / 2);
+
+    for (int i = 0; i < slots && i < 128; i++)
+        if (x >= (float)(w->at[i].x - 1) && x < (float)(w->at[i].x + 17) && y >= (float)(w->at[i].y - 1) && y < (float)(w->at[i].y + 17)) return i;
+    return x < 0.0f || y < 0.0f || x >= (float)w->w || y >= (float)w->h ? -999 : -1;
+}
+
+/* GuiScreen.drawHoveringText */
+static void r1g_tooltip(R1Batch *b, const char lines[][200], int n, int mx, int my)
+{
+    int w = 0, h = n > 1 ? 10 + (n - 1) * 10 : 8, x = mx + 12, y = my - 12;
+    const uint32_t bg = 0xF0100010U, top = 0x505000FFU, bottom = (top & 0xFEFEFEU) >> 1 | (top & 0xFF000000U);
+
+    if (n == 0) return;
+    for (int i = 0; i < n; i++) if (r1t_width(lines[i]) > w) w = r1t_width(lines[i]);
+    if (x + w > b->gw) x -= 28 + w;
+    if (y + h + 6 > b->gh) y = b->gh - h - 6;
+    r1g_rect(b, (float)(x - 3), (float)(y - 4), (float)(x + w + 3), (float)(y - 3), bg);
+    r1g_rect(b, (float)(x - 3), (float)(y + h + 3), (float)(x + w + 3), (float)(y + h + 4), bg);
+    r1g_rect(b, (float)(x - 3), (float)(y - 3), (float)(x + w + 3), (float)(y + h + 3), bg);
+    r1g_rect(b, (float)(x - 4), (float)(y - 3), (float)(x - 3), (float)(y + h + 3), bg);
+    r1g_rect(b, (float)(x + w + 3), (float)(y - 3), (float)(x + w + 4), (float)(y + h + 3), bg);
+    r1g_gradient(b, (float)(x - 3), (float)(y - 2), (float)(x - 2), (float)(y + h + 2), top, bottom);
+    r1g_gradient(b, (float)(x + w + 2), (float)(y - 2), (float)(x + w + 3), (float)(y + h + 2), top, bottom);
+    r1g_rect(b, (float)(x - 3), (float)(y - 3), (float)(x + w + 3), (float)(y - 2), top);
+    r1g_rect(b, (float)(x - 3), (float)(y + h + 2), (float)(x + w + 3), (float)(y + h + 3), bottom);
+    for (int i = 0; i < n; i++) {
+        (void)r1t_draw(b, lines[i], (float)x, (float)y, 0xFFFFFFFFU, true);
+        y += i == 0 ? 12 : 10;
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+static const char *const R1_ENCHANT[72] = {[0] = "protect.all", [1] = "protect.fire", [2] = "protect.fall", [3] = "protect.explosion", [4] = "protect.projectile",
+    [5] = "oxygen", [6] = "waterWorker", [7] = "thorns", [8] = "waterWalker", [16] = "damage.all", [17] = "damage.undead", [18] = "damage.arthropods", [19] = "knockback",
+    [20] = "fire", [21] = "lootBonus", [32] = "digging", [33] = "untouching", [34] = "durability", [35] = "lootBonusDigger", [48] = "arrowDamage", [49] = "arrowKnockback",
+    [50] = "arrowFire", [51] = "arrowInfinite", [61] = "lootBonusFishing", [62] = "fishingSpeed"};
+
+/* ItemStack.getTooltip: the name, the enchantments, the lore and the attack damage of weapons */
+static void r1_number(char out[24], double v)     /* DECIMALFORMAT, "#.###" */
+{
+    char *p;
+
+    snprintf(out, 24, "%.3f", v);
+    for (p = out + strlen(out) - 1; *p == '0'; p--) *p = '\0';
+    if (*p == '.') *p = '\0';
+}
+
+/* "potion.moveSpeed II (1:30)" */
+static void r1_potion_line(HMesher *m, int e, int duration, int amplifier, char *out, size_t cap)
+{
+    static const char *const potency[4] = {"", " II", " III", " IV"};
+    char key[64], time[24] = "";
+    const char *t;
+
+    snprintf(key, sizeof(key), "potion.%s", R1_POTION[e].key);
+    t = r1_lang(m, key);
+    if (duration > 20) snprintf(time, sizeof(time), " (%d:%02d)", duration / 20 / 60, duration / 20 % 60);
+    snprintf(out, cap, "%s%s%s%s", R1_POTION[e].bad ? "\xC2\xA7" "c" : "\xC2\xA7" "7", t != NULL ? t : R1_POTION[e].name, amplifier > 0 && amplifier < 4 ? potency[amplifier] : "", time);
+}
+
+/* ItemPotion.addInformation */
+static int r1i_potion_lines(HMesher *m, const R1Stack *s, const HcNbt *root, char out[][200], int n, int max)
+{
+    static const struct { int8_t effect, operation; float amount, step; const char *name; } attribute[6] = {{1, 2, 0.2f, 0.2f, "Speed"}, {2, 2, -0.15f, -0.15f, "Speed"},
+        {5, 2, 1.3f, 1.3f, "Attack Damage"}, {18, 0, -0.5f, -0.5f, "Attack Damage"}, {21, 0, 4.0f, 4.0f, "Max Health"}, {0, 0, 0.0f, 0.0f, NULL}};
+    const HcNbt *list = root != NULL ? hc_nbt_get(root, "CustomPotionEffects") : NULL;
+    int effect[16], level[16], count = 0, start;
+
+    if (s->damage == 0) return n;
+    if (list != NULL) {
+        for (int i = 0; i < list->nkid && count < 16; i++) {
+            const HcNbt *id = hc_nbt_get(&list->kid[i], "Id"), *a = hc_nbt_get(&list->kid[i], "Amplifier"), *d = hc_nbt_get(&list->kid[i], "Duration");
+            int e = id != NULL ? (int)id->num : 0;
+
+            if (e < 1 || e > 23 || n >= max) continue;
+            effect[count] = e;
+            level[count] = a != NULL ? (int)a->num : 0;
+            r1_potion_line(m, e, d != NULL ? (int)d->num : 0, level[count], out[n++], 200);
+            count++;
+        }
+    } else {
+        int duration, amplifier, e = r1_potion_of(s->damage, &duration, &amplifier);
+
+        if (e > 0 && n < max) { effect[0] = e; level[0] = amplifier; count = 1; r1_potion_line(m, e, duration, amplifier, out[n++], 200); }
+    }
+    if (count == 0) { if (n < max) snprintf(out[n++], 200, "\xC2\xA7" "7No Effects"); return n; }
+    start = n;
+    for (int i = 0; i < count; i++) for (int k = 0; attribute[k].effect != 0; k++) {
+        double v = (double)attribute[k].amount + (double)attribute[k].step * (double)level[i];
+        char number[24];
+
+        if (attribute[k].effect != effect[i] || n + 3 > max) continue;
+        if (n == start) { out[n++][0] = '\0'; snprintf(out[n++], 200, "\xC2\xA7" "5When Applied:"); }
+        r1_number(number, fabs(attribute[k].operation == 2 ? v * 100.0 : v));
+        snprintf(out[n++], 200, "%s%s%s %s", v > 0.0 ? "\xC2\xA7" "9+" : "\xC2\xA7" "c-", number, attribute[k].operation == 2 ? "%" : "", attribute[k].name);
+    }
+    return n;
+}
+
+/* the attack damage ItemSword and ItemTool give, 0 for the other items */
+static float r1i_damage(int id)
+{
+    static const struct { int16_t sword, shovel, pickaxe, axe; float material; } tool[5] = {{268, 269, 270, 271, 0.0f}, {272, 273, 274, 275, 1.0f},
+        {267, 256, 257, 258, 2.0f}, {276, 277, 278, 279, 3.0f}, {283, 284, 285, 286, 0.0f}};
+
+    for (int i = 0; i < 5; i++) {
+        if (id == tool[i].sword) return 4.0f + tool[i].material;
+        if (id == tool[i].shovel) return 1.0f + tool[i].material;
+        if (id == tool[i].pickaxe) return 2.0f + tool[i].material;
+        if (id == tool[i].axe) return 3.0f + tool[i].material;
+    }
+    return 0.0f;
+}
+
+static int r1i_tooltip(HMesher *m, const R1Stack *s, char out[][200], int max)
+{
+    static const char *const rarity[4] = {"\xC2\xA7" "f", "\xC2\xA7" "e", "\xC2\xA7" "b", "\xC2\xA7" "d"};
+    const R188Item *it = r1i_item(s->id);
+    char name[160];
+    bool custom, tag;
+    int n = 0, hide = 0, sharpness = 0;
+    HcNbt root;
+
+    r1i_name(m, s, name, sizeof(name), &custom);
+    snprintf(out[n++], 200, "%s%s%s", it != NULL ? rarity[s->glint && it->rarity < 2 ? 2 : it->rarity & 3] : "", custom ? "\xC2\xA7" "o" : "", name);
+    memset(&root, 0, sizeof(root));
+    tag = s->nbt_size > 0U && r1_nbt_parse(s->nbt, s->nbt_size, &root);
+    if (tag) { const HcNbt *f = hc_nbt_get(&root, "HideFlags"); hide = f != NULL ? (int)f->num : 0; }
+    if (s->id == 373 && (hide & 32) == 0) n = r1i_potion_lines(m, s, tag ? &root : NULL, out, n, max);
+    for (int book = 1; book >= 0 && tag; book--) {
+        const HcNbt *list = hc_nbt_get(&root, book != 0 ? "StoredEnchantments" : "ench");
+
+        if ((hide & (book != 0 ? 32 : 1)) != 0) continue;
+        for (int i = 0; list != NULL && i < list->nkid && n < max; i++) {
+            const HcNbt *id = hc_nbt_get(&list->kid[i], "id"), *lvl = hc_nbt_get(&list->kid[i], "lvl");
+            int e = id != NULL ? (int)id->num : -1, l = lvl != NULL ? (int)lvl->num : 1;
+            char key[64];
+            const char *t, *level;
+
+            if (e < 0 || e >= 72 || R1_ENCHANT[e] == NULL) continue;
+            if (book == 0 && e == 16) sharpness = l;
+            snprintf(key, sizeof(key), "enchantment.%s", R1_ENCHANT[e]);
+            t = r1_lang(m, key);
+            snprintf(key, sizeof(key), "enchantment.level.%d", l);
+            level = r1_lang(m, key);
+            if (level != NULL) snprintf(out[n++], 200, "\xC2\xA7" "7%s %s", t != NULL ? t : R1_ENCHANT[e], level);
+            else snprintf(out[n++], 200, "\xC2\xA7" "7%s %d", t != NULL ? t : R1_ENCHANT[e], l);
+        }
+    }
+    if (tag) {
+        const HcNbt *d = hc_nbt_get(&root, "display"), *lore = d != NULL ? hc_nbt_get(d, "Lore") : NULL;
+
+        if (d != NULL && hc_nbt_get(d, "color") != NULL && n < max) snprintf(out[n++], 200, "\xC2\xA7" "7\xC2\xA7" "oDyed");
+        for (int i = 0; lore != NULL && i < lore->nkid && n < max; i++) if (lore->kid[i].str != NULL) snprintf(out[n++], 200, "\xC2\xA7" "5\xC2\xA7" "o%s", lore->kid[i].str);
+    }
+    if (r1i_damage(s->id) > 0.0f && (hide & 2) == 0 && n + 2 <= max && (!tag || hc_nbt_get(&root, "AttributeModifiers") == NULL)) {
+        char number[24];
+
+        /* with the 1.25 of every level of sharpness (EnchantmentDamage.calcDamageByCreature) */
+        r1_number(number, (double)(r1i_damage(s->id) + (float)sharpness * 1.25f));
+        out[n++][0] = '\0';
+        snprintf(out[n++], 200, "\xC2\xA7" "9+%s Attack Damage", number);
+    }
+    if (tag) {
+        const HcNbt *u = hc_nbt_get(&root, "Unbreakable");
+
+        if (u != NULL && u->num != 0 && (hide & 4) == 0 && n < max) snprintf(out[n++], 200, "\xC2\xA7" "9Unbreakable");
+        hc_nbt_free(&root);
+    }
+    return n;
+}
+
+typedef struct {
+    int id, slots;
+    const char *type, *title;
+    const R1Stack *stack;    /* slots entries */
+    R1Stack carried;
+    const int32_t *property;
+    float mx, my;            /* the mouse in GUI pixels */
+    const R1Ent *self;       /* the player in the inventory screen, or NULL */
+    R188Mesher *r;
+    const R1Client *client;  /* for the effects next to the inventory */
+} R1Open;
+
+/* InventoryEffectRenderer.drawActivePotionEffects */
+static void r1w_draw_effects(R1Batch *b, const R1Client *c, int x, int y)
+{
+    static const char *const level[4] = {"", " II", " III", " IV"};
+    int step = c->neffect > 5 ? 132 / (c->neffect - 1) : 33;
+
+    for (int k = 0; k < c->neffect; k++) {
+        const Mc188Effect *q = &c->effect[c->effects[k]];
+        int e = q->id, icon;
+        char key[64], line[120];
+        const char *t;
+
+        icon = R1_POTION[e].icon;
+        r1b_color(b, 1, 1, 1, 1);
+        if (!r1g_blit(b, "gui/container/inventory", x, y, 0, 166, 140, 32)) { r1g_rect(b, (float)x, (float)y, (float)(x + 120), (float)(y + 32), 0xFF404040U); r1b_color(b, 1, 1, 1, 1); }
+        else if (icon >= 0) (void)r1g_blit(b, "gui/container/inventory", x + 6, y + 7, icon % 8 * 18, 198 + icon / 8 * 18, 18, 18);
+        snprintf(key, sizeof(key), "potion.%s", R1_POTION[e].key);
+        t = r1_lang(b->mesher, key);
+        snprintf(line, sizeof(line), "%s%s", t != NULL ? t : R1_POTION[e].name, q->amplifier > 0 && q->amplifier < 4 ? level[q->amplifier] : "");
+        (void)r1t_draw(b, line, (float)(x + 28), (float)(y + 6), 0xFFFFFFFFU, true);
+        if (q->endless) snprintf(line, sizeof(line), "**:**");
+        else snprintf(line, sizeof(line), "%d:%02d", q->duration / 20 / 60, q->duration / 20 % 60);
+        (void)r1t_draw(b, line, (float)(x + 28), (float)(y + 16), 0xFF7F7F7FU, true);
+        y += step;
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+
+/* GuiInventory.drawEntityOnScreen */
+static void r1g_player(R1Batch *b, const R188View *v, const R1Ent *self, float x, float y, float size, float dx, float dy)
+{
+    R1Ent e = *self;
+    R1Scene sc = {.view = v, .partial = 1.0f, .view_yaw = 180.0f};
+    R1Mtx lights;
+    R1Cmd keep = b->st;
+    static const R1Mob player = {0, "player", "player", "entity/steve", 0.5f, 1.0f};
+
+    r1b_push(b);
+    r1m_translate(&b->m, (double)x, (double)y, 50.0);
+    r1m_scale(&b->m, -size, size, size);
+    r1m_rotate(&b->m, 180.0f, 0, 0, 1);
+    r1m_rotate(&b->m, 135.0f, 0, 1, 0);
+    lights = b->m;
+    r1m_rotate(&b->m, -135.0f, 0, 1, 0);
+    r1m_rotate(&b->m, -atanf(dy / 40.0f) * 20.0f, 1, 0, 0);
+    e.s.body_yaw = e.s.prev_body_yaw = atanf(dx / 40.0f) * 20.0f;
+    e.s.head_yaw = e.s.prev_head_yaw = e.s.yaw = atanf(dx / 40.0f) * 40.0f;
+    e.s.pitch = e.s.prev_pitch = -atanf(dy / 40.0f) * 20.0f;
+    e.name[0] = '\0';
+    b->st = (R1Cmd){.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_GUI, .cutoff = 0.1f};
+    r1b_lights(b, &lights);
+    r1e_living(b, &sc, &e, &player, 0.0, 0.0, 0.0);
+    b->lighting = false;
+    r1b_pop(b);
+    r1b_color(b, 1, 1, 1, 1);
+    b->st = keep;
+}
+
+/* GuiContainer.drawScreen */
+static void r1_container(R1Batch *b, const R188View *view, const R1Open *o)
+{
+    static const char *const blank[4] = {"items/empty_armor_slot_helmet", "items/empty_armor_slot_chestplate", "items/empty_armor_slot_leggings", "items/empty_armor_slot_boots"};
+    R1Window w;
+    int x, y, over;
+    char title[300] = "", player[64];
+    const char *t;
+
+    (void)r1w_layout(&w, o->type != NULL ? o->type : "", o->id, o->slots);
+    w.shift = o->id == 0 && o->client != NULL && o->client->neffect > 0;
+    x = r1w_left(&w, b->gw);
+    y = (b->gh - w.h) / 2;
+    r1t_init(b->mesher);
+    r1g_gradient(b, 0, 0, (float)b->gw, (float)b->gh, 0xC0101010U, 0xD0101010U);       /* drawDefaultBackground */
+    if (w.rows > 0) {
+        if (!r1g_blit(b, w.texture, x, y, 0, 0, w.w, w.rows * 18 + 17)) r1g_rect(b, (float)x, (float)y, (float)(x + w.w), (float)(y + w.h), 0xFFC6C6C6U);
+        else (void)r1g_blit(b, w.texture, x, y + w.rows * 18 + 17, 0, 126, w.w, 96);
+    } else if (!r1g_blit(b, w.texture, x, y, 0, 0, w.w, w.h)) {
+        r1g_rect(b, (float)x, (float)y, (float)(x + w.w), (float)(y + w.h), 0xFFC6C6C6U);
+        for (int i = 0; i < o->slots; i++) r1g_rect(b, (float)(x + w.at[i].x), (float)(y + w.at[i].y), (float)(x + w.at[i].x + 16), (float)(y + w.at[i].y + 16), 0xFF8B8B8BU);
+        r1b_color(b, 1, 1, 1, 1);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+    if (o->id == 0 && o->self != NULL) r1g_player(b, view, o->self, (float)(x + 51), (float)(y + 75), 30.0f, (float)(x + 51) - o->mx, (float)(y + 25) - o->my);
+    if (strstr(w.texture, "furnace") != NULL && o->property != NULL) {
+        int burn = o->property[0], total = o->property[1] > 0 ? o->property[1] : 200, cook = o->property[2], need = o->property[3];
+
+        if (burn > 0) { int k = burn * 13 / total; (void)r1g_blit(b, w.texture, x + 56, y + 48 - k, 176, 12 - k, 14, k + 1); }
+        (void)r1g_blit(b, w.texture, x + 79, y + 34, 176, 14, (need > 0 ? cook * 24 / need : 0) + 1, 16);
+    }
+    if (strstr(w.texture, "brewing") != NULL && o->property != NULL && o->property[0] > 0) {
+        int k = (int)(28.0f * (1.0f - (float)o->property[0] / 400.0f));
+
+        if (k > 0) (void)r1g_blit(b, w.texture, x + 97, y + 16, 176, 0, 9, k);
+    }
+    over = r1w_slot_at(&w, o->slots, b->gw, b->gh, o->mx, o->my);
+    for (int i = 0; i < o->slots && i < 128; i++) {
+        int sx = x + w.at[i].x, sy = y + w.at[i].y;
+
+        if (o->stack[i].id < 0 && o->id == 0 && i >= 5 && i < 9) {
+            r1b_texture(b, blank[i - 5], 16, 16);
+            if (!b->tex->missing) (void)r1g_blit_sized(b, blank[i - 5], (float)sx, (float)sy, 16, 16, 0, 0, 16, 16, 16, 16);
+        }
+        r1i_gui(b, &o->stack[i], (float)sx, (float)sy);
+        r1i_overlay(b, &o->stack[i], sx, sy);
+        if (i == over) { r1g_rect(b, (float)sx, (float)sy, (float)(sx + 16), (float)(sy + 16), 0x80FFFFFFU); r1b_color(b, 1, 1, 1, 1); }
+    }
+    /* drawGuiContainerForegroundLayer */
+    if (o->title != NULL) r1_chat_text(b->mesher, o->title, strlen(o->title), title, sizeof(title));
+    if (o->id == 0 || strstr(w.texture, "crafting") != NULL) { t = r1_lang(b->mesher, "container.crafting"); snprintf(title, sizeof(title), "%s", t != NULL ? t : "Crafting"); }
+    else if (title[0] != '\0') { t = r1_lang(b->mesher, title); if (t != NULL) snprintf(title, sizeof(title), "%s", t); }
+    {
+        /* getUnformattedText: the colours of the title are dropped */
+        char plain[300];
+        size_t n = 0;
+
+        for (const char *p = title; *p != '\0' && n + 1U < sizeof(plain); p++) {
+            if ((uint8_t)p[0] == 0xC2 && (uint8_t)p[1] == 0xA7 && p[2] == 'r') { p += 2; continue; }
+            plain[n++] = *p;
+        }
+        plain[n] = '\0';
+        if (o->id == 0) (void)r1t_draw(b, plain, (float)(x + 86), (float)(y + 16), 4210752, false);
+        else if (strstr(w.texture, "crafting") != NULL) (void)r1t_draw(b, plain, (float)(x + 28), (float)(y + 6), 4210752, false);
+        else if (w.rows > 0 || strstr(w.texture, "hopper") != NULL || strstr(w.texture, "horse") != NULL) (void)r1t_draw(b, plain, (float)(x + 8), (float)(y + 6), 4210752, false);
+        else if (strstr(w.texture, "beacon") == NULL) (void)r1t_draw(b, plain, (float)(x + w.w / 2 - r1t_width(plain) / 2), (float)(y + 6), 4210752, false);
+    }
+    if (o->id != 0 && strstr(w.texture, "beacon") == NULL) {
+        t = r1_lang(b->mesher, "container.inventory");
+        snprintf(player, sizeof(player), "%s", t != NULL ? t : "Inventory");
+        (void)r1t_draw(b, player, (float)(x + 8), (float)(y + w.h - 94), 4210752, false);
+    }
+    if (w.shift != 0) r1w_draw_effects(b, o->client, x - 124, y);
+    r1b_clear_depth(b);
+    if (o->carried.id >= 0) {
+        r1i_gui(b, &o->carried, floorf(o->mx) - 8.0f, floorf(o->my) - 8.0f);
+        r1i_overlay(b, &o->carried, (int)floorf(o->mx) - 8, (int)floorf(o->my) - 8);
+    } else if (over >= 0 && o->stack[over].id >= 0) {
+        char lines[40][200];
+
+        r1g_tooltip(b, (const char (*)[200])lines, r1i_tooltip(b->mesher, &o->stack[over], lines, 40), (int)o->mx, (int)o->my);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+/* ---- the camera and the order of a frame: EntityRenderer ---- */
+
+typedef struct { int x, y, z, state; } R1Cell;      /* a block that a block entity renderer draws */
+
+typedef struct {
+    const R188View *view;
+    R188Mesher *r;
+    R1Client *c;
+    R1Env env;
+    double pos[3];           /* feet of the player at this frame */
+    double motion_y;
+    float eye, yaw, pitch;
+    int third;               /* thirdPersonView: 0 the eyes, 1 from behind, 2 from the front */
+    float fov;               /* the option, in degrees */
+    bool bob;
+    int w, h;                /* pixels of the picture */
+    float line;              /* pixels of a line of width 1 */
+    const R1Ent *ent;
+    size_t nent;
+    const R1Ent *self;
+    const R1Cell *cell;
+    int ncell;
+    bool aimed;              /* a block under the crosshair that shows its outline */
+    int aim[3];
+    int crack[3], crack_stage;       /* the block the player breaks, -1 without */
+    R1Hud hud;
+    const R1Open *open;      /* the container on the screen, or NULL */
+    R1Screen screen;
+} R1Frame;
+
+typedef struct {
+    R1Mtx eye;               /* world to eye space, for the fog */
+    R1Mtx world, hand;       /* to clip space */
+    float clear[3];
+    R1Fog fog, sky;
+    uint8_t light[1024];     /* 16x16 RGBA */
+    double origin[3];        /* what the vertices of the world are relative to */
+    int boxes, drawn;        /* entities drawn as a plain box, and all of them */
+} R1Out;
+
+/* gluPerspective without a far plane and with the depth reversed */
+static R1Mtx r1_perspective(float fov, float aspect)
+{
+    float f = 1.0f / tanf(fov * (float)M_PI / 360.0f);
+
+    return (R1Mtx){{f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, 0, -1, 0, 0, 0.05f, 0}};
+}
+
+/* EntityRenderer.getFOVModifier */
+static float r1_fov(const R1Frame *f, bool setting, int in)
+{
+    float v = 70.0f;
+
+    if (setting) v = f->fov * r1_lerp(f->c->prev_fov, f->c->fov, f->env.partial);
+    if (f->c->dead) v /= (1.0f - 500.0f / ((float)f->c->death_time + f->env.partial + 500.0f)) * 2.0f + 1.0f;
+    if (in == R1_IN_WATER) v = v * 60.0f / 70.0f;
+    return v;
+}
+
+/* hurtCameraEffect; attackedAtYaw is never sent to the client, so it stays 0 */
+static void r1_hurt_camera(R1Mtx *m, const R1Client *c, float t)
+{
+    float f = (float)c->hurt_time - t;
+
+    if (c->dead) r1m_rotate(m, 40.0f - 8000.0f / ((float)c->death_time + t + 200.0f), 0, 0, 1);
+    if (f < 0.0f) return;
+    f /= 10.0f;
+    f = r1_sin(f * f * f * f * (float)M_PI);
+    r1m_rotate(m, -f * 14.0f, 0, 0, 1);
+}
+
+/* setupViewBobbing */
+static void r1_bob(R1Mtx *m, const R1Client *c, float t)
+{
+    const float pi = (float)M_PI;
+    float step = c->walked - c->prev_walked, w = -(c->walked + step * t), yaw = r1_lerp(c->prev_cam_yaw, c->cam_yaw, t), pitch = r1_lerp(c->prev_cam_pitch, c->cam_pitch, t);
+
+    r1m_translate(m, (double)(r1_sin(w * pi) * yaw * 0.5f), (double)-fabsf(r1_cos(w * pi) * yaw), 0.0);
+    r1m_rotate(m, r1_sin(w * pi) * yaw * 3.0f, 0, 0, 1);
+    r1m_rotate(m, fabsf(r1_cos(w * pi - 0.2f) * yaw) * 5.0f, 1, 0, 0);
+    r1m_rotate(m, pitch, 1, 0, 0);
+}
+
+/* setupCameraTransform: a portal or nausea pulls the view about */
+static void r1_whirl(R1Mtx *m, const R1Client *c, float t)
+{
+    float p = r1_lerp(c->prev_portal, c->portal, t), s = 5.0f / (p * p + 5.0f) - p * 0.04f, turn = ((float)c->ticks + t) * (c->effect[9].id != 0 ? 7.0f : 20.0f);
+
+    if (p <= 0.0f) return;
+    s *= s;
+    r1m_rotate(m, turn, 0, 1, 1);
+    r1m_scale(m, 1.0f / s, 1.0f, 1.0f);
+    r1m_rotate(m, -turn, 0, 1, 1);
+}
+
+/* ActiveRenderInfo.getBlockAtEntityViewpoint */
+static int r1_inside(const R188View *v, double x, double y, double z)
+{
+    int st = r188_state(v, (int)floor(x), (int)floor(y), (int)floor(z)), id = r1_id(st);
+
+    if (id < 8 || id > 11) return R1_IN_AIR;
+    {
+        float top = (float)((int)floor(y) + 1) - (r1_liquid_percent(st & 15) - 0.11111111f);
+
+        if (y >= (double)top) return R1_IN_AIR;
+    }
+    return id < 10 ? R1_IN_WATER : R1_IN_LAVA;
+}
+
+/* orientCamera; the third person view stops at the first block */
+static void r1_orient(R1Mtx *m, const R1Frame *f)
+{
+    if (f->c->mount.sleeping) {
+        int x = (int)floor(f->pos[0]), y = (int)floor(f->pos[1]), z = (int)floor(f->pos[2]), st = r188_state(f->view, x, y, z);
+
+        r1m_translate(m, 0.0, (double)0.3f, 0.0);
+        if (r1_id(st) == 26) r1m_rotate(m, (float)((st & 3) * 90), 0, 1, 0);
+        r1m_translate(m, 0.0, -(double)(f->eye + 1.0f), 0.0);     /* the turns of the view cancel out */
+        return;
+    }
+    if (f->third > 0) {
+        double far = 4.0, eye = f->pos[1] + (double)f->eye, dir[3];
+        float yaw = r1_rad(f->yaw), pitch = r1_rad(f->third == 2 ? f->pitch + 180.0f : f->pitch);
+
+        dir[0] = (double)(-r1_sin(yaw) * r1_cos(pitch));
+        dir[1] = (double)-r1_sin(pitch);
+        dir[2] = (double)(r1_cos(yaw) * r1_cos(pitch));
+        for (int i = 0; i < 8; i++) {
+            double ox = (double)((float)((i & 1) * 2 - 1) * 0.1f), oy = (double)((float)((i >> 1 & 1) * 2 - 1) * 0.1f), oz = (double)((float)((i >> 2 & 1) * 2 - 1) * 0.1f);
+
+            if (f->view->world != NULL && f->view->scene == NULL) {
+                double from[3] = {f->pos[0] + ox, eye + oy, f->pos[2] + oz}, to[3] = {f->pos[0] - dir[0] * 4.0 + ox + oz, eye - dir[1] * 4.0 + oy, f->pos[2] - dir[2] * 4.0 + oz};
+                Mc188Hit hit;
+
+                if (!mc188_world_ray_trace(f->view->world, from, to, false, false, false, &hit) || hit.type == MC188_HIT_MISS) continue;
+                far = fmin(far, sqrt((hit.hit_x - f->pos[0]) * (hit.hit_x - f->pos[0]) + (hit.hit_y - eye) * (hit.hit_y - eye) + (hit.hit_z - f->pos[2]) * (hit.hit_z - f->pos[2])));
+                continue;
+            }
+            for (double d = 0.0; d < far; d += 0.05) {     /* the offline scene has no boxes */
+                int x = (int)floor(f->pos[0] + ox - dir[0] * d + oz), y = (int)floor(eye + oy - dir[1] * d), z = (int)floor(f->pos[2] + oz - dir[2] * d), st = r188_state(f->view, x, y, z);
+
+                if (r1_id(st) != 0 && r1_is(st, R188_FULL_CUBE)) { far = d; break; }
+            }
+        }
+        if (f->third == 2) r1m_rotate(m, 180.0f, 0, 1, 0);
+        r1m_translate(m, 0.0, 0.0, f->third == 2 ? far : -far);     /* between the two half turns about x */
+    } else r1m_translate(m, 0.0, 0.0, -0.1);
+    r1m_rotate(m, f->pitch, 1, 0, 0);
+    r1m_rotate(m, f->yaw + 180.0f, 0, 1, 0);
+    r1m_translate(m, 0.0, (double)-f->eye, 0.0);
+}
+
+/* The cells around one block, for what asks about a single one: its box, its cracks. */
+static R188Cache *r1_around(const R188View *v, int x, int y, int z)
+{
+    static R188Cache c;
+    static bool ready;
+
+    if (!ready) { memset(&c, 0, sizeof(c)); ready = true; }
+    c.x0 = x - 8; c.y0 = y - 8; c.z0 = z - 8;
+    c.npots = 0;
+    for (int dy = -3; dy <= 3; dy++) for (int dz = -3; dz <= 3; dz++) {
+        for (int dx = -3; dx <= 3; dx++) {
+            int i = RI(8 + dx, 8 + dy, 8 + dz), st = r188_state(v, x + dx, y + dy, z + dz);
+
+            c.st[i] = (uint16_t)(r1_id(st) == 0 ? 0 : st);
+            c.sky[i] = (uint8_t)r188_light(v, x + dx, y + dy, z + dz, true);
+            c.blk[i] = (uint8_t)r188_light(v, x + dx, y + dy, z + dz, false);
+            c.mixed[i] = -1;
+        }
+        for (int dx = -3; dx <= 3 && dy == 0; dx++) c.biome[(8 + dz + R1M) * R1N + 8 + dx + R1M] = (uint8_t)r188_biome(v, x + dx, z + dz);
+    }
+    return &c;
+}
+
+/* A line of GL_LINES with a width in pixels, as a quad that faces the eye */
+static void r1b_line(R1Batch *b, const R1Mtx *eye, const R1Mtx *proj, int w, int h, float width, const float a[3], const float c[3])
+{
+    float p[2][3], d[2], o[3], len, q[4][3];
+    const float *end[2] = {a, c};
+
+    for (int i = 0; i < 2; i++) r1m_apply(eye, end[i][0], end[i][1], end[i][2], p[i]);
+    if (p[0][2] > -0.05f && p[1][2] > -0.05f) return;
+    for (int i = 0; i < 2; i++) if (p[i][2] > -0.05f) {
+        float t = (-0.05f - p[i][2]) / (p[1 - i][2] - p[i][2]);
+
+        for (int k = 0; k < 3; k++) p[i][k] += (p[1 - i][k] - p[i][k]) * t;
+    }
+    /* the direction on the screen, in pixels */
+    d[0] = (p[1][0] / -p[1][2] - p[0][0] / -p[0][2]) * proj->m[0] * (float)w;
+    d[1] = (p[1][1] / -p[1][2] - p[0][1] / -p[0][2]) * proj->m[5] * (float)h;
+    len = sqrtf(d[0] * d[0] + d[1] * d[1]);
+    if (len < 1e-6f) return;
+    for (int k = 0; k < 4; k++) {
+        const float *at = p[k < 2 ? 0 : 1];
+        float side = (k == 0 || k == 3 ? 1.0f : -1.0f) * width * -at[2], back[3];
+
+        o[0] = at[0] - d[1] / len * side / (proj->m[0] * (float)w);
+        o[1] = at[1] + d[0] / len * side / (proj->m[5] * (float)h);
+        o[2] = at[2];
+        /* back to the world: the view is a rotation and a translation */
+        for (int i = 0; i < 3; i++) back[i] = o[i] - eye->m[12 + i];
+        for (int i = 0; i < 3; i++) q[k][i] = eye->m[i * 4] * back[0] + eye->m[i * 4 + 1] * back[1] + eye->m[i * 4 + 2] * back[2];
+    }
+    r1b_face(b, (const float (*)[3])q, NULL, NULL);
+}
+
+/* RenderGlobal.drawSelectionBox */
+static void r1_selection(R1Batch *b, const R1Frame *f, const R1Mtx *eye, const R1Mtx *proj)
+{
+    static const uint8_t edge[12][2] = {{0, 1}, {1, 3}, {3, 2}, {2, 0}, {4, 5}, {5, 7}, {7, 6}, {6, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+    const R188Cache *c = r1_around(f->view, f->aim[0], f->aim[1], f->aim[2]);
+    float box[6], p[8][3];
+
+    if (c->st[RI(8, 8, 8)] == 0) return;
+    r1_bounds(c, 8, 8, 8, box);
+    for (int i = 0; i < 8; i++) for (int a = 0; a < 3; a++) {
+        bool hi = (a == 0 ? i & 1 : a == 2 ? i & 2 : i & 4) != 0;
+
+        p[i][a] = (float)((double)f->aim[a] - f->pos[a] + (double)box[hi ? a + 3 : a] + (hi ? 0.002 : -0.002));
+    }
+    b->st = (R1Cmd){.blend = R1P_BLEND, .depth = R1Z_TEST, .view = R1V_WORLD, .fog = R1F_WORLD, .cutoff = -1.0f};
+    b->tex = NULL;
+    b->lighting = false;
+    r1b_color(b, 0, 0, 0, 0.4f);
+    for (int i = 0; i < 12; i++) r1b_line(b, eye, proj, f->w, f->h, 2.0f * f->line, p[edge[i][0]], p[edge[i][1]]);
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+typedef struct { R1Batch *b; const R1Frame *f; } R1Crack;
+
+/* BreakingFour: the cracks lie flat on the side the quad faces */
+static void r1_crack_quad(void *ctx, const R188Quad *q, const double at[3], const uint32_t rgb[4], const int light[4])
+{
+    R1Crack *k = ctx;
+    float p[4][3], uv[4][2];
+
+    (void)rgb; (void)light;
+    for (int i = 0; i < 4; i++) {
+        float x = (float)q->p[i][0], y = (float)q->p[i][1], z = (float)q->p[i][2];
+
+        for (int a = 0; a < 3; a++) p[i][a] = (float)(at[a] + (double)q->p[i][a] - k->f->pos[a]);
+        uv[i][0] = (q->face < 2 || q->face == 3 ? x : q->face == 2 ? 1.0f - x : q->face == 4 ? z : 1.0f - z) * 16.0f;
+        uv[i][1] = (q->face == 0 ? 1.0f - z : q->face == 1 ? z : 1.0f - y) * 16.0f;
+    }
+    r1b_face(k->b, (const float (*)[3])p, (const float (*)[2])uv, NULL);
+}
+
+/* RenderGlobal.drawBlockDamageTexture */
+static void r1_cracks(R1Batch *b, const R1Frame *f, int x, int y, int z, int stage)
+{
+    R188Cache *c = r1_around(f->view, x, y, z);
+    int st = c->st[RI(8, 8, 8)], id = r1_id(st);
+    R1Crack k = {b, f};
+    const R188Model *md;
+    char name[32];
+
+    if (stage < 0 || stage > 9 || r1_block(st)->render != 3 || id == R1_CHEST || id == R1_ENDER_CHEST || id == R1_TRAPPED_CHEST) return;
+    md = r1_pick(r188_baked(f->r, id, r1_actual(c, 8, 8, 8)), x, y, z);
+    if (md == NULL || md->q == NULL) return;
+    snprintf(name, sizeof(name), "blocks/destroy_stage_%d", stage);
+    r1b_texture(b, name, 16.0f, 16.0f);
+    b->st = (R1Cmd){.blend = R1P_CRUMBLE, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .cull = true, .bias = true, .cutoff = 0.1f};
+    b->lighting = false;
+    r1b_color(b, 1, 1, 1, 0.5f);
+    r1_render_model(c, md, st, 8, 8, 8, true, r1_crack_quad, &k);
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+static double r1_random_gaussian(uint64_t *seed, double *next, bool *have)
+{
+    double a, b, s;
+
+    if (*have) { *have = false; return *next; }
+    do {
+        a = 2.0 * r1_random_double(seed) - 1.0;
+        b = 2.0 * r1_random_double(seed) - 1.0;
+        s = a * a + b * b;
+    } while (s >= 1.0 || s == 0.0);
+    s = sqrt(-2.0 * log(s) / s);
+    *next = b * s;
+    *have = true;
+    return a * s;
+}
+
+/* Chunk.getPrecipitationHeight: above the highest block that stops movement or is a liquid */
+static int r1_rain_height(const R188View *v, int x, int z, int from)
+{
+    (void)from;
+    for (int y = 255; y >= 0; y--) {
+        int st = r188_state(v, x, y, z);
+
+        if (st != 0 && r1_is(st, R188_BLOCKS_MOVEMENT | R188_IS_LIQUID)) return y + 1;
+    }
+    return 0;
+}
+
+/* EntityRenderer.renderRainSnow */
+static void r1_rain(R1Batch *b, const R1Frame *f)
+{
+    static struct { int x, z, h, tick; } seen[21 * 21];
+    const R188View *v = f->view;
+    int px = (int)floor(f->pos[0]), py = (int)floor(f->pos[1]), pz = (int)floor(f->pos[2]);
+    float t = f->env.partial, age = (float)f->c->ticks + t;
+
+    if (f->env.rain <= 0.0f || f->env.dimension != 0) return;
+    b->tex = NULL;
+    b->lighting = false;
+    for (int z = pz - 10; z <= pz + 10; z++) for (int x = px - 10; x <= px + 10; x++) {
+        const R188Biome *bio = &R188_BIOMES[r188_biome(v, x, z) & 255];
+        int slot = (z % 21 + 21) % 21 * 21 + (x % 21 + 21) % 21, h, lo, hi, at, sky, blk, sx = x - px, sz = z - pz;
+        float len = sqrtf((float)(sx * sx + sz * sz)), ox = len > 0.0f ? -(float)sz / len * 0.5f : 0.0f, oz = len > 0.0f ? (float)sx / len * 0.5f : 0.0f, far, alpha;
+        double gap, u = 0.0, dx, dz;
+        uint64_t rnd;
+        bool rain;
+
+        if (!bio->rains && !bio->snows) continue;
+        /* the column is looked through twice a second, not at every frame */
+        if (seen[slot].x != x || seen[slot].z != z || seen[slot].h == 0 || f->c->ticks - seen[slot].tick > 10 || f->c->ticks < seen[slot].tick) {
+            seen[slot].x = x; seen[slot].z = z; seen[slot].tick = f->c->ticks;
+            seen[slot].h = r1_rain_height(v, x, z, py + 10);
+        }
+        h = seen[slot].h;
+        lo = py - 10 > h ? py - 10 : h;
+        hi = py + 10 > h ? py + 10 : h;
+        at = h > py ? h : py;
+        if (lo == hi) continue;
+        rnd = ((uint64_t)(int64_t)((int32_t)((uint32_t)x * (uint32_t)x * 3121U + (uint32_t)x * 45238971U) ^ (int32_t)((uint32_t)z * (uint32_t)z * 418711U + (uint32_t)z * 13761U)) ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1U);
+        rain = r1_temperature(bio->temp, x, lo, z) >= 0.15f;
+        dx = (double)((float)x + 0.5f) - f->pos[0];
+        dz = (double)((float)z + 0.5f) - f->pos[2];
+        far = (float)sqrt(dx * dx + dz * dz) / 10.0f;
+        r1_light_at(v, x, at, z, &sky, &blk);
+        if (rain) {
+            uint32_t k = (uint32_t)f->c->ticks + (uint32_t)x * (uint32_t)x * 3121U + (uint32_t)x * 45238971U + (uint32_t)z * (uint32_t)z * 418711U + (uint32_t)z * 13761U;
+
+            gap = ((double)(k & 31U) + (double)t) / 32.0 * (3.0 + r1_random_double(&rnd));
+            alpha = ((1.0f - far * far) * 0.5f + 0.5f) * f->env.rain;
+        } else {
+            double next = 0.0;
+            bool have = false;
+
+            gap = (double)(((float)(f->c->ticks & 511) + t) / 512.0f);
+            u = r1_random_double(&rnd) + (double)age * 0.01 * (double)(float)r1_random_gaussian(&rnd, &next, &have);
+            gap += r1_random_double(&rnd) + (double)(age * (float)r1_random_gaussian(&rnd, &next, &have)) * 0.001;
+            alpha = ((1.0f - far * far) * 0.3f + 0.5f) * f->env.rain;
+            sky = (sky * 3 + 15) / 4;
+            blk = (blk * 3 + 15) / 4;
+        }
+        {
+            float cx = (float)((double)x + 0.5 - f->pos[0]), cz = (float)((double)z + 0.5 - f->pos[2]), y0 = (float)((double)lo - f->pos[1]), y1 = (float)((double)hi - f->pos[1]);
+            float shift = (float)floor(u), v0 = (float)((double)lo * 0.25 + gap), v1 = (float)((double)hi * 0.25 + gap), down = floorf(v0);
+            const float p[4][3] = {{cx - ox, y0, cz - oz}, {cx + ox, y0, cz + oz}, {cx + ox, y1, cz + oz}, {cx - ox, y1, cz - oz}};
+            const float uv[4][2] = {{(float)u - shift, v0 - down}, {(float)u - shift + 1.0f, v0 - down}, {(float)u - shift + 1.0f, v1 - down}, {(float)u - shift, v1 - down}};
+
+            b->st = (R1Cmd){.blend = R1P_BLEND, .depth = R1Z_TEST, .view = R1V_WORLD, .fog = R1F_WORLD, .tex = rain ? R1X_RAIN : R1X_SNOW, .lit = true, .cutoff = 0.1f};
+            r1b_light(b, sky, blk);
+            r1b_color(b, 1, 1, 1, alpha);
+            r1b_face(b, p, uv, NULL);
+        }
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+/* Render.shouldRender: the frustum and isInRangeToRenderDist */
+static bool r1_entity_seen(const R1Mtx *world, const R1Frame *f, const R1Ent *e)
+{
+    float t = f->env.partial, w = e->s.width, h = e->s.height, r, c[4];
+    double d[3] = {e->s.prev_x + (e->s.x - e->s.prev_x) * (double)t - f->pos[0], e->s.prev_y + (e->s.y - e->s.prev_y) * (double)t - f->pos[1], e->s.prev_z + (e->s.z - e->s.prev_z) * (double)t - f->pos[2]};
+    double size = (double)(w * 2.0f + h) / 3.0 * 64.0;
+    int type = e->s.kind == MC188_ENTITY_OBJECT ? e->s.type : 0;
+
+    if (type == 61 || type == 62 || type == 63 || type == 64 || type == 65 || type == 66 || type == 72 || type == 73 || type == 75 || type == 76 || type == 90) size *= 4.0;
+    if (type == 71 || type == 77 || type == 78) size = 1024.0;
+    if (size < 8.0) size = 8.0;
+    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > size * size) return false;
+    r = sqrtf(w * w * 0.5f + h * h * 0.25f) + 2.0f;
+    for (int k = 0; k < 4; k++) c[k] = world->m[k] * (float)d[0] + world->m[4 + k] * ((float)d[1] + h * 0.5f) + world->m[8 + k] * (float)d[2] + world->m[12 + k];
+    for (int a = 0; a < 2; a++) for (int s = -1; s <= 1; s += 2) {
+        float n[3], len;
+
+        for (int k = 0; k < 3; k++) n[k] = world->m[k * 4 + 3] + (float)s * world->m[k * 4 + a];
+        len = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (c[3] + (float)s * c[a] < -r * len) return false;
+    }
+    return true;
+}
+
+/* TileEntityRendererDispatcher: chests, signs, heads and banners */
+static void r1_block_entities(R1Batch *b, const R1Frame *f)
+{
+    static const char none[4][200] = {"", "", "", ""};
+
+    for (int i = 0; i < f->ncell; i++) {
+        const R1Cell *q = &f->cell[i];
+        int id = q->state >> 4, meta = q->state & 15, sky, blk;
+        double x = (double)q->x - f->pos[0], y = (double)q->y - f->pos[1], z = (double)q->z - f->pos[2];
+
+        if ((x + 0.5) * (x + 0.5) + (y + 0.5) * (y + 0.5) + (z + 0.5) * (z + 0.5) > 4096.0) continue;
+        r1_light_at(f->view, q->x, q->y, q->z, &sky, &blk);
+        r1b_light(b, sky, blk);
+        r1b_color(b, 1, 1, 1, 1);
+        b->overlay = 0;
+        b->st = (R1Cmd){.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .lit = true, .cull = true, .cutoff = 0.1f};
+        r1b_lights(b, &R1MTX_IDENT);
+        r1b_push(b);
+        r1m_translate(&b->m, x, y, z);
+        if (id == R1_CHEST || id == R1_TRAPPED_CHEST || id == R1_ENDER_CHEST) {
+            int other = -1;
+            bool pair = false, skip = false;
+            float lid = 0.0f;
+
+            /* TileEntityChest.checkForAdjacentChests: the western or northern half draws both */
+            if (id != R1_ENDER_CHEST) for (int d = 2; d < 6; d++) if (r1_id(r188_state(f->view, q->x + DV[d][0], q->y, q->z + DV[d][2])) == id) other = d;
+            if (other == 2 || other == 4) skip = true;
+            if (other == 3 || other == 5) pair = true;
+            for (int k = 0; k < f->c->nlid; k++) {
+                const R1Lid *l = &f->c->lid[k];
+                bool mine = l->x == q->x && l->y == q->y && l->z == q->z, twin = pair && l->x == q->x + DV[other][0] && l->y == q->y && l->z == q->z + DV[other][2];
+
+                if (mine || twin) lid = fmaxf(lid, r1_lerp(l->prev, l->lid, f->env.partial));
+            }
+            if (!skip) r1e_chest(b, id, meta, pair, lid);
+        } else if (id == R1_SIGN || id == R1_WALL_SIGN) {
+            const char (*text)[200] = none;
+
+            for (int k = 0; k < f->c->nsign; k++) if (f->c->sign[k].x == q->x && f->c->sign[k].y == q->y && f->c->sign[k].z == q->z) text = (const char (*)[200])f->c->sign[k].text;
+            r1e_sign(b, id == R1_SIGN, meta, text, -1);
+        } else if (id == R1_SKULL) {
+            McBytes nbt = {0};
+            HcNbt root;
+            int type = 0, rot = 0;
+
+            if (mc188_world_block_entity(f->view->world, q->x, q->y, q->z, &nbt) && nbt.size > 0U && r1_nbt_parse(nbt.data, nbt.size, &root)) {
+                const HcNbt *a = hc_nbt_get(&root, "SkullType"), *r = hc_nbt_get(&root, "Rot");
+
+                type = a != NULL ? (int)a->num : 0;
+                rot = r != NULL ? (int)r->num : 0;
+                hc_nbt_free(&root);
+            }
+            r1e_skull(b, meta & 7, (float)(rot * 360) / 16.0f, type, NULL);
+        } else {
+            /* TileEntityBannerRenderer: the pole and the cloth in its base colour, patterns are not drawn */
+            bool standing = id == R1_BANNER;
+            float turn = standing ? (float)(meta * 360) / 16.0f : meta == 2 ? 180.0f : meta == 4 ? 90.0f : meta == 5 ? -90.0f : 0.0f;
+            McBytes nbt = {0};
+            HcNbt root;
+            R1Stack s = {.id = 425, .count = 1, .damage = 15};
+
+            if (mc188_world_block_entity(f->view->world, q->x, q->y, q->z, &nbt) && nbt.size > 0U && r1_nbt_parse(nbt.data, nbt.size, &root)) {
+                const HcNbt *a = hc_nbt_get(&root, "Base");
+
+                if (a != NULL) s.damage = (int)a->num;
+                hc_nbt_free(&root);
+            }
+            r1m_translate(&b->m, 0.0, standing ? 0.25 : -0.25 + 0.3125 - 0.0625, 0.0);
+            r1m_translate(&b->m, 0.5, 0.0, 0.5);
+            r1m_rotate(&b->m, -turn, 0, 1, 0);
+            if (!standing) r1m_translate(&b->m, 0.0, -0.3125, -0.4375);
+            r1m_translate(&b->m, -0.5, 0.0, -0.5);
+            r1e_item_entity(b, &s);
+        }
+        r1b_pop(b);
+    }
+}
+
+/* ItemRenderer.renderOverlays */
+static void r1_overlays(R1Batch *b, const R1Frame *f, int in)
+{
+    double x = f->pos[0], y = f->pos[1] + (double)f->eye, z = f->pos[2];
+    int st = r188_state(f->view, (int)floor(x), (int)floor(y), (int)floor(z));
+    static const float quad[4][3] = {{-1, -1, -0.5f}, {1, -1, -0.5f}, {1, 1, -0.5f}, {-1, 1, -0.5f}};
+
+    b->st = (R1Cmd){.blend = R1P_BLEND, .depth = R1Z_NONE, .view = R1V_HAND, .cutoff = 0.0f};
+    b->lighting = false;
+    b->overlay = 0;
+    if (r1_is(st, R188_VISUALLY_OPAQUE) && r1_is(st, R188_FULL_CUBE) && f->hud.info.game_mode != 3) {
+        static const float uv[4][2] = {{16, 16}, {0, 16}, {0, 0}, {16, 0}};
+        int sprite = r1_particle_sprite(f->r, st);
+
+        b->texs = b->mesher->sprites[sprite];
+        b->tex = &b->texs;
+        b->tw = b->th = 16.0f;
+        r1b_color(b, 0.1f, 0.1f, 0.1f, 0.5f);
+        r1b_face(b, quad, uv, NULL);
+    }
+    if (f->hud.info.game_mode != 3 && in == R1_IN_WATER) {
+        float l = r1_brightness(f->view, x, y, z, f->env.dimension, 0), u = -f->yaw / 64.0f, v = f->pitch / 64.0f;
+        const float uv[4][2] = {{4 + u, 4 + v}, {u, 4 + v}, {u, v}, {4 + u, v}};
+
+        b->tex = NULL;
+        b->st.tex = R1X_OVERLAY;
+        r1b_color(b, l, l, l, 0.5f);
+        r1b_face(b, quad, uv, NULL);
+        b->st.tex = R1X_ATLAS;
+    }
+    if (f->self != NULL && f->self->s.burning && f->hud.info.game_mode != 3) for (int i = 0; i < 2; i++) {
+        static const float flame[4][3] = {{-0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, -0.5f}, {0.5f, 0.5f, -0.5f}, {-0.5f, 0.5f, -0.5f}}, uv[4][2] = {{1, 1}, {0, 1}, {0, 0}, {1, 0}};
+
+        r1b_push(b);
+        r1b_texture(b, "blocks/fire_layer_1", 1.0f, 1.0f);
+        r1b_color(b, 1, 1, 1, 0.9f);
+        r1m_translate(&b->m, (double)((float)(-(i * 2 - 1)) * 0.24f), -0.3, 0.0);
+        r1m_rotate(&b->m, (float)(i * 2 - 1) * 10.0f, 0, 1, 0);
+        r1b_face(b, flame, uv, NULL);
+        r1b_pop(b);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+}
+
+/* EntityRenderer.renderWorldPass, renderHand and the overlay: fills the list */
+static void r1_frame(R1Batch *b, const R1Frame *f, R1Out *out)
+{
+    R1Client *c = f->c;
+    float t = f->env.partial, boss = r1_lerp(c->prev_boss_tint, c->boss_tint, t), aspect = (float)f->w / (float)(f->h > 0 ? f->h : 1), sky[3], look[3], bright;
+    double eye = f->pos[1] + (double)f->eye;
+    int in = r1_inside(f->view, f->pos[0], eye, f->pos[2]), bx = (int)floor(f->pos[0]), by = (int)floor(f->pos[1]), bz = (int)floor(f->pos[2]);
+    R1Mtx proj = r1_perspective(r1_fov(f, true, in), aspect), hand = r1_perspective(r1_fov(f, false, in), aspect), view = R1MTX_IDENT;
+    R1Scene sc = {.view = f->view, .cam = {f->pos[0], f->pos[1], f->pos[2]}, .eye = (double)f->eye, .partial = t, .ticks = c->ticks, .all = f->ent, .count = f->nent};
+    float gw = (float)b->gw, gh = (float)b->gh;
+
+    (void)gw; (void)gh;
+    /* RenderManager.cacheActiveRenderInfo */
+    sc.view_yaw = f->third == 2 ? f->yaw + 180.0f : f->yaw;
+    sc.view_pitch = f->third == 2 ? -f->pitch : f->pitch;
+    r1_hurt_camera(&view, c, t);
+    if (f->bob) r1_bob(&view, c, t);
+    r1_whirl(&view, c, t);
+    r1_orient(&view, f);
+    memcpy(out->origin, f->pos, sizeof(out->origin));
+    out->eye = view;
+    out->world = proj;
+    r1m_mul(&out->world, &view);
+    out->hand = hand;
+    out->boxes = out->drawn = 0;
+    {
+        float yaw = -f->yaw * 0.017453292f - (float)M_PI, pitch = -f->pitch * 0.017453292f;
+
+        look[0] = r1_sin(yaw) * -r1_cos(pitch); look[1] = r1_sin(pitch); look[2] = r1_cos(yaw) * -r1_cos(pitch);
+    }
+    r1_sky_color(&f->env, r188_biome(f->view, bx, bz), bx, by, bz, sky);
+    bright = r1_lerp(c->prev_fog1, c->fog1, t);
+    r1_fog_color(&f->env, sky, look, f->pos[1], in, bright, boss, out->clear);
+    out->fog = r1_fog(&f->env, out->clear, in, false);
+    out->sky = r1_fog(&f->env, out->clear, in, true);
+    r1_lightmap(&f->env, c->flicker, boss, out->light);
+
+    if (f->env.distance >= 4) r1_render_sky(b, &f->env, sky, eye);
+    if (eye < 128.0) r1_render_clouds(b, &f->env, c->ticks, f->pos, (double)f->eye);
+    r1b_mark(b, R1P_TERRAIN);
+    for (size_t i = 0; i < f->nent; i++) if (r1_entity_seen(&out->world, f, &f->ent[i])) { r1e_entity(b, &sc, &f->ent[i]); out->drawn++; }
+    for (size_t i = 0; i < f->nent; i++) if (f->ent[i].s.kind == MC188_ENTITY_MOB && (f->ent[i].s.type == 63 || f->ent[i].s.type == 64) && r1_entity_seen(&out->world, f, &f->ent[i])) {
+        const R1Ent *e = &f->ent[i];         /* BossStatus.setBossStatus */
+
+        snprintf(c->boss_name, sizeof(c->boss_name), "%s", e->name);
+        c->boss_health = e->s.max_health > 0.0f ? e->health / e->s.max_health : 0.0f;
+        c->boss_time = 100;
+        c->boss_tints = e->s.type == 64;
+    }
+    if ((f->third > 0 || c->mount.sleeping) && f->self != NULL) { r1e_entity(b, &sc, f->self); out->drawn++; }
+    r1_block_entities(b, f);
+    b->lighting = false;
+    b->overlay = 0;
+    if (f->aimed && !f->hud.hide) r1_selection(b, f, &view, &proj);
+    if (f->crack_stage >= 0) r1_cracks(b, f, f->crack[0], f->crack[1], f->crack[2], f->crack_stage);
+    for (int i = 0; i < 16; i++) if (c->crack[i].tick > 0 && c->crack[i].who != c->id) {
+        double x = (double)c->crack[i].x - f->pos[0], y = (double)c->crack[i].y - f->pos[1], z = (double)c->crack[i].z - f->pos[2];
+
+        if (x * x + y * y + z * z <= 1024.0) r1_cracks(b, f, c->crack[i].x, c->crack[i].y, c->crack[i].z, c->crack[i].stage);
+    }
+    r1c_dust_draw(b, c, &sc);
+    r1_rain(b, f);
+    r1b_mark(b, R1P_TRANSLUCENT);
+    if (eye >= 128.0) r1_render_clouds(b, &f->env, c->ticks, f->pos, (double)f->eye);
+    out->boxes = sc.boxes;
+
+    /* renderHand */
+    r1b_clear_depth(b);
+    b->m = R1MTX_IDENT;
+    if (f->third == 0 && !c->mount.sleeping) {
+        r1_hurt_camera(&b->m, c, t);
+        if (f->bob) r1_bob(&b->m, c, t);
+        if (!f->hud.hide && !c->spectator) {
+            R1Hand h = {.item = c->hand_view, .equip = c->equip, .prev_equip = c->prev_equip, .yaw = f->yaw, .pitch = f->pitch, .use_count = c->use_count, .use_max = c->use_max};
+
+            if (c->prev_swing > c->swing) h.swing = c->prev_swing + (c->swing + 1.0f - c->prev_swing) * t;
+            else h.swing = r1_lerp(c->prev_swing, c->swing, t);
+            h.arm_yaw = r1_lerp(c->prev_arm_yaw, c->arm_yaw, t);
+            h.arm_pitch = r1_lerp(c->prev_arm_pitch, c->arm_pitch, t);
+            if (f->self != NULL) { snprintf(h.skin, sizeof(h.skin), "%s", f->self->skin); h.slim = f->self->slim; h.invisible = f->self->s.invisible; }
+            r1_light_at(f->view, bx, (int)floor(eye), bz, &h.sky, &h.blk);
+            r1_hand(b, &h, t);
+        }
+        b->lighting = false;
+        b->m = R1MTX_IDENT;
+        r1_overlays(b, f, in);
+    }
+    /* setupOverlayRendering */
+    r1g_begin(b, b->gw, b->gh);
+    r1b_clear_depth(b);
+    if (!f->hud.hide || f->open != NULL) r1_hud(b, c, &f->hud);
+    if (f->open != NULL) { r1b_clear_depth(b); r1_container(b, f->view, f->open); }
+    r1b_clear_depth(b);
+    r1s_draw(b, &f->screen);
+}
+
+/* the 16 px cells of the blocks that a block entity renderer draws, in one section */
+static int r1_cells(const R188Cache *c, R1Cell *out, int max)
+{
+    int n = 0;
+
+    for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+        int st = c->st[RI(x, y, z)], id = st >> 4;
+
+        if (id != R1_CHEST && id != R1_TRAPPED_CHEST && id != R1_ENDER_CHEST && id != R1_SIGN && id != R1_WALL_SIGN && id != R1_SKULL && id != R1_BANNER && id != R1_WALL_BANNER) continue;
+        if (n < max) out[n++] = (R1Cell){c->x0 + x, c->y0 + y, c->z0 + z, st};
+    }
+    return n;
+}
+
+/* An entity of the world with what the renderer needs of it; chase carries the cape between ticks */
+static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntityState *s, R1Ent *out)
+{
+    float chase[2][3];
+    bool keep = out->has_chase && out->s.id == s->id;
+    Mc188Metadata md;
+
+    memcpy(chase, out->chase, sizeof(chase));
+    memset(out, 0, sizeof(*out));
+    out->s = *s;
+    out->health = s->max_health;
+    for (int i = 0; i < 5; i++) r1i_stack(&out->gear[i], s->kind == MC188_ENTITY_PLAYER || s->kind == MC188_ENTITY_MOB || s->type == 78 ? mc188_world_entity_equipment(w, s->id, i) : NULL);
+    for (int i = 0; i < 24; i++) if (mc188_world_entity_metadata(w, s->id, i, &md)) {
+        out->has |= 1U << i;
+        if (md.type <= 2) out->meta[i] = md.integer;
+        else if (md.type == 3) { out->meta[i] = (int32_t)md.number; if (i == 6) out->health = md.number; }
+        else if (md.type == 7 && i >= 11 && i <= 16) for (int k = 0; k < 3; k++) out->rot[i - 11][k] = md.numbers[k];
+        if (md.type == 5 && md.item != NULL && (i == 10 || i == 8)) r1i_stack(&out->gear[0], md.item);
+        if (md.type == 4 && i == 2 && md.string.size > 0U) snprintf(out->name, sizeof(out->name), "%.*s", (int)md.string.size, (const char *)md.string.data);
+    }
+    out->age = s->ticks_existed;
+    out->tagged = true;
+    if (s->kind == MC188_ENTITY_PLAYER) {
+        int32_t at[3], st;
+
+        if (mc188_world_entity_bed(w, s->id, at)) out->bed = r1_id(st = mc188_world_get_block(w, at[0], at[1], at[2])) == 26 ? 1 + (st & 3) : 1;
+    }
+    if (s->kind == MC188_ENTITY_MOB) {
+        float n = (float)s->ticks_existed, turn = fmodf(n * 0.13f + (float)s->id, 2.0f * (float)M_PI);
+
+        /* at the pace of one that floats along; the movement of the original is random */
+        if (s->type == 63) out->anim = n * 0.1f;
+        if (s->type == 94 && turn < (float)M_PI) out->anim = r1_sin(turn * turn / (float)M_PI) * (float)M_PI * 0.25f;
+        if (s->type == 68) { out->anim = (out->meta[16] & 2) != 0 ? 0.0f : 1.0f; out->tail = n * 0.125f + (float)s->id; }
+        if (s->type == 64) out->anim = s->body_yaw;
+    }
+    if (s->kind == MC188_ENTITY_MOB || s->kind == MC188_ENTITY_OBJECT) {
+        /* Render.canRenderName: a custom name shows only when it is always visible; looking at it is not looked up */
+        out->tagged = (out->has >> 3 & 1U) != 0U && out->meta[3] != 0;
+        if (s->kind == MC188_ENTITY_MOB && (s->type == 63 || s->type == 64) && out->name[0] == '\0') {
+            const char *t = r1_lang(c->m, s->type == 63 ? "entity.EnderDragon.name" : "entity.WitherBoss.name");
+
+            snprintf(out->name, sizeof(out->name), "%s", t != NULL ? t : s->type == 63 ? "Ender Dragon" : "Wither");
+        }
+        if (s->kind == MC188_ENTITY_OBJECT && s->type != 78) out->name[0] = '\0';
+    }
+    if (s->kind == MC188_ENTITY_PLAYER) {
+        const R1Tab *t = r1c_tab(c, &s->uuid, false);
+
+        snprintf(out->skin, sizeof(out->skin), "%s", t != NULL ? t->skin : "entity/steve");
+        if (t != NULL) {
+            const R1Team *team = r1c_team_of(c, t->name), *mine = r1c_team_of(c, c->user);
+
+            snprintf(out->cape, sizeof(out->cape), "%s", t->cape);
+            out->slim = t->slim;
+            if (t->name[0] != '\0') r1c_team_name(c, t->name, out->name, sizeof(out->name));
+            /* RendererLivingEntity.canRenderName */
+            if (team != NULL && (strcmp(team->tag, "never") == 0 || (strcmp(team->tag, "hideForOtherTeams") == 0 && mine != NULL && mine != team)
+                || (strcmp(team->tag, "hideForOwnTeam") == 0 && mine == team))) out->name[0] = '\0';
+        }
+        /* EntityPlayer.updateCape */
+        for (int k = 0; k < 3; k++) {
+            float at = (float)(k == 0 ? s->x : k == 1 ? s->y : s->z), d;
+
+            out->chase[0][k] = out->chase[1][k] = at;
+            if (!keep) continue;
+            d = at - chase[1][k];
+            if (fabsf(d) > 10.0f) continue;
+            out->chase[0][k] = chase[1][k];
+            out->chase[1][k] = chase[1][k] + d * 0.25f;
+        }
+        out->has_chase = true;
+    }
+}
+
+/* ---- the local player as an entity, skins, and the offline scene ---- */
+
+/* MathHelper.wrapAngleTo180_float */
+static float r1_wrap(float a)
+{
+    a = fmodf(a, 360.0f);
+    if (a >= 180.0f) a -= 360.0f;
+    if (a < -180.0f) a += 360.0f;
+    return a;
+}
+
+static void r1c_self(R1Client *c, const R1Tick *t, R1Ent *e)
+{
+    const R1Tab *tab = r1c_tab_by_name(c, c->user);
+    Mc188PlayerView w;
+
+    e->s.id = t->info.entity_id;
+    e->s.kind = MC188_ENTITY_PLAYER;
+    e->s.prev_x = c->prev[0]; e->s.prev_y = c->prev[1]; e->s.prev_z = c->prev[2];
+    e->s.x = c->pos[0]; e->s.y = c->pos[1]; e->s.z = c->pos[2];
+    e->s.prev_yaw = e->s.yaw; e->s.prev_pitch = e->s.pitch;
+    e->s.yaw = t->s.yaw; e->s.pitch = t->s.pitch;
+    if (fabsf(e->s.yaw - e->s.prev_yaw) > 180.0f) e->s.prev_yaw = e->s.yaw;
+    if (t->player != NULL) {
+        mc188_player_view(t->player, &w);
+        e->s.head_yaw = w.head_yaw; e->s.prev_head_yaw = w.prev_head_yaw;
+        e->s.body_yaw = w.body_yaw; e->s.prev_body_yaw = w.prev_body_yaw;
+        e->s.limb_swing = w.limb_swing;
+        e->s.limb_swing_amount = w.limb_swing_amount; e->s.prev_limb_swing_amount = w.prev_limb_swing_amount;
+        for (int k = 0; k < 3; k++) { e->chase[0][k] = (float)w.prev_cape[k]; e->chase[1][k] = (float)w.cape[k]; }
+        e->has_chase = true;
+    } else e->s.head_yaw = e->s.prev_head_yaw = e->s.body_yaw = e->s.prev_body_yaw = e->s.yaw;
+    e->s.prev_swing_progress = c->prev_swing; e->s.swing_progress = c->swing;
+    e->s.width = 0.6f; e->s.height = 1.8f;
+    e->s.on_ground = t->s.on_ground; e->s.sneaking = t->s.sneaking; e->s.sprinting = t->s.sprinting;
+    e->s.using_item = c->use_count > 0;
+    e->s.ticks_existed = c->ticks;
+    e->s.hurt_time = c->hurt_time; e->s.death_time = c->death_time;
+    e->s.vehicle_id = c->mount.vehicle_id;
+    e->s.rider_id = -1;
+    e->local = true;
+    e->bed = c->mount.sleeping ? 1 + c->bed : 0;
+    e->health = t->info.health;
+    e->s.burning = (c->flags & 1) != 0;
+    e->s.invisible = (c->flags & 32) != 0;
+    if (tab != NULL) {
+        snprintf(e->skin, sizeof(e->skin), "%s", tab->skin);
+        snprintf(e->cape, sizeof(e->cape), "%s", tab->cape);
+        e->slim = tab->slim;
+    } else if (e->skin[0] == '\0') snprintf(e->skin, sizeof(e->skin), "entity/steve");
+}
+
+/* EnchantmentHelper.getEnchantmentLevel */
+static int r1_enchant_level(const R1Stack *s, int id)
+{
+    HcNbt root;
+    const HcNbt *list;
+    int level = 0;
+
+    if (s->id < 0 || s->nbt_size == 0U || !r1_nbt_parse(s->nbt, s->nbt_size, &root)) return 0;
+    list = hc_nbt_get(&root, "ench");
+    for (int i = 0; list != NULL && i < list->nkid; i++) {
+        const HcNbt *a = hc_nbt_get(&list->kid[i], "id"), *b = hc_nbt_get(&list->kid[i], "lvl");
+
+        if (a != NULL && b != NULL && (int)a->num == id) level = (int)b->num;
+    }
+    hc_nbt_free(&root);
+    return level;
+}
+
+/* the textures property of a profile: base64 of JSON with the URLs of the skin and the cape */
+static bool r1_textures(const char *property, char skin[65], char cape[65], bool *slim)
+{
+    static const char *const kind[2] = {"SKIN", "CAPE"};
+    size_t size = 0;
+    uint8_t *json = hm_b64_decode(property, strlen(property), &size);
+    HJson *root = json != NULL ? hjson_parse((const char *)json, size) : NULL;
+
+    free(json);
+    skin[0] = cape[0] = '\0';
+    *slim = false;
+    for (int i = 0; i < 2; i++) {
+        const HJson *t = hjson_get(hjson_get(root, "textures"), kind[i]);
+        const char *at = strstr(hjson_str(hjson_get(t, "url"), ""), "textures.minecraft.net/texture/");
+        size_t n;
+
+        if (at == NULL) continue;
+        at += sizeof("textures.minecraft.net/texture/") - 1U;
+        n = strlen(at);
+        if (n >= 32U && n <= 64U && strspn(at, "0123456789abcdefABCDEF") == n) memcpy(i == 0 ? skin : cape, at, n + 1U);
+        if (i == 0) *slim = strcmp(hjson_str(hjson_get(hjson_get(t, "metadata"), "model"), ""), "slim") == 0;
+    }
+    hjson_free(root);
+    return skin[0] != '\0';
+}
+
+/* ImageBufferDownload.parseUserSkin: a 64x32 skin grows its left limbs, and the base layer loses its holes */
+static const Sprite *r1_skin(HMesher *m, const Sprite *raw, const char *name)
+{
+    static const uint8_t part[12][5] = {   /* to x, y, from x, y, height: 4 wide each, mirrored */
+        {20, 48, 4, 16, 4}, {24, 48, 8, 16, 4}, {16, 52, 8, 20, 12}, {20, 52, 4, 20, 12}, {24, 52, 0, 20, 12}, {28, 52, 12, 20, 12},
+        {36, 48, 44, 16, 4}, {40, 48, 48, 16, 4}, {32, 52, 48, 20, 12}, {36, 52, 44, 20, 12}, {40, 52, 40, 20, 12}, {44, 52, 52, 20, 12}};
+    uint8_t *px;
+    Sprite *s;
+    int h = raw->h, sx = raw->x, sy = raw->y;
+
+    for (int i = 0; i < m->nsprites; i++) if (strcmp(m->sprites[i].name, name) == 0) return &m->sprites[i];
+    px = calloc(64U * 64U, 4U);
+    if (px == NULL) return raw;
+    for (int y = 0; y < h && y < 64; y++) memcpy(px + y * 256, m->atlas + ((size_t)(sy + y) * ATLAS_SIZE + (size_t)sx) * 4U, 256);
+    if (h == 32) for (int i = 0; i < 12; i++) for (int y = 0; y < part[i][4]; y++) for (int x = 0; x < 4; x++)
+        memcpy(px + ((part[i][1] + y) * 64 + part[i][0] + x) * 4, px + ((part[i][3] + y) * 64 + part[i][2] + 3 - x) * 4, 4);
+    {
+        static const uint8_t solid[3][4] = {{0, 0, 32, 16}, {0, 16, 64, 32}, {16, 48, 48, 64}};
+        bool hole = false;
+
+        for (int y = 0; y < 32; y++) for (int x = 32; x < 64; x++) hole = hole || px[(y * 64 + x) * 4 + 3] < 128;
+        if (!hole) for (int y = 0; y < 32; y++) for (int x = 32; x < 64; x++) px[(y * 64 + x) * 4 + 3] = 0;
+        for (int i = 0; i < 3; i++) for (int y = solid[i][1]; y < solid[i][3]; y++) for (int x = solid[i][0]; x < solid[i][2]; x++) px[(y * 64 + x) * 4 + 3] = 255;
+    }
+    s = sprite_add(m, name, px, 64, 64);
+    free(px);
+    return s != NULL ? s : raw;
+}
+
+/* What --scene shows besides the blocks: no server is involved. The word list picks the parts. */
+typedef struct {
+    R1Ent *ent;
+    size_t n;
+    Mc188SessionInfo info;
+    Mc188ItemStack held;
+    R1Stack slot[90], hotbar[9];
+    int nslot, window;       /* -1: no window */
+    const char *type, *title;
+    bool aimed;
+    int aim[3], crack;       /* crack stage, -1 without */
+    int use;                 /* ticks an item has been used for, 0 not */
+    int swing;               /* the swing of this tick, -1 not */
+} R1Demo;
+
+static bool r1d_word(const char *spec, const char *word)
+{
+    size_t n = strlen(word);
+
+    for (const char *p = spec; p != NULL && *p != '\0'; p = strchr(p, ',') != NULL ? strchr(p, ',') + 1 : NULL)
+        if (strncmp(p, word, n) == 0 && (p[n] == ',' || p[n] == '\0')) return true;
+    return false;
+}
+
+static bool r1d_value(const char *spec, const char *key, double *out, int count)
+{
+    size_t n = strlen(key);
+
+    for (const char *p = spec; p != NULL && *p != '\0'; p = strchr(p, ',') != NULL ? strchr(p, ',') + 1 : NULL) {
+        if (strncmp(p, key, n) != 0 || p[n] != '=') continue;
+        p += n;
+        for (int i = 0; i < count; i++) { char *end; out[i] = strtod(p + 1, &end); if (end == p + 1) return false; p = end; }
+        return true;
+    }
+    return false;
+}
+
+static R1Ent *r1d_add(R1Demo *d, Mc188EntityKind kind, int type, double x, double z, float w, float h)
+{
+    R1Ent *e = &d->ent[d->n];
+
+    memset(e, 0, sizeof(*e));
+    e->s.id = 100 + (int)d->n++;
+    e->s.kind = kind;
+    e->s.type = type;
+    e->s.x = e->s.prev_x = x; e->s.z = e->s.prev_z = z;
+    e->s.y = e->s.prev_y = 64.0;
+    e->s.width = w; e->s.height = h;
+    e->s.yaw = e->s.prev_yaw = e->s.head_yaw = e->s.prev_head_yaw = e->s.body_yaw = e->s.prev_body_yaw = 180.0f;
+    e->s.ticks_existed = e->age = 30;
+    e->s.vehicle_id = e->s.rider_id = -1;
+    e->s.on_ground = true;
+    e->tagged = true;
+    for (int i = 0; i < 5; i++) e->gear[i].id = -1;
+    return e;
+}
+
+static void r1d_player(R1Demo *d, R1Client *c, const char *name, double x, double z, int armor, int held)
+{
+    R1Ent *e = r1d_add(d, MC188_ENTITY_PLAYER, 0, x, z, 0.6f, 1.8f);
+    McUuid id;
+    R1Tab *t;
+
+    memset(&id, 0, sizeof(id));
+    memcpy(&id, &e->s.id, sizeof(e->s.id));
+    e->s.uuid = id;
+    t = r1c_tab(c, &id, true);
+    if (t != NULL) { snprintf(t->name, sizeof(t->name), "%s", name); t->slim = d->n % 3 == 0; snprintf(t->skin, sizeof(t->skin), "%s", t->slim ? "entity/alex" : "entity/steve"); t->ping = 40 * (int)d->n; }
+    snprintf(e->skin, sizeof(e->skin), "%s", t != NULL ? t->skin : "entity/steve");
+    e->slim = t != NULL && t->slim;
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    if (armor >= 0) for (int i = 0; i < 4; i++) e->gear[1 + i] = (R1Stack){.id = 298 + armor * 4 + 3 - i, .count = 1};
+    if (held >= 0) e->gear[0] = (R1Stack){.id = held, .count = 1};
+}
+
+static void r1d_item(R1Demo *d, double x, double z, int id, int count, int damage)
+{
+    R1Ent *e = r1d_add(d, MC188_ENTITY_OBJECT, 2, x, z, 0.25f, 0.25f);
+
+    e->gear[0] = (R1Stack){.id = id, .count = count, .damage = damage};
+}
+
+static void r1d_create(R1Demo *d, R188Scene *s, R1Client *c, const char *spec)
+{
+    static const int16_t carry[][3] = {{276, 1, 100}, {261, 1, 0}, {262, 64, 0}, {1, 64, 0}, {54, 3, 0}, {322, 5, 1}, {373, 1, 16421}, {50, 12, 0}, {326, 1, 0},
+        {17, 32, 2}, {18, 8, 1}, {35, 64, 14}, {53, 10, 0}, {85, 7, 0}, {102, 16, 0}, {311, 1, 200}, {280, 33, 0}, {331, 12, 0}, {397, 1, 3}, {355, 1, 0}, {383, 4, 50}, {351, 9, 4},
+        {81, 2, 0}, {145, 1, 0}, {106, 20, 0}, {139, 5, 1}, {31, 3, 1}, {175, 2, 1}, {298, 1, 0}};
+    double at[3];
+    static const char mobs[] = {50, 51, 52, 54, 55, 56, 57, 58, 59, 60, 61, 62, 66, 67, 90, 91, 92, 93, 95, 96, 97, 98, 99, 120, 65, 68, 94, 100, 101};
+    bool win = r1d_word(spec, "inventory") || r1d_word(spec, "chest") || r1d_word(spec, "furnace") || r1d_word(spec, "crafting");
+
+    memset(d, 0, sizeof(*d));
+    d->ent = calloc(128, sizeof(*d->ent));
+    if (d->ent == NULL) return;
+    d->info = (Mc188SessionInfo){.entity_id = 1, .game_mode = r1d_word(spec, "creative") ? 1 : r1d_word(spec, "spectator") ? 3 : 0, .time_of_day = 6000, .health = 13.0f, .max_health = 20.0f,
+        .absorption = 4.0f, .food = 15, .saturation = 2.0f, .armor = 13, .air = 300, .xp_progress = 0.6f, .xp_level = 27};
+    if (r1d_word(spec, "night")) d->info.time_of_day = 18000;
+    if (r1d_word(spec, "dawn")) d->info.time_of_day = 23200;
+    if (r1d_value(spec, "time", at, 1)) d->info.time_of_day = (int64_t)at[0];
+    if (r1d_word(spec, "rain")) d->info.rain = d->info.prev_rain = 1.0f;
+    if (r1d_word(spec, "nether")) d->info.dimension = -1;
+    if (r1d_word(spec, "end")) d->info.dimension = 1;
+    if (r1d_value(spec, "at", at, 3)) memcpy(s->pos, at, sizeof(at));
+    if (r1d_value(spec, "look", at, 2)) { s->yaw = (float)at[0]; s->pitch = (float)at[1]; }
+    if (r1d_value(spec, "aim", at, 3)) { d->aimed = true; for (int i = 0; i < 3; i++) d->aim[i] = (int)at[i]; }
+    d->crack = r1d_value(spec, "crack", at, 1) ? (int)at[0] : -1;
+    d->use = r1d_value(spec, "use", at, 1) ? (int)at[0] : 0;
+    d->swing = r1d_value(spec, "swing", at, 1) ? (int)at[0] : -1;
+    mc188_item_stack_init(&d->held);
+    d->held = (Mc188ItemStack){.id = 276, .count = 1, .damage = 100};
+    if (r1d_value(spec, "hold", at, 1)) d->held = (Mc188ItemStack){.id = (int)at[0], .count = at[0] < 0 ? 0 : 1};
+    for (int i = 0; i < 90; i++) d->slot[i].id = -1;
+    for (int i = 0; i < 9; i++) d->hotbar[i] = (R1Stack){.id = carry[i][0], .count = carry[i][1], .damage = carry[i][2]};
+    d->window = -1;
+    if (win) {
+        int n;
+
+        d->window = r1d_word(spec, "inventory") ? 0 : 3;
+        d->type = r1d_word(spec, "chest") ? "minecraft:chest" : r1d_word(spec, "furnace") ? "minecraft:furnace" : "minecraft:crafting_table";
+        d->title = r1d_word(spec, "chest") ? "{\"translate\":\"container.chest\"}" : "{\"translate\":\"container.furnace\"}";
+        n = d->window == 0 ? 9 : r1d_word(spec, "chest") ? 27 : r1d_word(spec, "furnace") ? 3 : 10;
+        d->nslot = n + 36;
+        if (d->window == 0) for (int i = 0; i < 4; i++) d->slot[5 + i] = (R1Stack){.id = 310 + i, .count = 1, .damage = i * 60};
+        else if (n == 27) for (int i = 0; i < 12; i++) d->slot[i * 2 + 1] = (R1Stack){.id = carry[(i * 5) % 29][0], .count = carry[(i * 5) % 29][1], .damage = carry[(i * 5) % 29][2]};
+        else d->slot[1] = (R1Stack){.id = 263, .count = 20};
+        for (int i = 9; i < 29; i++) d->slot[n + i - 9] = (R1Stack){.id = carry[i][0], .count = carry[i][1], .damage = carry[i][2]};
+        for (int i = 0; i < 9; i++) d->slot[n + 27 + i] = d->hotbar[i];
+    }
+    c->chat_scroll = 0;
+    if (!r1d_word(spec, "quiet")) {
+        r1c_print(c, "\xC2\xA7" "e1.8.8 offline scene joined the game");
+        r1c_print(c, "<Notch> \xC2\xA7" "agreen \xC2\xA7" "cred \xC2\xA7" "9blue \xC2\xA7" "lbold\xC2\xA7r \xC2\xA7" "oitalic\xC2\xA7r \xC2\xA7nunder\xC2\xA7r \xC2\xA7mstrike");
+    }
+    if (r1d_word(spec, "sidebar")) {
+        static const char *const line[5] = {"\xC2\xA7" "eKills", "\xC2\xA7" "bCoins", "Online", "\xC2\xA7" "aMap: Nuke", "\xC2\xA7" "7play.example"};
+
+        c->nobjective = 1;
+        snprintf(c->objective[0].name, sizeof(c->objective[0].name), "demo");
+        snprintf(c->objective[0].title, sizeof(c->objective[0].title), "\xC2\xA7" "6\xC2\xA7lKITPVP");
+        snprintf(c->display[1], sizeof(c->display[1]), "demo");
+        for (int i = 0; i < 5; i++) { snprintf(c->score[i].owner, sizeof(c->score[i].owner), "%s", line[i]); snprintf(c->score[i].objective, sizeof(c->score[i].objective), "demo"); c->score[i].value = 5 - i; }
+        c->nscore = 5;
+    }
+    if (r1d_word(spec, "title")) {
+        snprintf(c->title, sizeof(c->title), "\xC2\xA7" "6Round 1");
+        snprintf(c->subtitle, sizeof(c->subtitle), "Fight!");
+        c->title_in = 0; c->title_stay = 100000; c->title_out = 0; c->title_ticks = 100000;
+        snprintf(c->action, sizeof(c->action), "the action bar");
+        c->action_ticks = 100000;
+    }
+    if (r1d_word(spec, "poison")) r1c_add_effect(c, &(Mc188Effect){.id = 19, .duration = 100000});
+    if (r1d_word(spec, "potions")) {
+        r1c_add_effect(c, &(Mc188Effect){.id = 16, .duration = 5000});
+        r1c_add_effect(c, &(Mc188Effect){.id = 1, .amplifier = 1, .duration = 32767, .endless = true});
+    }
+    if (r1d_word(spec, "players")) {
+        r1d_player(d, c, "Steve", -6, 0, 2, 267);
+        r1d_player(d, c, "\xC2\xA7" "cRedTeam", -4, 0, 0, 261);
+        r1d_player(d, c, "Alex", -2, 0, -1, 1);
+        r1d_player(d, c, "Walker", 0, 0, 4, 276);
+        r1d_player(d, c, "Sneaky", 2, 0, 3, 50);
+        r1d_player(d, c, "Blocker", 4, 0, 1, 272);
+        r1d_player(d, c, "Hurt", 6, 0, -1, 346);
+        d->ent[1].gear[3].color = 0x3366CC;
+        d->ent[3].s.limb_swing = 4.0f; d->ent[3].s.limb_swing_amount = d->ent[3].s.prev_limb_swing_amount = 0.9f;
+        d->ent[3].s.swing_progress = d->ent[3].s.prev_swing_progress = 0.4f;
+        d->ent[4].s.sneaking = true;
+        d->ent[5].s.using_item = true;
+        d->ent[6].s.hurt_time = 6;
+        d->ent[0].gear[4].glint = true;
+        for (size_t i = 0; i < d->n && r1d_word(spec, "glint"); i++) for (int k = 0; k < 5; k++) d->ent[i].gear[k].glint = d->ent[i].gear[k].id >= 0;
+        snprintf(d->ent[2].cape, sizeof(d->ent[2].cape), "%s", "");
+    }
+    if (r1d_word(spec, "boss")) {
+        R1Ent *e = r1d_add(d, MC188_ENTITY_MOB, 64, 0.0, 4.0, 0.9f, 4.0f);
+
+        e->s.max_health = 300.0f;
+        e->health = 190.0f;
+        snprintf(e->name, sizeof(e->name), "Wither");
+        e->tagged = false;
+    }
+    if (r1d_word(spec, "mobs")) for (int i = 0; i < (int)sizeof(mobs); i++) {
+        R1Ent *e = r1d_add(d, MC188_ENTITY_MOB, mobs[i], -9.0 + (double)(i % 7) * 3.0, (double)(i / 7) * 4.0, 0.8f, mobs[i] == 99 ? 2.7f : mobs[i] == 58 ? 2.9f : 1.6f);
+
+        if (mobs[i] == 55 || mobs[i] == 62) { e->meta[16] = 2; e->has |= 1U << 16; }
+        if (mobs[i] == 91) { e->meta[16] = 3; e->has |= 1U << 16; }
+        if (mobs[i] == 51) e->gear[0] = (R1Stack){.id = 261, .count = 1};
+        if (mobs[i] == 54) { e->gear[0] = (R1Stack){.id = 256, .count = 1}; e->gear[4] = (R1Stack){.id = 314, .count = 1}; }
+        if (mobs[i] == 57) e->gear[0] = (R1Stack){.id = 283, .count = 1};
+        if (mobs[i] == 56) e->s.y = e->s.prev_y = 67.0;
+    }
+    if (r1d_word(spec, "objects")) {
+        static const int16_t kind[][2] = {{1, 0}, {10, 0}, {10, 1}, {50, 0}, {51, 0}, {60, 0}, {61, 0}, {63, 0}, {65, 0}, {66, 0}, {70, 12}, {71, 2}, {72, 0}, {73, 16421}, {77, 0}, {78, 0}, {90, 0}};
+        R1Ent *e;
+
+        for (size_t i = 0; i < sizeof(kind) / sizeof(kind[0]); i++) {
+            e = r1d_add(d, MC188_ENTITY_OBJECT, kind[i][0], -9.0 + (double)(i % 7) * 3.0, 4.0 + (double)(i / 7) * 3.0, 0.6f, 0.6f);
+            e->s.data = kind[i][1];
+            if (kind[i][0] != 1 && kind[i][0] != 10 && kind[i][0] != 50 && kind[i][0] != 70 && kind[i][0] != 78) e->s.y = e->s.prev_y = 65.0;
+            if (kind[i][0] == 78) { e->gear[3] = (R1Stack){.id = 307, .count = 1}; e->gear[4] = (R1Stack){.id = 86, .count = 1}; e->s.height = 1.975f; }
+            if (kind[i][0] == 71) e->gear[0] = (R1Stack){.id = 264, .count = 1};
+            if (kind[i][0] == 50) e->s.ticks_existed = 62;
+        }
+        e = r1d_add(d, MC188_ENTITY_XP_ORB, 0, -9.0, 13.0, 0.5f, 0.5f); e->s.data = 300;
+        e = r1d_add(d, MC188_ENTITY_PAINTING, 0, -5.0, 14.0, 0.5f, 0.5f); e->s.data = 2; e->s.title = "Skeleton"; e->s.y = e->s.prev_y = 66.0;
+        c->sign = calloc(R1_SIGNS, sizeof(*c->sign));
+        for (int i = 0; i < 2 && c->sign != NULL; i++) {
+            R1Sign *g = &c->sign[c->nsign++];
+
+            *g = (R1Sign){.x = 5, .y = i == 0 ? 64 : 66, .z = i == 0 ? 13 : 14};
+            snprintf(g->text[0], sizeof(g->text[0]), "[Join]");
+            snprintf(g->text[1], sizeof(g->text[1]), "\xC2\xA7" "4KitPvP");
+            snprintf(g->text[2], sizeof(g->text[2]), "12/24");
+            snprintf(g->text[3], sizeof(g->text[3]), "\xC2\xA7" "1Nuke");
+        }
+        for (int i = 0; i < 29; i++) r1d_item(d, -9.0 + (double)(i % 15) * 1.3, (double)(i / 15) * 1.5, carry[i][0], carry[i][1], carry[i][2]);
+    }
+    if (r1d_word(spec, "fire")) for (size_t i = 0; i < d->n; i++) d->ent[i].s.burning = i % 2 == 0;
+}
+
+static void r1d_free(R1Demo *d) { free(d->ent); memset(d, 0, sizeof(*d)); }
+
+#pragma STDC FP_CONTRACT ON
+/* ===== HIGH 188 END ===== */
+
 /* END PURE C */
 
 #ifndef RENDER_NO_METAL
@@ -27818,7 +39635,6 @@ static void pk_animate_tick(PkEngine *e, const PkWorld *w, int xt, int yt, int z
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <MetalKit/MetalKit.h>
-#include <stdatomic.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
@@ -27828,10 +39644,13 @@ static void pk_animate_tick(PkEngine *e, const PkWorld *w, int xt, int yt, int z
 #import <CommonCrypto/CommonDigest.h>
 
 #include <curl/curl.h>
+#include <openssl/crypto.h>
+#include "auth/mc_auth.h"
 
 /* Minecraft serves resource packs over HTTP or HTTPS. The approved request carries
  * no credentials. Check the size while streaming, then verify the advertised hash. */
-#define HIGH_PACK_BYTES (64U * 1024U * 1024U)
+/* Full server packs can exceed 150 MiB. Bound both declared and streamed sizes. */
+#define HIGH_PACK_BYTES (250U * 1024U * 1024U)
 @interface HighFontPack : NSObject
 @property(nonatomic) McUuid packId;
 @property(nonatomic, copy) NSString *hashValue;
@@ -27977,7 +39796,7 @@ static const char *const kShaderSource =
     vertex VOut vs_main(VIn in [[stage_in]], constant Frame &f [[buffer(1)]],
                         constant float4 &origin [[buffer(2)]],
                         texture2d<float> lightmap [[texture(1)]]) {
-        constexpr sampler ls(coord::normalized, filter::nearest, address::clamp_to_edge);
+        constexpr sampler ls(coord::normalized, filter::linear, address::clamp_to_edge);
         float3 p = in.pos / 512.0 + origin.xyz;
         VOut o;
         o.position = f.vp * float4(p, 1.0);
@@ -28002,7 +39821,7 @@ static const char *const kShaderSource =
      * a texel of the coarsest level in use away from the edge of the 16x16 tile it is in: the
      * bilinear taps never read the neighbouring sprite. */
     float4 sampleNearestAA(texture2d<float> atlas, sampler smp, float2 uv) {
-        const float size = 2048.0;
+        const float size = float(atlas.get_width());
         float2 du = dfdx(uv), dv = dfdy(uv);
         float2 screen = max(sqrt(du * du + dv * dv), float2(1e-9));
         float2 t = uv * size;
@@ -28288,10 +40107,21 @@ static void samples_report(Samples *s, double *avg, double *p95)
 @implementation SectionGPU
 @end
 
+@interface Section188 : SectionGPU {
+@public
+    uint64_t seen;       /* the revisions of the blocks around it when it was last copied */
+    R1Cell *cell;        /* the chests, signs, heads and banners in it */
+    int ncell;
+}
+@end
+@implementation Section188
+- (void)dealloc { free(cell); }
+@end
+
 @interface MeshResult : NSObject {
 @public
     long long key;
-    int sx, sy, sz;
+    SectionGPU *section;   /* exact owner, even if its coordinates are reused */
     id<MTLBuffer> buffer;
     NSUInteger offset[HM_LAYERS];
     uint32_t quads[HM_LAYERS];
@@ -28386,6 +40216,7 @@ static int32_t pr_int(PReader *r)
 #define ENTITY_TYPE_ITEM 72
 #define PKT_SECTION_BLOCKS_UPDATE 86
 #define HC_PKT_CLEAR_TITLES 14
+#define HC_PKT_OPEN_SCREEN 60
 #define HC_PKT_SUBTITLE 114
 #define HC_PKT_TITLE 116
 #define HC_PKT_ACTION_BAR 89         /* protocol 777 play, clientbound */
@@ -28403,6 +40234,7 @@ typedef struct {
     const char *host;
     int port;
     const char *name;
+    int premium;
     const char *assets;
     const char *screenshot;
     const char *audit;   /* --audit REPORT.txt: write the block audit of the loaded world */
@@ -28413,6 +40245,7 @@ typedef struct {
     int width, height;
     int has_yaw, has_pitch;
     float yaw, pitch;
+    const char *sign;    /* dev: what a run without a window writes on a sign, "a|b|c|d" */
     const char *hold;    /* dev: keys held for the whole run, e.g. "w", "wc" (c = ctrl) */
     int perspective;     /* 0 first person, 1 third person back, 2 third person front (F5 cycles) */
     int no_hud;          /* --no-hud */
@@ -28431,7 +40264,7 @@ typedef struct {
     float partial;
     float fov;           /* --fov DEG */
     float wait;          /* --wait S: seconds before the screenshot is taken */
-    const char *skin;    /* --skin NAME[:slim]: the arm skin (default steve) */
+    const char *skin;    /* --skin NAME[:slim]: override the first-person arm skin */
     int left_handed;     /* --left-handed: the main arm is the left one */
     const char *use_pose; /* --use eat|drink|bow|block|brush|trident|crossbow: pin the use animation (with --tick) */
     const char *autoscript;   /* dev: --auto "T:cmd;T:cmd" (seconds since start): pause, disconnect, join ADDR, quit */
@@ -28447,6 +40280,9 @@ typedef struct {
     int death;               /* dev: --death N pins the local deathTime (dying), -1 = off */
     const char *pkspec[16];  /* dev: --pk "TYPE DX DY DZ OX OY OZ SPEED COUNT [BLOCK]" (repeatable; BLOCK is the block of a block particle): level_particles relative to the player, spawned pkage ticks before the shot */
     int npkspec, pkage;
+    int v188;                /* --version 1.8.8 */
+    const char *assets188, *jar188;
+    const char *scene;       /* dev: --scene WORDS: the offline 1.8.8 scene, see r1d_create */
 } Options;
 static double recordOffset[2];   /* --record-walk: accumulated camera offset (x, z) */
 
@@ -28853,9 +40689,269 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     return (dst->count - start) / 4U;
 }
 
+/* The account store is shared with build/mc_login. Only the public application
+ * id is editable here. Keep Microsoft sign-in and the device code out of chat,
+ * options.txt, command lines and logs. */
+static NSString *high_account_file(NSString *file)
+{
+    NSString *root = NSProcessInfo.processInfo.environment[@"XDG_CONFIG_HOME"];
+    if (!root.length) root = [NSHomeDirectory() stringByAppendingPathComponent:@".config"];
+    return [[root stringByAppendingPathComponent:@"mcprotocol"] stringByAppendingPathComponent:file];
+}
+
+static NSString *high_client_id(void)
+{
+    NSString *value = NSProcessInfo.processInfo.environment[@"MC_AUTH_CLIENT_ID"];
+    if (!value.length) value = [NSString stringWithContentsOfFile:high_account_file(@"client-id")
+        encoding:NSUTF8StringEncoding error:nil];
+    return [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+}
+
+@interface HighAccount : NSObject {
+@public
+    McAuthAccount profile;
+    McAuthDeviceCode deviceCode;
+    NSString *clientId;
+    char error[512];
+    double deadline;
+}
++ (instancetype)saved;
+- (BOOL)save;
+- (BOOL)refreshIfNeeded;
+@end
+
+@implementation HighAccount
++ (instancetype)saved
+{
+    HighAccount *item = [HighAccount new];
+    if (mc_auth_load(&item->profile, high_account_file(@"account.json").fileSystemRepresentation,
+            NULL, 0) != 0 || !item->profile.username[0] || !item->profile.access_token[0]) return nil;
+    item->clientId = high_client_id();
+    return item;
+}
+
+- (BOOL)save
+{
+    NSString *path = high_account_file(@"account.json");
+    NSError *failure = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
+            withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:&failure] ||
+        ![clientId writeToFile:high_account_file(@"client-id") atomically:YES encoding:NSUTF8StringEncoding error:&failure]) {
+        snprintf(error, sizeof(error), "Salvataggio profilo fallito. %s", failure.localizedDescription.UTF8String);
+        return NO;
+    }
+    return mc_auth_save(&profile, path.fileSystemRepresentation, error, sizeof(error)) == 0;
+}
+
+- (BOOL)refreshIfNeeded
+{
+    if (profile.expires_at > (int64_t)time(NULL) + 60) return YES;
+    if (!clientId.length || !profile.refresh_token[0]) {
+        snprintf(error, sizeof(error), "Sessione scaduta. Accedi di nuovo da Premium.");
+        return NO;
+    }
+    return mc_auth_refresh(clientId.UTF8String, &profile, error, sizeof(error)) == 0 && [self save];
+}
+
+- (void)dealloc
+{
+    OPENSSL_cleanse(&profile, sizeof(profile));
+    OPENSSL_cleanse(&deviceCode, sizeof(deviceCode));
+    OPENSSL_cleanse(error, sizeof(error));
+}
+@end
+
+/* The sheet owns one pending request. All sheet changes and the decision to
+ * persist a completed sign-in happen on the main queue, including cancellation. */
+@interface HighAccountSheet : NSPanel {
+    NSTextField *appId, *detail, *codeLabel;
+    NSButton *submit, *useSaved, *openLink;
+    HighAccount *pending, *saved;
+    NSURL *verificationURL;
+}
+@property(nonatomic, strong) HighAccount *selection;
+- (instancetype)initWithName:(const char *)name premium:(BOOL)premium;
+@end
+
+@implementation HighAccountSheet
+- (NSButton *)button:(NSString *)title action:(SEL)action x:(int)x y:(int)y width:(int)width
+{
+    NSButton *button = [NSButton buttonWithTitle:title target:self action:action];
+    button.frame = NSMakeRect(x, y, width, 32);
+    [self.contentView addSubview:button];
+    return button;
+}
+
+- (instancetype)initWithName:(const char *)name premium:(BOOL)premium
+{
+    self = [super initWithContentRect:NSMakeRect(0, 0, 524, 310)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    if (!self) return nil;
+    self.title = @"Minecraft Java Edition";
+    saved = [HighAccount saved];
+    NSTextField *heading = [NSTextField labelWithString:[NSString stringWithFormat:@"%s  ·  %@",
+        name, premium ? @"Premium" : @"Offline"]];
+    heading.font = [NSFont boldSystemFontOfSize:17];
+    heading.frame = NSMakeRect(22, 267, 480, 24);
+    [self.contentView addSubview:heading];
+
+    NSTextField *label = [NSTextField labelWithString:@"ID applicazione Microsoft Entra"];
+    label.frame = NSMakeRect(22, 231, 235, 20);
+    [self.contentView addSubview:label];
+    [self button:@"Registra app" action:@selector(registerApp:) x:250 y:225 width:118];
+    [self button:@"Richiesta Mojang" action:@selector(helpId:) x:365 y:225 width:144];
+    appId = [NSTextField textFieldWithString:high_client_id()];
+    appId.frame = NSMakeRect(23, 199, 478, 26);
+    appId.placeholderString = @"ID pubblico (UUID) approvato da Mojang";
+    [self.contentView addSubview:appId];
+    self.initialFirstResponder = appId;
+    detail = [NSTextField wrappingLabelWithString:
+        @"Per questo client serve un’app approvata da Mojang con account Microsoft personali e flussi client pubblici abilitati. La password va inserita solo nel browser Microsoft. Il profilo salvato su questo Mac verrà sostituito al nuovo accesso."];
+    detail.frame = NSMakeRect(22, 117, 480, 72);
+    [self.contentView addSubview:detail];
+    codeLabel = [NSTextField labelWithString:@""];
+    codeLabel.frame = NSMakeRect(22, 85, 275, 30);
+    codeLabel.font = [NSFont monospacedSystemFontOfSize:20 weight:NSFontWeightSemibold];
+    codeLabel.selectable = YES;
+    [self.contentView addSubview:codeLabel];
+    openLink = [self button:@"Apri Microsoft" action:@selector(openMicrosoft:) x:309 y:84 width:200];
+    openLink.hidden = YES;
+    if (saved) {
+        useSaved = [self button:[NSString stringWithFormat:@"Usa %s", saved->profile.username]
+            action:@selector(selectSaved:) x:15 y:51 width:245];
+    }
+    if (premium) [self button:@"Torna offline" action:@selector(offline:) x:309 y:51 width:200];
+    [self button:@"Annulla" action:@selector(cancelOperation:) x:15 y:13 width:110].keyEquivalent = @"\033";
+    submit = [self button:@"Accedi con Microsoft" action:@selector(signIn:) x:309 y:13 width:200];
+    submit.keyEquivalent = @"\r";
+    return self;
+}
+
+/* The game has no standard Edit menu. Forward text shortcuts to the field
+ * editor only while this sheet has focus. */
+- (BOOL)performKeyEquivalent:(NSEvent *)event
+{
+    if ((event.modifierFlags & NSEventModifierFlagCommand) && [self.firstResponder isKindOfClass:NSTextView.class]) {
+        NSTextView *editor = (NSTextView *)self.firstResponder;
+        NSString *key = event.charactersIgnoringModifiers.lowercaseString;
+        if ([key isEqualToString:@"v"]) { [editor paste:nil]; return YES; }
+        if ([key isEqualToString:@"c"]) { [editor copy:nil]; return YES; }
+        if ([key isEqualToString:@"a"]) { [editor selectAll:nil]; return YES; }
+        if ([key isEqualToString:@"x"]) { [editor cut:nil]; return YES; }
+    }
+    return [super performKeyEquivalent:event];
+}
+
+- (void)registerApp:(id)sender
+{
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://learn.microsoft.com/it-it/entra/identity-platform/quickstart-register-app"]];
+}
+
+- (void)helpId:(id)sender
+{
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://aka.ms/mce-reviewappid"]];
+}
+
+- (void)openMicrosoft:(id)sender
+{
+    if (pending && verificationURL) [NSWorkspace.sharedWorkspace openURL:verificationURL];
+}
+
+- (void)finish:(HighAccount *)item response:(NSModalResponse)response
+{
+    pending = nil;
+    self.selection = item;
+    codeLabel.stringValue = @"";
+    [self.sheetParent endSheet:self returnCode:response];
+}
+
+- (void)cancelOperation:(id)sender { [self finish:nil response:NSModalResponseCancel]; }
+- (void)offline:(id)sender { [self finish:nil response:NSModalResponseOK]; }
+- (void)selectSaved:(id)sender { [self finish:saved response:NSModalResponseOK]; }
+
+- (void)showError:(NSString *)message
+{
+    pending = nil;
+    codeLabel.stringValue = @"";
+    openLink.hidden = YES;
+    submit.enabled = useSaved.enabled = appId.enabled = YES;
+    detail.textColor = NSColor.systemRedColor;
+    detail.stringValue = message;
+}
+
+- (void)poll:(HighAccount *)item
+{
+    double left = item->deadline - now_seconds();
+    if (left <= 0) {
+        [self showError:@"Codice scaduto. Premi Accedi con Microsoft per richiederne un altro."];
+        return;
+    }
+    int64_t delay = (int64_t)(fmin(left, item->deviceCode.interval) * NSEC_PER_SEC);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+        if (self->pending != item) return;
+        if (now_seconds() >= item->deadline) { [self poll:item]; return; }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            int result = mc_auth_device_poll(item->clientId.UTF8String, &item->deviceCode, &item->profile,
+                item->error, sizeof(item->error));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->pending != item) return;
+                if (result == 0) [self poll:item];
+                else if (result == 1 && [item save]) {
+                    OPENSSL_cleanse(&item->deviceCode, sizeof(item->deviceCode));
+                    [self finish:item response:NSModalResponseOK];
+                } else [self showError:@(item->error)];
+            });
+        });
+    });
+}
+
+- (void)signIn:(id)sender
+{
+    if (pending) return;
+    NSString *value = [appId.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (![[NSUUID alloc] initWithUUIDString:value]) {
+        [self showError:@"Inserisci l’ID pubblico dell’applicazione Microsoft Entra registrata per questo client. Non inserire email o password."];
+        return;
+    }
+    HighAccount *item = [HighAccount new];
+    item->clientId = value;
+    pending = item;
+    submit.enabled = useSaved.enabled = appId.enabled = NO;
+    detail.textColor = NSColor.labelColor;
+    detail.stringValue = @"Richiesta del codice a Microsoft…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int result = mc_auth_device_begin(item->clientId.UTF8String, &item->deviceCode, item->error, sizeof(item->error));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->pending != item) return;
+            if (result != 0) { [self showError:@(item->error)]; return; }
+            NSURL *url = [NSURL URLWithString:@(item->deviceCode.verification_uri)];
+            if (![url.scheme.lowercaseString isEqualToString:@"https"] || url.user || url.password ||
+                ![@[@"microsoft.com", @"www.microsoft.com", @"login.microsoftonline.com", @"login.live.com"]
+                    containsObject:url.host.lowercaseString]) {
+                [self showError:@"Indirizzo di verifica Microsoft non riconosciuto."];
+                return;
+            }
+            self->verificationURL = url;
+            item->deadline = now_seconds() + item->deviceCode.expires_in;
+            self->detail.stringValue = [NSString stringWithFormat:
+                @"Apri %@ e inserisci il codice qui sotto. Verifica il nome dell’app prima di confermare. Il client attende la conferma in automatico.",
+                url.absoluteString];
+            self->codeLabel.stringValue = @(item->deviceCode.user_code);
+            self->openLink.hidden = NO;
+            [self poll:item];
+        });
+    });
+}
+@end
+
+@class High188;
+
 @interface HighEngine : NSObject <MTKViewDelegate, NSWindowDelegate, NSApplicationDelegate> {
 @public
     Options opt;
+    const char *offlineName;
+    HighAccount *account;
+    McAuthLogin *authLogin;
     PmCtx pm;                /* the player model region: F5 camera and the player models */
     const char *assetsDir;
     HBlocks *blocks;
@@ -28881,6 +40977,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     id<MTLBuffer> hudRing[FRAMES_IN_FLIGHT];
     HudBatch hudMain, hudCross;
     HudResult hudRes;
+    struct { NSUInteger width, height; long tick; int mode; } hudCache;
     BOOL screenRequested, guiOpen, recapture;
     int shotPending;         /* F2: frames to wait (the view turns readable) before the grab */
     float mouseX, mouseY;
@@ -28899,7 +40996,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     id<MTLSamplerState> sampler;
     id<MTLBuffer> indexBuffer;
     id<MTLBuffer> uniformRing;
-    id<MTLBuffer> dynRing[FRAMES_IN_FLIGHT];
+    id<MTLBuffer> dynRing[FRAMES_IN_FLIGHT], itemRing[FRAMES_IN_FLIGHT];
     id<MTLTexture> atlasTexture;
     dispatch_semaphore_t inflightSemaphore;
     int frameSlot;
@@ -28909,6 +41006,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     MTLPixelFormat colorFormat;
 
     McSession *session;
+    uint64_t levelRevision;
     int joined, gotPosition, disconnected;
     int transferring;            /* a transfer packet arrived: MEDIUM reconnects with intention 3 */
     char disconnectReason[256];
@@ -28960,6 +41058,7 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     int32_t entityStart[4096][3];  /* FallingBlockEntity.getStartPos: the block position the entity was added at */
     HWorldLabel entityLabel[4096];
     unsigned nameRevision;
+    HItemDisplay entityDisplay[4096];
     IfFrame entityFrame[4096];     /* the item frame fields (parallel to entityIds; .on = 0 for every other entity) */
     int32_t localEntityId;         /* the entity id of the local player (Login) */
     /* ItemPickupParticle: a picked-up item flies to its collector for 3 ticks. The render state is
@@ -29022,18 +41121,27 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
     HcChatUi hcUi;
     HcView hcView;
     HcTabList hcTab;
+    HcSidebar sidebar;
+    BOOL sidebarDirty;
     NSMutableArray<HighFontPack *> *fontPacks;
     int fontPackPolicy;
     NSAlert *fontPackAlert;
     int hcScreen;            /* HC_SCREEN_NONE, _CHAT or _PAUSE */
     double hcFocusTime;
     float hcScrollAcc;
-    HcText hcOverlay, hcTitle, hcSubtitle, hcHeader, hcFooter;
+    HcText hcOverlay, hcTitle, hcSubtitle, hcHeader, hcFooter, hcMenuTitle;
+    int hcMenuId;
     HcText hcSysQ[64];       /* styled system_chat texts waiting for their MEDIUM chat line */
     int hcSysN, hcSendDone;
 
+    High188 *v188;           /* the 1.8.8 game; nil for 26.3, whose session is then NULL */
+
     MTKView *view;
     NSWindow *window;
+    dispatch_source_t drawTimer;
+    id<MTLTexture> windowDepth;
+    BOOL prefetchDrawable, waitingForDrawable;
+    BOOL useVideoOptions;
 }
 - (instancetype)initWithOptions:(Options)options;
 - (BOOL)setup;
@@ -29045,6 +41153,9 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
 - (void)releaseMouse;
 - (void)syncMouseButtons;
 - (void)captureMouse;
+- (void)configureDisplay;
+- (void)requestWindowDrawable;
+- (void)drawPass:(MTLRenderPassDescriptor *)pass drawable:(id<CAMetalDrawable>)drawable;
 - (void)pumpGame;
 - (void)renderToPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
              drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb;
@@ -29065,6 +41176,9 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
 
 @interface HighEngine (Menus)
 - (void)hmSetup;
+- (void)hmProfile;
+- (void)hmAccount;
+- (void)destroySession;
 - (void)hmApplyOptions;
 - (BOOL)hmCapturing;
 - (void)hmShow:(int)screen;
@@ -29083,12 +41197,146 @@ static size_t pkg_upload(HVertexBuf *dst, const PkMesh *m, const double eye[3], 
 @end
 
 
+/* ===== HIGH 188 ENGINE INTERFACE: the seam between the window and the 1.8.8 game ===== */
+
+/* The other version of the game behind the same window. HighEngine asks `v188 != nil` once per method and hands the
+ * call over: nothing in the 26.3 loops looks at the version. While a 1.8.8 frame is prepared the engine's atlas
+ * variables hold this version's atlas (swap), so the upload and the section buffers are the same code. */
+@interface High188 : NSObject {
+@public
+    __unsafe_unretained HighEngine *e;
+    R188Extra extra;
+    R188Mesher *r;
+    R188View v;
+    R188Scene scene;
+    Mc188Player *walker;     /* --scene "... walk": the player of the physics, without a server */
+    R1Demo demo;
+    BOOL offline, wantInventory, failed;
+    Mc188Screen shown;       /* the engine's chat or menu, as the library knows it */
+    R1Screen screen;
+    int32_t signAt[3];       /* the sign of GuiEditSign, and its lines without their colours */
+    char signText[4][200];
+    int playing;             /* ticks without a screen */
+    Mc188Session *session;
+    uint64_t level;
+    R1Client c;
+    R1Batch batch;
+    R1Out out;
+    R1Tick tick;
+    R1Ent *ent, *lastEnt, me;
+    size_t nent, capEnt, nlast;
+    R1Cell *cell;
+    int ncell;
+    BOOL cellsDirty;
+    int hotbar, attackPresses, usePresses, pickPresses, dropPresses;
+    int sentDistance;        /* the view distance the session knows */
+    BOOL dropStack, held[2];
+    R1Window window;
+    R1Stack slots[128];
+    R1Open open;
+    int32_t property[16];
+    /* GuiContainer: the drag that spreads the carried stack, and the double click */
+    int dragSlot[128], dragN, dragButton, lastSlot, lastButton;
+    BOOL dragging, doubleClick, ignoreUp;
+    double lastClick;
+    int guiW, guiH, guiScale;
+    /* this version's atlas while the engine's variables hold the other one */
+    HMesher *mesher;
+    id<MTLTexture> atlas;
+    unsigned uploaded, seen;
+    int pending;
+    uint64_t *revision;
+    int revisionSide, scanWait;
+    double skinCheck;
+    id<MTLRenderPipelineState> psBatch[R1P_COUNT], psTerrain[3];
+    id<MTLDepthStencilState> depth[R1Z_COUNT];
+    id<MTLSamplerState> texel, repeat, smooth, terrain;
+    id<MTLTexture> picture[R1X_COUNT], lightmap[FRAMES_IN_FLIGHT];
+    id<MTLBuffer> vertices[FRAMES_IN_FLIGHT];
+}
+- (void)stop;
+- (void)pump;
+- (void)frame:(id<MTLCommandBuffer>)cb pass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
+    drawable:(id<MTLDrawable>)drawable;
+- (BOOL)windowOpen;
+- (BOOL)screenUp;
+- (BOOL)asleep;
+- (void)leaveBed;
+- (void)pressButton;
+- (BOOL)signKey:(NSEvent *)e;
+- (void)openInventory;
+- (void)closeScreen;
+- (void)click:(int)button shift:(BOOL)shift;
+- (void)drag;
+- (void)release:(int)button shift:(BOOL)shift;
+- (void)windowKey:(int)key control:(BOOL)control;
+- (void)mouseLeft:(BOOL)left right:(BOOL)right;
+- (void)releaseKeys;
+- (void)pick;
+- (void)drop:(BOOL)stack;
+- (int)selected;
+- (void)chat:(const char *)text;
+- (void)print:(const char *)text;
+- (void)scrollChat:(int)lines;
+@end
+
+@interface HighEngine (For188)
+- (BOOL)start188;
+- (void)updateGui;
+- (void)installResults;
+- (void)uploadAnimations:(id<MTLCommandBuffer>)cb;
+- (void)finishFrame:(id<MTLCommandBuffer>)cb from:(double)cpu0;
+- (id<MTLRenderPipelineState>)pipelineWithLibrary:(id<MTLLibrary>)lib vertex:(NSString *)vs
+    fragment:(NSString *)fs pass:(int)pass blend:(int)blend vertexDesc:(MTLVertexDescriptor *)vd depth:(BOOL)hasDepth;
+@end
+
 /* ===== MENUS ENGINE BEGIN: the menu mode (no session), the server list flow and the pause menu links ===== */
 
 static int g_argc;
 static char **g_argv;
 
+/* The folder that holds minecraft/ of the 1.8.8 assets: the one given, or its assets folder. */
+static int r188_assets_root(const char *given, char *out, size_t cap)
+{
+    char probe[1200];
+
+    for (int i = 0; i < 2; i++) {
+        snprintf(out, cap, "%s%s", given != NULL ? given : "./assets188", i == 0 ? "/assets" : "");
+        snprintf(probe, sizeof(probe), "%s/minecraft/blockstates/stone.json", out);
+        if (access(probe, R_OK) == 0) return 1;
+    }
+    return 0;
+}
+
 @implementation HighEngine (Menus)
+
+- (void)hmProfile
+{
+    opt.name = account ? account->profile.username : offlineName;
+    char root[1100];
+
+    hmUi.premium = account != nil;
+    hmUi.versions = r188_assets_root(opt.assets188, root, sizeof(root));
+    hmUi.v188 = opt.v188;
+    const char *label = opt.premium && !account ? "Accedi" : opt.name;
+    snprintf(hmUi.profile, sizeof(hmUi.profile), "%s", label);
+    window.title = [NSString stringWithFormat:@"mcprotocol.c HIGH — %s (%@)", label,
+        opt.premium ? @"Premium" : @"Offline"];
+}
+
+- (void)hmAccount
+{
+    if (window.attachedSheet || session || hm_top(&hmUi) != HM_SC_SERVERS) return;
+    HighAccountSheet *sheet = [[HighAccountSheet alloc] initWithName:hmUi.profile premium:opt.premium];
+    [window beginSheet:sheet completionHandler:^(NSModalResponse result) {
+        if (result == NSModalResponseOK) {
+            self->account = sheet.selection;
+            self->opt.premium = self->account != nil;
+            [self hmProfile];
+        }
+        [self->window makeFirstResponder:self->view];
+    }];
+}
 
 - (void)hmSetup
 {
@@ -29096,6 +41344,8 @@ static char **g_argv;
     snprintf(hmDat, sizeof(hmDat), "servers.dat");
     snprintf(hmOpts, sizeof(hmOpts), "options.txt");
     hm_ui_init(&hmUi, hmDat);
+    if (opt.premium) account = [HighAccount saved];
+    [self hmProfile];
     if (opt.host) {
         for (int i = 0; i < hmUi.servers.n; i++) {
             char host[256];
@@ -29104,16 +41354,17 @@ static char **g_argv;
             if (port == opt.port && strcasecmp(host, opt.host) == 0) fontPackPolicy = hmUi.servers.s[i].pack_status;
         }
     }
-    (void)hm_opts_load(hmOpts);
+    useVideoOptions = hm_opts_load(hmOpts) != 0;
     hm_overlay = &hmUi;
     [self hmApplyOptions];
 }
 
-/* The options the renderer reads: the FOV, the GUI Scale. */
+/* Apply live settings without changing explicit command-line overrides. */
 - (void)hmApplyOptions
 {
     hud_gui_scale_opt = (int)hm_opt("guiScale");
     if (!hmFovFromCli) opt.fov = (float)hm_opt("fov");
+    if (view != nil) [self configureDisplay];
 }
 
 - (BOOL)hmCapturing
@@ -29131,14 +41382,32 @@ static char **g_argv;
     hmUi.n = 0;
     hmUi.in_world = 0;
     hm_push(&hmUi, screen);
-    if (screen == HM_SC_SERVERS) hm_servers_open(&hmUi);
+    if (screen == HM_SC_SERVERS) {
+        [self hmProfile];
+        hm_servers_open(&hmUi);
+    }
     hmMode = 1;
 }
 
 - (void)hmSaveOptions
 {
     (void)hm_opts_save(hmOpts);
+    useVideoOptions = YES;
     [self hmApplyOptions];
+}
+
+- (void)destroySession
+{
+    [v188 stop];
+    v188 = nil;
+    if (session != NULL) {
+        [self clearFontPacks:NULL];
+        mc_session_set_callbacks(session, NULL, NULL);
+        mc_session_destroy(session);
+        session = NULL;
+    }
+    mc_auth_login_destroy(authLogin);
+    authLogin = NULL;
 }
 
 /* The session is over: the worker queue drains and the session goes; the mesher stays for the menus. */
@@ -29146,12 +41415,7 @@ static char **g_argv;
 {
     [self releaseMouse];
     if (workQueue != nil) dispatch_sync(workQueue, ^{});
-    if (session != NULL) {
-        [self clearFontPacks:NULL];
-        mc_session_set_callbacks(session, NULL, NULL);
-        mc_session_destroy(session);
-        session = NULL;
-    }
+    [self destroySession];
     [self hcClearServerHud];
     [self clearTrackedEntities];
     hcScreen = HC_SCREEN_NONE;
@@ -29196,7 +41460,8 @@ static char **g_argv;
         /* Scripted input belongs only to the initial connection. */
         if (strcmp(g_argv[i], "--screen") == 0 || strcmp(g_argv[i], "--open") == 0 || strcmp(g_argv[i], "--auto") == 0
             || strcmp(g_argv[i], "--send") == 0 || strcmp(g_argv[i], "--chat-text") == 0) { i++; continue; }
-        if (strcmp(g_argv[i], "--chat-enter") == 0) continue;
+        if ((strcmp(g_argv[i], "--version") == 0 || strcmp(g_argv[i], "--scene") == 0) && i + 1 < g_argc) { i++; continue; }
+        if (strcmp(g_argv[i], "--chat-enter") == 0 || strcmp(g_argv[i], "--premium") == 0) continue;
         if (strcmp(g_argv[i], "--connect") == 0 && i + 1 < g_argc) {
             av[n++] = g_argv[i];
             av[n++] = spec;
@@ -29207,6 +41472,8 @@ static char **g_argv;
         av[n++] = g_argv[i];
     }
     if (!replaced) { av[n++] = "--connect"; av[n++] = spec; }
+    if (opt.premium) av[n++] = "--premium";
+    if (opt.v188) { av[n++] = "--version"; av[n++] = "1.8.8"; }
     av[n] = NULL;
     [self hmSaveOptions];
     if (getenv("HM_AUTO_NEXT") != NULL) { av[n++] = "--auto"; av[n++] = getenv("HM_AUTO_NEXT"); av[n] = NULL; }
@@ -29236,6 +41503,8 @@ static char **g_argv;
 {
     switch (a->kind) {
     case HM_ACT_JOIN: fontPackPolicy = a->pack_status; [self hmJoin:a->s]; break;
+    case HM_ACT_ACCOUNT: [self hmAccount]; break;
+    case HM_ACT_VERSION: opt.v188 = !opt.v188; hmUi.v188 = opt.v188; break;
     case HM_ACT_QUIT: [NSApp terminate:nil]; break;
     case HM_ACT_URL: [self hmOpenURL:a->s copy:a->pack_status == 1]; break;
     case HM_ACT_OPTIONS_CHANGED: [self hmSaveOptions]; break;
@@ -29377,6 +41646,7 @@ static char **g_argv;
     if (hmConnecting && ++hmConnectFrames == 3) [self hmConnectNow];
     if (hm_top(&hmUi) == HM_SC_SERVERS) (void)hm_ui_pings(&hmUi);
     pthread_mutex_lock(&mesher->lock);
+    hudCache.mode = 0;
     hudMain.n = 0;
     hudCross.n = 0;
     hud_batch = &hudMain;
@@ -29472,7 +41742,7 @@ static char **g_argv;
             autoDone[k] = 1;
             fprintf(stderr, "auto: %s\n", buf);
             if (strcmp(buf, "pause") == 0) hcScreen = HC_SCREEN_PAUSE;
-            else if (strcmp(buf, "disconnect") == 0) { if (session != NULL) [self hmDisconnect]; }
+            else if (strcmp(buf, "disconnect") == 0) { if (session != NULL || v188 != nil) [self hmDisconnect]; }
             else if (strncmp(buf, "join ", 5) == 0) [self hmJoin:buf + 5];
             else if (strcmp(buf, "quit") == 0) { [self shutdown]; exit(0); }
             else if (strncmp(buf, "key ", 4) == 0) {
@@ -29532,8 +41802,6 @@ static char **g_argv;
         char reason[300];
 
         snprintf(reason, sizeof(reason), "%s", connectError[0] != '\0' ? connectError : "Connection refused");
-        if (session != NULL) { mc_session_destroy(session); session = NULL; }
-        hmSessionEnded = 0;
         [self hmDisconnectedScreen:"connect.failed" fallback:"Failed to connect to the server" reason:reason];
         return;
     }
@@ -29564,6 +41832,7 @@ static void engine_on_state(void *userdata, McState previous, McState current)
     self = [super init];
     if (self != nil) {
         opt = options;
+        offlineName = opt.name;
         pm_init(&pm);
         pm.perspective = options.perspective;
         sections = [NSMutableDictionary dictionary];
@@ -29697,6 +41966,12 @@ static void engine_on_state(void *userdata, McState previous, McState current)
             c.destinationAlphaBlendFactor = MTLBlendFactorZero;
         } else if (blend == 5) {     /* the cloud depth pre-pass: no colour */
             c.writeMask = MTLColorWriteMaskNone;
+        } else if (blend == 7) {     /* the 1.8.8 glint: src, 1 */
+            c.sourceRGBBlendFactor = MTLBlendFactorSourceColor;
+            c.destinationRGBBlendFactor = MTLBlendFactorOne;
+        } else if (blend == 6) {     /* the 1.8.8 vignette: 0, 1 - src */
+            c.sourceRGBBlendFactor = MTLBlendFactorZero;
+            c.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
         } else if (blend == 3) {     /* destroy stages: dst * src + src * dst */
             c.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
             c.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
@@ -29875,7 +42150,7 @@ static void engine_on_state(void *userdata, McState previous, McState current)
     }
     /* static data: the atlas lives in private storage, uploaded through a blit */
     td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                            width:2048 height:2048
+                                                            width:ATLAS_SIZE height:ATLAS_SIZE
                                                         mipmapped:NO];
     td.mipmapLevelCount = 5;
     td.storageMode = MTLStorageModePrivate;
@@ -29907,10 +42182,29 @@ static void engine_on_state(void *userdata, McState previous, McState current)
     McCallbacks callbacks;
     McClientInformation info;
 
+    connectError[0] = '\0';
+    if (opt.v188) return [self start188];
+    if (opt.premium) {
+        if (!account || ![account refreshIfNeeded]) {
+            snprintf(connectError, sizeof(connectError), "%s", account ? account->error :
+                "Nessun profilo salvato. Apri Premium nella lista dei server e accedi con Microsoft.");
+            fprintf(stderr, "render: Premium sign-in required\n");
+            return NO;
+        }
+        [self hmProfile];
+    }
     session = mc_session_create(error, sizeof(error));
     if (session == NULL) {
         fprintf(stderr, "render: cannot create the session: %s\n", error);
+        snprintf(connectError, sizeof(connectError), "%s", error);
         return NO;
+    }
+    if (opt.premium) {
+        authLogin = mc_auth_login_create(&account->profile, error, sizeof(error));
+        if (!authLogin || mc_auth_login_attach(authLogin, mc_session_client(session), error, sizeof(error)) != 0) {
+            snprintf(connectError, sizeof(connectError), "%s", error);
+            return NO;
+        }
     }
     memset(&callbacks, 0, sizeof(callbacks));
     callbacks.on_packet = engine_on_packet;
@@ -29918,6 +42212,8 @@ static void engine_on_state(void *userdata, McState previous, McState current)
     mc_session_set_callbacks(session, &callbacks, (__bridge void *)self);
     if (mc_session_connect(session, opt.host, (uint16_t)opt.port, opt.name, error,
             sizeof(error)) != 0) {
+        if (!opt.premium && strstr(error, "Online-mode/encryption"))
+            snprintf(error, sizeof(error), "Questo server richiede un account autenticato. Torna alla lista server e seleziona Premium.");
         fprintf(stderr, "render: cannot connect to %s:%d as %s: %s\n", opt.host, opt.port,
             opt.name, error);
         snprintf(connectError, sizeof(connectError), "%s", error);
@@ -30006,6 +42302,7 @@ static void engine_on_state(void *userdata, McState previous, McState current)
 - (void)removeTrackedEntity:(int)k
 {
     hl_free(&entityLabel[k]);
+    hd_clear(&entityDisplay[k]);
     int last = --entityCount;
     if (k == last) return;
     entityIds[k] = entityIds[last];
@@ -30019,6 +42316,8 @@ static void engine_on_state(void *userdata, McState previous, McState current)
     entityData[k] = entityData[last];
     memcpy(entityStart[k], entityStart[last], sizeof(entityStart[0]));
     entityFrame[k] = entityFrame[last];
+    entityDisplay[k] = entityDisplay[last];
+    memset(&entityDisplay[last], 0, sizeof(entityDisplay[last]));
     entityLabel[k] = entityLabel[last];
     memset(&entityLabel[last], 0, sizeof(entityLabel[last]));
 }
@@ -30028,15 +42327,48 @@ static void engine_on_state(void *userdata, McState previous, McState current)
     while (entityCount > 0) [self removeTrackedEntity:entityCount - 1];
 }
 
+- (void)resetLevel
+{
+    hudCache.mode = 0;
+    sidebarDirty = YES;
+    [self clearTrackedEntities];
+    high_reset_level_models(&pm, &em_ctx, &pk);
+    pickupCount = pkMineState = pkMineTicks = 0;
+    pkc.havePlayer = 0;
+    sk_world_init(&skw);
+    skw.clock[0].total = 6000;
+    skInit = skWaterTime = 0;
+    skRainFog = 0;
+    skCloudRel = -1;
+    for (int i = 0; i < 2; i++) mc_item_stack_clear(&hands.shown[i]);
+    memset(&hands, 0, sizeof(hands));
+    hands.swing_seen = -1;
+    handsSince = lastMainItem = 0;
+    gotPosition = 0;
+    joinedView = NO;
+    dragOn = dragDouble = dragSkip = pressActive = NO;
+    lastClickSlot = -2;
+
+    /* A worker can still be meshing an old snapshot. installResults checks
+     * the section identity, so switching levels never waits for the worker. */
+    [sections removeAllObjects];
+    [drawList removeAllObjects];
+    [held removeAllObjects];
+    ncands = candCursor = scanCountdown = lightCursor = 0;
+    needScan = YES;
+}
+
 - (void)refreshPackFonts
 {
     pthread_mutex_lock(&hf_mx);
+    for (int i = 0; i < hf_pack_count; i++) free(hf_indexes[i].slots);
     hf_pack_count = 0;
     for (HighFontPack *pack in fontPacks) {
         if (!pack.loaded) continue;
         McBytes zip = {pack.archive.bytes, pack.archive.length};
         size_t n = 0;
-        char *meta = hf_zip_entry(zip, "pack.mcmeta", &n);
+        hf_indexes[hf_pack_count] = hf_zip_index(zip);
+        char *meta = hf_zip_entry(zip, &hf_indexes[hf_pack_count], "pack.mcmeta", &n);
         HJson *doc = meta && n <= 65536 ? hjson_parse(meta, n) : NULL;
         hf_pack_overlays(&hf_overlays[hf_pack_count], doc);
         free(meta);
@@ -30044,6 +42376,8 @@ static void engine_on_state(void *userdata, McState previous, McState current)
         hf_packs[hf_pack_count++] = zip;
     }
     hf_hud_load_layout();
+    hud_pack_reload();
+    hf_better_load();
     hf_generation++;
     hf_pool.epoch++;
     pthread_mutex_unlock(&hf_mx);
@@ -30119,7 +42453,7 @@ static void engine_on_state(void *userdata, McState previous, McState current)
             if (ok) {
                 mc_client_state_resource_pack_respond(live, &uuid, MC_RESOURCE_PACK_DOWNLOADED, NULL);
                 size_t len = 0;
-                char *meta = hf_zip_entry((McBytes){completed.archive.bytes, completed.archive.length}, "pack.mcmeta", &len);
+                char *meta = hf_zip_entry((McBytes){completed.archive.bytes, completed.archive.length}, NULL, "pack.mcmeta", &len);
                 HJson *doc = meta && len <= 65536 ? hjson_parse(meta, len) : NULL;
                 completed.loaded = doc && hjson_get(doc, "pack");
                 free(meta);
@@ -30151,33 +42485,61 @@ static void engine_on_state(void *userdata, McState previous, McState current)
     if (state == MC_STATE_CONFIGURATION && id == 7) em_on_registry(&em_ctx, payload, size);   /* registry_data */
     if (state == MC_STATE_CONFIGURATION && id == 7 && wx != NULL) wx_on_registry(wx, payload, size);
     if (state != MC_STATE_PLAY) return;
+    /* MEDIUM has already applied this packet. A respawn in the same level
+     * preserves its entities, chunks and biome data. */
+    uint64_t revision = mc_session_level_revision(session);
+    bool newLevel = revision != levelRevision;
+    if (newLevel) {
+        levelRevision = revision;
+        [self resetLevel];
+    }
     if (id == PKT_LOGIN || id == 70 || id == 71 || id == 111) nameRevision++;
+    /* reset_score, set_display_objective, set_objective, team, set_score, start_configuration */
+    if (id == 80 || id == 100 || id == 108 || id == 111 || id == 112 || id == 120) sidebarDirty = YES;
     if (id == 109) {
         McReader passengers;
         int32_t vehicle, count;
         mc_reader_init(&passengers, payload, size);
-        if (mc_reader_varint(&passengers, &vehicle) && mc_reader_varint(&passengers, &count))
-            for (int k = 0; k < entityCount; k++) if (entityIds[k] == vehicle) {
-                entityLabel[k].has_passengers = count > 0;
-                break;
+        if (mc_reader_varint(&passengers, &vehicle) && mc_reader_varint(&passengers, &count) &&
+                count >= 0 && (size_t)count <= size) {
+            for (int k = 0; k < entityCount; k++) {
+                if (entityIds[k] == vehicle) entityLabel[k].has_passengers = count > 0;
+                if (vehicle == localEntityId) entityLabel[k].rides_local = false;
             }
+            /* The local player has no entry in the remote entity table.
+             * Its display passengers follow the interpolated avatar, too. */
+            for (int j = 0; j < count; j++) {
+                int32_t passenger;
+                if (!mc_reader_varint(&passengers, &passenger)) break;
+                for (int k = 0; k < entityCount; k++) if (entityIds[k] == passenger) {
+                    entityLabel[k].rides_local = vehicle == localEntityId;
+                    break;
+                }
+            }
+        }
     }
     [self hcPacket:id payload:payload size:size];
     pm_on_packet(&pm, id, payload, size);
     em_on_packet(&em_ctx, id, payload, size);
     fx_on_packet(id, payload, size);
     sk_on_packet(&skw, id, payload, size);
-    if (wx != NULL) wx_on_packet(wx, id, payload, size);
+    if (wx != NULL && (id != SK_PKT_RESPAWN || newLevel)) wx_on_packet(wx, id, payload, size);
     [self pkPacket:id payload:payload size:size];
     switch (id) {
     case PKT_LOGIN: {
         /* a login (the first one, or the one after an automatic transfer:
          * MEDIUM reconnected with intention 3 and the new ClientLevel is
          * being built) resets the per-connection state */
-        [self clearTrackedEntities];
-        joined = 1; lastHealth = 20.0f; deadTicks = 0; pickupCount = 0;
+        joined = 1; lastHealth = 20.0f; deadTicks = 0;
         transferring = 0;
         localEntityId = pr_int(&r);
+        /* The first HUD may precede the first animation tick. Resolve the
+         * same default arm and body from the authenticated or offline UUID. */
+        McUuid uuid = {{0}};
+        if (account) uuid = account->profile.profile_id;
+        else mc_offline_uuid(opt.name, &uuid);
+        memcpy(pm.local.uuid, uuid.bytes, sizeof(uuid.bytes));
+        pm.local.skin = pm_default_skin(pm.local.uuid);
         break;
     }
     case PKT_TRANSFER: {
@@ -30226,7 +42588,13 @@ static void engine_on_state(void *userdata, McState previous, McState current)
         if (entityStack[k] < 0) entityStack[k] = 0;
         break;
     }
-    case PKT_PLAYER_POSITION: gotPosition = 1; break;
+    case PKT_PLAYER_POSITION:
+        if (!gotPosition) {
+            mc_local_player_state(mc_session_player(session), &curState);
+            prevState = curState;
+            gotPosition = 1;
+        }
+        break;
     case PKT_SET_HEALTH: {
         int32_t bits = pr_int(&r);
         float h;
@@ -30247,11 +42615,24 @@ static void engine_on_state(void *userdata, McState previous, McState current)
         }
         break;
     }
+    case PKT_FORGET_CHUNK:
     case PKT_LEVEL_CHUNK: {
         int32_t cx = pr_int(&r), cz = pr_int(&r);
         int dx, dz;
 
         if (r.bad) break;
+        if (id == PKT_FORGET_CHUNK) {
+            /* The packed ChunkPos is z then x. Retire queued work too,
+             * even when a replacement column arrives before the next scan. */
+            int32_t tmp = cx;
+            cx = cz;
+            cz = tmp;
+            for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
+                SectionGPU *s = sections[@(section_key(cx, sy, cz))];
+                if (s != nil) s->removed = YES;
+            }
+            scanCountdown = 0;
+        }
         for (dx = -1; dx <= 1; dx++) {
             for (dz = -1; dz <= 1; dz++) {
                 for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
@@ -30295,6 +42676,7 @@ static void engine_on_state(void *userdata, McState previous, McState current)
         }
         if (entityCount < 4096) {
             hl_init(&entityLabel[entityCount], fa.type);
+            entityDisplay[entityCount] = (HItemDisplay){.brightness = -1, .context = -1};
             if (fa.type == HM_ET_PLAYER) {
                 HWorldLabel *label = &entityLabel[entityCount];
                 label->profile = fa.uuid;
@@ -30340,6 +42722,10 @@ static void engine_on_state(void *userdata, McState previous, McState current)
             McReader rd;
             mc_reader_init(&rd, v.data, v.size);
             hl_metadata(&entityLabel[k], &entry);
+            if (entityLabel[k].type == HM_ET_ITEM_DISPLAY) {
+                hd_metadata(&entityDisplay[k], &entry);
+                continue;
+            }
             if (ser == 7 && (idx == 8 || (idx == 9 && entityFrame[k].on))) {
                 McItemStackView stack;
                 if (!mc_reader_item_stack(&rd, 777, MC_ITEM_WIRE_FULL, &stack)) continue;
@@ -31093,11 +43479,18 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
         if (ht.item[0] != lastMainItem) { handsSince = 0; lastMainItem = ht.item[0]; } else if (handsSince < 100) handsSince++;
         ht.swap_scale = mc_local_player_item_swap_scale(mc_session_player(session), 1.0f);   /* Player.getItemSwapScale(1) */
         ht.swing_count = mc_local_player_swing_count(mc_session_player(session));
-        if (gotPosition) hh_tick(&hands, &ht);
+        if (gotPosition) {
+            hh_tick(&hands, &ht);
+            hh_remember(&hands, 0, ms);
+            hh_remember(&hands, 1, os);
+        }
         /* LocalPlayer.aiStep: the camera lags behind the view by half the difference per tick */
-        xBobO = xBob; yBobO = yBob;
-        xBob += (pitch - xBob) * 0.5f;
-        yBob += (yaw - yBob) * 0.5f;
+        McCameraView camera;
+        if (!mc_world_camera_view(mc_session_world(session), 1.0f, &camera)) {
+            xBobO = xBob; yBobO = yBob;
+            xBob += (pitch - xBob) * 0.5f;
+            yBob += (yaw - yBob) * 0.5f;
+        }
     }
     error[0] = '\0';
     if (mc_session_tick(session, &in, error, sizeof(error)) != 0
@@ -31118,10 +43511,12 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
             const McItemStack *st = pinv != NULL && slotMap[q] >= 0 ? mc_inventory_item(pinv, slotMap[q]) : NULL;
 
             localEquip[q] = st != NULL && st->count > 0 ? st->item_id : 0;
+            if (q < 2 && pm.hasLocal) pm_set_held(&pm.local, q, pm_held(st));
         }
+        pm.inventory = pinv;
         pm.localDead = lastHealth <= 0.0f && joined;
         pm_tick(&pm, mesher, mc_session_world(session), mc_session_player(session), &curState, gotPosition,
-            opt.name, localEquip);
+            localEquip);
         {
             PjWorld fw;
 
@@ -31155,6 +43550,8 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
     double t = now_seconds();
     char error[256];
     int polls = 0, r;
+
+    if (v188 != nil) { [v188 pump]; return; }
 
     accumulator += t - lastTime;
     lastTime = t;
@@ -31191,7 +43588,11 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
 - (void)scanSections
 {
     McWorld *world = mc_session_world(session);
-    int ccx = (int)floor(curState.x / 16.0), ccz = (int)floor(curState.z / 16.0);
+    McCameraView camera;
+    bool remote = mc_world_camera_view(world, 1.0f, &camera);
+    int ccx = (int)floor((remote ? camera.x : curState.x) / 16.0);
+    int ccz = (int)floor((remote ? camera.z : curState.z) / 16.0);
+    float ccy = (float)floor((remote ? camera.y : curState.y) / 16.0);
     int R = opt.distance, sx, sz, sy;
     NSMutableArray<NSNumber *> *drop = nil;
 
@@ -31205,9 +43606,9 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
             if (dx * dx + dz * dz > (float)(R * R) + 1.0f) continue;
             for (sy = MIN_SECTION; sy < MAX_SECTION; sy++) {
                 SectionGPU *s = sections[@(section_key(sx, sy, sz))];
-                float dy = (float)sy - (float)floor(curState.y / 16.0);
+                float dy = (float)sy - ccy;
 
-                if (s != nil && (!s->dirty || s->queued)) continue;
+                if (s != nil && !s->removed && (!s->dirty || s->queued)) continue;
                 if (ncands == candCap) {
                     int cap = candCap == 0 ? 1024 : candCap * 2;
                     Candidate *g = realloc(cands, (size_t)cap * sizeof(Candidate));
@@ -31230,8 +43631,7 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
         SectionGPU *s = sections[key];
         float dx = (float)(s->sx - ccx), dz = (float)(s->sz - ccz);
 
-        if (s->queued) continue;
-        if (dx * dx + dz * dz > (float)((R + 2) * (R + 2)) ||
+        if (s->removed || dx * dx + dz * dz > (float)((R + 2) * (R + 2)) ||
                 mc_world_get_block(world, s->sx * 16, s->sy * 16, s->sz * 16) < 0) {
             if (drop == nil) drop = [NSMutableArray array];
             [drop addObject:key];
@@ -31298,7 +43698,7 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
                 free(cache);
                 for (l = 0; l < HM_LAYERS; l++) total += self->workMesh.layer[l].count * sizeof(HVertex);
                 res->key = key;
-                res->sx = sx; res->sy = sy; res->sz = sz;
+                res->section = s;
                 res->lightHash = lightHash;
                 if (total > 0U) {
                     res->buffer = [dev newBufferWithLength:total options:MTLResourceStorageModeShared];
@@ -31343,9 +43743,9 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
     for (MeshResult *r in held) {
         SectionGPU *s;
 
-        if (r->atlasVersion > atlasUploaded) { [keep addObject:r]; continue; }
         s = sections[@(r->key)];
-        if (s == nil) continue;
+        if (s == nil || s->removed || s != r->section) continue;
+        if (r->atlasVersion > atlasUploaded) { [keep addObject:r]; continue; }
         s->buffer = r->buffer;
         memcpy(s->offset, r->offset, sizeof(s->offset));
         memcpy(s->quads, r->quads, sizeof(s->quads));
@@ -31361,15 +43761,34 @@ static void sk_fog_vertex(SkVert *v, const float rgb[3], float skyEnd, const flo
 
 /* ---- rendering ---- */
 
-/* The atlas mip chain (levels 1..4), built on the CPU tile by tile with hatlas_tile_mips (the
- * vanilla cutout mipmaps, see there). */
-static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
-{
-    int tilesX = ATLAS_SIZE / 16, tilesY = rows / 16, L, tx, ty, y;
+/* Adjacent rows of a tall texture usually share a span. Pack each
+ * rectangle and its four smaller levels together in one staging buffer. */
+typedef struct { int x, y, w, h; size_t offset; } AtlasRect;
 
-    lv[0] = (uint8_t *)base;
-    for (L = 1; L <= 4; L++) lv[L] = (uint8_t *)malloc((size_t)(ATLAS_SIZE >> L) * (size_t)(rows >> L) * 4U);
-    for (L = 1; L <= 4; L++) if (lv[L] == NULL) return;
+static int atlas_regions(const HMesher *m, AtlasRect rects[ATLAS_CELLS], size_t *bytes)
+{
+    int n = 0;
+    *bytes = 0;
+    for (int y = 0; y < ATLAS_CELLS; y++) {
+        int left = m->dirty_rows[y].left, right = m->dirty_rows[y].right;
+        if (!right) continue;
+        int bottom = y + 1;
+        while (bottom < ATLAS_CELLS && m->dirty_rows[bottom].left == left &&
+                m->dirty_rows[bottom].right == right) bottom++;
+        AtlasRect r = {left * 16, y * 16, (right - left) * 16, (bottom - y) * 16, *bytes};
+        rects[n++] = r;
+        for (int l = 0; l <= 4; l++) *bytes += (size_t)(r.w >> l) * (size_t)(r.h >> l) * 4U;
+        y = bottom - 1;
+    }
+    return n;
+}
+
+static void atlas_build_mips(uint8_t *base, int width, int rows)
+{
+    int tilesX = width / 16, tilesY = rows / 16, L, tx, ty, y;
+    uint8_t *lv[5] = {base};
+    for (L = 1; L <= 4; L++)
+        lv[L] = lv[L-1] + (size_t)(width >> (L-1)) * (size_t)(rows >> (L-1)) * 4U;
     for (ty = 0; ty < tilesY; ty++) {
         for (tx = 0; tx < tilesX; tx++) {
             uint8_t tile[16 * 16 * 4], m1[8 * 8 * 4], m2[4 * 4 * 4], m3[2 * 2 * 4], m4[4];
@@ -31378,11 +43797,11 @@ static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
             o[0] = NULL; o[1] = m1; o[2] = m2; o[3] = m3; o[4] = m4;
             for (y = 0; y < 16; y++) {
                 memcpy(tile + (size_t)y * 64U,
-                    base + ((size_t)(ty * 16 + y) * ATLAS_SIZE + (size_t)tx * 16U) * 4U, 64U);
+                    base + ((size_t)(ty * 16 + y) * (size_t)width + (size_t)tx * 16U) * 4U, 64U);
             }
             hatlas_tile_mips(tile, o);
             for (L = 1; L <= 4; L++) {
-                int bs = 16 >> L, lw = ATLAS_SIZE >> L;
+                int bs = 16 >> L, lw = width >> L;
 
                 for (y = 0; y < bs; y++) {
                     memcpy(lv[L] + ((size_t)(ty * bs + y) * (size_t)lw + (size_t)(tx * bs)) * 4U,
@@ -31396,8 +43815,8 @@ static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
 /* The animated sprites of the atlas (blocks, items, GUI sprites): the pending client ticks advance
  * their state like TextureAtlas.cycleAnimationFrames, and every sprite whose frame (or interpolated
  * mix) changed has its cells rewritten on all five mip levels, from the mip chains of its frames.
- * Runs on the render thread before anything is encoded, after the full atlas upload, which it
- * follows with every animated sprite when that upload happened (it brings back the first frame). */
+ * A dirty span can include the initial frame of an animated neighbor. Restore
+ * the current animation frames after the atlas upload. */
 - (void)uploadAnimations:(id<MTLCommandBuffer>)cb
 {
     typedef struct { int x, y, w, h, level; size_t off; } Region;
@@ -31406,8 +43825,12 @@ static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
     size_t total = 0;
     int nreg = 0, i, L;
 
-    if (mesher->nanims == 0) { animPendingTicks = 0; return; }
     if (pthread_mutex_trylock(&mesher->lock) != 0) return;
+    if (mesher->nanims == 0) {
+        animPendingTicks = 0;
+        pthread_mutex_unlock(&mesher->lock);
+        return;
+    }
     if (animAtlasSeen != atlasUploaded) {
         for (i = 0; i < mesher->nanims; i++) mesher->anims[i].pending = 1;
         animAtlasSeen = atlasUploaded;
@@ -31468,44 +43891,40 @@ static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
 
 - (void)uploadAtlas:(id<MTLCommandBuffer>)cb
 {
-    unsigned version;
-    int rows;
-    id<MTLBuffer> staging;
-    id<MTLBlitCommandEncoder> blit;
-    size_t bytes;
-
     if (mesher->version == atlasUploaded) return;
-    if (pthread_mutex_trylock(&mesher->lock) != 0) return;
-    version = mesher->version;
-    rows = (mesher->used_height + 15) & ~15;
-    if (rows > ATLAS_SIZE) rows = ATLAS_SIZE;
-    bytes = (size_t)rows * ATLAS_SIZE * 4U;
-    staging = [device newBufferWithBytes:mesher->atlas length:bytes
-                                 options:MTLResourceStorageModeShared];
-    {
-        uint8_t *levels[5];
-        int L;
+    /* New sprites can already be in this frame's geometry. Capture every
+     * write up to version together, then release the lock before filtering. */
+    pthread_mutex_lock(&mesher->lock);
+    unsigned version = mesher->version;
+    AtlasRect rects[ATLAS_CELLS];
+    size_t bytes;
+    int count = atlas_regions(mesher, rects, &bytes);
+    id<MTLBuffer> staging = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!staging) { pthread_mutex_unlock(&mesher->lock); return; }
+    uint8_t *data = staging.contents;
+    for (int i = 0; i < count; i++) {
+        AtlasRect r = rects[i];
+        for (int y = 0; y < r.h; y++) {
+            memcpy(data + r.offset + (size_t)y * (size_t)r.w * 4U,
+                mesher->atlas + ((size_t)(y + r.y) * ATLAS_SIZE + (size_t)r.x) * 4U,
+                (size_t)r.w * 4U);
+        }
+    }
+    memset(mesher->dirty_rows, 0, sizeof(mesher->dirty_rows));
+    pthread_mutex_unlock(&mesher->lock);
 
-        /* the mips come from the private copy, so the lock is not held while they are built */
-        pthread_mutex_unlock(&mesher->lock);
-        atlas_build_mips((const uint8_t *)staging.contents, rows, levels);
-        blit = [cb blitCommandEncoder];
-        [blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:ATLAS_SIZE * 4U
-            sourceBytesPerImage:bytes sourceSize:MTLSizeMake(ATLAS_SIZE, (NSUInteger)rows, 1)
-            toTexture:atlasTexture destinationSlice:0 destinationLevel:0
-            destinationOrigin:MTLOriginMake(0, 0, 0)];
-        for (L = 1; L <= 4; L++) {
-            NSUInteger lw = (NSUInteger)(ATLAS_SIZE >> L), lh = (NSUInteger)(rows >> L);
-            id<MTLBuffer> mb;
-
-            if (levels[L] == NULL || lh == 0) continue;
-            mb = [device newBufferWithBytes:levels[L] length:lw * lh * 4U
-                                    options:MTLResourceStorageModeShared];
-            [blit copyFromBuffer:mb sourceOffset:0 sourceBytesPerRow:lw * 4U
-                sourceBytesPerImage:lw * lh * 4U sourceSize:MTLSizeMake(lw, lh, 1)
-                toTexture:atlasTexture destinationSlice:0 destinationLevel:(NSUInteger)L
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            free(levels[L]);
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    for (int i = 0; i < count; i++) {
+        AtlasRect r = rects[i];
+        size_t offset = r.offset;
+        atlas_build_mips(data + offset, r.w, r.h);
+        for (int l = 0; l <= 4; l++) {
+            NSUInteger w = (NSUInteger)(r.w >> l), h = (NSUInteger)(r.h >> l);
+            [blit copyFromBuffer:staging sourceOffset:offset sourceBytesPerRow:w * 4U
+                sourceBytesPerImage:w * h * 4U sourceSize:MTLSizeMake(w, h, 1)
+                toTexture:atlasTexture destinationSlice:0 destinationLevel:(NSUInteger)l
+                destinationOrigin:MTLOriginMake((NSUInteger)(r.x >> l), (NSUInteger)(r.y >> l), 0)];
+            offset += w * h * 4U;
         }
     }
     [blit endEncoding];
@@ -31513,8 +43932,8 @@ static void atlas_build_mips(const uint8_t *base, int rows, uint8_t *lv[5])
 }
 
 /* The font glyphs baked since the last frame (hf_bake_locked puts them into 16x16 tiles of the pool
- * in the atlas): only those tiles go to the GPU, level 0 (the HUD samples without mips). A full
- * atlas upload that happened first already carries them, writing them again does no harm. */
+ * in the atlas): only those tiles go to the GPU, level 0 (the HUD samples without mips). An earlier
+ * atlas upload can cover the same tiles, writing them again does no harm. */
 - (void)uploadGlyphs:(id<MTLCommandBuffer>)cb
 {
     enum { MAXT = 4096 };
@@ -31619,7 +44038,7 @@ static int cmp_far_first(const void *a, const void *b)
     HVertexBuf dyn;
     int camOrigin[3];
     size_t mapStart[IF_MAP_PAGES] = {0}, mapQuads[IF_MAP_PAGES] = {0};
-    size_t crumbleStart = 0, crumbleQuads = 0, itemStart = 0, itemQuads = 0, transStart = 0, transQuads = 0, addStart = 0, addQuads = 0,
+    size_t crumbleStart = 0, crumbleQuads = 0, itemQuads = 0, transStart = 0, transQuads = 0, addStart = 0, addQuads = 0,
         shadowStart = 0, shadowQuads = 0, pkOpStart = 0, pkOpQuads = 0, pkTrStart = 0, pkTrQuads = 0;
     double playerPos[3];
     HudVert *labelVertices = (HudVert *)labelRing[slot].contents;
@@ -31639,13 +44058,26 @@ static int cmp_far_first(const void *a, const void *b)
     ex += recordOffset[0];
     ez += recordOffset[1];
     playerPos[0] = ex; playerPos[1] = ey; playerPos[2] = ez;
+    /* The server can move the camera independently from the controller.
+     * Keep playerPos and the mouse angles on the controller. */
+    McCameraView camera;
+    bool remote = mc_world_camera_view(mc_session_world(session), (float)partial, &camera);
+    bool hideCamera = remote && pm.perspective == 0;
+    bool showLocal = pm.hasLocal && (remote || pm.perspective != 0) && gotPosition;
+    if (remote) {
+        ex = camera.x; ey = camera.y; ez = camera.z;
+        eye = (double)camera.eye_height;
+        fyaw = camera.yaw * 3.14159265f / 180.0f;
+        fpitch = camera.pitch * 3.14159265f / 180.0f;
+    }
     ey += (double)pm_camera_eye(&pm, (float)partial, (float)eye);
     if (pm.perspective != 0 && gotPosition) {
         /* CameraType.THIRD_PERSON_BACK/FRONT: Camera.alignWithEntity's detached branch */
         double from[3] = {ex, ey, ez}, cam[3];
         float cf[3], camYaw, camPitch, dist;
 
-        pm_camera_third(mc_session_player(session), from, yaw, pitch, pm.perspective == 2, 4.0f, cam, &camYaw, &camPitch, cf,
+        pm_camera_third(mc_session_player(session), from, remote ? camera.yaw : yaw, remote ? camera.pitch : pitch,
+            pm.perspective == 2, 4.0f, cam, &camYaw, &camPitch, cf,
             &dist);
         ex = cam[0]; ey = cam[1]; ez = cam[2];
         fyaw = camYaw * 3.14159265f / 180.0f;
@@ -31669,7 +44101,11 @@ static int cmp_far_first(const void *a, const void *b)
         float bob[9], dfov, rows[3][3], nr[3][3];
         int r, c2, k2;
 
-        [self fxCameraBob:bob fovDiv:&dfov partial:partial];
+        if (remote) {
+            memset(bob, 0, sizeof(bob));
+            bob[0] = bob[4] = bob[8] = 1.0f;
+            dfov = 1.0f;
+        } else [self fxCameraBob:bob fovDiv:&dfov partial:partial];
         fov /= dfov;
         f = 1.0f / tanf(fov * 0.5f);
         for (c2 = 0; c2 < 3; c2++) { rows[0][c2] = right[c2]; rows[1][c2] = up[c2]; rows[2][c2] = -fwd[c2]; }
@@ -31782,6 +44218,8 @@ static int cmp_far_first(const void *a, const void *b)
         McWorld *world = mc_session_world(session);
         HVertexBuf tmp, itm, shd, etr, eadd, mapb[IF_MAP_PAGES];
         const McClientState *mapState = mc_session_state(session);
+        McPlayerVitals viewer;
+        mc_local_player_vitals(mc_session_player(session), &viewer);
         mapFrameStart = mapClock;
         McBlockTarget target;
         int itemsLocked = 0;
@@ -31798,7 +44236,7 @@ static int cmp_far_first(const void *a, const void *b)
         em_cam[0] = ex; em_cam[1] = ey; em_cam[2] = ez;
         struct { const PjDesc *d; PjMeta meta; double pos[3]; float yRot, xRot, age; int sky, blk; } pjDraw[128];
         int npj = 0;
-        /* the item models come from the mesher cache (atlas, lock): skipped for a frame when it is busy */
+        /* Warm item models can draw even when the chunk worker holds the atlas. */
         itemsLocked = pthread_mutex_trylock(&mesher->lock) == 0;
         if (itemsLocked) hud_mesher = mesher;
         for (i = 0; i < entityCount; i++) {
@@ -31813,6 +44251,7 @@ static int cmp_far_first(const void *a, const void *b)
                 i--;
                 continue;
             }
+            if (hideCamera && es.entity_id == camera.entity_id) continue;
             /* the state is the one of the last tick: move the box from the position of the
              * tick before to this one by the partial tick, as the entity renderer does */
             if (entTrack[i].tick < 0) {
@@ -31835,6 +44274,13 @@ static int cmp_far_first(const void *a, const void *b)
             if (es.alive && labelVertices && label->mesh.n &&
                     (label->type == HM_ET_TEXT_DISPLAY || (!opt.no_hud && label->name_visible))) {
                 float pos[3] = {(float)(es.x + d[0] - ex), (float)(es.y + d[1] - ey), (float)(es.z + d[2] - ez)};
+                if (label->rides_local && label->type == HM_ET_TEXT_DISPLAY) {
+                    float height = (b.flags & MC_PLAYER_FLAG_SWIMMING) ? 0.6f :
+                        (b.flags & MC_PLAYER_FLAG_CROUCHING) ? 1.5f : 1.8f;
+                    pos[0] = (float)(playerPos[0] - ex);
+                    pos[1] = (float)(playerPos[1] - ey) + height;
+                    pos[2] = (float)(playerPos[2] - ez);
+                }
                 float range = label->view_range * 64.0f;
                 size_t room = LABEL_VERTEX_CAPACITY - labelCount - throughCount;
                 if (range > 0 && pos[0]*pos[0] + pos[1]*pos[1] + pos[2]*pos[2] < range*range && label->mesh.n <= room) {
@@ -31845,6 +44291,15 @@ static int cmp_far_first(const void *a, const void *b)
                     else labelCount += n;
                     if (n) entsDrawn++;
                 }
+            }
+            if (es.type_id == HM_ET_ITEM_DISPLAY) {
+                double pos[3] = {es.x+d[0], es.y+d[1], es.z+d[2]};
+                double dx = pos[0]-ex, dy = pos[1]-ey, dz = pos[2]-ez;
+                double range = (double)label->view_range * 64.0;
+                if (es.alive && range > 0 && dx*dx + dy*dy + dz*dz < range*range && itm.count < 4U * MAX_QUADS_PER_DRAW &&
+                    hd_draw(&itm, &entityDisplay[i], label, &es, mesher, itemsLocked != 0, world, pos, ticks,
+                        (float)partial, fyaw * 57.29578f, fpitch * 57.29578f)) entsDrawn++;
+                continue;
             }
             if (es.type_id == EMT_ARMOR_STAND && (fx_flags(es.entity_id) & 0x20)) continue;
             if (!es.alive || !hm_entity_boxed(es.type_id) || fabs(es.x - ex) > 60.0 ||
@@ -31859,7 +44314,10 @@ static int cmp_far_first(const void *a, const void *b)
             if (es.type_id == PM_PLAYER_TYPE) {
                 PmEnt *pe = pm_find(&pm, entityIds[i]);
 
-                if (pe != NULL && pe->hasSprite && pe->a.init) continue;   /* drawn as a model below */
+                bool visible = hl_player_body_visible(label, viewer.game_mode == MC_GAME_MODE_SPECTATOR);
+                if (pe != NULL) pe->hideBody = !visible;
+                /* The model pass still draws armour and held items. */
+                if (!visible || (pe != NULL && pe->hasSprite && pe->a.init)) continue;
             }
             {
                 const PjDesc *pd = pj_describe(es.type_id);
@@ -31888,7 +44346,7 @@ static int cmp_far_first(const void *a, const void *b)
                     hud_entity_light(world, ppos[0], ppos[1] + 0.1, ppos[2], &psky, &pblk);
                     if (pd->kind == PJK_ITEM) {
                         int item = entityItem[i] > 0 ? entityItem[i] : pj_item_id(pd->item);
-                        const HItemMesh *pmesh = pj_mesh(mesher, item, itemsLocked);
+                        const HItemMesh *pmesh = hud_render_item(mesher, item, HC_GROUND, itemsLocked);
 
                         if (pmesh != NULL) {
                             float back[3] = {-fwd[0], -fwd[1], -fwd[2]};
@@ -31975,7 +44433,7 @@ static int cmp_far_first(const void *a, const void *b)
                             HShadowPiece sp[16];
                             int ns = hud_shadow_pieces(mesher, world, fpos[0], fpos[1], fpos[2],
                                 (fpos[0] - ex) * (fpos[0] - ex) + (fpos[1] - ey) * (fpos[1] - ey) +
-                                (fpos[2] - ez) * (fpos[2] - ez), 0.5f, 1.0f, sp, 16), si;
+                                (fpos[2] - ez) * (fpos[2] - ez), 0.5f, 1.0f, sp, 16, itemsLocked), si;
 
                             for (si = 0; si < ns; si++) {
                                 hud_emit_shadow_piece(&shd, fpos[0], fpos[1], fpos[2], sp[si].x0, sp[si].x1, sp[si].y,
@@ -31987,7 +44445,7 @@ static int cmp_far_first(const void *a, const void *b)
                 }
                 continue;
             }
-            if (es.type_id == ENTITY_TYPE_ITEM && itemsLocked) {
+            if (es.type_id == ENTITY_TYPE_ITEM) {
                 /* a dropped item: its model, or a generic sprite while the stack is unknown;
                  * ItemEntityRenderer at the interpolated position, with the stack's copies */
                 int known = entityItem[i] > 0;
@@ -31995,7 +44453,7 @@ static int cmp_far_first(const void *a, const void *b)
                 const HItemMesh *mesh;
 
                 if (known && entityStack[i] <= 0) continue;   /* taken: the entity is gone */
-                mesh = hud_item_cached(mesher, item, HC_GROUND);
+                mesh = hud_render_item(mesher, item, HC_GROUND, itemsLocked);
                 if (mesh != NULL) {
                     double px = es.x + d[0], py = es.y + d[1], pz = es.z + d[2];
                     float age = (float)(ticks - entityBorn[i]) + (float)partial;
@@ -32007,7 +44465,7 @@ static int cmp_far_first(const void *a, const void *b)
                     if (shadowReady) {
                         HShadowPiece sp[16];
                         int ns = hud_shadow_pieces(mesher, world, px, py, pz,
-                            (px - ex) * (px - ex) + (py - ey) * (py - ey) + (pz - ez) * (pz - ez), 0.15f, 0.75f, sp, 16), si;
+                            (px - ex) * (px - ex) + (py - ey) * (py - ey) + (pz - ez) * (pz - ez), 0.15f, 0.75f, sp, 16, itemsLocked), si;
 
                         for (si = 0; si < ns; si++) {
                             hud_emit_shadow_piece(&shd, px, py, pz, sp[si].x0, sp[si].x1, sp[si].y, sp[si].z0,
@@ -32015,10 +44473,11 @@ static int cmp_far_first(const void *a, const void *b)
                         }
                     }
                     entsDrawn++;
-                    continue;
                 }
+                continue;
             }
-            if (es.type_id == ENTITY_TYPE_ITEM) continue;   /* the mesher is busy or the model is not ready for a frame: never the box */
+            /* A vehicle used as an invisible camera seat has no fallback body. */
+            if (fx_flags(es.entity_id) & 0x20) continue;
             hm_entity_color(es.type_id, &r, &g, &bl);
             bb[0] = es.min_x; bb[1] = es.min_y; bb[2] = es.min_z;
             bb[3] = es.max_x; bb[4] = es.max_y; bb[5] = es.max_z;
@@ -32033,7 +44492,7 @@ static int cmp_far_first(const void *a, const void *b)
                 box[3] + d[0], box[4] + d[1], box[5] + d[2], r, g, bl, 255, sky, blk);
             entsDrawn++;
         }
-        if (itemsLocked) {
+        if (pickupCount) {
             /* ItemPickupParticleGroup: lerp(time^2) from the item to (y + eyeY) / 2 of the collector;
              * the render state of the item (age, bob, stack, light, shadow) is the frozen one */
             for (i = 0; i < pickupCount; i++) {
@@ -32062,9 +44521,9 @@ static int cmp_far_first(const void *a, const void *b)
                 if (pickups[i].nshadow < 0) {
                     pickups[i].nshadow = hud_shadow_pieces(mesher, world, pickups[i].x, pickups[i].y, pickups[i].z,
                         (pickups[i].x - ex) * (pickups[i].x - ex) + (pickups[i].y - ey) * (pickups[i].y - ey) +
-                        (pickups[i].z - ez) * (pickups[i].z - ez), 0.15f, 0.75f, pickups[i].shadow, 8);
+                        (pickups[i].z - ez) * (pickups[i].z - ez), 0.15f, 0.75f, pickups[i].shadow, 8, itemsLocked);
                 }
-                mesh = hud_item_cached(mesher, pickups[i].item, HC_GROUND);
+                mesh = hud_render_item(mesher, pickups[i].item, HC_GROUND, itemsLocked);
                 if (mesh != NULL) {
                     int si;
 
@@ -32096,6 +44555,7 @@ static int cmp_far_first(const void *a, const void *b)
                 PmEnt *pe = &pm.ent[k];
                 double pos[3];
 
+                if (hideCamera && pe->id == camera.entity_id) continue;
                 if (!pe->used || !pe->a.init || !pe->hasSprite || tmp.count + 400U > capVerts) continue;
                 pos[0] = pm_lerpd(partial, pe->a.xo, pe->a.x);
                 pos[1] = pm_lerpd(partial, pe->a.yo, pe->a.y);
@@ -32116,6 +44576,7 @@ static int cmp_far_first(const void *a, const void *b)
                 const EmEnt *me = &em_ctx.ent[k];
                 double pos[3];
 
+                if (hideCamera && me->id == camera.entity_id) continue;
                 if (!me->used || !me->a.init || tmp.count + 3000U > capVerts) continue;
                 if (me->type == EMT_ARMOR_STAND && (fx_flags(me->id) & 0x20)) continue;
                 pos[0] = pm_lerpd(partial, me->a.xo, me->a.x);
@@ -32138,7 +44599,7 @@ static int cmp_far_first(const void *a, const void *b)
                 int any = 0, k2;
 
                 for (k2 = 0; k2 < entityCount && !any; k2++) any = (fx_flags(entityIds[k2]) & 1) != 0;
-                any = any || (pm.hasLocal && pm.perspective != 0 && (fx_flags(localEntityId) & 1) != 0);
+                any = any || (showLocal && (fx_flags(localEntityId) & 1) != 0);
                 if (any) {
                     fs0 = em_sprite(&em_sprites, mesher, "block/fire_0");
                     fs1 = em_sprite(&em_sprites, mesher, "block/fire_1");
@@ -32169,7 +44630,7 @@ static int cmp_far_first(const void *a, const void *b)
                     mc_world_light(world, (int32_t)floor(fpos[0]), (int32_t)floor(fpos[1] + (double)fes.height * 0.85), (int32_t)floor(fpos[2]), &psky, &pblk);
                     fx_emit_flame(&tmp, fes.width, fes.height, fyaw, fpos, fs0, fs1, (int)psky);
                 }
-                if (fs0 != NULL && fs1 != NULL && pm.hasLocal && pm.perspective != 0 && gotPosition && (fx_flags(localEntityId) & 1) != 0 &&
+                if (fs0 != NULL && fs1 != NULL && showLocal && (fx_flags(localEntityId) & 1) != 0 &&
                         tmp.count + 400U <= capVerts) {
                     psky = 15; pblk = 0;
                     mc_world_light(world, (int32_t)floor(playerPos[0]), (int32_t)floor(playerPos[1] + 1.5), (int32_t)floor(playerPos[2]), &psky, &pblk);
@@ -32181,12 +44642,12 @@ static int cmp_far_first(const void *a, const void *b)
                 pj_emit_model(&tmp, &em_sprites, mesher, pjDraw[k].d, &pjDraw[k].meta, pjDraw[k].pos, pjDraw[k].yRot,
                     pjDraw[k].xRot, pjDraw[k].age, pjDraw[k].sky, pjDraw[k].blk);
             }
-            if (pm.hasLocal && pm.perspective != 0 && gotPosition && pm.local.a.init && pm.local.hasSprite &&
+            if (showLocal && pm.local.a.init && pm.local.hasSprite &&
                     tmp.count + 400U <= capVerts) {
                 psky = 15; pblk = 0;
                 mc_world_light(world, (int32_t)floor(playerPos[0]), (int32_t)floor(playerPos[1] + 1.0),
                     (int32_t)floor(playerPos[2]), &psky, &pblk);
-                pm_emit_player(&tmp, &itm, mesher, &pm, &pm.local, (float)partial, playerPos, 1, yaw, pitch,
+                pm_emit_player(&tmp, &itm, mesher, &pm, &pm.local, (float)partial, playerPos, !remote, yaw, pitch,
                     (b.flags & MC_PLAYER_FLAG_IN_WATER) != 0U, (int)psky, (int)pblk, NULL);
                 entsDrawn++;
             }
@@ -32208,13 +44669,21 @@ static int cmp_far_first(const void *a, const void *b)
                 crumbleStart = base / 4U;
                 crumbleQuads = (tmp.count - base) / 4U;
             }
+            /* A skin made of individually tinted faces can be larger than all
+             * the other entities. Keep the item pass independent of their budget. */
             if (itm.count > 0U) {
-                size_t q, room = capVerts > tmp.count + 4096U ? capVerts - tmp.count - 4096U : 0U;
-
-                /* what does not fit is dropped (the shadows keep a reserve) */
-                itemStart = tmp.count / 4U;
-                for (q = 0; q < itm.count && q + 4U <= room; q += 4U) vbuf_push(&tmp, itm.v + q);
-                itemQuads = q / 4U;
+                size_t quads = itm.count / 4U;
+                if (quads > MAX_QUADS_PER_DRAW) quads = MAX_QUADS_PER_DRAW;
+                size_t bytes = quads * 4U * sizeof(HVertex);
+                if (itemRing[slot].length < bytes) {
+                    size_t size = 4096U * sizeof(HVertex);
+                    while (size < bytes) size *= 2U;
+                    itemRing[slot] = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
+                }
+                if (itemRing[slot]) {
+                    memcpy(itemRing[slot].contents, itm.v, bytes);
+                    itemQuads = quads;
+                }
             }
             free(itm.v);
             for (int page = 0; page < mapPages; page++) {
@@ -32276,6 +44745,14 @@ static int cmp_far_first(const void *a, const void *b)
             free(tmp.v);
         }
     }
+
+    /* Building dynamic geometry can resolve an item texture for the first
+     * time, including each draw stage of a bow. Snapshot the atlas after
+     * that work and before the first pass that samples it (also glow). */
+    [self uploadAtlas:cb];
+    [self uploadGlyphs:cb];
+    [self uploadAnimations:cb];
+    [self installResults];
 
     if (glowCount) {
         if (!glowMask || glowMask.width != w || glowMask.height != h) {
@@ -32379,7 +44856,7 @@ static int cmp_far_first(const void *a, const void *b)
             org[2] = (float)((double)camOrigin[2] - ez);
             org[3] = 0.0f;
             [enc setVertexBytes:org length:sizeof(org) atIndex:2];
-            [enc setVertexBuffer:dynRing[slot] offset:itemStart * 4U * sizeof(HVertex) atIndex:0];
+            [enc setVertexBuffer:itemRing[slot] offset:0 atIndex:0];
             [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:itemQuads * 6U
                 indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer indexBufferOffset:0];
             draws++;
@@ -32760,6 +45237,7 @@ static int item_id_by_name(const char *name)
 {
     McError err;
     dragOn = NO; dragN = 0; pressActive = NO;
+    if (v188 != nil) { [v188 closeScreen]; return; }
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
 
     mc_error_clear(&err);
@@ -32774,9 +45252,12 @@ static int item_id_by_name(const char *name)
     McMenuInfo info;
     BOOL gui;
 
-    if (inv == NULL) return;
-    mc_inventory_menu(inv, &info);
-    gui = screenRequested || hcScreen != HC_SCREEN_NONE || info.menu_type != MC_MENU_INVENTORY;
+    if (v188 != nil) gui = [v188 screenUp] || hcScreen != HC_SCREEN_NONE;
+    else {
+        if (inv == NULL) return;
+        mc_inventory_menu(inv, &info);
+        gui = screenRequested || hcScreen != HC_SCREEN_NONE || info.menu_type != MC_MENU_INVENTORY;
+    }
     if (gui == guiOpen) return;
     guiOpen = gui;
     if (window == nil) return;
@@ -32811,7 +45292,12 @@ static int item_id_by_name(const char *name)
     f.drag_slots = dragSlots; f.drag_n = dragOn ? dragN : 0; f.drag_type = dragType;
     f.tick = ticks;
     f.inv = inv;
+    f.menu_title = &hcMenuTitle;
+    f.menu_id = hcMenuId;
     f.flags = curState.flags;
+    McCameraView camera;
+    f.non_player_camera = mc_world_camera_view(mc_session_world(session), 1.0f, &camera) && camera.type_id != PM_PLAYER_TYPE;
+    f.hand_view.invisible = (pm.local.flags & 0x20) != 0;
     mc_local_player_vitals(mc_session_player(session), &f.vit);
     f.attack_scale = mc_local_player_attack_strength(mc_session_player(session), 0.0f);
     {
@@ -32880,11 +45366,11 @@ static int item_id_by_name(const char *name)
             hi->oh[hand] = hands.oh[hand];
             hi->swap_scale[hand] = 1.0f;
             hi->sel[hand] = 1;
-            f.hand_view.stack[hand] = st;
+            f.hand_view.stack[hand] = st && st->item_id == hands.vis[hand] ? st : &hands.shown[hand];
             const char *key = f.hand_item[hand] > 0 ? mc_item_key(f.hand_item[hand]) : NULL;
             hi->kind[hand] = !key ? HK_EMPTY : (!strcmp(key, "minecraft:crossbow") ? HK_CROSSBOW : HK_ITEM);
             hi->shield[hand] = key && !strcmp(key, "minecraft:shield");
-            hi->charge_dur[hand] = 25;
+            hi->charge_dur[hand] = HUD_CROSSBOW_TICKS;
         }
         hi->view_x = pitch;
         hi->view_y = yaw;
@@ -32957,14 +45443,16 @@ static int item_id_by_name(const char *name)
             [self fxCameraBob:f.hand_view.bob fovDiv:&dfov partial:(double)pt];
             f.hand_view.has_bob = 1;
         }
-        f.hand_view.skin = "steve";
-        f.hand_view.slim = 0;
+        int skin = pm.hasLocal ? pm.local.skin : 15;
+        f.hand_view.skin = PM_SKIN_NAMES[skin % 9];
+        f.hand_view.slim = pm_skin_slim(skin);
         if (opt.skin != NULL) {
             static char skinName[64];
             char *colon;
 
             snprintf(skinName, sizeof(skinName), "%s", opt.skin);
             colon = strchr(skinName, ':');
+            f.hand_view.slim = 0;
             if (colon != NULL) { *colon = '\0'; f.hand_view.slim = 1; }
             f.hand_view.skin = skinName;
         }
@@ -32975,8 +45463,24 @@ static int item_id_by_name(const char *name)
         pvCtx.pm = &pm; pvCtx.mesher = mesher;
         f.preview = pm_preview; f.preview_ctx = &pvCtx;
     }
-    if (pthread_mutex_trylock(&mesher->lock) != 0) { free(f3Left); free(f3Right); return; }
+    /* Reuse a batch under contention only within the same game tick and
+     * view. A resized window, hidden HUD or closed menu must take effect
+     * immediately, even while the worker is preparing new chunks. */
+    int mode = 1 + pm.perspective + (f.show_hud ? 4 : 0) + (f.draw_hands ? 8 : 0) + (f.fire ? 16 : 0) +
+        (f.non_player_camera ? 32 : 0) + (f.hand_view.invisible ? 64 : 0);
+    if (guiOpen || hcScreen != HC_SCREEN_NONE || screenRequested || showDebug || keys[48] || previewTab) mode = 0;
+    if (pthread_mutex_trylock(&mesher->lock) != 0) {
+        if (mode && mode == hudCache.mode && w == hudCache.width && h == hudCache.height &&
+            ticks == hudCache.tick && !sidebarDirty) return;
+        pthread_mutex_lock(&mesher->lock);
+    }
+    hudCache = (typeof(hudCache)){w, h, ticks, mode};
     [self hcPrepareWidth:w height:h];
+    if (sidebarDirty) {
+        hc_sidebar_collect(&sidebar, f.cstate, opt.name);
+        sidebarDirty = NO;
+    }
+    f.sidebar = &sidebar;
     if (!crumbleReady) {
         for (i = 0; i < 10; i++) {
             char name[64];
@@ -33000,6 +45504,9 @@ static int item_id_by_name(const char *name)
     for (i = 0; i < entityCount; i++) {
         HWorldLabel *label = &entityLabel[i];
         if (label->type == HM_ET_PLAYER) {
+            /* A rider can disappear without a new passenger list. */
+            if (label->has_passengers)
+                label->has_passengers = mc_world_entity_passenger_count(mc_session_world(session), entityIds[i]) != 0;
             hl_player_name(label, f.cstate, viewerTeam, nameRevision, f.vit.game_mode == MC_GAME_MODE_SPECTATOR);
             if (entityIds[i] == localEntityId) label->name_visible = false;
         }
@@ -33015,10 +45522,13 @@ static int item_id_by_name(const char *name)
 
 - (void)hcClearServerHud
 {
+    hc_sidebar_free(&sidebar);
     for (int page = 0; page < mapPages; page++) mapTextures[page] = nil;
     mapPages = 0;
     memset(mapSlot, 0, sizeof(mapSlot));
     mapFrameStart = mapClock = 0;
+    hc_text_free(&hcMenuTitle);
+    hcMenuId = -1;
     hc_text_free(&hcOverlay);
     hc_text_free(&hcTitle);
     hc_text_free(&hcSubtitle);
@@ -33032,6 +45542,24 @@ static int item_id_by_name(const char *name)
     HcText t;
     size_t used = 0;
 
+    if (pid == HC_PKT_OPEN_SCREEN) {
+        McReader rd;
+        McContainerOpen opened;
+        HcNbt component;
+        hc_text_free(&hcMenuTitle);
+        hcMenuId = -1;
+        mc_reader_init(&rd, p, n);
+        if (mc_reader_container_open(&rd, 777, &opened) && opened.title_is_nbt &&
+            hc_nbt_parse(opened.encoded_title.data, opened.encoded_title.size, &component, NULL)) {
+            HcStyle style = hc_style_none();
+            style.color = 0x404040;
+            hud_mesher = mesher;
+            hc_comp_append(&hcMenuTitle, &component, style);
+            hc_nbt_free(&component);
+            hcMenuId = opened.window_id;
+        }
+        return;
+    }
     if (pid == HC_PKT_CLEAR_TITLES) {
         hc_text_free(&hcTitle);
         hc_text_free(&hcSubtitle);
@@ -33123,6 +45651,7 @@ static int item_id_by_name(const char *name)
     char err[256];
 
     err[0] = '\0';
+    if (v188 != nil) { [v188 chat:text]; return; }
     if (session == NULL || !mc_session_send_chat(session, text, err, sizeof(err))) {
         fprintf(stderr, "render: chat not sent: %s\n", err);
     } else {
@@ -33157,6 +45686,7 @@ static int item_id_by_name(const char *name)
     int key = HC_K_NONE;
     NSString *chars;
 
+    if (v188 != nil && [v188 asleep] && e.keyCode == 53) { if (!e.isARepeat) [v188 leaveBed]; return; }
     if (hcScreen == HC_SCREEN_PAUSE) {
         if (hmUi.n > 0) { [self hmKey:e]; return; }
         if (e.keyCode == 53 && !e.isARepeat) [self hcClose];
@@ -33222,6 +45752,12 @@ static int item_id_by_name(const char *name)
     HcText t;
 
     hud_mesher = mesher;
+    if (v188 != nil) {
+        snprintf(buf, sizeof(buf), "%s %s", path == nil ? "Couldn't save screenshot:" : "Saved screenshot as",
+            path != nil ? path.lastPathComponent.UTF8String : err != nil ? err.UTF8String : "unknown");
+        [v188 print:buf];
+        return;
+    }
     if (path == nil) {
         snprintf(buf, sizeof(buf), "Couldn't save screenshot: %s", err != nil ? err.UTF8String : "unknown");
         hc_text_plain_set(&t, buf, hc_style_none());
@@ -33296,6 +45832,7 @@ static int item_id_by_name(const char *name)
     int act;
 
     if (hcScreen != HC_SCREEN_CHAT || hudRes.scale <= 0) return;
+    if (v188 != nil && [v188 asleep]) { [v188 pressButton]; return; }
     act = hc_chat_button_at(&hcChat, hudRes.gh, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale, &path);
     if (act == HC_SHOT_NONE || path == NULL) return;
     {
@@ -33347,6 +45884,7 @@ static int item_id_by_name(const char *name)
     steps = (int)hcScrollAcc;
     if (steps == 0) return;
     hcScrollAcc -= (float)steps;
+    if (v188 != nil) { [v188 scrollChat:steps]; return; }
     hc_chat_scroll(&hcChat, steps, hc_lines_per_page(1));
 }
 
@@ -33394,6 +45932,7 @@ static int item_id_by_name(const char *name)
     McError err;
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
 
+    if (v188 != nil && slot >= 0 && slot < 9) v188->hotbar = slot;
     if (inv == NULL || slot < 0 || slot > 8) return;
     mc_error_clear(&err);
     (void)mc_inventory_select_hotbar(inv, slot, &err);
@@ -33406,12 +45945,12 @@ static int item_id_by_name(const char *name)
 
     if ([self hmCapturing]) { [self hmScroll:dy]; return; }
     if (hcScreen == HC_SCREEN_CHAT) { [self hcScroll:dy]; return; }
-    if (inv == NULL || guiOpen || hcScreen != HC_SCREEN_NONE) return;
+    if ((inv == NULL && v188 == nil) || guiOpen || hcScreen != HC_SCREEN_NONE) return;
     scrollAcc += dy;
     steps = (int)scrollAcc;
     if (steps == 0) return;
     scrollAcc -= (float)steps;
-    cur = mc_inventory_selected_slot(inv);
+    cur = v188 != nil ? [v188 selected] : mc_inventory_selected_slot(inv);
     /* Inventory.swapPaint: scrolling up selects the previous slot */
     cur = ((cur - steps) % 9 + 9) % 9;
     [self selectHotbar:cur];
@@ -33421,6 +45960,7 @@ static int item_id_by_name(const char *name)
  * a quick craft starts (the slots join in mouseDragged) and the click is decided on release. */
 - (void)guiClick:(int)button shift:(BOOL)shift
 {
+    if (v188 != nil) { [v188 click:button shift:shift]; return; }
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
     const McItemStack *carried;
     double now = now_seconds();
@@ -33464,6 +46004,7 @@ static int item_id_by_name(const char *name)
  * craft when the carried stack can still be split and the slot is empty or holds the same item. */
 - (void)guiDrag
 {
+    if (v188 != nil) { [v188 drag]; return; }
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
     const McItemStack *carried, *st;
     int hit, i;
@@ -33485,6 +46026,7 @@ static int item_id_by_name(const char *name)
  * CONTINUE per slot and END; otherwise the carried stack is clicked into the slot. */
 - (void)guiRelease:(int)button shift:(BOOL)shift
 {
+    if (v188 != nil) { [v188 release:button shift:shift]; return; }
     McInventory *inv = session != NULL ? mc_session_inventory(session) : NULL;
     McError err;
     const McItemStack *carried;
@@ -33526,8 +46068,10 @@ static int item_id_by_name(const char *name)
     int hit = -1, k;
     static const int digit[9] = {18, 19, 20, 21, 23, 22, 26, 28, 25};
 
-    if (inv == NULL || e.isARepeat) return;
+    if (v188 != nil && [v188 signKey:e]) return;
+    if ((inv == NULL && v188 == nil) || e.isARepeat) return;
     if (e.keyCode == 53 || e.keyCode == 14) { [self closeScreen]; return; }
+    if (v188 != nil) { [v188 windowKey:e.keyCode control:(e.modifierFlags & NSEventModifierFlagControl) != 0]; return; }
     if (hudRes.layout.valid) {
         hit = hud_screen_hit(&hudRes.layout, mouseX / (float)hudRes.scale, mouseY / (float)hudRes.scale);
     }
@@ -33550,6 +46094,26 @@ static int item_id_by_name(const char *name)
     }
 }
 
+/* MultiPlayerGameMode.isServerControlledInventory tests the immediate
+ * vehicle. A display can carry the seat without owning its inventory. */
+static bool high_inventory_action(McSession *session, int32_t player, McEntityAction *action)
+{
+    int32_t seat;
+    McEntityState vehicle;
+    if (!session || !mc_local_player_vehicle(mc_session_player(session), &seat) ||
+        !mc_world_entity_state(mc_session_world(session), seat, &vehicle)) return false;
+    switch (vehicle.type_id) {
+    /* HasCustomInventoryScreen in the 26.3 entity registry */
+    case 19: case 20: case 37: case 67: case 79: case 88: case 119: case 138: case 155: /* AbstractHorse */
+    case 89: case 156: /* AbstractNautilus */
+    case 1: case 8: case 13: case 24: case 35: case 76: case 83: case 91: case 96: case 107: case 129: /* AbstractChestBoat */
+        *action = (McEntityAction){.entity_id = player, .action = MC_ENTITY_ACTION_OPEN_VEHICLE_INVENTORY};
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* The hand keys with no screen open (Minecraft.handleKeybinds). */
 - (void)playKey:(NSEvent *)e
 {
@@ -33558,10 +46122,25 @@ static int item_id_by_name(const char *name)
     int k;
     static const int digit[9] = {18, 19, 20, 21, 23, 22, 26, 28, 25};
 
-    if (inv == NULL || e.isARepeat) return;
+    if ((inv == NULL && v188 == nil) || e.isARepeat) return;
     mc_error_clear(&err);
     for (k = 0; k < 9; k++) if (e.keyCode == digit[k]) { [self selectHotbar:k]; return; }
-    if (e.keyCode == 14) { screenRequested = YES; return; }
+    if (v188 != nil) {
+        if (e.keyCode == 14) [v188 openInventory];
+        else if (e.keyCode == 12 && captured) [v188 drop:(e.modifierFlags & NSEventModifierFlagControl) != 0];
+        return;
+    }
+    if (e.keyCode == 14) {
+        McEntityAction action;
+        if (high_inventory_action(session, localEntityId, &action)) {
+            char error[256] = "";
+            if (mc_client_send_entity_action(mc_session_client(session), &action, error, sizeof(error)) != 0)
+                fprintf(stderr, "render: open vehicle inventory: %s\n", error);
+        } else {
+            screenRequested = YES;
+        }
+        return;
+    }
     if (!captured) return;
     if (e.keyCode == 12) {
         (void)mc_inventory_drop(inv, (e.modifierFlags & NSEventModifierFlagControl) != 0, NULL, NULL, &err);
@@ -33589,11 +46168,19 @@ static int item_id_by_name(const char *name)
         fpsFrames = 0;
     }
     frameSlot = (frameSlot + 1) % FRAMES_IN_FLIGHT;
+    if (v188 != nil) {
+        cb = [queue commandBuffer];
+        [v188 frame:cb pass:pass width:w height:h drawable:drawable];
+        [self finishFrame:cb from:cpu0];
+        return cb;
+    }
     [self pumpGame];
     [self skFrame];
     [self watchLight];
-    ccx = (int)floor(curState.x / 16.0);
-    ccz = (int)floor(curState.z / 16.0);
+    McCameraView camera;
+    bool remote = mc_world_camera_view(mc_session_world(session), 1.0f, &camera);
+    ccx = (int)floor((remote ? camera.x : curState.x) / 16.0);
+    ccz = (int)floor((remote ? camera.z : curState.z) / 16.0);
     if (ccx != lastChunkX || ccz != lastChunkZ) { needScan = YES; lastChunkX = ccx; lastChunkZ = ccz; }
     if (gotPosition) {
         if (--scanCountdown <= 0 && (needScan || scanCountdown < -30)) {
@@ -33618,11 +46205,14 @@ static int item_id_by_name(const char *name)
     [self updateGui];
     [self buildHudWidth:w height:h];
     cb = [queue commandBuffer];
-    [self uploadAtlas:cb];
-    [self uploadGlyphs:cb];
-    [self uploadAnimations:cb];
-    [self installResults];
     [self renderToPass:pass width:w height:h drawable:drawable commandBuffer:cb];
+    [self finishFrame:cb from:cpu0];
+    return cb;
+}
+
+/* The statistics of a frame that has been encoded; its slot is free once the GPU is done with it. */
+- (void)finishFrame:(id<MTLCommandBuffer>)cb from:(double)cpu0
+{
     {
         dispatch_semaphore_t sem = inflightSemaphore;
 
@@ -33646,7 +46236,6 @@ static int item_id_by_name(const char *name)
     statFrames++;
     [statsLock unlock];
     if (opt.stats && opt.screenshot != NULL && now_seconds() - statsStart >= 1.0) [self printStats];
-    return cb;
 }
 
 - (void)printSummary:(long)frames elapsed:(double)elapsed
@@ -33701,6 +46290,31 @@ static int item_id_by_name(const char *name)
     statsStart = now_seconds();
 }
 
+/* The asynchronous window and offscreen paths both render into explicit
+ * color attachments. The command queue orders reuse of the depth buffer. */
+- (id<MTLTexture>)newDepthForColor:(id<MTLTexture>)color
+{
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+        width:color.width height:color.height mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    return [device newTextureWithDescriptor:d];
+}
+
+- (MTLRenderPassDescriptor *)passForColor:(id<MTLTexture>)color depth:(id<MTLTexture>)depth
+{
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = color;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].clearColor = view ? view.clearColor : MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.depthAttachment.texture = depth;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.clearDepth = 0.0;
+    pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    return pass;
+}
+
 /* ---- offscreen screenshot ---- */
 
 - (int)runScreenshot
@@ -33708,11 +46322,6 @@ static int item_id_by_name(const char *name)
     NSUInteger w = (NSUInteger)opt.width, h = (NSUInteger)opt.height;
     MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:colorFormat
         width:w height:h mipmapped:NO];
-    MTLTextureDescriptor *dd = [MTLTextureDescriptor
-        texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:w height:h
-        mipmapped:NO];
-    id<MTLTexture> color, depth;
-    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     double runStart = now_seconds();
     double deadline = now_seconds() + 90.0 + (double)opt.wait, settled = 0.0;
     int rendered = 0;
@@ -33722,18 +46331,11 @@ static int item_id_by_name(const char *name)
 
     cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     cd.storageMode = MTLStorageModeShared;
-    dd.usage = MTLTextureUsageRenderTarget;
-    dd.storageMode = MTLStorageModePrivate;
-    color = [device newTextureWithDescriptor:cd];
-    depth = [device newTextureWithDescriptor:dd];
-    pass.colorAttachments[0].texture = color;
-    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.depthAttachment.texture = depth;
-    pass.depthAttachment.loadAction = MTLLoadActionClear;
-    pass.depthAttachment.clearDepth = 0.0;
-    pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+    id<MTLTexture> color = [device newTextureWithDescriptor:cd];
+    if (!color) return 1;
+    id<MTLTexture> depth = [self newDepthForColor:color];
+    if (!depth) return 1;
+    MTLRenderPassDescriptor *pass = [self passForColor:color depth:depth];
     if (hmMode) return [self hmShotWithPass:pass color:color width:w height:h];
     double measureStart = 0.0;
     BOOL measuring = NO;
@@ -33760,17 +46362,17 @@ static int item_id_by_name(const char *name)
                 /* dev: every frame is read back and written, the yaw turning by --record-step */
                 uint8_t *fp = malloc(w * h * 4U);
                 char rpath[1200];
-                size_t pi;
+                size_t pixelIndex;
 
                 [cb waitUntilCompleted];
                 if (fp == NULL) return 1;
                 [color getBytes:fp bytesPerRow:w * 4U fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
-                for (pi = 0; pi < w * h; pi++) {
-                    uint8_t t = fp[pi * 4U];
+                for (pixelIndex = 0; pixelIndex < w * h; pixelIndex++) {
+                    uint8_t t = fp[pixelIndex * 4U];
 
-                    fp[pi * 4U] = fp[pi * 4U + 2U];
-                    fp[pi * 4U + 2U] = t;
-                    fp[pi * 4U + 3U] = 255;
+                    fp[pixelIndex * 4U] = fp[pixelIndex * 4U + 2U];
+                    fp[pixelIndex * 4U + 2U] = t;
+                    fp[pixelIndex * 4U + 3U] = 255;
                 }
                 snprintf(rpath, sizeof(rpath), "%s%03d.png", opt.record, rendered);
                 (void)hpng_write(rpath, fp, (int)w, (int)h);
@@ -33832,6 +46434,11 @@ static int item_id_by_name(const char *name)
     if (rc != 0) {
         fprintf(stderr, "render: cannot write %s\n", opt.screenshot);
         return 1;
+    }
+    if (v188 != nil) {
+        fprintf(stderr, "render: wrote %s (%lux%lu, 1.8.8, %d frames, %lu sections, %d entities drawn, %d as a box)\n",
+            opt.screenshot, (unsigned long)w, (unsigned long)h, rendered, (unsigned long)sections.count, v188->out.drawn, v188->out.boxes);
+        return 0;
     }
     {
         McPlayerVitals vv;
@@ -33929,9 +46536,20 @@ static int item_id_by_name(const char *name)
 
 /* ---- window ---- */
 
+- (void)syncModifiers:(NSEventModifierFlags)flags
+{
+    keys[56] = (flags & NSEventModifierFlagShift) != 0;
+    keys[60] = NO;
+    keys[59] = (flags & NSEventModifierFlagControl) != 0;
+    keys[62] = NO;
+}
+
 - (void)captureMouse
 {
     if (captured) return;
+    /* releaseMouse clears the keys. A modifier held throughout a menu
+     * produces no new flagsChanged event when gameplay resumes. */
+    [self syncModifiers:[NSEvent modifierFlags]];
     captured = YES;
     CGAssociateMouseAndMouseCursorPosition(false);
     [NSCursor hide];
@@ -33939,6 +46557,7 @@ static int item_id_by_name(const char *name)
 
 - (void)syncMouseButtons
 {
+    if (v188 != nil) { [v188 mouseLeft:mouseLeft right:mouseRight]; return; }
     mc_local_player_set_mouse_buttons(mc_session_player(session), mouseLeft, mouseRight);
 }
 
@@ -33946,6 +46565,7 @@ static int item_id_by_name(const char *name)
 {
     mouseLeft = mouseRight = ctrlLeft = NO;
     mc_local_player_clear_mouse_buttons(mc_session_player(session));
+    [v188 releaseKeys];
     memset(keys, 0, sizeof(keys));
     if (!captured) return;
     captured = NO;
@@ -33959,42 +46579,119 @@ static int item_id_by_name(const char *name)
     (void)size;
 }
 
+- (void)configureDisplay
+{
+    BOOL sync = opt.vsync || (useVideoOptions && hm_opt("enableVsync") != 0.0);
+    int limit = useVideoOptions ? (int)hm_opt("maxFps") : 260;
+    int frameLimit = limit >= 260 ? 0 : limit;
+    CAMetalLayer *layer = (CAMetalLayer *)view.layer;
+    layer.displaySyncEnabled = sync;
+    /* Two drawables keep the window queue short. Native full screen
+     * and display-linked rendering retain the normal triple buffering. */
+    prefetchDrawable = !sync && !frameLimit;
+    layer.maximumDrawableCount = sync || (window.styleMask & NSWindowStyleMaskFullScreen) ? 3 : 2;
+    view.enableSetNeedsDisplay = NO;
+    view.paused = !sync;
+    if (drawTimer) {
+        dispatch_source_cancel(drawTimer);
+        drawTimer = nil;
+    }
+    if (sync) {
+        NSInteger hz = window.screen.maximumFramesPerSecond ?: 120;
+        view.preferredFramesPerSecond = frameLimit ? MIN(hz, frameLimit) : hz;
+        return;
+    }
+    drawTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    /* Uncapped windows are driven by drawable availability. The timer only
+     * needs to restart the chain after occlusion, resize or a timeout. */
+    uint64_t interval = NSEC_PER_SEC / (frameLimit ? (uint64_t)frameLimit : 30U);
+    dispatch_source_set_timer(drawTimer, DISPATCH_TIME_NOW, interval, 0);
+    __weak HighEngine *weakSelf = self;
+    dispatch_source_set_event_handler(drawTimer, ^{ [weakSelf requestWindowDrawable]; });
+    dispatch_resume(drawTimer);
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification *)n
+{
+    (void)n;
+    [self configureDisplay];
+}
+
+- (void)windowDidExitFullScreen:(NSNotification *)n
+{
+    (void)n;
+    [self configureDisplay];
+}
+
+- (void)drawWindowDrawable:(id<CAMetalDrawable>)target
+{
+    waitingForDrawable = NO;
+    if (!target || !(window.occlusionState & NSWindowOcclusionStateVisible)) return;
+    id<MTLTexture> color = target.texture;
+    CGSize size = view.drawableSize;
+    if (color.width != (NSUInteger)size.width || color.height != (NSUInteger)size.height) {
+        [self requestWindowDrawable];
+        return;
+    }
+    /* Start the next acquisition before encoding this frame. Only draw
+     * frames that have an actual drawable to present. */
+    if (prefetchDrawable) [self requestWindowDrawable];
+    if (windowDepth.width != color.width || windowDepth.height != color.height)
+        windowDepth = [self newDepthForColor:color];
+    if (windowDepth) [self drawPass:[self passForColor:color depth:windowDepth] drawable:target];
+}
+
+/* nextDrawable may wait several milliseconds for the window compositor.
+ * Keep at most one acquisition outstanding. Only the layer crosses to the
+ * worker. All view, input, game and encoder state stays on the main queue. */
+- (void)requestWindowDrawable
+{
+    if (waitingForDrawable || !(window.occlusionState & NSWindowOcclusionStateVisible)) return;
+    CAMetalLayer *layer = (CAMetalLayer *)view.layer;
+    CGSize size = view.drawableSize;
+    if (size.width < 1 || size.height < 1) return;
+    /* Off the MTKView draw path we also own the layer resize. */
+    if (!CGSizeEqualToSize(layer.drawableSize, size)) layer.drawableSize = size;
+    waitingForDrawable = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        @autoreleasepool {
+            id<CAMetalDrawable> target = [layer nextDrawable];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool { [self drawWindowDrawable:target]; }
+            });
+        }
+    });
+}
+
 - (void)drawInMTKView:(MTKView *)v
 {
-    @autoreleasepool {
-        MTLRenderPassDescriptor *pass = v.currentRenderPassDescriptor;
-        id<MTLDrawable> drawable = v.currentDrawable;
-        id<MTLCommandBuffer> cb;
+    if (!v.paused) [self requestWindowDrawable];
+}
 
-        if (pass == nil || drawable == nil) return;
-        [self hmAuto];
-        if (hmMode) {
-            cb = [self hmFrameWithPass:pass width:(NSUInteger)v.drawableSize.width
-                height:(NSUInteger)v.drawableSize.height drawable:drawable];
-            if (shotPending > 1) shotPending--;
-            else if (shotPending == 1) [self shotGrab:cb drawable:drawable];
-            [cb commit];
-            return;
-        }
-        cb = [self frameWithPass:pass width:(NSUInteger)v.drawableSize.width
-            height:(NSUInteger)v.drawableSize.height drawable:drawable];
-        if (shotPending > 1) shotPending--;
-        else if (shotPending == 1) [self shotGrab:cb drawable:drawable];
-        [cb commit];
-        if (disconnected) {
-            fprintf(stderr, "render: %s\n", disconnectReason);
-            if (window != nil) {
-                /* the DisconnectedScreen, with its Back to Server List button */
-                char why[256];
+- (void)drawPass:(MTLRenderPassDescriptor *)pass drawable:(id<CAMetalDrawable>)drawable
+{
+    NSUInteger w = drawable.texture.width, h = drawable.texture.height;
+    [self hmAuto];
+    BOOL menu = hmMode;
+    id<MTLCommandBuffer> cb = menu ? [self hmFrameWithPass:pass width:w height:h drawable:drawable]
+                                   : [self frameWithPass:pass width:w height:h drawable:drawable];
+    if (shotPending > 1) shotPending--;
+    else if (shotPending == 1) [self shotGrab:cb drawable:drawable];
+    [cb commit];
+    if (menu) return;
+    if (disconnected) {
+        fprintf(stderr, "render: %s\n", disconnectReason);
+        if (window != nil) {
+            /* the DisconnectedScreen, with its Back to Server List button */
+            char why[256];
 
-                snprintf(why, sizeof(why), "%s", disconnectReason);
-                if (!disconnectKick && strncmp(why, "connection lost: ", 17) == 0) memmove(why, why + 17, strlen(why) - 16);
-                [self hmDisconnectedScreen:"disconnect.lost" fallback:"Connection Lost" reason:why];
-                disconnectKick = 0;
-            } else {
-                [self shutdown];
-                [NSApp terminate:nil];
-            }
+            snprintf(why, sizeof(why), "%s", disconnectReason);
+            if (!disconnectKick && strncmp(why, "connection lost: ", 17) == 0) memmove(why, why + 17, strlen(why) - 16);
+            [self hmDisconnectedScreen:"disconnect.lost" fallback:"Connection Lost" reason:why];
+            disconnectKick = 0;
+        } else {
+            [self shutdown];
+            [NSApp terminate:nil];
         }
     }
 }
@@ -34021,14 +46718,13 @@ static int item_id_by_name(const char *name)
 
 - (void)shutdown
 {
+    windowDepth = nil;
+    if (drawTimer) { dispatch_source_cancel(drawTimer); drawTimer = nil; }
     if (window == nil && session == NULL && mesher == NULL) return;
     if (workQueue != nil) dispatch_sync(workQueue, ^{});
-    if (session != NULL) {
-        [self clearFontPacks:NULL];
-        mc_session_set_callbacks(session, NULL, NULL);
-        mc_session_destroy(session);
-        session = NULL;
-    }
+    [self destroySession];
+    for (int i = 0; i < 2; i++) mc_item_stack_clear(&hands.shown[i]);
+    account = nil;
     [self hcClearServerHud];
     [self clearTrackedEntities];
     [sections removeAllObjects];
@@ -34042,6 +46738,1483 @@ static int item_id_by_name(const char *name)
 }
 
 @end
+
+/* ===== HIGH 188 ENGINE BEGIN: the 1.8.8 game ===== */
+
+static const char *const kShader188 =
+    "#include <metal_stdlib>\nusing namespace metal;\n"
+    MSL(
+    struct Pass {
+        float4x4 clip;
+        float4x4 eye;
+        float4 fogColor;
+        float4 fog;      /* start, end, density, 0 none 1 linear 2 exponential */
+        float4 option;   /* alpha cutoff, 1 with the lightmap */
+    };
+    struct TIn {
+        float3 pos [[attribute(0)]];
+        float2 uv [[attribute(1)]];
+        float2 light [[attribute(2)]];
+        float4 color [[attribute(3)]];
+    };
+    struct BIn {
+        float3 pos [[attribute(0)]];
+        float2 uv [[attribute(1)]];
+        float4 color [[attribute(2)]];
+        uchar4 more [[attribute(3)]];
+    };
+    struct VOut {
+        float4 position [[position]];
+        float2 uv;
+        float4 color;
+        float3 eye;
+        float2 light;
+        float flash [[flat]];
+    };
+    constant int kPass [[function_constant(0)]];
+
+    /* the fixed function fog, with the distance to the eye */
+    float3 fogged(float3 c, float3 eye, constant Pass &p) {
+        float d = length(eye);
+        float f = p.fog.w == 0.0 ? 1.0 : p.fog.w == 1.0 ? (p.fog.y - d) / (p.fog.y - p.fog.x) : exp(-p.fog.z * d);
+        return mix(p.fogColor.rgb, c, saturate(f));
+    }
+
+    float3 lightOf(texture2d<float> lightmap, float2 light) {
+        constexpr sampler ls(coord::normalized, filter::linear, address::clamp_to_edge);
+        return lightmap.sample(ls, (light * 15.0 + 0.5) / 16.0).rgb;
+    }
+
+    vertex VOut vs_terrain(TIn in [[stage_in]], constant Pass &p [[buffer(1)]], constant float4 &origin [[buffer(2)]]) {
+        float4 at = float4(in.pos / 512.0 + origin.xyz, 1.0);
+        VOut o;
+        o.position = p.clip * at;
+        o.eye = (p.eye * at).xyz;
+        o.uv = in.uv;
+        o.color = in.color;
+        o.light = in.light.yx;
+        o.flash = in.color.a;
+        return o;
+    }
+
+    /* RenderGlobal.renderBlockLayer: solid without the alpha test, the two cutout layers with and without mipmaps
+     * (the vertex alpha tells them apart), translucent */
+    fragment float4 fs_terrain(VOut in [[stage_in]], constant Pass &p [[buffer(1)]], texture2d<float> atlas [[texture(0)]],
+                               texture2d<float> lightmap [[texture(1)]], sampler smp [[sampler(0)]]) {
+        float4 c = kPass == 1 && in.flash < 0.5 ? atlas.sample(smp, in.uv, level(0.0)) : atlas.sample(smp, in.uv);
+        if (kPass == 1 && c.a <= 0.5) discard_fragment();
+        if (kPass == 2 && c.a <= 0.1) discard_fragment();
+        c.rgb *= in.color.rgb * lightOf(lightmap, in.light);
+        return float4(fogged(c.rgb, in.eye, p), kPass == 2 ? c.a : 1.0);
+    }
+
+    vertex VOut vs_batch(BIn in [[stage_in]], constant Pass &p [[buffer(1)]]) {
+        float4 at = float4(in.pos, 1.0);
+        VOut o;
+        o.position = p.clip * at;
+        o.eye = (p.eye * at).xyz;
+        o.uv = in.uv;
+        o.color = in.color;
+        o.light = float2(in.more.xy) / 255.0;
+        o.flash = float(in.more.z);
+        return o;
+    }
+
+    fragment float4 fs_batch(VOut in [[stage_in]], constant Pass &p [[buffer(1)]], texture2d<float> tex [[texture(0)]],
+                             texture2d<float> lightmap [[texture(1)]], sampler smp [[sampler(0)]]) {
+        float4 c = tex.sample(smp, in.uv) * in.color;
+        if (c.a <= p.option.x) discard_fragment();
+        /* RendererLivingEntity.setBrightness: the red of a hit, the white of a creeper or a primed TNT */
+        if (in.flash == 1.0) c.rgb = mix(c.rgb, float3(1.0, 0.0, 0.0), 0.3);
+        else if (in.flash > 1.0) c.rgb = mix(c.rgb, float3(1.0), (in.flash - 2.0) / 253.0);
+        if (p.option.y != 0.0) c.rgb *= lightOf(lightmap, in.light);
+        return float4(fogged(c.rgb, in.eye, p), c.a);
+    }
+    );
+
+typedef struct { R1Mtx clip, eye; float fogColor[4], fog[4], option[4]; } Pass188;
+
+static void v188_send(void *userdata, int32_t packet_id, const unsigned char *payload, size_t size)
+{
+    char error[200];
+
+    if (mc_client_send(mc188_session_client(userdata), packet_id, payload, size, error, sizeof(error)) != 0)
+        fprintf(stderr, "render: packet %#x: %s\n", (unsigned)packet_id, error);
+}
+
+static void v188_on_packet(void *userdata, McState state, int32_t id, const unsigned char *payload, size_t size);
+
+@implementation High188
+
+- (id<MTLTexture>)pictureNamed:(const char *)rel
+{
+    size_t n = 0;
+    uint8_t *data = read_asset(r->m, rel, &n);
+    HImage img = {0};
+    id<MTLTexture> tex = nil;
+
+    if (data != NULL && hpng_decode(data, n, &img) == 0) {
+        tex = [e->device newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+            width:(NSUInteger)img.width height:(NSUInteger)img.height mipmapped:NO]];
+        [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)img.width, (NSUInteger)img.height) mipmapLevel:0 withBytes:img.rgba
+            bytesPerRow:(NSUInteger)img.width * 4U];
+        himage_free(&img);
+    }
+    free(data);
+    return tex;
+}
+
+- (BOOL)setup:(HighEngine *)engine
+{
+    static const int blends[R1P_COUNT] = {0, 1, 4, 3, 2, 5, 6, 7};
+    const Options *o;
+    const char *root, *jar;
+    char path[1200];
+    id<MTLLibrary> lib;
+    NSError *error = nil;
+    MTLVertexDescriptor *vd = [[MTLVertexDescriptor alloc] init], *bd = [[MTLVertexDescriptor alloc] init];
+    MTLDepthStencilDescriptor *dd = [[MTLDepthStencilDescriptor alloc] init];
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    MTLTextureDescriptor *td;
+
+    e = engine;
+    o = &e->opt;
+    hotbar = -1;
+    lastSlot = -2;
+    root = o->assets188 != NULL ? o->assets188 : "./assets188";
+    if (!r188_assets_root(o->assets188, path, sizeof(path))) {
+        snprintf(e->connectError, sizeof(e->connectError), "1.8.8 assets not found in %s (give --assets188 DIR)", root);
+        return NO;
+    }
+    r = r188_mesher_create(path);
+    if (r == NULL) { snprintf(e->connectError, sizeof(e->connectError), "cannot create the 1.8.8 mesher"); return NO; }
+    jar = o->jar188 != NULL ? o->jar188 : getenv("MC188_JAR");
+    if (jar == NULL) {
+        snprintf(path, sizeof(path), "%s/Library/Application Support/minecraft/versions/1.8.8/1.8.8.jar", NSHomeDirectory().UTF8String);
+        jar = path;
+    }
+    {
+        size_t n = 0;
+        char *zip = read_file(jar, &n);
+
+        if (zip != NULL) { extra.zip = (McBytes){(const unsigned char *)zip, n}; extra.index = hf_zip_index(extra.zip); }
+        else fprintf(stderr, "render: no 1.8.8 client jar at %s: the GUI, the sky pictures, the armour and the names are simplified (--jar188)\n", jar);
+    }
+    extra.other = strdup(e->assetsDir);
+    r->m->extra = r188_extra_read;
+    r->m->extra_ctx = &extra;
+    mesher = r->m;
+    r1c_init(&c, r);
+    snprintf(c.user, sizeof(c.user), "%s", o->name);
+
+    lib = [e->device newLibraryWithSource:[NSString stringWithUTF8String:kShader188] options:nil error:&error];
+    if (lib == nil) { fprintf(stderr, "render: 1.8.8 shader compile failed: %s\n", error.localizedDescription.UTF8String); return NO; }
+    vd.attributes[0].format = MTLVertexFormatShort3;
+    vd.attributes[1].format = MTLVertexFormatUShort2Normalized;
+    vd.attributes[1].offset = offsetof(HVertex, u);
+    vd.attributes[2].format = MTLVertexFormatUChar2Normalized;
+    vd.attributes[2].offset = offsetof(HVertex, sky);
+    vd.attributes[3].format = MTLVertexFormatUChar4Normalized;
+    vd.attributes[3].offset = offsetof(HVertex, r);
+    vd.layouts[0].stride = sizeof(HVertex);
+    bd.attributes[0].format = MTLVertexFormatFloat3;
+    bd.attributes[1].format = MTLVertexFormatFloat2;
+    bd.attributes[1].offset = offsetof(R1Vert, u);
+    bd.attributes[2].format = MTLVertexFormatUChar4Normalized;
+    bd.attributes[2].offset = offsetof(R1Vert, rgba);
+    bd.attributes[3].format = MTLVertexFormatUChar4;
+    bd.attributes[3].offset = offsetof(R1Vert, blk);
+    bd.layouts[0].stride = sizeof(R1Vert);
+    for (int i = 0; i < 3; i++) {
+        psTerrain[i] = [e pipelineWithLibrary:lib vertex:@"vs_terrain" fragment:@"fs_terrain" pass:i blend:i == 2 vertexDesc:vd depth:YES];
+        if (psTerrain[i] == nil) return NO;
+    }
+    for (int i = 0; i < R1P_COUNT; i++) {
+        psBatch[i] = [e pipelineWithLibrary:lib vertex:@"vs_batch" fragment:@"fs_batch" pass:-1 blend:blends[i] vertexDesc:bd depth:YES];
+        if (psBatch[i] == nil) return NO;
+    }
+    for (int i = 0; i < R1Z_COUNT; i++) {
+        /* GL_LEQUAL with the depth reversed */
+        dd.depthCompareFunction = i == R1Z_NONE || i == R1Z_CLEAR ? MTLCompareFunctionAlways : i == R1Z_EQUAL ? MTLCompareFunctionEqual : MTLCompareFunctionGreaterEqual;
+        dd.depthWriteEnabled = i == R1Z_WRITE || i == R1Z_CLEAR;
+        depth[i] = [e->device newDepthStencilStateWithDescriptor:dd];
+    }
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+    texel = [e->device newSamplerStateWithDescriptor:sd];
+    sd.mipFilter = MTLSamplerMipFilterLinear;     /* GL_NEAREST_MIPMAP_LINEAR with 4 levels */
+    sd.lodMaxClamp = 4.0f;
+    terrain = [e->device newSamplerStateWithDescriptor:sd];
+    sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeRepeat;
+    repeat = [e->device newSamplerStateWithDescriptor:sd];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+    smooth = [e->device newSamplerStateWithDescriptor:sd];      /* blur in the mcmeta of the glint */
+    picture[R1X_RAIN] = [self pictureNamed:"textures/environment/rain.png"];
+    picture[R1X_SNOW] = [self pictureNamed:"textures/environment/snow.png"];
+    picture[R1X_CLOUDS] = [self pictureNamed:"textures/environment/clouds.png"];
+    picture[R1X_OVERLAY] = [self pictureNamed:"textures/misc/underwater.png"];
+    picture[R1X_GLINT] = [self pictureNamed:"textures/misc/enchanted_item_glint.png"];
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:ATLAS_SIZE height:ATLAS_SIZE mipmapped:NO];
+    td.mipmapLevelCount = 5;
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    atlas = [e->device newTextureWithDescriptor:td];
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    for (int i = 0; i < FRAMES_IN_FLIGHT; i++) lightmap[i] = [e->device newTextureWithDescriptor:td];
+    return YES;
+}
+
+- (BOOL)connect
+{
+    char error[400] = "";
+    McCallbacks callbacks = {.on_packet = v188_on_packet};
+
+    session = mc188_session_create(error, sizeof(error));
+    if (session != NULL) {
+        mc188_session_set_callbacks(session, &callbacks, (__bridge void *)self);
+        mc188_session_set_resource_packs(session, MC188_PACKS_DISABLED);    /* not supported: declined, as after a "No" */
+        [self sendSettings];
+        if (mc188_session_connect(session, e->opt.host, (uint16_t)e->opt.port, e->opt.name, error, sizeof(error)) == 0) {
+            v.world = mc188_session_world(session);
+            level = mc188_session_level_revision(session);
+            e->lastTime = now_seconds();
+            return YES;
+        }
+    }
+    fprintf(stderr, "render: cannot connect to %s:%d as 1.8.8: %s\n", e->opt.host, e->opt.port, error);
+    snprintf(e->connectError, sizeof(e->connectError), "%s", error);
+    return NO;
+}
+
+/* the hotbar of the scene for the player that walks in it */
+- (void)giveWalker
+{
+    McError err;
+
+    for (int i = 0; i < 9; i++) {
+        Mc188ItemStack s;
+
+        mc188_item_stack_init(&s);
+        s.id = demo.hotbar[i].id; s.count = demo.hotbar[i].count; s.damage = demo.hotbar[i].damage;
+        (void)mc188_player_set_inventory_slot(walker, i, &s, &err);
+    }
+}
+
+- (BOOL)openScene
+{
+    const char *words = e->opt.scene;
+
+    if (!r188_scene_create(&scene, words)) return NO;
+    offline = YES;
+    r1d_create(&demo, &scene, &c, words);
+    v.world = scene.world;
+    v.scene = &scene.light;
+    e->yaw = e->opt.has_yaw ? e->opt.yaw : scene.yaw;
+    e->pitch = e->opt.has_pitch ? e->opt.pitch : scene.pitch;
+    if (r1d_word(words, "walk")) {
+        Mc188State start = {.x = scene.pos[0], .y = scene.pos[1], .z = scene.pos[2], .yaw = e->yaw, .pitch = e->pitch};
+        McError err;
+
+        walker = mc188_player_create(scene.world, &err);
+        if (walker == NULL) return NO;
+        mc188_player_reset(walker, &start);
+        [self giveWalker];
+        for (const char *h = e->opt.hold; h != NULL && *h != '\0'; h++) {
+            const int key = *h == 'w' ? 13 : *h == 's' ? 1 : *h == 'a' ? 0 : *h == 'd' ? 2 : *h == 'j' ? 49 : *h == 'c' ? 59 : -1;
+
+            if (key >= 0) e->keys[key] = YES;
+        }
+    }
+    if (r1d_word(words, "dead") || r1d_word(words, "asleep")) {
+        screen = (R1Screen){.kind = r1d_word(words, "dead") ? MC188_SCREEN_GAME_OVER : MC188_SCREEN_BED, .ticks = 20, .score = 1234, .confirm = r1d_word(words, "quit")};
+        if (screen.kind == MC188_SCREEN_BED) { c.mount.sleeping = true; c.mount.sleep_ticks = 60; }
+        else demo.info.health = 0.0f;
+    }
+    if (r1d_word(words, "sign") || r1d_word(words, "wallsign")) {
+        screen = (R1Screen){.kind = MC188_SCREEN_SIGN, .sign = r1d_word(words, "sign") ? 63 << 4 | 5 : 68 << 4 | 4, .line = 1};
+        for (int i = 0; i < 4; i++) snprintf(screen.text[i], sizeof(screen.text[i]), "%s", i == 0 ? "Edit me" : i == 1 ? "iiiiii wwww" : i == 2 ? "" : "\xC3\xA8 \xE2\x82\xAC 4");
+    }
+    if (r1d_word(words, "horse")) { c.mount.jump_bar = true; c.mount.horse_jump_power = 0.6f; }
+    if (r1d_word(words, "whirl")) c.portal = c.prev_portal = 0.6f;
+    e->gotPosition = e->joined = 1;
+    e->lastTime = now_seconds();
+    return YES;
+}
+
+/* the video settings of C15, which the session sends after each login and when they change */
+- (void)sendSettings
+{
+    McClientInformation info;
+    char error[200];
+
+    memset(&info, 0, sizeof(info));
+    info.locale = "en_US";
+    info.view_distance = (int8_t)e->opt.distance;
+    info.chat_colors = true;
+    info.skin_parts = 0x7FU;
+    info.show_cape = true;
+    info.main_hand = 1;
+    sentDistance = e->opt.distance;
+    if (mc188_session_set_client_information(session, &info, error, sizeof(error)) != 0) fprintf(stderr, "render: client settings: %s\n", error);
+}
+
+- (void)packet:(int32_t)id payload:(const unsigned char *)payload size:(size_t)size
+{
+    McReader rd;
+    McBytes s = {0};
+
+    r1c_packet(&c, &v, id, payload, size);
+    mc_reader_init(&rd, payload, size);
+    switch (id) {
+    case 0x01: e->joined = 1; break;
+    case 0x40:
+        if (mc_reader_string(&rd, &s)) {
+            char text[sizeof(e->disconnectReason)];
+            size_t n = 0;
+
+            r1_chat_text(r->m, (const char *)s.data, s.size, text, sizeof(text));
+            for (const char *p = text; *p != '\0'; p++) {    /* the 26.3 screen shows plain text */
+                if ((uint8_t)p[0] == 0xC2 && (uint8_t)p[1] == 0xA7 && p[2] != '\0') { p += 2; continue; }
+                e->disconnectReason[n++] = *p;
+            }
+            e->disconnectReason[n] = '\0';
+            e->disconnected = e->disconnectKick = 1;
+        }
+        break;
+    default: break;
+    }
+}
+
+- (void)stop
+{
+    if (e == nil) return;
+    if (e->workQueue != nil) dispatch_sync(e->workQueue, ^{});
+    [self forgetSections];
+    [e->results removeAllObjects];
+    [e->held removeAllObjects];
+    if (session != NULL) {
+        mc188_session_set_callbacks(session, NULL, NULL);
+        mc188_session_destroy(session);
+        session = NULL;
+    }
+    if (offline) { mc188_player_destroy(walker); walker = NULL; r1d_free(&demo); r188_scene_destroy(&scene); offline = NO; }
+    r1c_free(&c);
+    free(batch.v); free(batch.cmd); free(ent); free(lastEnt); free(cell); free(revision);
+    batch.v = NULL; batch.cmd = NULL; ent = lastEnt = NULL; cell = NULL; revision = NULL;
+    r188_mesher_destroy(r);
+    r = NULL;
+    free((void *)extra.zip.data);
+    free(extra.other);
+    extra = (R188Extra){0};
+    e->gotPosition = e->joined = 0;
+    e = nil;
+}
+
+/* ---- the game step ---- */
+
+- (void)forgetSections
+{
+    for (NSNumber *key in e->sections) e->sections[key]->removed = YES;
+    [e->sections removeAllObjects];
+    [e->drawList removeAllObjects];
+    e->ncands = e->candCursor = 0;
+    cellsDirty = YES;
+    scanWait = 0;
+}
+
+- (void)pump
+{
+    double t = now_seconds();
+    char error[300] = "";
+    int polls = 0, got = 0;
+
+    e->accumulator += t - e->lastTime;
+    e->lastTime = t;
+    if (e->accumulator > 0.5) e->accumulator = 0.5;
+    if (session != NULL) {
+        Mc188State s;
+
+        Mc188Player *p = mc188_session_player(session);
+
+        [self showScreen];
+        mc188_player_look(p, e->yaw, e->pitch);
+        while (polls++ < 2000 && (got = mc188_session_poll(session, 0, error, sizeof(error))) == 1) {}
+        if (got < 0 && !e->disconnected) {
+            e->disconnected = 1;
+            snprintf(e->disconnectReason, sizeof(e->disconnectReason), "connection lost: %s", error);
+        }
+        e->gotPosition = e->joined && !mc188_session_loading(session);
+        /* a teleport or a respawn made another world, or turned the view */
+        v.world = mc188_session_world(session);
+        if (level != mc188_session_level_revision(session)) {
+            level = mc188_session_level_revision(session);
+            [self forgetSections];
+            nent = nlast = 0;
+            c.ndust = 0;
+        }
+        mc188_player_state(p, &s);
+        e->yaw = s.yaw;
+        e->pitch = s.pitch;
+        if (s.x != c.pos[0] || s.y != c.pos[1] || s.z != c.pos[2]) {     /* S08: nothing to glide along */
+            c.pos[0] = c.prev[0] = s.x; c.pos[1] = c.prev[1] = s.y; c.pos[2] = c.prev[2] = s.z;
+        }
+        [self screenGone];
+    }
+    while (e->accumulator >= 0.05 && !e->disconnected) {
+        [self step];
+        e->accumulator -= 0.05;
+    }
+}
+
+/* the part of Minecraft.runTick that reads the keys */
+- (void)readKeys:(Mc188SessionInput *)in
+{
+    const BOOL *k = e->keys;
+    BOOL busy = e->guiOpen || e->hcScreen != HC_SCREEN_NONE;
+
+    memset(in, 0, sizeof(*in));
+    in->keys.yaw = e->yaw;
+    in->keys.pitch = e->pitch;
+    in->hotbar = hotbar;
+    if (!busy) {
+        in->keys.forward = k[13]; in->keys.backward = k[1]; in->keys.left = k[0]; in->keys.right = k[2];
+        in->keys.jump = k[49]; in->keys.sneak = k[56] || k[60]; in->keys.sprint = k[59] || k[62];
+        in->attack = e->mouseLeft; in->use = e->mouseRight;
+        in->attack_presses = attackPresses; in->use_presses = usePresses; in->pick_presses = pickPresses;
+        in->drop_presses = dropPresses; in->drop_whole_stack = dropStack;
+    }
+    /* --hold l: a button that was down when the screen went digs nothing until it comes up (leftClickCounter) */
+    playing = session == NULL || mc188_player_screen(mc188_session_player(session)) == MC188_SCREEN_NONE ? playing + 1 : 0;
+    if (e->window == nil && playing < 5) in->attack = false;
+    hotbar = -1;
+    attackPresses = usePresses = pickPresses = dropPresses = 0;
+}
+
+- (Mc188Player *)player { return session != NULL ? mc188_session_player(session) : walker; }
+
+/* The chat and the menus are the engine's: the library hears of them, because the hands rest behind a screen
+ * and a window or a portal takes their place. */
+- (void)showScreen
+{
+    const Mc188Screen want = e->hcScreen == HC_SCREEN_NONE ? MC188_SCREEN_NONE : e->hcScreen == HC_SCREEN_CHAT ? MC188_SCREEN_CHAT : MC188_SCREEN_MENU;
+    McError err;
+
+    if (want == shown || session == NULL || [self asleep]) return;
+    if (want == MC188_SCREEN_NONE && mc188_player_screen([self player]) != shown) { shown = want; return; }      /* it is gone already */
+    if (!mc188_player_show_screen([self player], want, v188_send, session, &err)) e->hcScreen = HC_SCREEN_NONE;     /* behind a window, or dead */
+    shown = e->hcScreen == HC_SCREEN_NONE ? MC188_SCREEN_NONE : want;
+}
+
+/* GuiGameOver and GuiSleepMP: the library says when, the mouse does the rest. GuiSleepMP is the chat with a button. */
+- (void)ownScreens
+{
+    Mc188Player *p = [self player];
+    Mc188Screen now = p != NULL ? mc188_player_screen(p) : MC188_SCREEN_NONE;
+    Mc188PlayerInfo info;
+    char error[200];
+
+    if (now == MC188_SCREEN_BED && e->hcScreen == HC_SCREEN_NONE) [e hcOpenChat:""];
+    if (now != MC188_SCREEN_BED && screen.kind == MC188_SCREEN_BED && shown == MC188_SCREEN_NONE) e->hcScreen = HC_SCREEN_NONE;
+    if (now == MC188_SCREEN_SIGN && (now != screen.kind || [self anotherSign])) [self openSign];
+    else if (now != screen.kind) screen = (R1Screen){.kind = now};
+    else screen.ticks++;
+    if (now != MC188_SCREEN_SIGN) c.sign_open = false;
+    else if (e->window == nil && screen.ticks == 10) [self typeSign];
+    if (now != MC188_SCREEN_GAME_OVER) return;
+    mc188_player_info(p, &info);
+    screen.score = info.score;
+    screen.hardcore = tick.info.hardcore;
+    /* nobody is there to press the button */
+    if (e->window == nil && session != NULL && screen.ticks == 30 && mc_client_request_respawn(mc188_session_client(session), error, sizeof(error)) != 0) fprintf(stderr, "render: respawn: %s\n", error);
+}
+
+/* GuiEditSign: the lines are the library's, as chat JSON */
+- (BOOL)anotherSign
+{
+    int32_t at[3];
+
+    return mc188_player_sign([self player], at, NULL) && (at[0] != signAt[0] || at[1] != signAt[1] || at[2] != signAt[2]);
+}
+
+- (void)openSign
+{
+    const char *lines[4];
+
+    if (!mc188_player_sign([self player], signAt, lines)) return;
+    screen = (R1Screen){.kind = MC188_SCREEN_SIGN, .sign = mc188_world_get_block(v.world, signAt[0], signAt[1], signAt[2])};
+    for (int i = 0; i < 4; i++) {
+        r1_chat_text(mesher, lines[i], strlen(lines[i]), screen.text[i], sizeof(screen.text[i]));
+        r1_chat_to(mesher, lines[i], strlen(lines[i]), signText[i], sizeof(signText[i]), true);
+    }
+}
+
+/* GuiEditSign.keyTyped, for the line the key ended on */
+- (void)typeSign:(const char *)typed back:(BOOL)back
+{
+    const int line = screen.line;
+    char *text = signText[line];
+    size_t n = strlen(text);
+    McError err;
+    R1Sign *s;
+
+    if (back && n > 0U) {
+        do n--; while (n > 0U && ((unsigned char)text[n] & 0xC0U) == 0x80U);
+        text[n] = '\0';
+    }
+    r1t_init(mesher);
+    while (*typed != '\0') {
+        const unsigned char lead = (unsigned char)*typed;
+        size_t size = lead < 0x80U ? 1U : lead < 0xE0U ? 2U : lead < 0xF0U ? 3U : 4U;
+        /* ChatAllowedCharacters: no control, no delete, no section sign */
+        const bool allowed = lead >= 32U && lead != 127U && !(lead == 0xC2U && (unsigned char)typed[1] == 0xA7U);
+
+        if (size > strlen(typed)) size = strlen(typed);
+        if (allowed && n + size < sizeof(signText[0])) {
+            memcpy(text + n, typed, size);
+            text[n + size] = '\0';
+            if (r1t_width(text) <= 90) n += size;
+            else text[n] = '\0';
+        }
+        typed += size;
+    }
+    snprintf(screen.text[line], sizeof(screen.text[line]), "%s", text);
+    if (session == NULL) return;
+    if (!mc188_player_set_sign_line([self player], line, text, &err)) fprintf(stderr, "render: sign: %s\n", mc_error_name(err.code));
+    s = r1c_sign(&c, signAt[0], signAt[1], signAt[2]);
+    if (s != NULL) memcpy(s->text, screen.text, sizeof(s->text));
+}
+
+- (void)signDone
+{
+    McError err;
+
+    if (session != NULL && !mc188_player_show_screen([self player], MC188_SCREEN_NONE, v188_send, session, &err)) fprintf(stderr, "render: sign: %s\n", mc_error_name(err.code));
+}
+
+- (BOOL)signKey:(NSEvent *)event
+{
+    const unsigned short key = event.keyCode;
+    const char *typed = event.characters.UTF8String;
+    const unichar first = event.characters.length > 0 ? [event.characters characterAtIndex:0] : 0;
+
+    if (screen.kind != MC188_SCREEN_SIGN) return NO;
+    if (key == 126) screen.line = (screen.line - 1) & 3;
+    if (key == 125 || key == 36 || key == 76) screen.line = (screen.line + 1) & 3;
+    if ((event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0 || (first >= 0xF700 && first <= 0xF8FF)) typed = NULL;
+    [self typeSign:typed != NULL ? typed : "" back:key == 51];
+    if (key == 53) [self signDone];
+    return YES;
+}
+
+/* --sign "a|b|c|d": nobody is at the keyboard */
+- (void)typeSign
+{
+    for (const char *p = e->opt.sign != NULL ? e->opt.sign : ""; *p != '\0'; p++) {
+        const char one[2] = {*p, '\0'};
+
+        if (*p == '|') screen.line = (screen.line + 1) & 3;
+        else [self typeSign:one back:NO];
+    }
+    [self signDone];
+}
+
+- (BOOL)asleep { return session != NULL && mc188_player_screen(mc188_session_player(session)) == MC188_SCREEN_BED; }
+
+- (void)leaveBed { if (session != NULL) mc188_player_leave_bed(mc188_session_player(session), v188_send, session); }
+
+- (void)pressButton
+{
+    int hit;
+    char error[200];
+
+    screen.mx = e->mouseX / (float)guiScale;
+    screen.my = e->mouseY / (float)guiScale;
+    hit = r1s_at(&screen, guiW, guiH);
+    if (hit < 0) return;
+    if (screen.kind == MC188_SCREEN_BED) { [self leaveBed]; return; }
+    if (screen.kind == MC188_SCREEN_SIGN) { [self signDone]; return; }
+    if (hit == 0) {                      /* respawnPlayer; the screen stays until the server answers */
+        if (session != NULL && mc_client_request_respawn(mc188_session_client(session), error, sizeof(error)) != 0) fprintf(stderr, "render: respawn: %s\n", error);
+        screen = (R1Screen){.kind = screen.kind};
+    } else if (screen.confirm || screen.hardcore) [e hmDisconnect];
+    else { screen.confirm = true; screen.ticks = 0; }
+}
+
+- (void)screenGone
+{
+    if (shown == MC188_SCREEN_NONE || mc188_player_screen([self player]) == shown) return;
+    shown = MC188_SCREEN_NONE;
+    e->hcScreen = HC_SCREEN_NONE;
+}
+
+- (void)step
+{
+    Mc188SessionInput in;
+    char error[300] = "";
+    Mc188Player *p = [self player];
+
+    [self readKeys:&in];
+    e->ticks++;
+    pending++;
+    tick.player = p;
+    tick.distance = e->opt.distance;
+    if (p != NULL) {
+        Mc188State before;
+
+        mc188_player_state(p, &before);
+        tick.from[0] = before.x; tick.from[1] = before.y; tick.from[2] = before.z;
+    } else for (int k = 0; k < 3; k++) tick.from[k] = scene.pos[k];
+    if (session != NULL) {
+        if (sentDistance != e->opt.distance) [self sendSettings];
+        [self showScreen];
+        if (mc188_session_tick(session, &in, error, sizeof(error)) < 0) {
+            e->disconnected = 1;
+            snprintf(e->disconnectReason, sizeof(e->disconnectReason), "connection lost: %s", error);
+            return;
+        }
+        [self screenGone];
+        mc188_player_state(p, &tick.s);
+        e->yaw = tick.s.yaw;         /* a vehicle or a horse turned him */
+        e->pitch = tick.s.pitch;
+        mc188_session_info(session, &tick.info);
+        tick.held = mc188_player_held_item(p);
+        tick.slot = mc188_player_selected_slot(p);
+        [self ownScreens];
+        if (!e->gotPosition) return;
+        [self readEntities];
+    } else {
+        tick.s = (Mc188State){.x = scene.pos[0], .y = scene.pos[1], .z = scene.pos[2], .yaw = e->yaw, .pitch = e->pitch, .on_ground = true};
+        tick.s.sneaking = in.keys.sneak;
+        if (walker != NULL) {
+            static const Mc188Hit miss = {.type = MC188_HIT_MISS};
+            McError err;
+
+            if (!mc188_player_update_controller(walker, NULL, NULL, &err) || !mc188_player_handle_input(walker, &in, &miss, NULL, NULL, &err)
+                || !mc188_player_tick(walker, &in.keys, NULL, NULL, &err)) fprintf(stderr, "render: scene tick: %s\n", mc_error_name(err.code));
+            mc188_player_state(walker, &tick.s);
+            if (tick.s.y < -40.0) {  /* off the edge of the scene */
+                Mc188State start = {.x = scene.pos[0], .y = scene.pos[1], .z = scene.pos[2], .yaw = e->yaw, .pitch = e->pitch};
+
+                mc188_player_reset(walker, &start);
+                [self giveWalker];
+                tick.s = start;
+                memcpy(tick.from, scene.pos, sizeof(tick.from));
+            }
+        }
+        if (in.hotbar >= 0) tick.slot = in.hotbar;
+        tick.info = demo.info;
+        tick.held = demo.held.id >= 0 ? &demo.held : NULL;
+        if (walker != NULL) {
+            tick.held = mc188_player_held_item(walker);
+            tick.slot = mc188_player_selected_slot(walker);
+        }
+        for (size_t i = 0; i < demo.n; i++) demo.ent[i].s.ticks_existed += demo.ent[i].s.type == 50 ? 0 : 1;
+        for (size_t i = 0; i < demo.n; i++) demo.ent[i].age++;
+        if (e->opt.hotbar >= 1 && e->opt.hotbar <= 9) tick.slot = e->opt.hotbar - 1;
+    }
+    r1c_tick(&c, &v, &tick);
+    if (offline) {
+        if (walker == NULL) {
+            const R188Item *it = tick.held != NULL ? r1i_item(tick.held->id) : NULL;
+
+            c.use_max = it != NULL ? it->use_ticks : 0;
+            c.use_count = demo.use > 0 ? c.use_max - demo.use : 0;
+            if (demo.swing >= 0) c.swing = c.prev_swing = (float)demo.swing / 6.0f;
+            c.arm_yaw = c.prev_arm_yaw = e->yaw;
+            c.arm_pitch = c.prev_arm_pitch = e->pitch;
+            if (r1d_word(e->opt.scene, "hurt")) c.hurt_time = 7;
+            c.flags = r1d_word(e->opt.scene, "burning") ? 1 : 0;
+            r1i_stack(&c.hand_view, tick.held);
+        }
+        if (r1d_word(e->opt.scene, "dig") && c.ticks % 20 == 0) r1c_dig_effect(&c, &v, demo.aim[0], demo.aim[1], demo.aim[2], r188_state(&v, demo.aim[0], demo.aim[1], demo.aim[2]));
+        if (r1d_word(e->opt.scene, "glint")) c.hand_view.glint = demo.hotbar[0].glint = true;
+    }
+    r1c_self(&c, &tick, &me);
+    if (session != NULL) {
+        for (int i = 0; i < 4; i++) r1i_stack(&me.gear[1 + i], mc188_player_inventory_slot(p, 36 + i));
+    } else for (int i = 0; i < 4; i++) me.gear[1 + i] = (R1Stack){.id = 313 - i, .count = 1};
+    r1i_stack(&me.gear[0], tick.held);
+}
+
+- (void)readEntities
+{
+    size_t n = mc188_world_entity_count(v.world), at = 0;
+    R1Ent *swap = lastEnt;
+
+    if (n > capEnt) {
+        R1Ent *a = realloc(ent, n * 2U * sizeof(*a)), *b;
+
+        if (a == NULL) return;
+        ent = a;
+        b = realloc(lastEnt, n * 2U * sizeof(*b));
+        if (b == NULL) return;
+        lastEnt = swap = b;
+        capEnt = n * 2U;
+    }
+    lastEnt = ent;
+    nlast = nent;
+    ent = swap;
+    nent = 0;
+    for (size_t i = 0; i < n; i++) {
+        Mc188EntityState s;
+        R1Ent *q = &ent[nent];
+
+        if (!mc188_world_entity_at(v.world, i, &s) || s.is_dead) continue;
+        q->has_chase = false;
+        /* the list keeps its order: the same entity is at the same place or a little before it */
+        for (size_t k = 0; k < nlast; k++) {
+            size_t j = (at + k) % nlast;
+
+            if (lastEnt[j].s.id != s.id) continue;
+            memcpy(q, &lastEnt[j], sizeof(*q));
+            at = j + 1U;
+            break;
+        }
+        r1_entity_read(&c, v.world, &s, q);
+        nent++;
+    }
+}
+
+/* ---- sections ---- */
+
+- (uint64_t)revisionOf:(int)sx y:(int)sy z:(int)sz
+{
+    if (offline) return sx >= -4 && sx < 4 && sz >= -4 && sz < 4 ? 1U : 0U;
+    return mc188_world_section_revision(v.world, sx, sy, sz);
+}
+
+/* Finds the sections whose blocks, or those around them, changed since they were copied. */
+- (void)scan
+{
+    int cx = (int)floor(c.pos[0] / 16.0), cy = (int)floor(c.pos[1] / 16.0), cz = (int)floor(c.pos[2] / 16.0), R = e->opt.distance, side = 2 * R + 3;
+    NSMutableArray<NSNumber *> *drop = nil;
+
+    if (--scanWait > 0 || e->candCursor < e->ncands) return;
+    scanWait = 4;
+    if (side != revisionSide) {
+        uint64_t *g = realloc(revision, (size_t)side * (size_t)side * 18U * sizeof(*g));
+
+        if (g == NULL) return;
+        revision = g;
+        revisionSide = side;
+    }
+    memset(revision, 0, (size_t)side * (size_t)side * 18U * sizeof(*revision));
+#define R1_REV(i, k, y) revision[((size_t)(i) * (size_t)side + (size_t)(k)) * 18U + (size_t)(y)]
+    for (int i = 0; i < side; i++) for (int k = 0; k < side; k++) for (int y = 0; y < 16; y++)
+        R1_REV(i, k, y + 1) = [self revisionOf:cx - R - 1 + i y:y z:cz - R - 1 + k];
+    e->ncands = e->candCursor = 0;
+    for (int i = 1; i < side - 1; i++) for (int k = 1; k < side - 1; k++) for (int y = 0; y < 16; y++) {
+        int sx = cx - R - 1 + i, sz = cz - R - 1 + k;
+        Section188 *s;
+        uint64_t h = 0;
+        float dx = (float)(sx - cx), dy = (float)(y - cy), dz = (float)(sz - cz);
+
+        if (R1_REV(i, k, y + 1) == 0U) continue;
+        for (int a = -1; a <= 1; a++) for (int b = -1; b <= 1; b++) for (int d = -1; d <= 1; d++) h = h * 1099511628211ULL + R1_REV(i + a, k + b, y + 1 + d);
+        s = (Section188 *)e->sections[@(section_key(sx, y, sz))];
+        if (s != nil && s->queued) continue;
+        if (s != nil && s->seen == h) continue;
+        if (e->ncands == e->candCap) {
+            int cap = e->candCap == 0 ? 1024 : e->candCap * 2;
+            Candidate *g = realloc(e->cands, (size_t)cap * sizeof(Candidate));
+
+            if (g == NULL) return;
+            e->cands = g;
+            e->candCap = cap;
+        }
+        e->cands[e->ncands++] = (Candidate){sx, y, sz, dx * dx + dz * dz + dy * dy * 0.25f};
+    }
+    qsort(e->cands, (size_t)e->ncands, sizeof(Candidate), cmp_candidate);
+    for (NSNumber *key in e->sections) {
+        SectionGPU *s = e->sections[key];
+        int i = s->sx - cx + R + 1, k = s->sz - cz + R + 1;
+
+        if (i >= 1 && k >= 1 && i < side - 1 && k < side - 1 && R1_REV(i, k, s->sy + 1) != 0U) continue;
+        if (drop == nil) drop = [NSMutableArray array];
+        [drop addObject:key];
+    }
+#undef R1_REV
+    if (drop != nil) {
+        NSMutableArray<SectionGPU *> *kept = [NSMutableArray arrayWithCapacity:e->drawList.count];
+
+        for (NSNumber *key in drop) e->sections[key]->removed = YES;
+        [e->sections removeObjectsForKeys:drop];
+        for (SectionGPU *s in e->drawList) if (!s->removed) [kept addObject:s];
+        e->drawList = kept;
+        cellsDirty = YES;
+    }
+}
+
+- (uint64_t)hashAround:(int)sx y:(int)sy z:(int)sz
+{
+    uint64_t h = 0;
+
+    for (int a = -1; a <= 1; a++) for (int b = -1; b <= 1; b++) for (int d = -1; d <= 1; d++)
+        h = h * 1099511628211ULL + (sy + d < 0 || sy + d > 15 ? 0U : [self revisionOf:sx + a y:sy + d z:sz + b]);
+    return h;
+}
+
+- (void)dispatch
+{
+    int budget = 4, emptyBudget = 64;
+
+    while (e->candCursor < e->ncands && budget > 0 && emptyBudget > 0 && atomic_load(&e->inflight) < 24) {
+        Candidate q = e->cands[e->candCursor++];
+        long long key = section_key(q.sx, q.sy, q.sz);
+        Section188 *s = (Section188 *)e->sections[@(key)];
+        uint64_t h = [self hashAround:q.sx y:q.sy z:q.sz];
+        int empty = 0;
+        double t0 = now_seconds();
+        R188Cache *cache;
+
+        if (s != nil && (s->queued || s->seen == h)) continue;
+        cache = r188_snapshot(&v, q.sx, q.sy, q.sz, &empty);
+        if (cache == NULL && !empty) continue;
+        [e->statsLock lock];
+        samples_add(&e->snapSamples, (now_seconds() - t0) * 1000.0);
+        samples_add(&e->snapAll, (now_seconds() - t0) * 1000.0);
+        [e->statsLock unlock];
+        if (s == nil) {
+            s = [[Section188 alloc] init];
+            s->sx = q.sx; s->sy = q.sy; s->sz = q.sz;
+            e->sections[@(key)] = s;
+        }
+        s->seen = h;
+        if (s->ncell > 0) cellsDirty = YES;
+        s->ncell = 0;
+        if (empty) {
+            emptyBudget--;
+            s->buffer = nil;
+            memset(s->quads, 0, sizeof(s->quads));
+            continue;
+        }
+        budget--;
+        {
+            R1Cell found[512];
+            int n = r1_cells(cache, found, 512);
+
+            free(s->cell);
+            s->cell = NULL;
+            if (n > 0 && (s->cell = malloc((size_t)n * sizeof(*found))) != NULL) { memcpy(s->cell, found, (size_t)n * sizeof(*found)); s->ncell = n; cellsDirty = YES; }
+        }
+        s->queued = YES;
+        atomic_fetch_add(&e->inflight, 1);
+        [self mesh:cache section:s key:key];
+    }
+}
+
+- (void)mesh:(R188Cache *)cache section:(Section188 *)s key:(long long)key
+{
+    HighEngine *en = e;
+    R188Mesher *by = r;
+    id<MTLDevice> device = e->device;
+
+    dispatch_async(e->workQueue, ^{
+        double w0 = now_seconds();
+        MeshResult *res = [[MeshResult alloc] init];
+        size_t total = 0, off = 0;
+
+        r188_mesh_cache(by, cache, &en->workMesh);
+        free(cache);
+        for (int l = 0; l < HM_LAYERS; l++) total += en->workMesh.layer[l].count * sizeof(HVertex);
+        res->key = key;
+        res->section = s;
+        if (total > 0U) res->buffer = [device newBufferWithLength:total options:MTLResourceStorageModeShared];
+        for (int l = 0; l < HM_LAYERS && res->buffer != nil; l++) {
+            const HVertexBuf *b = &en->workMesh.layer[l];
+            size_t quads = b->count / 4U;
+
+            res->offset[l] = off;
+            res->quads[l] = (uint32_t)(quads > MAX_QUADS_PER_DRAW ? MAX_QUADS_PER_DRAW : quads);
+            if (b->count > 0U) memcpy((uint8_t *)res->buffer.contents + off, b->v, b->count * sizeof(HVertex));
+            off += b->count * sizeof(HVertex);
+        }
+        res->atlasVersion = by->m->version;
+        [en->resultLock lock];
+        [en->results addObject:res];
+        [en->resultLock unlock];
+        [en->statsLock lock];
+        samples_add(&en->meshSamples, (now_seconds() - w0) * 1000.0);
+        samples_add(&en->meshAll, (now_seconds() - w0) * 1000.0);
+        [en->statsLock unlock];
+        atomic_fetch_sub(&en->inflight, 1);
+    });
+}
+
+- (void)collectCells
+{
+    int n = 0;
+
+    if (!cellsDirty) return;
+    cellsDirty = NO;
+    for (NSNumber *key in e->sections) n += ((Section188 *)e->sections[key])->ncell;
+    free(cell);
+    cell = n > 0 ? malloc((size_t)n * sizeof(*cell)) : NULL;
+    ncell = 0;
+    if (cell == NULL) return;
+    for (NSNumber *key in e->sections) {
+        Section188 *s = (Section188 *)e->sections[key];
+
+        if (s->ncell > 0) memcpy(cell + ncell, s->cell, (size_t)s->ncell * sizeof(*cell));
+        ncell += s->ncell;
+    }
+}
+
+/* ---- the frame ---- */
+
+/* The engine's atlas variables change owner: this version's atlas while its frame is made. */
+- (void)swap
+{
+    HMesher *m = e->mesher;
+    id<MTLTexture> t = e->atlasTexture;
+    unsigned a = e->atlasUploaded, b = e->animAtlasSeen;
+    int p = e->animPendingTicks;
+
+    e->mesher = mesher; e->atlasTexture = atlas; e->atlasUploaded = uploaded; e->animAtlasSeen = seen; e->animPendingTicks = pending;
+    mesher = m; atlas = t; uploaded = a; seen = b; pending = p;
+}
+
+/* SkinManager: the skins and capes of the tab list, once they are downloaded */
+- (void)fetchSkins
+{
+    if (now_seconds() - skinCheck < 0.25) return;
+    skinCheck = now_seconds();
+    for (int i = 0; i < c.ntab; i++) {
+        R1Tab *t = &c.tab[i];
+        char skin[65], cape[65], name[96];
+        const Sprite *s;
+        bool slim;
+
+        if (t->textures == NULL) continue;
+        if (!r1_textures(t->textures, skin, cape, &slim)) { free(t->textures); t->textures = NULL; continue; }
+        s = high_skin_sprite(r->m, skin);
+        if (s == NULL) continue;
+        snprintf(name, sizeof(name), "skin188/%s", skin);
+        (void)r1_skin(r->m, s, name);
+        snprintf(t->skin, sizeof(t->skin), "skin188/%.55s", skin);
+        t->slim = slim;
+        if (cape[0] != '\0') {
+            if ((s = high_skin_sprite(r->m, cape)) == NULL) continue;
+            snprintf(t->cape, sizeof(t->cape), "profile/%.55s", cape);
+        }
+        free(t->textures);
+        t->textures = NULL;
+    }
+}
+
+- (void)fillOpen:(R1Open *)o
+{
+    memset(o, 0, sizeof(*o));
+    if ([self player] != NULL) {
+        const Mc188Player *p = [self player];
+        Mc188WindowInfo info;
+
+        mc188_player_window(p, &info);
+        o->id = info.window_id;
+        o->type = info.type;
+        o->title = info.title;
+        o->slots = info.slot_count < 128 ? info.slot_count : 128;
+        if (info.window_id == 0) o->slots = 45;
+        for (int i = 0; i < o->slots; i++) r1i_stack(&slots[i], mc188_player_window_slot(p, i));
+        r1i_stack(&o->carried, mc188_player_carried_item(p));
+        for (int i = 0; i < 16; i++) property[i] = mc188_player_window_property(p, i);
+    } else {
+        o->id = demo.window > 0 ? demo.window : 0;
+        o->type = demo.type;
+        o->title = demo.title;
+        o->slots = demo.window >= 0 ? demo.nslot : 45;
+        memcpy(slots, demo.slot, sizeof(demo.slot));
+        if (demo.window < 0) for (int i = 0; i < 9; i++) slots[36 + i] = demo.hotbar[i];
+        o->carried.id = -1;
+        property[0] = 120; property[1] = 200; property[2] = 130; property[3] = 200;
+    }
+    o->stack = slots;
+    o->property = property;
+    o->mx = e->mouseX / (float)guiScale;
+    o->my = e->mouseY / (float)guiScale;
+    o->self = &me;
+    o->client = &c;
+    o->r = r;
+    (void)r1w_layout(&window, o->type != NULL ? o->type : "", o->id, o->slots);
+    window.shift = o->id == 0 && c.neffect > 0;
+}
+
+- (int)debugLines:(char (*)[200])line frame:(const R1Frame *)f
+{
+    static const char *const face[4] = {"south (Towards positive Z)", "west (Towards negative X)", "north (Towards negative Z)", "east (Towards positive X)"};
+    int x = (int)floor(f->pos[0]), y = (int)floor(f->pos[1]), z = (int)floor(f->pos[2]), n = 0, d = (int)floor((double)(e->yaw * 4.0f / 360.0f) + 0.5) & 3;
+    float yw = r1_wrap(e->yaw);
+
+    /* GuiOverlayDebug.call, the lines that make sense here */
+    snprintf(line[n++], 200, "Minecraft 1.8.8 (mcprotocol.c/%d fps)", e->fpsShown);
+    snprintf(line[n++], 200, "C: %d/%lu D: %d", e->statDrawn, (unsigned long)e->sections.count, e->opt.distance);
+    snprintf(line[n++], 200, "E: %d/%zu, B: %d", out.drawn, offline ? demo.n : nent, out.boxes);
+    line[n++][0] = '\0';
+    snprintf(line[n++], 200, "XYZ: %.3f / %.5f / %.3f", f->pos[0], f->pos[1], f->pos[2]);
+    snprintf(line[n++], 200, "Block: %d %d %d", x, y, z);
+    snprintf(line[n++], 200, "Chunk: %d %d %d in %d %d %d", x & 15, y & 15, z & 15, x >> 4, y >> 4, z >> 4);
+    snprintf(line[n++], 200, "Facing: %s (%.1f / %.1f)", face[d], (double)yw, (double)e->pitch);
+    snprintf(line[n++], 200, "Biome: %s", R188_BIOMES[r188_biome(&v, x, z) & 255].name != NULL ? R188_BIOMES[r188_biome(&v, x, z) & 255].name : "?");
+    snprintf(line[n++], 200, "Light: %d sky, %d block", r188_light(&v, x, y, z, true), r188_light(&v, x, y, z, false));
+    if (f->aimed) snprintf(line[n++], 200, "Looking at: %d %d %d %s", f->aim[0], f->aim[1], f->aim[2], r1_block(r188_state(&v, f->aim[0], f->aim[1], f->aim[2]))->name);
+    return n;
+}
+
+/* everything r1_frame reads, from the last two ticks and the keys; under the mesher lock */
+- (void)buildWidth:(NSUInteger)w height:(NSUInteger)h
+{
+    float t = e->opt.has_tick ? e->opt.partial : (float)(e->accumulator / 0.05);
+    R1Frame f = {.view = &v, .r = r, .c = &c, .crack_stage = -1};
+    char lines[12][200];
+    const char *line[12];
+    const Mc188SessionInfo *i = &tick.info;
+    const R1Ent *list = offline ? demo.ent : ent;
+    size_t count = offline ? demo.n : nent;
+
+    t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+    for (int k = 0; k < 3; k++) f.pos[k] = c.prev[k] + (c.pos[k] - c.prev[k]) * (double)t;
+    f.motion_y = tick.s.motion_y;
+    f.eye = c.mount.sleeping ? 0.2f : tick.s.sneaking ? 1.54f : 1.62f;
+    f.yaw = e->yaw;
+    f.pitch = e->pitch;
+    f.third = e->pm.perspective;
+    f.fov = e->opt.fov > 0.0f ? e->opt.fov : 70.0f;
+    f.bob = hm_opt("bobView") != 0.0;
+    f.w = (int)w;
+    f.h = (int)h;
+    f.line = e->window != nil ? (float)e->window.backingScaleFactor : 1.0f;
+    f.env = (R1Env){.dimension = i->dimension, .flat = c.flat_world, .time = i->time_of_day, .rain = r1_lerp(i->prev_rain, i->rain, t), .thunder = r1_lerp(i->prev_thunder, i->thunder, t),
+        .flash = c.flash, .partial = t, .blindness = c.effect[15].duration, .water_breathing = c.effect[13].id != 0, .gamma = (float)hm_opt("gamma"), .distance = e->opt.distance};
+    if (c.effect[16].id != 0) f.env.night_vision = c.effect[16].duration > 200 ? 1.0f : 0.7f + r1_sin(((float)c.effect[16].duration - t) * (float)M_PI * 0.2f) * 0.3f;
+    f.env.respiration = r1_enchant_level(&me.gear[4], 5);
+    f.ent = list;
+    f.nent = count;
+    f.self = &me;
+    f.cell = cell;
+    f.ncell = ncell;
+    if (session != NULL) {
+        Mc188Hit hit = {0};
+        int32_t at[3], stage;
+
+        if (i->game_mode != 3 && mc188_player_pick(mc188_session_player(session), t, &hit) && hit.type == MC188_HIT_BLOCK) {
+            f.aimed = true;
+            f.aim[0] = hit.x; f.aim[1] = hit.y; f.aim[2] = hit.z;
+        }
+        if (mc188_player_break_state(mc188_session_player(session), at, &stage)) { memcpy(f.crack, at, sizeof(f.crack)); f.crack_stage = stage; }
+        for (int k = 0; k < 9; k++) r1i_stack(&f.hud.hotbar[k], mc188_player_inventory_slot(mc188_session_player(session), k));
+    } else {
+        f.aimed = demo.aimed;
+        memcpy(f.aim, demo.aim, sizeof(f.aim));
+        memcpy(f.crack, demo.aim, sizeof(f.crack));
+        f.crack_stage = demo.crack;
+        memcpy(f.hud.hotbar, demo.hotbar, sizeof(demo.hotbar));
+    }
+    f.hud.info = *i;
+    f.hud.slot = tick.slot;
+    f.hud.pumpkin = f.third == 0 && me.gear[4].id == 86;
+    f.hud.portal = c.effect[9].id != 0 ? 0.0f : r1_lerp(c.prev_portal, c.portal, t);
+    f.hud.under_water = r1_inside(&v, f.pos[0], f.pos[1] + (double)f.eye, f.pos[2]) == R1_IN_WATER;
+    for (size_t k = 0; k < count; k++) if (list[k].s.id == c.mount.vehicle_id) {
+        f.hud.riding = true;
+        f.hud.riding_living = list[k].s.max_health > 0.0f;
+        f.hud.mount_health = list[k].health;
+        f.hud.mount_max = list[k].s.max_health;
+    }
+    f.hud.show_crosshair = f.third == 0 && i->game_mode != 3 && !e->opt.no_hud;
+    f.hud.tab_held = (e->keys[48] || e->previewTab) && !e->guiOpen;
+    f.hud.chat_open = e->hcScreen == HC_SCREEN_CHAT;
+    f.hud.chat_input = e->hcUi.edit.v;
+    f.hud.cursor = e->window == nil || ((long)((now_seconds() - e->hcFocusTime) * 1000.0) / 300) % 2 == 0;
+    f.hud.vignette = true;
+    f.hud.brightness = r1_brightness(&v, f.pos[0], f.pos[1] + (double)f.eye, f.pos[2], i->dimension, 0);
+    f.hud.partial = t;
+    f.hud.hide = e->opt.no_hud != 0;
+    if (e->showDebug) {
+        f.hud.debug = true;
+        f.hud.ndebug = [self debugLines:lines frame:&f];
+        for (int k = 0; k < f.hud.ndebug; k++) line[k] = lines[k];
+        f.hud.debug_lines = line;
+    }
+    if ([self windowOpen]) { [self fillOpen:&open]; f.open = &open; }
+    f.screen = screen;
+    f.screen.mx = e->mouseX / (float)guiScale;
+    f.screen.my = e->mouseY / (float)guiScale;
+    r1b_reset(&batch, r->m);
+    batch.r = r;
+    batch.ms = offline ? (double)e->ticks * 50.0 : now_seconds() * 1000.0;
+    batch.gw = guiW;
+    batch.gh = guiH;
+    if (e->gotPosition) { r1_frame(&batch, &f, &out); return; }
+    /* GuiDownloadTerrain */
+    memset(&out, 0, sizeof(out));
+    out.eye = out.world = out.hand = R1MTX_IDENT;
+    r1g_begin(&batch, guiW, guiH);
+    r1t_init(r->m);
+    r1g_rect(&batch, 0, 0, (float)guiW, (float)guiH, 0xFF20140CU);
+    r1b_color(&batch, 1, 1, 1, 1);
+    {
+        const char *text = r1_lang(r->m, "multiplayer.downloadingTerrain");
+
+        if (text == NULL) text = "Downloading terrain";
+        (void)r1t_draw(&batch, text, (float)(guiW - r1t_width(text)) / 2.0f, (float)(guiH / 2 - 50), 0xFFFFFF, true);
+    }
+}
+
+/* The pause menu and the options are the 26.3 ones, drawn from the other atlas over this game. */
+- (size_t)pauseMenu:(id<MTLCommandBuffer>)cb
+{
+    HudBatch *b = &e->hudMain;
+    float mx = e->mouseX / (float)guiScale, my = e->mouseY / (float)guiScale;
+
+    b->n = 0;
+    if (e->hcScreen != HC_SCREEN_PAUSE) return 0;
+    hud_mesher = e->mesher;
+    e->hmUi.ms = now_seconds() * 1000.0;
+    pthread_mutex_lock(&e->mesher->lock);
+    hud_batch = b;
+    if (!hm_overlay_draw(guiW, guiH, mx, my, ((long)((now_seconds() - e->hcFocusTime) * 1000.0) / 300) % 2 == 0)) hc_pause_draw(guiW, guiH, mx, my);
+    pthread_mutex_unlock(&e->mesher->lock);
+    for (size_t i = 0; i < b->n; i++) { b->v[i].x *= (float)guiScale; b->v[i].y *= (float)guiScale; }
+    [e uploadAtlas:cb];
+    [e uploadGlyphs:cb];
+    return b->n < HUD_BUFFER_SIZE / sizeof(HudVert) ? b->n : HUD_BUFFER_SIZE / sizeof(HudVert) & ~(size_t)3U;
+}
+
+- (void)drawTerrain:(id<MTLRenderCommandEncoder>)enc from:(int)first to:(int)last list:(const VisibleSection *)vis count:(size_t)n draws:(int *)draws
+{
+    [enc setCullMode:MTLCullModeBack];
+    [enc setFragmentTexture:atlas atIndex:0];
+    [enc setFragmentSamplerState:terrain atIndex:0];
+    for (int l = first; l <= last; l++) {
+        [enc setRenderPipelineState:psTerrain[l]];
+        [enc setDepthStencilState:depth[l == 2 ? R1Z_TEST : R1Z_WRITE]];
+        for (size_t k = 0; k < n; k++) {
+            SectionGPU *s = vis[l == 2 ? k : n - 1U - k].s;      /* the list starts with the farthest */
+            float origin[4] = {(float)((double)(s->sx * 16) - out.origin[0]), (float)((double)(s->sy * 16) - out.origin[1]), (float)((double)(s->sz * 16) - out.origin[2]), 0.0f};
+
+            if (s->quads[l] == 0U) continue;
+            [enc setVertexBuffer:s->buffer offset:s->offset[l] atIndex:0];
+            [enc setVertexBytes:origin length:sizeof(origin) atIndex:2];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:(NSUInteger)s->quads[l] * 6U indexType:MTLIndexTypeUInt32
+                indexBuffer:e->indexBuffer indexBufferOffset:0];
+            ++*draws;
+        }
+    }
+}
+
+- (void)frame:(id<MTLCommandBuffer>)cb pass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
+    drawable:(id<MTLDrawable>)drawable
+{
+    NSUInteger slot = (NSUInteger)e->frameSlot;
+    id<MTLRenderCommandEncoder> enc;
+    VisibleSection *vis;
+    size_t nvis = 0, bytes, menu, drawn = 0;
+    float planes[6][4];
+    int draws = 0;
+    R1Mtx gui = {{0}};
+
+    [self pump];
+    [e updateGui];
+    guiScale = hud_gui_scale((int)w, (int)h);
+    guiW = hud_gui_dim((int)w, guiScale);
+    guiH = hud_gui_dim((int)h, guiScale);
+    e->hudRes.scale = guiScale; e->hudRes.gw = guiW; e->hudRes.gh = guiH;
+    [self swap];
+    if (e->gotPosition) { [self scan]; [self dispatch]; [self collectCells]; }
+    pthread_mutex_lock(&r->m->lock);
+    [self fetchSkins];
+    [self buildWidth:w height:h];
+    pthread_mutex_unlock(&r->m->lock);
+    [e uploadAtlas:cb];
+    [e uploadAnimations:cb];
+    [e installResults];
+    [self swap];
+    menu = [self pauseMenu:cb];
+
+    [lightmap[slot] replaceRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0 withBytes:out.light bytesPerRow:64];
+    bytes = batch.n * sizeof(R1Vert);
+    if (bytes > 0U && vertices[slot].length < bytes) vertices[slot] = [e->device newBufferWithLength:bytes * 3U / 2U options:MTLResourceStorageModeShared];
+    if (bytes > 0U) memcpy(vertices[slot].contents, batch.v, bytes);
+    gui.m[0] = 2.0f / (float)guiW; gui.m[5] = -2.0f / (float)guiH; gui.m[10] = 1.0f / 2000.0f;
+    gui.m[12] = -1.0f; gui.m[13] = 1.0f; gui.m[14] = 0.5f; gui.m[15] = 1.0f;
+    frustum_planes(out.world.m, planes);
+    vis = malloc((e->drawList.count + 1U) * sizeof(*vis));
+    if (vis != NULL && e->gotPosition) for (SectionGPU *s in e->drawList) {
+        float at[3] = {(float)((double)(s->sx * 16 + 8) - out.origin[0]), (float)((double)(s->sy * 16 + 8) - out.origin[1]), (float)((double)(s->sz * 16 + 8) - out.origin[2])};
+        BOOL inside = s->buffer != nil && !s->removed;
+
+        for (int k = 0; k < 6 && inside; k++) {
+            float len = sqrtf(planes[k][0] * planes[k][0] + planes[k][1] * planes[k][1] + planes[k][2] * planes[k][2]);
+
+            if (len > 0.0f && planes[k][0] * at[0] + planes[k][1] * at[1] + planes[k][2] * at[2] + planes[k][3] < -14.0f * len) inside = NO;
+        }
+        if (!inside) continue;
+        vis[nvis].s = s;
+        vis[nvis++].d2 = at[0] * at[0] + at[1] * at[1] + at[2] * at[2];
+        for (int l = 0; l < HM_LAYERS; l++) drawn += (size_t)s->quads[l] * 4U;
+    }
+    if (vis != NULL) qsort(vis, nvis, sizeof(*vis), cmp_far_first);
+
+    pass.colorAttachments[0].clearColor = MTLClearColorMake((double)out.clear[0], (double)out.clear[1], (double)out.clear[2], 1.0);
+    enc = [cb renderCommandEncoderWithDescriptor:pass];
+    [enc setFrontFacingWinding:MTLWindingCounterClockwise];
+    [enc setFragmentTexture:lightmap[slot] atIndex:1];
+    for (int i = 0; i < batch.ncmd; i++) {
+        const R1Cmd *q = &batch.cmd[i];
+        const R1Fog *fog = q->blend >= R1P_COUNT || q->fog == R1F_WORLD ? &out.fog : &out.sky;
+        bool none = q->blend < R1P_COUNT && q->fog == R1F_NONE;
+        Pass188 u = {.clip = q->view == R1V_GUI ? gui : q->view == R1V_HAND ? out.hand : out.world, .eye = out.eye,
+            .fogColor = {fog->rgb[0], fog->rgb[1], fog->rgb[2], 1.0f},
+            .fog = {fog->start, fog->end, fog->density, none ? 0.0f : fog->density > 0.0f ? 2.0f : 1.0f},
+            .option = {q->cutoff, q->lit ? 1.0f : 0.0f, 0.0f, 0.0f}};
+
+        if (q->blend >= R1P_COUNT) {
+            u.clip = out.world;
+            [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+            [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
+            if (vis != NULL) [self drawTerrain:enc from:q->blend == R1P_TERRAIN ? 0 : 2 to:q->blend == R1P_TERRAIN ? 1 : 2 list:vis count:nvis draws:&draws];
+            continue;
+        }
+        if (q->count == 0U) continue;
+        if (q->tex != R1X_ATLAS && picture[q->tex] == nil) continue;
+        [enc setRenderPipelineState:psBatch[q->blend]];
+        [enc setDepthStencilState:depth[q->depth]];
+        [enc setCullMode:q->cull ? MTLCullModeBack : MTLCullModeNone];
+        if (q->bias) [enc setDepthBias:3.0f slopeScale:3.0f clamp:0.0f];       /* polygonOffset(-3, -3), reversed */
+        [enc setFragmentTexture:q->tex == R1X_ATLAS ? atlas : picture[q->tex] atIndex:0];
+        [enc setFragmentSamplerState:q->tex == R1X_ATLAS ? texel : q->tex == R1X_GLINT ? smooth : repeat atIndex:0];
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
+        for (size_t at = 0; at < q->count; at += (size_t)MAX_QUADS_PER_DRAW * 4U) {
+            size_t n = q->count - at < (size_t)MAX_QUADS_PER_DRAW * 4U ? q->count - at : (size_t)MAX_QUADS_PER_DRAW * 4U;
+
+            [enc setVertexBuffer:vertices[slot] offset:(q->first + at) * sizeof(R1Vert) atIndex:0];
+            [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:n / 4U * 6U indexType:MTLIndexTypeUInt32 indexBuffer:e->indexBuffer indexBufferOffset:0];
+            draws++;
+        }
+        if (q->bias) [enc setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
+    }
+    if (menu > 0U) {
+        float m2d[16] = {2.0f / (float)w, 0, 0, 0, 0, -2.0f / (float)h, 0, 0, 0, 0, 0, 0, -1.0f, 1.0f, 0.5f, 1.0f};
+
+        memcpy(e->hudRing[slot].contents, e->hudMain.v, menu * sizeof(HudVert));
+        [enc setRenderPipelineState:e->psHud];
+        [enc setDepthStencilState:e->dsNone];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setFragmentTexture:e->atlasTexture atIndex:0];
+        [enc setFragmentSamplerState:e->samplerUI atIndex:0];
+        [enc setVertexBuffer:e->hudRing[slot] offset:0 atIndex:0];
+        [enc setVertexBytes:m2d length:sizeof(m2d) atIndex:1];
+        [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:menu / 4U * 6U indexType:MTLIndexTypeUInt32 indexBuffer:e->indexBuffer indexBufferOffset:0];
+    }
+    [enc endEncoding];
+    free(vis);
+    if (drawable != nil) [cb presentDrawable:drawable];
+    [e->statsLock lock];
+    e->statVertices = drawn + batch.n;
+    e->statSections = (int)e->sections.count;
+    e->statDrawn = (int)nvis;
+    e->statDraws = draws;
+    e->statEntitiesDrawn = out.drawn;
+    [e->statsLock unlock];
+}
+
+/* ---- the windows: GuiContainer ---- */
+
+- (BOOL)windowOpen
+{
+    Mc188Player *p = [self player];
+    Mc188Screen s;
+
+    if (p == NULL) return offline && (demo.window >= 0 || wantInventory);
+    s = mc188_player_screen(p);
+    return s == MC188_SCREEN_WINDOW || s == MC188_SCREEN_INVENTORY || s == MC188_SCREEN_CREATIVE;
+}
+
+- (BOOL)screenUp { return [self windowOpen] || screen.kind == MC188_SCREEN_GAME_OVER || screen.kind == MC188_SCREEN_BED || screen.kind == MC188_SCREEN_SIGN; }
+
+- (void)openInventory
+{
+    McError err;
+
+    if ([self player] == NULL) wantInventory = YES;
+    else (void)mc188_player_open_inventory([self player], session != NULL ? v188_send : NULL, session, &err);
+}
+
+- (void)closeScreen
+{
+    McError err;
+
+    if (![self windowOpen]) return;      /* keys do nothing in GuiGameOver */
+    dragging = NO;
+    dragN = 0;
+    demo.window = -1;
+    if ([self player] != NULL) (void)mc188_player_close_window([self player], session != NULL ? v188_send : NULL, session, &err);
+    wantInventory = NO;
+}
+
+- (int)slotUnderMouse { return r1w_slot_at(&window, open.slots, guiW, guiH, e->mouseX / (float)guiScale, e->mouseY / (float)guiScale); }
+
+- (void)send:(int)slot button:(int)button mode:(int)mode
+{
+    McError err;
+
+    if ([self player] == NULL || slot == -1) return;
+    if (!mc188_player_window_click([self player], slot, button, mode, session != NULL ? v188_send : NULL, session, &err)) fprintf(stderr, "render: click refused (error %d)\n", (int)err.code);
+}
+
+- (const Mc188ItemStack *)carried
+{
+    const Mc188ItemStack *s = [self player] != NULL ? mc188_player_carried_item([self player]) : NULL;
+
+    return s != NULL && s->id >= 0 ? s : NULL;
+}
+
+- (void)click:(int)button shift:(BOOL)shift
+{
+    int slot = [self slotUnderMouse];
+    double now = now_seconds();
+
+    if (![self windowOpen]) { if (button == 0) [self pressButton]; return; }
+    doubleClick = lastSlot == slot && now - lastClick < 0.25 && lastButton == button;
+    ignoreUp = NO;
+    if (slot != -1 && !dragging) {
+        if ([self carried] == NULL) {
+            [self send:slot button:button mode:slot == -999 ? 4 : shift ? 1 : 0];
+            ignoreUp = YES;
+        } else { dragging = YES; dragButton = button; dragN = 0; }
+    }
+    lastSlot = slot;
+    lastClick = now;
+    lastButton = button;
+}
+
+/* mouseClickMove: the slots a carried stack is spread over */
+- (void)drag
+{
+    const Mc188ItemStack *have = [self carried];
+    int slot = [self slotUnderMouse];
+    const R1Stack *s;
+
+    if (![self windowOpen]) return;
+    if (!dragging || have == NULL || slot < 0 || dragN >= 128 || have->count <= dragN) return;
+    for (int i = 0; i < dragN; i++) if (dragSlot[i] == slot) return;
+    s = &slots[slot];
+    /* Container.canAddItemToSlot; the output slots take nothing */
+    if (s->id >= 0 && (s->id != have->id || s->damage != have->damage || s->nbt_size != have->nbt_size || (s->nbt_size > 0U && memcmp(s->nbt, have->nbt, s->nbt_size) != 0))) return;
+    if (open.id == 0 && slot < 9 && (slot == 0 || slot > 4)) return;
+    if (strstr(open.type != NULL ? open.type : "", "crafting") != NULL && slot == 0) return;
+    dragSlot[dragN++] = slot;
+}
+
+- (void)release:(int)button shift:(BOOL)shift
+{
+    int slot = [self slotUnderMouse], limit = dragButton == 0 ? 0 : 1;
+
+    if (![self windowOpen]) return;
+    if (doubleClick && slot >= 0 && button == 0) {
+        if (!shift) [self send:slot button:button mode:6];
+        doubleClick = NO;
+        lastClick = 0.0;
+        dragging = NO;
+        return;
+    }
+    if (dragging && dragButton != button) { dragging = NO; dragN = 0; ignoreUp = YES; return; }
+    if (ignoreUp) { ignoreUp = NO; return; }
+    if (dragging && dragN > 0) {
+        [self send:-999 button:limit << 2 mode:5];
+        for (int i = 0; i < dragN; i++) [self send:dragSlot[i] button:1 | limit << 2 mode:5];
+        [self send:-999 button:2 | limit << 2 mode:5];
+    } else if ([self carried] != NULL) [self send:slot button:button mode:slot != -999 && shift ? 1 : 0];
+    if ([self carried] == NULL) lastClick = 0.0;
+    dragging = NO;
+    dragN = 0;
+}
+
+/* checkHotbarKeys and the drop key */
+- (void)windowKey:(int)key control:(BOOL)control
+{
+    static const int digit[9] = {18, 19, 20, 21, 23, 22, 26, 28, 25};
+    int slot;
+
+    if (![self windowOpen]) return;
+    slot = [self slotUnderMouse];
+
+    if (slot < 0 || [self carried] != NULL) return;
+    for (int i = 0; i < 9; i++) if (key == digit[i]) { [self send:slot button:i mode:2]; return; }
+    if (key == 12 && slots[slot].id >= 0) [self send:slot button:control ? 1 : 0 mode:4];
+}
+
+/* ---- the keys of the game ---- */
+
+- (void)mouseLeft:(BOOL)left right:(BOOL)right
+{
+    if (left && !held[0]) attackPresses++;
+    if (right && !held[1]) usePresses++;
+    held[0] = left;
+    held[1] = right;
+}
+
+/* KeyBinding.unPressAllKeys */
+- (void)releaseKeys { held[0] = held[1] = NO; attackPresses = usePresses = pickPresses = dropPresses = 0; }
+- (void)pick { pickPresses++; }
+- (void)drop:(BOOL)stack { dropPresses++; dropStack = stack; }
+- (int)selected { return hotbar >= 0 ? hotbar : tick.slot; }
+- (void)print:(const char *)text { r1c_print(&c, text); }
+
+- (void)scrollChat:(int)lines
+{
+    c.chat_scroll += lines;
+    if (c.chat_scroll > c.nchat - 20) c.chat_scroll = c.nchat - 20;
+    if (c.chat_scroll < 0) c.chat_scroll = 0;
+}
+
+/* EntityPlayerSP.sendChatMessage: C01, at most 100 characters */
+- (void)chat:(const char *)text
+{
+    unsigned char storage[440];
+    McPacket p;
+    size_t n = 0;
+    int chars = 0;
+
+    while (text[n] != '\0' && n < 400U) { if (((uint8_t)text[n] & 0xC0U) != 0x80U && ++chars > 100) break; n++; }
+    mc_packet_init(&p, storage, sizeof(storage));
+    c.chat_scroll = 0;
+    if (session == NULL) { char line[440]; snprintf(line, sizeof(line), "<%s> %.*s", c.user, (int)n, text); r1c_print(&c, line); }
+    else if (n > 0U && mc_packet_string_n(&p, text, n)) v188_send(session, 0x01, p.data, p.length);
+}
+
+@end
+
+static void v188_on_packet(void *userdata, McState state, int32_t id, const unsigned char *payload, size_t size)
+{
+    if (state == MC_STATE_PLAY) [(__bridge High188 *)userdata packet:id payload:payload size:size];
+}
+
+@implementation HighEngine (Start188)
+
+/* --version 1.8.8: the connection, or the offline scene, of the other version */
+- (BOOL)start188
+{
+    High188 *game = [[High188 alloc] init];
+
+    if (opt.premium) {
+        snprintf(connectError, sizeof(connectError), "Premium sign-in is not available with 1.8.8 yet");
+        fprintf(stderr, "render: %s\n", connectError);
+        return NO;
+    }
+    if (![game setup:self] || !(opt.scene != NULL ? [game openScene] : [game connect])) {
+        if (connectError[0] != '\0') fprintf(stderr, "render: %s\n", connectError);
+        [game stop];
+        return NO;
+    }
+    v188 = game;
+    return YES;
+}
+
+@end
+
+/* ===== HIGH 188 ENGINE END ===== */
 
 static void engine_on_packet(void *userdata, McState state, int32_t id,
     const unsigned char *payload, size_t size)
@@ -34097,13 +48270,7 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 
 - (void)flagsChanged:(NSEvent *)e
 {
-    HighEngine *en = self.engine;
-    NSEventModifierFlags f = e.modifierFlags;
-
-    en->keys[56] = (f & NSEventModifierFlagShift) != 0;
-    en->keys[60] = NO;
-    en->keys[59] = (f & NSEventModifierFlagControl) != 0;
-    en->keys[62] = NO;
+    [self.engine syncModifiers:e.modifierFlags];
 }
 
 - (void)track:(NSEvent *)e
@@ -34167,6 +48334,12 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
     [en syncMouseButtons];
 }
 
+/* the middle button picks the block: 1.8.8 only */
+- (void)otherMouseDown:(NSEvent *)e
+{
+    if (e.buttonNumber == 2 && self.engine->captured) [self.engine->v188 pick];
+}
+
 - (void)mouseUp:(NSEvent *)e
 {
     self.engine->mouseLeft = NO;
@@ -34212,16 +48385,22 @@ static void engine_on_packet(void *userdata, McState state, int32_t id,
 static void usage(const char *prog)
 {
     fprintf(stderr,
-        "usage: %s --connect HOST:PORT [--name NAME] [--assets DIR] [--distance CHUNKS] [--stats]\n"
+        "usage: %s [--connect HOST:PORT] [--name NAME] [--premium] [--assets DIR] [--distance CHUNKS] [--stats]\n"
         "       %s --connect HOST:PORT --audit REPORT.txt [--distance CHUNKS]  (block audit of the world)\n"
         "       %s --connect HOST:PORT --screenshot OUT.png [--frames N] [--size WxH]\n"
         "          [--yaw DEG] [--pitch DEG] [--hold wasdjkclr]  (dev: keys held for the run)\n"
+        "          [--sign \"a|b|c|d\"]  (dev, 1.8.8 without a window: the lines of a placed sign)\n"
         "          [--perspective 0|1|2]  (0 first person, 1 third person back, 2 third person front)\n"
         "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
         "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
         "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
+        "       --version 1.8.8 plays as a 1.8.8 client (default 26.3). [--assets188 DIR] the 1.8.8 assets (./assets188),\n"
+        "          [--jar188 PATH] the 1.8.8 client jar for what they lack: GUI, sky, armour, language (default $MC188_JAR\n"
+        "          or the one of the launcher). [--scene WORDS] shows an offline scene, e.g. --scene blocks,rain;\n"
+        "          with the word walk the keys move the player\n"
         "       --open chat|pause|tab [--chat-text TEXT] [--chat-enter] [--send TEXT]...  (dev: start with a screen, send chat)\n"
-        "Connects to a 26.3 server in offline mode. Click the window to capture the mouse,\n"
+        "Use Premium in the server list to sign in with Microsoft, or --premium to reuse a saved profile.\n"
+        "Without Premium, --name chooses the offline name. Click the window to capture the mouse,\n"
         "Esc opens the pause menu, T or / the chat, Tab (held) the player list. WASD move, Space jump, Shift sneak, Ctrl sprint, left/right click\n"
         "attack/use. Assets: --assets DIR, ./assets or $MC_ASSETS.\n", prog, prog, prog);
 }
@@ -34252,6 +48431,14 @@ int main(int argc, char **argv)
             opt.port = 25565;
             if (colon != NULL) { *colon = '\0'; opt.port = atoi(colon + 1); }
         } else if (strcmp(a, "--name") == 0 && more) opt.name = argv[++i];
+        else if (strcmp(a, "--premium") == 0) opt.premium = 1;
+        else if (strcmp(a, "--version") == 0 && more) {
+            a = argv[++i];
+            if (strcmp(a, "1.8.8") != 0 && strcmp(a, "26.3") != 0) { fprintf(stderr, "render: --version is 26.3 or 1.8.8\n"); return 2; }
+            opt.v188 = strcmp(a, "1.8.8") == 0;
+        } else if (strcmp(a, "--assets188") == 0 && more) opt.assets188 = argv[++i];
+        else if (strcmp(a, "--jar188") == 0 && more) opt.jar188 = argv[++i];
+        else if (strcmp(a, "--scene") == 0 && more) { opt.scene = argv[++i]; opt.v188 = 1; }
         else if (strcmp(a, "--assets") == 0 && more) opt.assets = argv[++i];
         else if (strcmp(a, "--screenshot") == 0 && more) opt.screenshot = argv[++i];
         else if (strcmp(a, "--audit") == 0 && more) opt.audit = argv[++i];
@@ -34289,6 +48476,7 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--wait") == 0 && more) opt.wait = (float)atof(argv[++i]);
         else if (strcmp(a, "--inventory") == 0) opt.inventory = 1;
         else if (strcmp(a, "--hotbar") == 0 && more) opt.hotbar = atoi(argv[++i]);
+        else if (strcmp(a, "--sign") == 0 && more) opt.sign = argv[++i];
         else if (strcmp(a, "--hurt") == 0 && more) opt.hurt = atoi(argv[++i]);
         else if (strcmp(a, "--hurt-dir") == 0 && more) opt.hurt_dir = (float)atof(argv[++i]);
         else if (strcmp(a, "--death") == 0 && more) opt.death = atoi(argv[++i]);
@@ -34303,7 +48491,8 @@ int main(int argc, char **argv)
     }
     g_argc = argc;
     g_argv = argv;
-    if (opt.host == NULL && (opt.audit != NULL || (opt.screenshot != NULL && opt.screen_dev == NULL))) {
+    if (opt.v188 && opt.audit != NULL) { fprintf(stderr, "render: --audit is for 26.3\n"); return 2; }
+    if (opt.host == NULL && opt.scene == NULL && (opt.audit != NULL || (opt.screenshot != NULL && opt.screen_dev == NULL))) {
         usage(argv[0]);
         return 2;
     }
@@ -34327,6 +48516,8 @@ int main(int argc, char **argv)
         if (opt.screen_dev != NULL) {
             [engine hmShow:HM_SC_SERVERS];
             [engine hmDevScreen:opt.screen_dev];
+        } else if (opt.scene != NULL) {
+            if (![engine start188]) { [engine shutdown]; return 1; }
         } else if (opt.host == NULL) {
             [engine hmShow:HM_SC_SERVERS];
         } else if (opt.screenshot == NULL && opt.audit == NULL && opt.record == NULL) {
@@ -34370,34 +48561,19 @@ int main(int argc, char **argv)
             view.clearDepth = 0.0;
             view.clearColor = MTLClearColorMake(0.753, 0.847, 1.0, 1.0);
             view.delegate = engine;
-            view.preferredFramesPerSecond = 120;
-            if (!opt.vsync) {
-                /* no frame cap: the display link stops at the refresh rate, so draw from a 0.5 ms
-                 * timer with the layer's display sync off. Windowed the compositor still paces the
-                 * layer at the refresh rate (120); native full screen (green button, Ctrl+Cmd+F or
-                 * --fullscreen) runs free (400+ fps measured) */
-                static dispatch_source_t drawTimer;
-
-                ((CAMetalLayer *)view.layer).displaySyncEnabled = NO;
-                view.paused = YES;
-                view.enableSetNeedsDisplay = NO;
-                drawTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                    dispatch_get_main_queue());
-                dispatch_source_set_timer(drawTimer, DISPATCH_TIME_NOW, 500 * NSEC_PER_USEC, 0);
-                dispatch_source_set_event_handler(drawTimer, ^{ [view draw]; });
-                dispatch_resume(drawTimer);
-            }
             engine->view = view;
             engine->window = [[NSWindow alloc] initWithContentRect:frame
                 styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                     NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                 backing:NSBackingStoreBuffered defer:NO];
-            engine->window.title = [NSString stringWithFormat:@"mcprotocol.c HIGH - %s:%d",
+            if (opt.host) engine->window.title = [NSString stringWithFormat:@"mcprotocol.c HIGH - %s:%d",
                 opt.host, opt.port];
+            else [engine hmProfile];
             engine->window.delegate = engine;
             engine->window.acceptsMouseMovedEvents = YES;
             engine->window.contentView = view;
             [engine->window center];
+            [engine configureDisplay];
             [engine->window makeKeyAndOrderFront:nil];
             if (opt.fullscreen) [engine->window toggleFullScreen:nil];
             [engine->window makeFirstResponder:view];
@@ -34426,7 +48602,7 @@ int main(int argc, char **argv)
              * (window hidden or occluded) */
             [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) {
                 (void)t;
-                if (now_seconds() - engine->lastFrameTime > 0.2 && engine->session != NULL) {
+                if (now_seconds() - engine->lastFrameTime > 0.2 && (engine->session != NULL || engine->v188 != nil)) {
                     [engine pumpGame];
                 }
             }];

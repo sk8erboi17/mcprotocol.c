@@ -180,7 +180,9 @@ static void test_tile_mips(void)
     for (i = 0; i < 256; i++) { tile[i * 4] = 40; tile[i * 4 + 1] = 80; tile[i * 4 + 2] = 120; tile[i * 4 + 3] = 255; }
     hatlas_tile_mips(tile, o);
     check(m4[0] == 40 && m4[1] == 80 && m4[2] == 120, "a flat opaque tile keeps its colour to 1x1");
-    /* a cutout with a quarter of the texels: the alpha of the coarse levels is scaled so a quarter still passes */
+    check(m1[3] == 255 && m2[3] == 255 && m3[3] == 255 && m4[3] == 255,
+        "an opaque sprite survives the Metal alpha test at every level");
+    /* A cutout with 16 solid texels should keep one texel at 4x4. */
     memset(tile, 0, sizeof(tile));
     for (i = 0; i < 256; i++) {
         int x = i % 16, y = i / 16;
@@ -192,7 +194,7 @@ static void test_tile_mips(void)
     {
         int n = 0;
 
-        for (i = 0; i < 16; i++) if (m2[i * 4 + 3] >= 127) n++;
+        for (i = 0; i < 16; i++) if (m2[i * 4 + 3] >= 128) n++;
         check(n >= 1 && n <= 2, "4x4 level keeps about 1 texel (16/256*16) above the cutoff");
     }
 }
