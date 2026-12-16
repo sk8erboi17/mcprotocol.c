@@ -43,7 +43,7 @@ public final class GL11 {
     private static final float[][] light = new float[2][];
     private static final float[] overlay = new float[4];
     private static float lightU, lightV;
-    private static int src = 1, dst = 0, depthFunc = 515, textures = 100, nextList = 1;
+    private static int shade = 7425, src = 1, dst = 0, depthFunc = 515, textures = 100, nextList = 1;
     private static boolean depthMask = true, colorMask = true;
     private static final Map<Integer, List<Prim>> lists = new HashMap<Integer, List<Prim>>();
     private static List<Prim> recording;
@@ -125,7 +125,7 @@ public final class GL11 {
     }
     public static void glLightModel(int name, FloatBuffer v) { }
     public static void glColorMaterial(int a, int b) { }
-    public static void glShadeModel(int m) { }
+    public static void glShadeModel(int m) { shade = m; }
     public static void glColor4f(float r, float g, float b, float a) { color[0] = r; color[1] = g; color[2] = b; color[3] = a; }
     public static void glNormal3f(float x, float y, float z) { normal[0] = x; normal[1] = y; normal[2] = z; }
     public static void glEnable(int cap) { if (cap == 3553) tex2d[unit] = true; else on[cap] = true; }
@@ -222,7 +222,7 @@ public final class GL11 {
     private static void draw(Prim p) {
         if (listener == null) return;
         if (p.mode == 7) for (int i = 0; i + 3 < p.pos.length; i += 4) quad(p, i, i + 1, i + 2, i + 3);
-        else if (p.mode == 5 && p.pos.length == 4) quad(p, 0, 1, 3, 2);
+        else if (p.mode == 5 && p.pos.length % 2 == 0) for (int i = 0; i + 3 < p.pos.length; i += 2) quad(p, i, i + 1, i + 3, i + 2);
     }
 
     private static void quad(Prim p, int a, int b, int c, int d) {
@@ -262,6 +262,7 @@ public final class GL11 {
             q.color[i] = col;
             q.light[i] = q.lights ? p.light[k] : new float[] {lightU, lightV};
         }
+        if (shade == 7424) for (int i = 0; i < 3; i++) q.color[i] = q.color[3];      /* GL_FLAT: the last corner's */
         listener.quad(q);
     }
 

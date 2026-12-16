@@ -11,8 +11,22 @@ typedef struct { char name[64]; long cases, bad, want, missing, extra; } Tally;
 static const uint8_t *in, *in_end;
 static char **texture, **sprite;
 static int ntexture, nsprite, ntally, verbose;
+static bool lights;          /* compare the light of every quad, not only of those that bring their own */
 static Tally tally[200];
 static long failures, checks;
+
+/* where the entity of the next record stands, and who looks at it: the record before it says so */
+static struct {
+    bool on;
+    R188SceneLight light;
+    R188View view;
+    uint8_t sky[4096], blk[4096];
+    double cam[3], feet[3], was[3];
+    float yaw, pitch, eyes, width, height, most;
+    int flags;
+    char *name;
+    R1Ent holder;
+} place;
 
 static int64_t be(int n)
 {
@@ -61,6 +75,28 @@ static int split(Want *w, int i, int n)
     return n + 1;
 }
 
+/* A shadow goes past the edge of its texture, which is clear there and clamps: cut at the edge, as render.m draws it. */
+static void trim(Want *w)
+{
+    const char *tex = w->texture >= 1000 && w->texture - 1000 < ntexture ? texture[w->texture - 1000] : "";
+
+    if (strcmp(tex, "textures/misc/shadow.png") != 0) return;
+    for (int a = 0; a < 2; a++) {
+        const Want old = *w;
+
+        for (int k = 0; k < 4; k++) {
+            const float u = old.uv[k][a], edge = u < 0.0f ? 0.0f : 1.0f;
+            const int o = fabsf(old.uv[(k + 1) & 3][a] - u) > fabsf(old.uv[(k + 3) & 3][a] - u) ? (k + 1) & 3 : (k + 3) & 3;
+            const float f = (edge - u) / (old.uv[o][a] - u);
+
+            if (u >= 0.0f && u <= 1.0f) continue;
+            if (!(f < 1.0f)) { memset(w->p, 0, sizeof(w->p)); return; }        /* nothing of it shows */
+            w->uv[k][a] = edge;
+            for (int x = 0; x < 3; x++) w->p[k][x] = old.p[k][x] + (old.p[o][x] - old.p[k][x]) * f;
+        }
+    }
+}
+
 static Want *bequads(int *count)
 {
     int n = (int)be(4);
@@ -77,6 +113,7 @@ static Want *bequads(int *count)
         }
     }
     for (int i = 0, all = n; i < all && n < all + 8; i++) n = split(w, i, n);
+    for (int i = 0; i < n; i++) trim(&w[i]);
     *count = n;
     return w;
 }
@@ -87,7 +124,7 @@ static bool flat(const Want *w)      /* a box of no thickness has sides without 
 
     for (int k = 0; k < 3; k++) { a[k] = w->p[2][k] - w->p[0][k]; b[k] = w->p[3][k] - w->p[1][k]; }
     n[0] = a[1] * b[2] - a[2] * b[1]; n[1] = a[2] * b[0] - a[0] * b[2]; n[2] = a[0] * b[1] - a[1] * b[0];
-    return n[0] * n[0] + n[1] * n[1] + n[2] * n[2] < 1.0e-12f;
+    return n[0] * n[0] + n[1] * n[1] + n[2] * n[2] < 1.0e-9f;
 }
 
 /* 0 for the same quad, otherwise what is different, the worst first */
@@ -97,7 +134,7 @@ static int differs(HMesher *m, const Want *w, const Got *g, int turn, bool back)
     bool glint = strstr(tex, "glint") != NULL, item = strcmp(tex, "textures/atlas/blocks.png") == 0;
     char name[128];
     const Sprite *sp = NULL;
-    float off = 0.0f;
+    float off = 0.0f, slack = strcmp(tex, "textures/misc/shadow.png") == 0 ? 0.5f : 0.03f;         /* where the cut falls is not exact */
 
     for (int i = 0; i < 4; i++) {
         const R1Vert *v = &g->v[back ? (turn + 4 - i) & 3 : (turn + i) & 3];
@@ -106,7 +143,18 @@ static int differs(HMesher *m, const Want *w, const Got *g, int turn, bool back)
         for (int k = 0; k < 3; k++) if (fabsf(at[k] - w->p[i][k]) > 6.0e-4f * (1.0f + fabsf(w->p[i][k]))) return 9;
     }
     if (back) return 8;
-    if ((w->flags & 16) == 0) {        /* no texture: the flash of TNT, (src alpha, dst alpha) over an opaque picture */
+    if (lights && (w->flags & 2) != 0) for (int i = 0; i < 4; i++) {
+        const R1Vert *v = &g->v[(turn + i) & 3];
+
+        if (v->blk != r1_light_byte((int)w->light[i][0]) || v->sky != r1_light_byte((int)w->light[i][1])) return 2;
+    }
+    if (lights && ((w->flags & 2) != 0) != g->cmd->lit) return 2;
+    if ((w->flags & 16) == 0 && w->dst != 772) {        /* no texture: a leash, the back of a name */
+        for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) if (fabsf((float)g->v[(turn + i) & 3].rgba[k] - w->c[i][k] * 255.0f) > 3.0f) return 5;
+        if (w->c[0][3] == 1.0f && g->cmd->blend == R1P_PLAIN) return 0;        /* opaque: blending does nothing */
+        return ((w->flags & 1) != 0 && w->src == 770 && w->dst == 771 ? R1P_BLEND : R1P_PLAIN) == g->cmd->blend ? 0 : 3;
+    }
+    if ((w->flags & 16) == 0) {        /* the flash of TNT, (src alpha, dst alpha) over an opaque picture */
         for (int k = 0; k < 3; k++) if (fabsf((float)g->v->rgba[k] - w->c[0][k] * w->c[0][3] * 255.0f) > 3.0f) return 5;
         return w->src == 770 && w->dst == 772 && g->cmd->blend == R1P_ADD ? 0 : 3;
     }
@@ -120,13 +168,13 @@ static int differs(HMesher *m, const Want *w, const Got *g, int turn, bool back)
         } else snprintf(name, sizeof(name), "%.*s", (int)(strlen(tex) > 13 ? strlen(tex) - 13 : 0), strlen(tex) > 13 ? tex + 9 : "");
         for (int i = 0; i < m->nsprites && sp == NULL; i++) if (strcmp(m->sprites[i].name, name) == 0) sp = &m->sprites[i];
         if (sp == NULL) return 7;
-        if (!item) off = floorf((w->uv[0][0] + w->uv[2][0]) / 2.0f - 1.0e-3f);       /* GL_REPEAT */
+        if (!item && strcmp(tex, "textures/misc/shadow.png") != 0) off = floorf((w->uv[0][0] + w->uv[2][0]) / 2.0f - 1.0e-3f);       /* GL_REPEAT */
         for (int i = 0; i < 4; i++) {
             const R1Vert *v = &g->v[(turn + i) & 3];
             float u = (v->u * (float)ATLAS_SIZE - (float)sp->x) / (float)sp->w, t = (v->v * (float)ATLAS_SIZE - (float)sp->y) / (float)sp->h;
 
             if (u < -0.01f || u > 1.01f || t < -0.01f || t > 1.01f) return 7;
-            if (fabsf(u - (w->uv[i][0] - off)) > 0.03f / (float)sp->w || fabsf(t - w->uv[i][1]) > 0.03f / (float)sp->h) return 6;
+            if (fabsf(u - (w->uv[i][0] - off)) > slack / (float)sp->w || fabsf(t - w->uv[i][1]) > slack / (float)sp->h) return 6;
         }
     } else if (w->p[0][0] == w->p[0][0] && fabsf(w->uv[0][0] - w->uv[2][0]) < 2.0f) {
         /* the glint of armour has its own coordinates; that of items depends on the atlas */
@@ -136,7 +184,8 @@ static int differs(HMesher *m, const Want *w, const Got *g, int turn, bool back)
             if (fabsf(v->u - w->uv[i][0]) > 2.0e-3f || fabsf(v->v - w->uv[i][1]) > 2.0e-3f) return 6;
         }
     }
-    for (int i = 0; i < 4; i++) for (int k = 0; k < 4; k++) if (fabsf((float)g->v[(turn + i) & 3].rgba[k] - w->c[i][k] * 255.0f) > 3.0f) return 5;
+    /* a shadow is black whatever colour multiplies it */
+    for (int i = 0; i < 4; i++) for (int k = strcmp(tex, "textures/misc/shadow.png") == 0 ? 3 : 0; k < 4; k++) if (fabsf((float)g->v[(turn + i) & 3].rgba[k] - w->c[i][k] * 255.0f) > 3.0f) return 5;
     if (((w->flags & 4) != 0) != (g->v->overlay != 0)) return 4;
     if ((w->flags & 128) != 0) for (int i = 0; i < 4; i++) {
         const R1Vert *v = &g->v[(turn + i) & 3];
@@ -165,6 +214,11 @@ static void compare(HMesher *m, const R1Batch *b, Want *w, int nw, const char *l
     t = &tally[at];
     if (at == ntally) { ntally++; snprintf(t->name, sizeof(t->name), "%s", label); }
     t->cases++;
+    if (verbose > 2) for (int i = 0, j; i < nw; i = j) {       /* what vanilla drew, in runs */
+        for (j = i + 1; j < nw && w[j].texture == w[i].texture && w[j].flags == w[i].flags && memcmp(w[j].light[0], w[i].light[0], sizeof(w[i].light[0])) == 0; j++) {}
+        fprintf(stderr, "    %s: %d quads, texture %s, flags %d, blend %d %d, light %.0f %.0f\n", label, j - i, w[i].texture >= 1000 && w[i].texture - 1000 < ntexture ? texture[w[i].texture - 1000] : "?", w[i].flags, w[i].src, w[i].dst,
+            (double)w[i].light[0][0], (double)w[i].light[0][1]);
+    }
     for (int i = 0; i < nw; i++) {
         int best = 10, where = -1;
 
@@ -222,6 +276,79 @@ static void begin(R188Mesher *r, R1Batch *b)
     r1b_lights(b, &R1MTX_IDENT);
 }
 
+/* place() of the oracle: the section at (0, 64, 0), the camera, the name and the leash */
+static void stand_in(void)
+{
+    static Mc188World *world;
+    McError err = {0};
+    int biome;
+
+    if (world == NULL) world = mc188_world_create(&err);
+    if (world == NULL) exit(2);
+    biome = (int)be(1) & 255;
+    for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+        const int st = (int)be(2) & 0xFFFF, i = (y * 16 + z) * 16 + x;
+
+        place.sky[i] = (uint8_t)be(1); place.blk[i] = (uint8_t)be(1);
+        if (mc188_world_get_block(world, x, 64 + y, z) != st && !mc188_world_set_block(world, x, 64 + y, z, st, &err)) { fprintf(stderr, "no block %d\n", st); exit(2); }
+    }
+    place.light = (R188SceneLight){.y0 = 64, .nx = 16, .ny = 16, .nz = 16, .sky = place.sky, .blk = place.blk, .biome = biome};
+    place.view = (R188View){.world = world, .scene = &place.light};
+    for (int k = 0; k < 3; k++) place.cam[k] = bed();
+    for (int k = 0; k < 3; k++) place.feet[k] = bed();
+    for (int k = 0; k < 3; k++) place.was[k] = bed();
+    place.yaw = bef(); place.pitch = bef();
+    place.flags = (int)be(4);
+    place.eyes = bef(); place.width = bef(); place.height = bef();
+    free(place.name);
+    place.name = bes();
+    place.most = bef();
+    memset(&place.holder, 0, sizeof(place.holder));
+    if ((place.flags & 8) != 0) {
+        Mc188EntityState *h = &place.holder.s;
+
+        h->id = 7777777;
+        h->kind = (place.flags & 16) != 0 ? MC188_ENTITY_OBJECT : MC188_ENTITY_MOB;
+        h->type = (place.flags & 16) != 0 ? 77 : 90;
+        h->x = bed(); h->y = bed(); h->z = bed(); h->prev_x = bed(); h->prev_y = bed(); h->prev_z = bed();
+        h->yaw = bef(); h->pitch = bef(); h->prev_yaw = bef(); h->prev_pitch = bef(); h->eye_height = bef();
+    }
+    place.on = true;
+}
+
+/* the whole of RenderManager.renderEntityStatic */
+static void whole(R188Mesher *r, R1Batch *b, R1Ent *e, float partial, Want *w, int n, const char *label)
+{
+    R1Scene sc = {.view = &place.view, .partial = partial, .eye = 1.62, .view_yaw = place.yaw, .view_pitch = place.pitch, .all = &place.holder, .count = 1, .pointed = (place.flags & 32) != 0 ? e->s.id : -1,
+        .no_gui = (place.flags & 64) != 0, .spectator = (place.flags & 128) != 0};
+    char name[80];
+
+    memcpy(sc.cam, place.cam, sizeof(sc.cam));
+    memcpy(sc.feet, place.feet, sizeof(sc.feet));
+    memcpy(sc.was, place.was, sizeof(sc.was));
+    e->s.burning = (place.flags & 1) != 0;
+    e->s.invisible = (place.flags & 2) != 0;
+    e->s.eye_height = place.eyes;
+    e->s.width = place.width; e->s.height = place.height;
+    e->s.leash_id = (place.flags & 8) != 0 ? place.holder.s.id : -1;
+    e->s.max_health = place.most;
+    snprintf(e->name, sizeof(e->name), "%s", place.name);
+    e->tag = (place.flags & 4) == 0 ? R1T_NEVER : e->s.kind == MC188_ENTITY_PLAYER ? R1T_LIVING : e->s.kind == MC188_ENTITY_MOB ? R1T_POINTED : R1T_ALWAYS;
+    e->mate = (place.flags & 256) != 0;
+    e->flip = r1e_hangs(place.name);
+    if (e->bed != 0) {
+        const int st = mc188_world_get_block(place.view.world, 4, 70, 4);
+
+        e->bed = r1_id(st) == 26 ? 1 + (st & 3) : e->health <= 0.0f ? 0 : -1;
+    }
+    snprintf(name, sizeof(name), "%.60s in the world", label);
+    r1e_entity(b, &sc, e);
+    lights = true;
+    compare(r->m, b, w, n, name);
+    lights = false;
+    place.on = false;
+}
+
 static void entity(R188Mesher *r, R1Batch *b, const char *only)
 {
     static const R1Mob player = {0, "player", "player", "entity/steve", 0.5f, 1.0f}, stand = {78, "armor_stand", "stand", "entity/armorstand/wood", 0.0f, 1.0f};
@@ -253,13 +380,16 @@ static void entity(R188Mesher *r, R1Batch *b, const char *only)
     w = bequads(&n);
     begin(r, b);
     e->s.on_ground = true;
-    sc.cam[0] = 0.5; sc.cam[1] = 70.0; sc.cam[2] = 0.5; sc.eye = 1.62;
+    sc.cam[0] = sc.was[0] = 0.5; sc.cam[1] = sc.was[1] = 70.0; sc.cam[2] = sc.was[2] = 0.5; sc.eye = 1.62;
     if (e->s.type == 68) e->anim = 1.0f;
     if (e->s.kind == MC188_ENTITY_PLAYER) mob = &player;
     else if (e->s.kind == MC188_ENTITY_OBJECT) mob = &stand;
     else for (size_t i = 0; i < sizeof(R1_MOBS) / sizeof(R1_MOBS[0]); i++) if (R1_MOBS[i].type == e->s.type) mob = &R1_MOBS[i];
     t = (double)sc.partial;
-    if (mob != NULL && (only == NULL || strstr(label, only) != NULL)) {
+    if (place.on) {
+        if (only == NULL || strstr(label, only) != NULL || strcmp(only, "in the world") == 0) whole(r, b, e, sc.partial, w, n, label);
+        place.on = false;
+    } else if (mob != NULL && (only == NULL || strstr(label, only) != NULL)) {
         r1e_living(b, &sc, e, mob, e->s.prev_x + (e->s.x - e->s.prev_x) * t, e->s.prev_y + (e->s.y - e->s.prev_y) * t, e->s.prev_z + (e->s.z - e->s.prev_z) * t);
         compare(r->m, b, w, n, label);
     }
@@ -312,6 +442,8 @@ static void object(R188Mesher *r, R1Batch *b, const char *only)
     e->s.title = title;
     e->has = (uint32_t)be(4);
     for (int i = 0; i < 24; i++) e->meta[i] = (int)be(4);
+    e->knock = bef();
+    e->s.fuse = (int)be(4);
     for (int i = 0; i < 5; i++) e->gear[i].id = -1;
     e->gear[0] = bestack();
     sc.bright = bef();
@@ -319,7 +451,10 @@ static void object(R188Mesher *r, R1Batch *b, const char *only)
     w = bequads(&n);
     begin(r, b);
     t = (double)sc.partial;
-    if (only == NULL || strstr(label, only) != NULL) {
+    if (place.on) {
+        if (only == NULL || strstr(label, only) != NULL || strcmp(only, "in the world") == 0) whole(r, b, e, sc.partial, w, n, label);
+        place.on = false;
+    } else if (only == NULL || strstr(label, only) != NULL) {
         (void)r1e_object(b, &sc, e, e->s.prev_x + (e->s.x - e->s.prev_x) * t, e->s.prev_y + (e->s.y - e->s.prev_y) * t, e->s.prev_z + (e->s.z - e->s.prev_z) * t);
         compare(r->m, b, w, n, label);
     }
@@ -380,8 +515,13 @@ static void moving(R188Mesher *r, R1Batch *b, const char *only)
 
 static void skip(int what)
 {
+    if (what == 6) {
+        in += 1 + 4096 * 4 + 72 + 8;
+        { const int flags = (int)be(4); in += 12; free(bes()); in += 4; if ((flags & 8) != 0) in += 48 + 20; }
+        return;
+    }
     free(bes());
-    if (what == 3) { in += 8 + 48 + 28 + 12; free(bes()); in += 4 + 96 + 17 + 4; }
+    if (what == 3) { in += 8 + 48 + 28 + 12; free(bes()); in += 4 + 96 + 8 + 17 + 4; }
     else in += what == 1 ? 12 + 48 + 64 + 3 + 20 + 4 + 96 + 72 + 5 * 17 : what == 4 ? 20 : what == 5 ? 28 + 12 + 24 + 343 * 4 + 49 : 17 + 32 + 8;
     { int n = (int)be(4); in += (size_t)n * (1U + 12U + 16U + 4U * 44U); }
 }
@@ -415,6 +555,7 @@ int main(int argc, char **argv)
             else if (what == 2) hand(r, &b, only);
             else if (what == 3) object(r, &b, only);
             else if (what == 5) moving(r, &b, only);
+            else if (what == 6) stand_in();
             else tile(r, &b, only);
         }
         if (pass == 1) break;

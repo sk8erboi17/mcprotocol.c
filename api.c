@@ -132581,6 +132581,9 @@ static float mc47_eye_height(const Mc47Entity *e)
     case MC47_E_HORSE: return h;
     case MC47_E_SHEEP: return 0.95F * h;
     case MC47_E_WOLF: return h * 0.8F;
+    case MC47_E_ARROW:
+    case MC47_E_TNT: return 0.0F;
+    case MC47_E_LEASH_KNOT: return -0.0625F;
     default: return h * 0.85F;
     }
 }
@@ -133929,7 +133932,8 @@ static void mc47_boat_tick(Mc188World *w, Mc47Ent *n)
     }
 }
 
-/* EntityMinecart.onUpdate on the client, with EntityMinecartFurnace's */
+/* EntityMinecart.onUpdate on the client, with EntityMinecartFurnace's and
+ * EntityMinecartTNT's */
 static void mc47_minecart_tick(Mc47Ent *n)
 {
     Mc47Entity *e = &n->e;
@@ -133943,6 +133947,7 @@ static void mc47_minecart_tick(Mc47Ent *n)
         mc47_set_rotation(e, e->yaw, e->pitch);
     }
     if (n->data == 2) n->watch[16].value.integer &= ~1; /* setMinecartPowered */
+    if (n->data == 3 && n->fuse > 0) n->fuse--;
 }
 
 static int32_t mc47_block_of_entity(const Mc188World *w, const Mc47Entity *e)
@@ -134953,6 +134958,7 @@ static Mc47Ent *mc47_ent_alloc(Mc188World *w, const Mc47Type *type, int32_t id, 
     n->speed = (double)0.1F;
     n->next_step = 1;
     n->leash_id = -1;
+    n->fuse = -1;
     n->hang_side = -1;
     n->tile_x = n->tile_y = n->tile_z = -1;
     n->in_tile = -1;
@@ -135397,6 +135403,7 @@ static void mc47_other_player_dies(Mc188World *w, Mc47Ent *n)
 /* handleStatusUpdate of the class, as far as the state shows it */
 static void mc47_status(Mc188World *w, Mc47Ent *n, int8_t status)
 {
+    if (n->e.type == MC47_E_MINECART && n->data == 3 && status == 10) n->fuse = 80; /* ignite */
     if (!mc47_is(n, MC47_T_LIVING)) return;
     if (status == 9 && n->e.type == MC47_E_PLAYER) {
         mc47_finish_use(w, n);
@@ -136330,6 +136337,7 @@ static void mc47_entity_state(const Mc188World *w, const Mc47Ent *n, Mc188Entity
     }
     state->width = e->width;
     state->height = e->height;
+    state->eye_height = mc47_eye_height(e);
     state->on_ground = e->on_ground;
     /* Entity.isBurning; the blaze and the wither skull have their own. */
     if (e->type == MC47_E_BLAZE) state->burning = (mc47_watch_int(n, 16) & 1) != 0;
@@ -136343,6 +136351,7 @@ static void mc47_entity_state(const Mc188World *w, const Mc47Ent *n, Mc188Entity
     state->vehicle_id = e->riding == NULL ? -1 : mc47_entity_id(e->riding);
     state->rider_id = e->rider == NULL ? -1 : mc47_entity_id(e->rider);
     state->leash_id = n->leash_id;
+    state->fuse = n->fuse;
     state->is_dead = n->dead;
     (void)w;
 }

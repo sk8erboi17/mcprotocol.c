@@ -204,14 +204,19 @@ public class FrameOracle188 {
     static int bed;
 
     static void entity(String label, int kind, int type, EntityLivingBase e, boolean slim, int use) throws Exception {
-        double[] p = {f(-6, 6), f(-2, 2), f(-6, 6)}, q = {p[0] + f(-0.4F, 0.4F), p[1] + f(-0.4F, 0.4F), p[2] + f(-0.4F, 0.4F)};
+        double[] p = {f(-6, 6), f(-2, 2), f(-6, 6)}, q;
         float t = f(0, 1);
         int has = 0;
+
+        if (inWorld) p = new double[] {f(4, 12), f(66, 74), f(4, 12)};
+        q = new double[] {p[0] + f(-0.4F, 0.4F), p[1] + f(-0.4F, 0.4F), p[2] + f(-0.4F, 0.4F)};
+        if (inWorld && e.ticksExisted == 0) q = p.clone();
         int[] meta = new int[24];
         Render<?> r = mc.getRenderManager().getEntityRenderObject(e);
 
-        e.posX = p[0]; e.posY = p[1]; e.posZ = p[2];
+        e.setPosition(p[0], p[1], p[2]);
         e.lastTickPosX = e.prevPosX = q[0]; e.lastTickPosY = e.prevPosY = q[1]; e.lastTickPosZ = e.prevPosZ = q[2];
+        if (inWorld) place(e);
         out.writeInt(1);
         out.writeUTF(label);
         out.writeInt(e.getEntityId());
@@ -245,11 +250,9 @@ public class FrameOracle188 {
             out.writeFloat(a == null ? 0 : a.getZ());
         }
         for (int i = 0; i < 5; i++) stack(e.getEquipmentInSlot(i));
-        GL11.reset();
-        net.minecraft.client.renderer.GlStateManager.color(1, 1, 1, 1);
-        RenderHelper.enableStandardItemLighting();
-        quads.clear();
-        ((Render<Entity>) (Render) r).doRender(e, q[0] + (p[0] - q[0]) * t, q[1] + (p[1] - q[1]) * t, q[2] + (p[2] - q[2]) * t, e.prevRotationYaw + (e.rotationYaw - e.prevRotationYaw) * t, t);
+        start();
+        if (inWorld) mc.getRenderManager().renderEntityStatic(e, t, false);
+        else ((Render<Entity>) (Render) r).doRender(e, q[0] + (p[0] - q[0]) * t, q[1] + (p[1] - q[1]) * t, q[2] + (p[2] - q[2]) * t, e.prevRotationYaw + (e.rotationYaw - e.prevRotationYaw) * t, t);
         flush();
     }
 
@@ -287,6 +290,9 @@ public class FrameOracle188 {
 
         if (type == 71 || type == -2 || type == 77) q = p.clone();
         e.lastTickPosX = e.prevPosX = q[0]; e.lastTickPosY = e.prevPosY = q[1]; e.lastTickPosZ = e.prevPosZ = q[2];
+        if (inWorld && e.ticksExisted == 0) q = p.clone();
+        e.lastTickPosX = e.prevPosX = q[0]; e.lastTickPosY = e.prevPosY = q[1]; e.lastTickPosZ = e.prevPosZ = q[2];
+        if (inWorld) place(e);
         out.writeInt(3);
         out.writeUTF(label);
         out.writeInt(type);
@@ -306,15 +312,21 @@ public class FrameOracle188 {
         }
         out.writeInt(has);
         for (int m : meta) out.writeInt(m);
+        out.writeFloat(e instanceof net.minecraft.entity.item.EntityMinecart ? ((net.minecraft.entity.item.EntityMinecart) e).getDamage()
+            : e instanceof net.minecraft.entity.item.EntityBoat ? ((net.minecraft.entity.item.EntityBoat) e).getDamageTaken() : 0);
+        out.writeInt(e instanceof net.minecraft.entity.item.EntityTNTPrimed ? ((net.minecraft.entity.item.EntityTNTPrimed) e).fuse
+            : e instanceof net.minecraft.entity.item.EntityMinecartTNT ? ((net.minecraft.entity.item.EntityMinecartTNT) e).getFuseTicks() : -1);
         stack(held);
         out.writeFloat(e.getBrightness(t));
         start();
-        ((Render<Entity>) (Render) r).doRender(e, q[0] + (p[0] - q[0]) * t, q[1] + (p[1] - q[1]) * t, q[2] + (p[2] - q[2]) * t, e.prevRotationYaw + (e.rotationYaw - e.prevRotationYaw) * t, t);
+        if (inWorld) mc.getRenderManager().renderEntityStatic(e, t, false);
+        else ((Render<Entity>) (Render) r).doRender(e, q[0] + (p[0] - q[0]) * t, q[1] + (p[1] - q[1]) * t, q[2] + (p[2] - q[2]) * t, e.prevRotationYaw + (e.rotationYaw - e.prevRotationYaw) * t, t);
         flush();
     }
 
     static void start() {
         GL11.reset();
+        net.minecraft.client.renderer.GlStateManager.shadeModel(7424);              /* GL_FLAT: renderWorldPass, after the sections */
         net.minecraft.client.renderer.GlStateManager.color(1, 1, 1, 1);
         RenderHelper.enableStandardItemLighting();
         quads.clear();
@@ -330,6 +342,7 @@ public class FrameOracle188 {
         net.minecraft.client.multiplayer.WorldClient w = client.world;
         double x = f(-6, 6), y = f(-2, 2), z = f(-6, 6);
         Entity e;
+        if (inWorld) { x = f(4, 12); y = f(66, 74); z = f(4, 12); }
         ItemStack s = null;
         int data = 0, type, age = 0;
         String title = "";
@@ -345,7 +358,12 @@ public class FrameOracle188 {
             title = a.title;
             break;
         }
-        case 1: e = new net.minecraft.entity.item.EntityBoat(w); break;
+        case 1: {
+            net.minecraft.entity.item.EntityBoat boat = new net.minecraft.entity.item.EntityBoat(w);
+            if (chance(2)) { boat.setTimeSinceHit(rnd.nextInt(11)); boat.setDamageTaken(f(0, 60)); boat.setForwardDirection(chance(2) ? 1 : -1); }
+            e = boat;
+            break;
+        }
         case 2:
             e = new net.minecraft.entity.item.EntityItem(w, x, y, z, s = held());
             s.stackSize = 1 + rnd.nextInt(64);
@@ -353,7 +371,14 @@ public class FrameOracle188 {
             set(net.minecraft.entity.item.EntityItem.class, e, "age", age);
             ((net.minecraft.entity.item.EntityItem) e).hoverStart = e.getEntityId() % 63 / 10.0F;
             break;
-        case 10: e = net.minecraft.entity.item.EntityMinecart.func_180458_a(w, x, y, z, net.minecraft.entity.item.EntityMinecart.EnumMinecartType.byNetworkID(data = new int[] {0, 1, 2, 3, 5, 6}[rnd.nextInt(6)])); break;
+        case 10: e = net.minecraft.entity.item.EntityMinecart.func_180458_a(w, x, y, z, net.minecraft.entity.item.EntityMinecart.EnumMinecartType.byNetworkID(data = new int[] {0, 1, 2, 3, 5, 6}[rnd.nextInt(6)]));
+            {
+                net.minecraft.entity.item.EntityMinecart cart = (net.minecraft.entity.item.EntityMinecart) e;
+                if (chance(2)) { cart.setRollingAmplitude(rnd.nextInt(11)); cart.setDamage(f(0, 60)); cart.setRollingDirection(chance(2) ? 1 : -1); }
+                if (chance(3)) { cart.func_174899_a(block()); cart.setDisplayTileOffset(rnd.nextInt(17)); }
+                if (data == 3 && !chance(3)) set(net.minecraft.entity.item.EntityMinecartTNT.class, e, "minecartTNTFuse", chance(2) ? rnd.nextInt(12) : rnd.nextInt(81));
+            }
+            break;
         case 50: e = new net.minecraft.entity.item.EntityTNTPrimed(w, x, y, z, null); age = rnd.nextInt(80); ((net.minecraft.entity.item.EntityTNTPrimed) e).fuse = 80 - age; break;
         case 51: e = new net.minecraft.entity.item.EntityEnderCrystal(w); age = rnd.nextInt(500); ((net.minecraft.entity.item.EntityEnderCrystal) e).innerRotation = age; break;
         case 60: e = new net.minecraft.entity.projectile.EntityArrow(w); break;
@@ -533,6 +558,94 @@ public class FrameOracle188 {
         flush();
     }
 
+    static boolean inWorld;
+
+    /** What an entity stands in: the blocks and the light of a chunk section, a viewer, fire, a name, a leash. */
+    static void place(Entity e) throws Exception {
+        RenderManager manager = mc.getRenderManager();
+        net.minecraft.world.chunk.Chunk chunk = client.world.getChunkFromChunkCoords(0, 0);
+        net.minecraft.world.chunk.storage.ExtendedBlockStorage cells = new net.minecraft.world.chunk.storage.ExtendedBlockStorage(64, true);
+        int density = rnd.nextInt(6), floor = net.minecraft.util.MathHelper.floor_double(e.posY) - 1;
+        double[] cam = {e.posX + f(-8, 8), e.posY + f(-4, 4), e.posZ + f(-8, 8)}, me = {cam[0] + f(-0.5F, 0.5F), cam[1] + f(-0.5F, 0.5F), cam[2] + f(-0.5F, 0.5F)};
+        EntityLivingBase living = e instanceof EntityLivingBase ? (EntityLivingBase) e : null;
+        net.minecraft.entity.EntityLiving mob = e instanceof net.minecraft.entity.EntityLiving ? (net.minecraft.entity.EntityLiving) e : null;
+        Entity holder = null;
+        boolean tagged = living != null, named = chance(2), always = chance(2), pointed = chance(2), gui = !chance(8), spectator = chance(6);
+        int flags = e.getDataWatcher().getWatchableObjectByte(0) & ~33;
+
+        if (!(e instanceof net.minecraft.entity.EntityHanging)) e.setPosition(e.posX, e.posY, e.posZ);
+        if (chance(10)) cam = new double[] {cam[0] + f(-30, 30), cam[1], cam[2] + f(-30, 30)};
+        chunk.getBlockStorageArray()[4] = cells;
+        java.util.Arrays.fill(chunk.getBiomeArray(), (byte) pickBiome());
+        out.writeInt(6);
+        out.writeByte(chunk.getBiomeArray()[0]);
+        for (int y = 0; y < 16; y++) for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+            if (bed > 0 && x == 4 && y == 6 && z == 4) cells.set(x, y, z, (chance(4) ? net.minecraft.init.Blocks.air : net.minecraft.init.Blocks.bed).getStateFromMeta(8 | bed - 1));
+            else cells.set(x, y, z, y + 64 == floor && !chance(4) ? net.minecraft.init.Blocks.stone.getDefaultState() : rnd.nextInt(10) >= density ? net.minecraft.init.Blocks.air.getDefaultState() : around.get(rnd.nextInt(around.size())));
+            if (e instanceof net.minecraft.entity.item.EntityMinecart && chance(2) && Math.abs(x + 0.5 - e.posX) < 2 && Math.abs(z + 0.5 - e.posZ) < 2 && Math.abs(y + 64 - e.posY) < 2.5) {
+                net.minecraft.block.Block track = new net.minecraft.block.Block[] {net.minecraft.init.Blocks.rail, net.minecraft.init.Blocks.golden_rail, net.minecraft.init.Blocks.detector_rail,
+                    net.minecraft.init.Blocks.activator_rail}[rnd.nextInt(4)];
+                cells.set(x, y, z, track.getStateFromMeta(track == net.minecraft.init.Blocks.rail ? rnd.nextInt(10) : rnd.nextInt(6) | rnd.nextInt(2) << 3));
+            }
+            cells.setExtSkylightValue(x, y, z, chance(3) ? 0 : rnd.nextInt(16));
+            cells.setExtBlocklightValue(x, y, z, chance(3) ? 0 : rnd.nextInt(16));
+            out.writeShort(net.minecraft.block.Block.BLOCK_STATE_IDS.get(cells.get(x, y, z)));
+            out.writeByte(cells.getExtSkylightValue(x, y, z));
+            out.writeByte(cells.getExtBlocklightValue(x, y, z));
+        }
+        if (chance(3) && !(e instanceof net.minecraft.entity.EntityHanging)) flags |= 1;
+        if (living != null && chance(8)) flags |= 32;
+        watch(e.getDataWatcher(), 0, (byte) flags);
+        if (mob != null) {
+            if (named) e.setCustomNameTag(NAMES[rnd.nextInt(NAMES.length)]);
+            e.setAlwaysRenderNameTag(always);
+            tagged = named;
+            if (chance(2)) {
+                holder = chance(3) ? client.player : chance(2) ? new net.minecraft.entity.passive.EntityPig(client.world)
+                    : new net.minecraft.entity.EntityLeashKnot(client.world, new net.minecraft.util.BlockPos(e.posX + f(-5, 5), e.posY + f(-3, 3), e.posZ + f(-5, 5)));
+                if (!(holder instanceof net.minecraft.entity.EntityLeashKnot)) holder.setPosition(e.posX + f(-5, 5), e.posY + f(-3, 3), e.posZ + f(-5, 5));
+                holder.prevPosX = holder.posX + f(-0.4F, 0.4F); holder.prevPosY = holder.posY + f(-0.4F, 0.4F); holder.prevPosZ = holder.posZ + f(-0.4F, 0.4F);
+                holder.rotationYaw = f(-180, 180); holder.prevRotationYaw = holder.rotationYaw + f(-20, 20);
+                holder.rotationPitch = f(-90, 90); holder.prevRotationPitch = holder.rotationPitch + f(-20, 20);
+                if (holder == client.player) me = new double[] {holder.posX, holder.posY, holder.posZ};
+            }
+            mob.setLeashedToEntity(holder, false);
+        } else if (!(e instanceof net.minecraft.entity.player.EntityPlayer) && !(e instanceof net.minecraft.entity.EntityHanging)) {
+            if (named) e.setCustomNameTag(NAMES[rnd.nextInt(NAMES.length)]);
+            e.setAlwaysRenderNameTag(always);
+            tagged = always && (named || living != null);
+        }
+        mc.gameSettings.hideGUI = !gui;
+        manager.pointedEntity = pointed ? e : null;
+        set(net.minecraft.client.network.NetworkPlayerInfo.class, client.net.getPlayerInfo(client.player.getUniqueID()), "gameType",
+            spectator ? net.minecraft.world.WorldSettings.GameType.SPECTATOR : net.minecraft.world.WorldSettings.GameType.SURVIVAL);
+        client.player.posX = me[0]; client.player.posY = me[1]; client.player.posZ = me[2];
+        client.player.prevPosX = me[0] + f(-0.3F, 0.3F); client.player.prevPosY = me[1] + f(-0.3F, 0.3F); client.player.prevPosZ = me[2] + f(-0.3F, 0.3F);
+        manager.livingPlayer = client.player;
+        manager.setRenderPosition(cam[0], cam[1], cam[2]);
+        manager.viewerPosX = cam[0]; manager.viewerPosY = cam[1]; manager.viewerPosZ = cam[2];
+        manager.playerViewY = f(-180, 180);
+        manager.playerViewX = f(-90, 90);
+        for (double v : cam) out.writeDouble(v);
+        for (double v : me) out.writeDouble(v);
+        for (double v : new double[] {client.player.prevPosX, client.player.prevPosY, client.player.prevPosZ}) out.writeDouble(v);
+        out.writeFloat(manager.playerViewY);
+        out.writeFloat(manager.playerViewX);
+        out.writeInt((e.isBurning() ? 1 : 0) | (e.isInvisible() ? 2 : 0) | (tagged ? 4 : 0) | (holder != null ? 8 : 0) | (holder instanceof net.minecraft.entity.EntityHanging ? 16 : 0)
+            | (pointed ? 32 : 0) | (gui ? 0 : 64) | (spectator ? 128 : 0));
+        out.writeFloat(e.getEyeHeight());
+        out.writeFloat(e.width);
+        out.writeFloat(e.height);
+        out.writeUTF(living == null && !tagged ? "" : e.getDisplayName().getFormattedText());
+        out.writeFloat(living == null ? 0 : living.getMaxHealth());
+        if (holder != null) {
+            for (double v : new double[] {holder.posX, holder.posY, holder.posZ, holder.prevPosX, holder.prevPosY, holder.prevPosZ}) out.writeDouble(v);
+            for (float v : new float[] {holder.rotationYaw, holder.rotationPitch, holder.prevRotationYaw, holder.prevRotationPitch, holder.getEyeHeight()}) out.writeFloat(v);
+        }
+    }
+
+    static final String[] NAMES = {"Dinnerbone", "Bob", "\u00a7cRed \u00a7lbold", "x", "a longer name 123"};
+
     static int pickBiome() {
         int b = rnd.nextInt(40);
         return net.minecraft.world.biome.BiomeGenBase.getBiome(b) == null ? 1 : net.minecraft.world.biome.BiomeGenBase.getBiome(b).biomeID;
@@ -555,56 +668,8 @@ public class FrameOracle188 {
         pistons.setRendererDispatcher(d);
     }
 
-    public static void main(String[] args) throws Exception {
-        int cases = Integer.parseInt(args[4]);
-        ByteArrayOutputStream skipped = new ByteArrayOutputStream();
-        Field f;
-
-        root = new File(args[0]);
-        Oracle188.root = root;
-        jar = new ZipFile(args[1]);
-        rnd = new Random(Long.parseLong(args[3]));
-        client = new Client188();
-        mc = Minecraft.getMinecraft();
-        OpenGlHelper.defaultTexUnit = 33984;
-        OpenGlHelper.lightmapTexUnit = 33985;
-        OpenGlHelper.GL_TEXTURE2 = 33986;
-        GameSettings gs = mc.gameSettings;
-        gs.ambientOcclusion = 2;
-        gs.fancyGraphics = true;
-        gs.allowBlockAlternatives = true;
-        gs.hideGUI = true;
-        Textures textures = new Textures();
-        Oracle188.Atlas atlas = new Oracle188.Atlas();
-        ModelManager models = new ModelManager(atlas);
-        models.onResourceManagerReload(new Files());
-        set(Minecraft.class, mc, "renderEngine", textures);
-        set(Minecraft.class, mc, "textureMapBlocks", atlas);
-        set(Minecraft.class, mc, "mcResourceManager", new Files());
-        set(Minecraft.class, mc, "modelManager", models);
-        mc.fontRendererObj = new FontRenderer(gs, new ResourceLocation("textures/font/ascii.png"), textures, false);
-        RenderItem items = new RenderItem(textures, models);
-        items.getItemModelMesher().rebuildCache();
-        set(Minecraft.class, mc, "renderItem", items);
-        client.join(0.5, 70, 0.5);
-        renderers(textures, items);
-        ItemRenderer hand = new ItemRenderer(mc);
-        set(Minecraft.class, mc, "itemRenderer", hand);
-        set(Minecraft.class, mc, "blockRenderDispatcher", new net.minecraft.client.renderer.BlockRendererDispatcher(models.getBlockModelShapes(), gs));
-        new net.minecraft.client.resources.GrassColorReloadListener().onResourceManagerReload(new Files());
-        new net.minecraft.client.resources.FoliageColorReloadListener().onResourceManagerReload(new Files());
-        net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher.instance.renderEngine = textures;
-        org.lwjgl.Sys.time = 12345;
-        set(net.minecraft.client.network.NetworkPlayerInfo.class, client.net.getPlayerInfo(client.player.getUniqueID()), "playerTexturesLoaded", true);
-        set(Minecraft.class, mc, "renderViewEntity", client.player);
-        client.player.prevPosX = client.player.posX;
-        client.player.prevPosY = client.player.posY;
-        client.player.prevPosZ = client.player.posZ;
-        GL11.listener = new GL11.Listener() { public void quad(GL11.Quad q) { quads.add(q); } };
-
-        out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(args[2]), 1 << 20));
-        out.writeInt(0x46313838);
-        int[] mobs = {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 120};
+    /** Mobs, players and armour stands. */
+    static void living(Textures textures, RenderItem items, int[] mobs, int cases) throws Exception {
         for (int type : mobs) for (int i = 0; i < cases; i++) {
             EntityLivingBase e = (EntityLivingBase) EntityList.createEntityByID(type, client.world);
             e.setEntityId(1000 + rnd.nextInt(100000));
@@ -666,11 +731,70 @@ public class FrameOracle188 {
             a.setRightLegRotation(new Rotations(f(-90, 90), f(-90, 90), f(-90, 90)));
             entity("ArmorStand", 2, 78, a, false, 0);
         }
+    }
+
+    public static void main(String[] args) throws Exception {
+        int cases = Integer.parseInt(args[4]);
+        ByteArrayOutputStream skipped = new ByteArrayOutputStream();
+        Field f;
+
+        root = new File(args[0]);
+        Oracle188.root = root;
+        jar = new ZipFile(args[1]);
+        rnd = new Random(Long.parseLong(args[3]));
+        client = new Client188();
+        mc = Minecraft.getMinecraft();
+        OpenGlHelper.defaultTexUnit = 33984;
+        OpenGlHelper.lightmapTexUnit = 33985;
+        OpenGlHelper.GL_TEXTURE2 = 33986;
+        GameSettings gs = mc.gameSettings;
+        gs.ambientOcclusion = 2;
+        gs.fancyGraphics = true;
+        gs.allowBlockAlternatives = true;
+        gs.hideGUI = true;
+        gs.entityShadows = true;
+        Textures textures = new Textures();
+        Oracle188.Atlas atlas = new Oracle188.Atlas();
+        ModelManager models = new ModelManager(atlas);
+        models.onResourceManagerReload(new Files());
+        set(Minecraft.class, mc, "renderEngine", textures);
+        set(Minecraft.class, mc, "textureMapBlocks", atlas);
+        set(Minecraft.class, mc, "mcResourceManager", new Files());
+        set(Minecraft.class, mc, "modelManager", models);
+        mc.fontRendererObj = new FontRenderer(gs, new ResourceLocation("textures/font/ascii.png"), textures, false);
+        mc.fontRendererObj.onResourceManagerReload(mc.getResourceManager());
+        RenderItem items = new RenderItem(textures, models);
+        items.getItemModelMesher().rebuildCache();
+        set(Minecraft.class, mc, "renderItem", items);
+        client.join(0.5, 70, 0.5);
+        renderers(textures, items);
+        ItemRenderer hand = new ItemRenderer(mc);
+        set(Minecraft.class, mc, "itemRenderer", hand);
+        set(Minecraft.class, mc, "blockRenderDispatcher", new net.minecraft.client.renderer.BlockRendererDispatcher(models.getBlockModelShapes(), gs));
+        new net.minecraft.client.resources.GrassColorReloadListener().onResourceManagerReload(new Files());
+        new net.minecraft.client.resources.FoliageColorReloadListener().onResourceManagerReload(new Files());
+        net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher.instance.renderEngine = textures;
+        org.lwjgl.Sys.time = 12345;
+        set(net.minecraft.client.network.NetworkPlayerInfo.class, client.net.getPlayerInfo(client.player.getUniqueID()), "playerTexturesLoaded", true);
+        set(Minecraft.class, mc, "renderViewEntity", client.player);
+        client.player.prevPosX = client.player.posX;
+        client.player.prevPosY = client.player.posY;
+        client.player.prevPosZ = client.player.posZ;
+        GL11.listener = new GL11.Listener() { public void quad(GL11.Quad q) { quads.add(q); } };
+
+        out = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(args[2]), 1 << 20));
+        out.writeInt(0x46313838);
+        int[] mobs = {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 120};
+        living(textures, items, mobs, cases);
         for (int i = 0; i < cases * 16; i++) hand(hand);
         for (int i = 0; i < cases * 40; i++) objects();
         for (int i = 0; i < cases * 16; i++) tiles();
         pistons();
         for (int i = 0; i < cases * 40; i++) piston();
+        inWorld = true;
+        gs.hideGUI = false;
+        living(textures, items, mobs, (cases + 1) / 2);
+        for (int i = 0; i < cases * 20; i++) objects();
         out.writeInt(0);
         out.writeInt(atlas.order.size());
         for (Oracle188.Sprite sp : atlas.order) out.writeUTF(sp.getIconName());

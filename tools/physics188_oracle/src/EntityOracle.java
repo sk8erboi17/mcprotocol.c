@@ -29,6 +29,8 @@ import net.minecraft.entity.boss.EntityDragon;
 import net.minecraft.entity.effect.EntityLightningBolt;
 import net.minecraft.entity.item.EntityEnderCrystal;
 import net.minecraft.entity.item.EntityFireworkRocket;
+import net.minecraft.entity.item.EntityMinecartTNT;
+import net.minecraft.entity.item.EntityTNTPrimed;
 import net.minecraft.entity.passive.EntityHorse;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.init.Blocks;
@@ -1137,7 +1139,7 @@ public final class EntityOracle {
             l == null ? 0.0F : l.rotationYawHead, l == null ? 0.0F : l.prevRotationYawHead,
             l == null ? 0.0F : l.renderYawOffset, l == null ? 0.0F : l.prevRenderYawOffset,
             l == null ? 0.0F : l.limbSwing, l == null ? 0.0F : l.limbSwingAmount, l == null ? 0.0F : l.prevLimbSwingAmount,
-            l == null ? 0.0F : l.swingProgress, l == null ? 0.0F : l.prevSwingProgress, e.width, e.height};
+            l == null ? 0.0F : l.swingProgress, l == null ? 0.0F : l.prevSwingProgress, e.width, e.height, e.getEyeHeight()};
         for (float value : floats) {
             s.append(' ').append(bits(value));
         }
@@ -1145,7 +1147,9 @@ public final class EntityOracle {
             .append(' ').append(e instanceof EntityDragon ? ((EntityDragon) e).deathTicks : l == null ? 0 : l.deathTime)
             .append(' ').append(bits(l == null ? 0.0F : l.getMaxHealth()))
             .append(' ').append(e.ridingEntity == null ? -1 : e.ridingEntity.getEntityId())
-            .append(' ').append(e.riddenByEntity == null ? -1 : e.riddenByEntity.getEntityId());
+            .append(' ').append(e.riddenByEntity == null ? -1 : e.riddenByEntity.getEntityId())
+            .append(' ').append(e instanceof EntityTNTPrimed ? ((EntityTNTPrimed) e).fuse
+                : e instanceof EntityMinecartTNT ? ((EntityMinecartTNT) e).getFuseTicks() : -1);
         /* what aiming reads */
         boolean in = e.addedToChunk && from[0] != 5
             && inLists(e, client.world.getChunkFromChunkCoords(e.chunkCoordX, e.chunkCoordZ));

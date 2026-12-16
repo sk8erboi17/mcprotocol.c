@@ -33247,9 +33247,16 @@ static bool r188_scene_create(R188Scene *s, const char *name)
     s->world = mc188_world_create(&err);
     if (s->world == NULL) return false;
     for (int cz = -4; cz < 4; cz++) for (int cx = -4; cx < 4; cx++) (void)mc188_world_set_chunk_loaded(s->world, cx, cz, true, &err);
-    if (name == NULL || (strstr(name, "players") == NULL && strstr(name, "mobs") == NULL && strstr(name, "objects") == NULL && strstr(name, "pistons") == NULL)) r1_scene_blocks(s);
+    if (name == NULL || (strstr(name, "players") == NULL && strstr(name, "leash") == NULL && strstr(name, "mobs") == NULL && strstr(name, "objects") == NULL && strstr(name, "pistons") == NULL)) r1_scene_blocks(s);
     else r1_scene_lawn(s, strstr(name, "objects") != NULL);
     if (name != NULL && strstr(name, "pistons") != NULL) r1_scene_pistons(s);
+    /* tracks up a slope, for the carts of "leash" */
+    if (name != NULL && strstr(name, "leash") != NULL) for (int i = 0; i < 5; i++) {
+        const int y = 64 + (i > 1 ? i - 1 : 0);
+
+        for (int k = 64; k < y; k++) (void)mc188_world_set_block(s->world, 4 + i, k, 5, 4 << 4, &err);
+        (void)mc188_world_set_block(s->world, 4 + i, y, 5, 66 << 4 | (i > 0 && i < 4 ? 2 : 1), &err);
+    }
     r1_scene_light(s, -48, 48, -48, 96, 48, 96);
     return true;
 }
@@ -35076,6 +35083,10 @@ static void r1e_draw(R1Batch *b, const R1Pose *p, R1Young young)
 
 /* ---- entities ---- */
 
+/* canRenderName of the renderers: never, under the conditions of every living thing, of those only the one under the
+ * crosshair, and without any condition */
+enum { R1T_NEVER, R1T_LIVING, R1T_POINTED, R1T_ALWAYS };
+
 typedef struct {
     Mc188EntityState s;
     R1Stack gear[5];         /* held, boots, leggings, chestplate, helmet; gear[0] of a dropped item is the stack */
@@ -35086,11 +35097,15 @@ typedef struct {
     char name[300];          /* the name tag, formatted; empty for none */
     char skin[64], cape[64]; /* sprites of the skin and the cape */
     bool slim, local;        /* local: EntityPlayerSP */
-    bool tagged;             /* the name shows over it: a boss has one for its bar only */
-    int bed;                 /* 1 + BlockBed.FACING of the bed the player sleeps in, 0 out of bed */
+    uint8_t tag;             /* when the name shows over it, R1T_* */
+    char below[90];          /* the score under the name of a player, empty for none */
+    int bed;                 /* 1 + BlockBed.FACING of the bed the player sleeps in, 0 out of bed, -1 when it is gone */
+    bool flip;               /* Dinnerbone and Grumm hang upside down */
+    bool mate;               /* an invisible player that its team sees */
     float chase[2][3];       /* where the cape hangs: before and after the last tick */
     bool has_chase;
-    int age;                 /* ticks of EntityItem.age, the fuse of TNT */
+    int age;                 /* ticks of EntityItem.age */
+    float knock;             /* getDamage of a boat or a cart that was hit */
     float anim;              /* what the client would animate on its own: wing beat of the dragon, tentacles of the
                               * squid, spines of the guardian (1 out), where the side heads of the wither look */
     float tail;              /* the same for the tail of the guardian */
@@ -35516,6 +35531,12 @@ typedef struct {
     size_t count;
     int boxes;               /* entities drawn as a plain box this frame */
     float bright;            /* Entity.getBrightness of the entity being drawn */
+    int dimension;
+    const R1Ent *self;       /* the local player, for the leashes it holds */
+    double feet[3], was[3];  /* where the render view entity is, not interpolated, and one tick ago */
+    int pointed;             /* Minecraft.pointedEntity, -1 for none */
+    bool no_gui, spectator;
+    uint8_t own_sky, own_blk;        /* the light of the entity being drawn, without the glow of fire */
 } R1Scene;
 
 /* World.getCombinedLight at a block */
@@ -35606,7 +35627,7 @@ static R188Cache *r1_around(const R188View *v, int x, int y, int z)
     return &c;
 }
 
-typedef struct { R1Batch *b; double shift[3]; } R1Moving;
+typedef struct { R1Batch *b; double shift[3]; bool flat; } R1Moving;
 
 static void r1_moving_quad(void *ctx, const R188Quad *q, const double at[3], const uint32_t rgb[4], const int light[4])
 {
@@ -35622,11 +35643,11 @@ static void r1_moving_quad(void *ctx, const R188Quad *q, const double at[3], con
     r1b_face(b, (const float (*)[3])p, q->uv, NULL);
     for (size_t i = from; i < b->n; i++) {
         R1Vert *v = &b->v[i];
-        int n = (int)(i & 3U);
+        int n = k->flat ? 3 : (int)(i & 3U);        /* GL_FLAT: a quad has the colour of its last corner */
 
         for (int c = 0; c < 3; c++) v->rgba[c] = (uint8_t)(rgb[n] >> (16 - 8 * c));
-        v->sky = r1_light_byte(light[n] >> 16);
-        v->blk = r1_light_byte(light[n]);
+        v->sky = r1_light_byte(light[i & 3U] >> 16);
+        v->blk = r1_light_byte(light[i & 3U]);
     }
 }
 
@@ -35675,7 +35696,7 @@ static void r1_moving_block(R1Batch *b, R188Mesher *r, R188Cache *c, const Mc188
 static void r1_falling_block(R1Batch *b, R188Mesher *r, R188Cache *c, int state, const int at[3], double x, double y, double z)
 {
     const R188Baked *bk = r188_baked(r, r1_id(state), r1_index(state));
-    R1Moving m = {b, {(double)((float)-at[0] - 0.5f), (double)-at[1], (double)((float)-at[2] - 0.5f)}};
+    R1Moving m = {b, {(double)((float)-at[0] - 0.5f), (double)-at[1], (double)((float)-at[2] - 0.5f)}, true};
 
     if (r1_block(state)->render != 3 || c->st[RI(8, 8, 8)] == state || bk == NULL || bk->nalt == 0) return;
     r1b_push(b);
@@ -35712,8 +35733,10 @@ static void r1e_flash(R1Batch *b)
 static void r1e_label(R1Batch *b, const R1Scene *sc, const char *text, double x, double y, double z, bool sneak)
 {
     R1Cmd keep = b->st;
-    float w = (float)(r1t_width(text) / 2);
+    float w;
 
+    r1t_init(b->mesher);
+    w = (float)(r1t_width(text) / 2);
     r1b_push(b);
     r1m_translate(&b->m, x, y + 0.5, z);
     r1m_rotate(&b->m, -sc->view_yaw, 0, 1, 0);
@@ -35722,7 +35745,6 @@ static void r1e_label(R1Batch *b, const R1Scene *sc, const char *text, double x,
     if (sneak) r1m_translate(&b->m, 0.0, 9.374999, 0.0);
     b->st.blend = R1P_BLEND;
     b->st.depth = sneak ? R1Z_TEST : R1Z_NONE;
-    b->st.lit = false;
     b->st.cull = false;
     b->lighting = false;
     b->overlay = 0;
@@ -35735,18 +35757,16 @@ static void r1e_label(R1Batch *b, const R1Scene *sc, const char *text, double x,
 }
 
 /* Render.renderShadow */
-static void r1e_shadow(R1Batch *b, const R1Scene *sc, double x, double y, double z, float size, float opaque)
+static void r1e_shadow(R1Batch *b, const R1Scene *sc, double x, double y, double z, float size, float alpha)
 {
     R1Cmd keep = b->st;
-    double wx = x + sc->cam[0], wy = y + sc->cam[1], wz = z + sc->cam[2], dist = x * x + y * y + z * z;
-    float alpha = (float)((1.0 - dist / 256.0) * (double)opaque);
+    double wx = x + sc->cam[0], wy = y + sc->cam[1], wz = z + sc->cam[2];
 
     if (alpha <= 0.0f || size <= 0.0f) return;
     r1b_texture(b, "misc/shadow", 1.0f, 1.0f);
     if (b->tex->missing) return;
     b->st.blend = R1P_BLEND;
     b->st.depth = R1Z_TEST;
-    b->st.lit = false;
     b->st.cull = true;
     b->lighting = false;
     b->overlay = 0;
@@ -35759,7 +35779,7 @@ static void r1e_shadow(R1Batch *b, const R1Scene *sc, double x, double y, double
 
             r1_light_at(sc->view, bx, by, bz, &s, &l);
             if (k->render < 0 || (k->flags & R188_FULL_CUBE) == 0U || (s > l ? s : l) <= 3) continue;
-            a = ((double)alpha - (wy - (double)by) / 2.0) * 0.5 * (double)r1_brightness(sc->view, bx, by, bz, 0, 0);
+            a = ((double)alpha - (wy - (double)by) / 2.0) * 0.5 * (double)r1_brightness(sc->view, bx, by, bz, sc->dimension, 0);
             if (a < 0.0) continue;
             if (a > 1.0) a = 1.0;
             x0 = (float)((double)bx - sc->cam[0]); x1 = x0 + 1.0f;
@@ -36361,11 +36381,35 @@ static void r1e_layers(R1Batch *b, const R1Ent *e, const R1Mob *mob, const R1Pos
     }
 }
 
+/* EntityLivingBase.isChild */
+static bool r1e_child(const R1Ent *e)
+{
+    if (e->s.kind == MC188_ENTITY_OBJECT) return e->s.type == 78 && (e->meta[10] & 1) != 0;
+    return e->s.kind == MC188_ENTITY_MOB && (e->meta[12] < 0 || ((e->s.type == 54 || e->s.type == 57) && e->meta[12] == 1));
+}
+
+/* EntityLivingBase.isInvisibleToPlayer, for an invisible one: whoever sees it all the same sees a ghost */
+static bool r1e_ghost(const R1Scene *sc, const R1Ent *e) { return e->s.invisible && (sc->spectator || e->mate); }
+
+/* the names RendererLivingEntity.rotateCorpse turns over, without their colours */
+static bool r1e_hangs(const char *name)
+{
+    char plain[16];
+    size_t n = 0;
+
+    for (; *name != '\0' && n + 1U < sizeof(plain); name++) {
+        if ((unsigned char)name[0] == 0xC2 && (unsigned char)name[1] == 0xA7 && name[2] != '\0') { name += 2; continue; }
+        plain[n++] = *name;
+    }
+    plain[n] = '\0';
+    return strcmp(plain, "Dinnerbone") == 0 || strcmp(plain, "Grumm") == 0;
+}
+
 /* RendererLivingEntity.doRender */
 static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob, double x, double y, double z)
 {
     bool player = e->s.kind == MC188_ENTITY_PLAYER, stand = e->s.kind == MC188_ENTITY_OBJECT;
-    bool child = stand ? (e->meta[10] & 1) != 0 : !player && (e->meta[12] < 0 || ((e->s.type == 54 || e->s.type == 57) && e->meta[12] == 1));
+    bool child = r1e_child(e), ghost = mob->type != 63 && r1e_ghost(sc, e);
     bool biped = player || stand || strcmp(mob->kind, "zombie") == 0 || strcmp(mob->kind, "enderman") == 0, zombie = biped && !player && !stand && e->s.type != 58;
     float t = sc->partial, body = r1_lerp_angle(e->s.prev_body_yaw, e->s.body_yaw, t), head = r1_lerp_angle(e->s.prev_head_yaw, e->s.head_yaw, t), scale = mob->scale;
     const char *tex = player && e->skin[0] != '\0' ? e->skin : mob->texture, *model = player && e->slim ? "player_slim" : mob->model;
@@ -36440,9 +36484,9 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
     if (mob->type == 120 && child) scale *= 0.5f;
     if (child) young = biped ? R1Y_BIPED : mob->type == 90 ? R1Y_PIG : mob->type == 91 ? R1Y_SHEEP : mob->type == 92 || mob->type == 96 ? R1Y_COW : mob->type == 98 ? R1Y_OCELOT : mob->type == 120 || mob->type == 100 ? R1Y_NONE : R1Y_SMALL;
     if (mob->type == 68) {
-        a.eye[0] = sc->cam[0] - e->s.prev_x;
-        a.eye[1] = sc->cam[1] + sc->eye - (e->s.prev_y + (double)(e->s.height * 0.5f));
-        a.eye[2] = sc->cam[2] - e->s.prev_z;
+        a.eye[0] = sc->was[0] - e->s.prev_x;          /* getPositionEyes(0) of both */
+        a.eye[1] = sc->was[1] + sc->eye - (e->s.prev_y + (double)(e->s.height * 0.5f));
+        a.eye[2] = sc->was[2] - e->s.prev_z;
     }
     if (mob->type == 55 || mob->type == 62) scale = (float)(e->meta[16] > 0 ? e->meta[16] : 1);
     b->st.cull = false;
@@ -36471,6 +36515,9 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
         bool over = mob->type == 52 || mob->type == 59 || mob->type == 60 || mob->type == 67;
 
         r1m_rotate(&b->m, fminf(sqrtf(((float)e->s.death_time + t - 1.0f) / 20.0f * 1.6f), 1.0f) * (over ? 180.0f : 90.0f), 0, 0, 1);
+    } else if (e->flip && !lying && !stand && mob->type != 63 && (!player || (e->has >> 10 & 1U) == 0U || (e->meta[10] & 1) != 0)) {
+        r1m_translate(&b->m, 0.0, (double)(e->s.height + 0.1f), 0.0);
+        r1m_rotate(&b->m, 180.0f, 0, 0, 1);
     }
     if (mob->type == 99 && e->s.limb_swing_amount >= 0.01f) {
         float w = e->s.limb_swing - e->s.limb_swing_amount * (1.0f - t) + 6.0f;
@@ -36498,12 +36545,18 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
         r1e_show(&p, "bipedDeadmau5Head", false);
     }
     if (stand) r1e_stand(&p, e, false);
-    if (!e->s.invisible) {
+    if (!e->s.invisible || ghost || mob->type == 63) {           /* RenderDragon.renderModel asks nothing */
+        R1Cmd keep = b->st;
+
         r1b_texture(b, tex, 64.0f, 32.0f);
         b->overlay = hurt ? 1 : 0;
+        if (ghost) { b->st.blend = R1P_BLEND; b->st.depth = R1Z_TEST; b->st.cutoff = 0.003921569f; r1b_color(b, 1, 1, 1, 0.15f); }
         if (mob->type == 100) r1e_horse(b, &p, &a, e, child, ridden);
         else if (mob->type == 63) r1e_dragon(b, &p, e->anim);
         else r1e_draw(b, &p, young);
+        if (ghost) { b->st = keep; r1b_color(b, 1, 1, 1, 1); }
+    }
+    if (!e->s.invisible) {
         if (mob->type == 91 && (e->meta[16] & 16) == 0) {
             const float *f = R1_FLEECE[e->meta[16] & 15];
             R1Pose wool;
@@ -36522,21 +36575,24 @@ static void r1e_living(R1Batch *b, R1Scene *sc, const R1Ent *e, const R1Mob *mob
             r1e_draw(b, &p, R1Y_NONE);
             b->st.blend = R1P_PLAIN;
         }
-        b->overlay = 0;
-        if (mob->type == 52 || mob->type == 59 || mob->type == 58 || mob->type == 63) {
-            uint8_t sky = b->sky, blk = b->blk;
-
-            r1b_texture(b, mob->type == 58 ? "entity/enderman/enderman_eyes" : mob->type == 63 ? "entity/enderdragon/dragon_eyes" : "entity/spider_eyes", 64.0f, 32.0f);
-            b->st.blend = R1P_ADD;
-            if (mob->type == 63) b->st.depth = R1Z_EQUAL;
-            b->sky = b->blk = 255;
-            if (mob->type == 63) r1e_dragon(b, &p, e->anim);
-            else r1e_draw(b, &p, young);
-            b->st.blend = R1P_PLAIN;
-            b->st.depth = R1Z_WRITE;
-            b->sky = sky;
-            b->blk = blk;
-        }
+    }
+    b->overlay = 0;
+    if (mob->type == 52 || mob->type == 59 || mob->type == 58 || mob->type == 63) {
+        /* LayerSpiderEyes, LayerEndermanEyes, LayerEnderDragonEyes */
+        r1b_texture(b, mob->type == 58 ? "entity/enderman/enderman_eyes" : mob->type == 63 ? "entity/enderdragon/dragon_eyes" : "entity/spider_eyes", 64.0f, 32.0f);
+        b->st.blend = R1P_ADD;
+        b->st.depth = mob->type == 63 ? R1Z_EQUAL : e->s.invisible ? R1Z_TEST : R1Z_WRITE;
+        b->sky = 0;                  /* setLightmapTextureCoords(61680, 0) */
+        b->blk = 255;
+        if (mob->type == 63) r1e_dragon(b, &p, e->anim);
+        else r1e_draw(b, &p, young);
+        b->st.blend = R1P_PLAIN;
+        b->st.depth = R1Z_WRITE;
+        b->sky = sc->own_sky;        /* setLightmap: whoever burns no longer glows */
+        b->blk = sc->own_blk;
+    }
+    if (mob->type == 58 && (e->meta[16] & 0xFFF) != 0) { b->sky = sc->own_sky; b->blk = sc->own_blk; }
+    if (!e->s.invisible) {
         if (mob->type == 95 && (e->meta[16] & 4) != 0) {
             const float *f = R1_FLEECE[15 - (e->meta[20] & 15)];
 
@@ -36582,6 +36638,107 @@ static void r1e_billboard(R1Batch *b, const R1Scene *sc, float scale, float u0, 
 }
 
 /* The renderers of the objects of S0E, of orbs and of paintings. False when there is none. */
+
+/* BlockRailBase.isRailBlock: its EnumRailDirection, or -1 */
+static int r1_rail(const R188View *v, int x, int y, int z)
+{
+    const int st = r188_state(v, x, y, z), id = r1_id(st), way = id == 66 ? st & 15 : st & 7;
+
+    return (id == 27 || id == 28 || id == 66 || id == 157) && way < 10 ? way : -1;
+}
+
+/* EntityMinecart.matrix: where the two ends of a track are */
+static const int8_t R1_TRACK[10][2][3] = {
+    {{0, 0, -1}, {0, 0, 1}}, {{-1, 0, 0}, {1, 0, 0}}, {{-1, -1, 0}, {1, 0, 0}}, {{-1, 0, 0}, {1, -1, 0}}, {{0, 0, -1}, {0, -1, 1}},
+    {{0, -1, -1}, {0, 0, 1}}, {{0, 0, 1}, {1, 0, 0}}, {{0, 0, 1}, {-1, 0, 0}}, {{0, 0, -1}, {-1, 0, 0}}, {{0, 0, -1}, {1, 0, 0}}};
+
+/* EntityMinecart.func_70489_a: the point of the track at a place */
+static bool r1_on_track(const R188View *v, const double at[3], double out[3])
+{
+    const int x = (int)floor(at[0]), z = (int)floor(at[2]);
+    int y = (int)floor(at[1]), way;
+    const int8_t (*end)[3];
+    double from[3], d[3], f;
+
+    if (r1_rail(v, x, y - 1, z) >= 0) y--;
+    way = r1_rail(v, x, y, z);
+    if (way < 0) return false;
+    end = R1_TRACK[way];
+    from[0] = (double)x + 0.5 + (double)end[0][0] * 0.5;
+    from[1] = (double)y + 0.0625 + (double)end[0][1] * 0.5;
+    from[2] = (double)z + 0.5 + (double)end[0][2] * 0.5;
+    d[0] = (double)x + 0.5 + (double)end[1][0] * 0.5 - from[0];
+    d[1] = ((double)y + 0.0625 + (double)end[1][1] * 0.5 - from[1]) * 2.0;
+    d[2] = (double)z + 0.5 + (double)end[1][2] * 0.5 - from[2];
+    f = d[0] == 0.0 ? at[2] - (double)z : d[2] == 0.0 ? at[0] - (double)x : ((at[0] - from[0]) * d[0] + (at[2] - from[2]) * d[2]) * 2.0;
+    for (int k = 0; k < 3; k++) out[k] = from[k] + d[k] * f;
+    out[1] += d[1] < 0.0 ? 1.0 : d[1] > 0.0 ? 0.5 : 0.0;
+    return true;
+}
+
+/* EntityMinecart.func_70495_a: the point of the track a little further */
+static bool r1_along_track(const R188View *v, const double at[3], double far, double out[3])
+{
+    const int x = (int)floor(at[0]), z = (int)floor(at[2]);
+    int y = (int)floor(at[1]), way;
+    const int8_t (*end)[3];
+    double go[3], dx, dz, length;
+
+    if (r1_rail(v, x, y - 1, z) >= 0) y--;
+    way = r1_rail(v, x, y, z);
+    if (way < 0) return false;
+    end = R1_TRACK[way];
+    dx = (double)(end[1][0] - end[0][0]);
+    dz = (double)(end[1][2] - end[0][2]);
+    length = sqrt(dx * dx + dz * dz);
+    go[0] = at[0] + dx / length * far;
+    go[1] = (double)(way >= 2 && way <= 5 ? y + 1 : y);
+    go[2] = at[2] + dz / length * far;
+    for (int i = 0; i < 2; i++) if (end[i][1] != 0 && (int)floor(go[0]) - x == end[i][0] && (int)floor(go[2]) - z == end[i][2]) { go[1] += (double)end[i][1]; break; }
+    return r1_on_track(v, go, out);
+}
+
+/* RenderMinecart.doRender: a cart on rails is drawn along them, not where the server says it is */
+static void r1e_cart(const R1Scene *sc, const R1Ent *e, double at[3], float *yaw, float *pitch)
+{
+    const double t = (double)sc->partial, w[3] = {e->s.prev_x + (e->s.x - e->s.prev_x) * t, e->s.prev_y + (e->s.y - e->s.prev_y) * t, e->s.prev_z + (e->s.z - e->s.prev_z) * t};
+    double here[3], next[3], back[3], d[3], length;
+
+    if (!r1_on_track(sc->view, w, here)) return;
+    if (!r1_along_track(sc->view, w, 0.30000001192092896, next)) memcpy(next, here, sizeof(next));
+    if (!r1_along_track(sc->view, w, -0.30000001192092896, back)) memcpy(back, here, sizeof(back));
+    at[0] += here[0] - w[0];
+    at[1] += (next[1] + back[1]) / 2.0 - w[1];
+    at[2] += here[2] - w[2];
+    for (int k = 0; k < 3; k++) d[k] = back[k] - next[k];
+    length = (double)sqrtf((float)(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]));
+    if (length == 0.0) return;
+    for (int k = 0; k < 3; k++) d[k] = length < 1.0e-4 ? 0.0 : d[k] / length;
+    *yaw = (float)(atan2(d[2], d[0]) * 180.0 / M_PI);
+    *pitch = (float)(atan(d[1]) * 73.0);
+}
+
+/* the roll of a boat or a cart that was hit */
+static void r1e_rock(R1Batch *b, const R1Ent *e, float t)
+{
+    const float left = (float)e->meta[17] - t, hard = e->knock - t;
+
+    if (left > 0.0f) r1m_rotate(&b->m, r1_sin(left) * left * (hard < 0.0f ? 0.0f : hard) / 10.0f * (float)e->meta[18], 1, 0, 0);
+}
+
+/* TNT about to go off swells */
+static void r1e_swell(R1Batch *b, float left)
+{
+    float g;
+
+    if (left >= 10.0f) return;
+    g = r1_clampf(1.0f - left / 10.0f, 0.0f, 1.0f);
+    g *= g;
+    g *= g;
+    g = 1.0f + g * 0.3f;
+    r1m_scale(&b->m, g, g, g);
+}
+
 static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, double y, double z)
 {
     float t = sc->partial, yaw = r1_lerp(e->s.prev_yaw, e->s.yaw, t), pitch = r1_lerp(e->s.prev_pitch, e->s.pitch, t);
@@ -36627,6 +36784,16 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
             static const float back[4][2] = {{192, 0}, {208, 0}, {208, 16}, {192, 16}}, edge[4][2] = {{192, 0.5f}, {208, 0.5f}, {208, 0.5f}, {192, 0.5f}}, side[4][2] = {{192.5f, 0}, {192.5f, 16}, {192.5f, 16}, {192.5f, 0}};
             static const float normal[6][3] = {{0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, -1, 0}, {-1, 0, 0}, {1, 0, 0}};
 
+            {
+                /* RenderPainting.setLightmap: every square has the light of its own place */
+                static const int way[4][2] = {{-1, 0}, {0, -1}, {1, 0}, {0, 1}};
+                const int *w = way[e->s.data & 3];
+                const double along = (double)((x0 + x1) / 2.0f / 16.0f);
+                int sky, blk;
+
+                r1_light_at(sc->view, (int)floor(e->s.x + (double)w[0] * along), (int)floor(e->s.y + (double)((y0 + y1) / 2.0f / 16.0f)), (int)floor(e->s.z + (double)w[1] * along), &sky, &blk);
+                r1b_light(b, sky, blk);
+            }
             for (int f = 0; f < 6; f++) r1b_face(b, at[f], f == 0 ? front : f == 1 ? back : f < 4 ? edge : side, normal[f]);
         }
         break;
@@ -36634,6 +36801,7 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
     case 1:
         r1m_translate(&b->m, x, y + 0.25, z);
         r1m_rotate(&b->m, 180.0f - yaw, 0, 1, 0);
+        r1e_rock(b, e, t);
         r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
         r1b_texture(b, "entity/boat", 64.0f, 32.0f);
         r1e_pose(&p, "boat");
@@ -36681,16 +36849,29 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
         seed = (int64_t)((uint64_t)seed * (uint64_t)seed * 4392167121U + (uint64_t)seed * 98761U);
         /* carts in one place are a little apart */
         r1m_translate(&b->m, (double)((((float)(seed >> 16 & 7) + 0.5f) / 8.0f - 0.5f) * 0.004f), (double)((((float)(seed >> 20 & 7) + 0.5f) / 8.0f - 0.5f) * 0.004f), (double)((((float)(seed >> 24 & 7) + 0.5f) / 8.0f - 0.5f) * 0.004f));
-        r1m_translate(&b->m, x, y + 0.375, z);
+        {
+            double at[3] = {x, y, z};
+
+            r1e_cart(sc, e, at, &yaw, &pitch);
+            r1m_translate(&b->m, at[0], at[1] + 0.375, at[2]);
+        }
         r1m_rotate(&b->m, 180.0f - yaw, 0, 1, 0);
         r1m_rotate(&b->m, -pitch, 0, 0, 1);
+        r1e_rock(b, e, t);
         if (tile != 0) {
             r1b_push(b);
             r1m_scale(&b->m, 0.75f, 0.75f, 0.75f);
             r1m_translate(&b->m, -0.5, (double)(off - 8) / 16.0, 0.5);
+            if (e->s.data == 3 && e->s.fuse > -1) r1e_swell(b, (float)e->s.fuse - t + 1.0f);
+            r1b_push(b);
             r1m_rotate(&b->m, 90.0f, 0, 1, 0);
             if (tile >> 4 == R1_CHEST) r1e_chest(b, R1_CHEST, 0, false, 0.0f);
             else r1e_block(b, tile, sc->bright);
+            r1b_pop(b);
+            if (e->s.data == 3 && e->s.fuse > -1 && e->s.fuse / 5 % 2 == 0) {
+                r1m_rotate(&b->m, 90.0f, 0, 1, 0);
+                r1e_flash(b);
+            }
             r1b_pop(b);
         }
         r1m_scale(&b->m, -1.0f, -1.0f, 1.0f);
@@ -36701,20 +36882,12 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
         break;
     }
     case 50: {
-        float left = (float)(80 - e->s.ticks_existed) - t + 1.0f;
-
         r1m_translate(&b->m, x, y + 0.5, z);
-        if (left < 10.0f) {
-            float g = r1_clampf(1.0f - left / 10.0f, 0.0f, 1.0f);
-
-            g *= g;
-            g *= g;
-            r1m_scale(&b->m, 1.0f + g * 0.3f, 1.0f + g * 0.3f, 1.0f + g * 0.3f);
-        }
+        r1e_swell(b, (float)e->s.fuse - t + 1.0f);
         r1m_translate(&b->m, -0.5, -0.5, 0.5);
         r1m_rotate(&b->m, 90.0f, 0, 1, 0);
         r1e_block(b, 46 << 4, sc->bright);
-        if ((80 - e->s.ticks_existed) / 5 % 2 == 0) r1e_flash(b);
+        if (e->s.fuse / 5 % 2 == 0) r1e_flash(b);
         break;
     }
     case 51:
@@ -36845,30 +37018,122 @@ static bool r1e_object(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, 
     return done;
 }
 
-/* RenderManager.doRenderEntity with the shadow, the fire and the name. tags: the name tags wait for the solid pass */
+/* Entity.getBrightnessForRender and getBrightness: the light at the eyes, where the last tick left them */
+static void r1e_light(R1Batch *b, R1Scene *sc, const R1Ent *e)
+{
+    const int type = e->s.kind == MC188_ENTITY_MOB ? e->s.type : 0, thing = e->s.kind == MC188_ENTITY_OBJECT ? e->s.type : 0;
+    const double eyes = e->s.y + (double)e->s.eye_height;
+    const bool ball = thing == 63 || thing == 64 || thing == 66 || thing == 72, glows = ball || type == 61 || type == 62;
+    int sky, blk;
+
+    r1_light_at(sc->view, (int)floor(e->s.x), (int)floor(eyes), (int)floor(e->s.z), &sky, &blk);
+    if (glows || type == 64) sky = blk = 15;
+    r1b_light(b, sky, blk);
+    if (e->s.kind == MC188_ENTITY_XP_ORB) b->blk = r1_light_byte(blk * 16 + 120 > 240 ? 240 : blk * 16 + 120);
+    sc->own_sky = b->sky;
+    sc->own_blk = b->blk;
+    if (e->s.burning && e->s.kind != MC188_ENTITY_XP_ORB) r1b_light(b, 15, 15);
+    sc->bright = glows ? 1.0f : r1_brightness(sc->view, e->s.x, eyes, e->s.z, sc->dimension, 0);
+}
+
+/* RenderLiving.renderLeash, the rope to the entity that holds this one */
+static void r1e_leash(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, double y, double z)
+{
+    const R1Ent *h = sc->self != NULL && sc->self->s.id == e->s.leash_id ? sc->self : NULL;
+    const double t = (double)sc->partial, half = (double)(sc->partial * 0.5f), rad = 0.01745329238474369;
+    double yaw, pitch, c, s, sp, cp, body, ox, oz, d[3], to[3];
+    R1Cmd keep = b->st;
+
+    for (size_t i = 0; i < sc->count && h == NULL; i++) if (sc->all[i].s.id == e->s.leash_id) h = &sc->all[i];
+    if (h == NULL) return;
+    y -= (1.6 - (double)e->s.height) * 0.5;
+    yaw = ((double)h->s.prev_yaw + ((double)h->s.yaw - (double)h->s.prev_yaw) * half) * rad;
+    pitch = ((double)h->s.prev_pitch + ((double)h->s.pitch - (double)h->s.prev_pitch) * half) * rad;
+    c = cos(yaw); s = sin(yaw); sp = sin(pitch); cp = cos(pitch);
+    if (h->s.kind == MC188_ENTITY_PAINTING || (h->s.kind == MC188_ENTITY_OBJECT && (h->s.type == 71 || h->s.type == 77))) { c = s = 0.0; sp = -1.0; }
+    to[0] = h->s.prev_x + (h->s.x - h->s.prev_x) * t - c * 0.7 - s * 0.5 * cp;
+    to[1] = h->s.prev_y + (double)h->s.eye_height * 0.7 + (h->s.y - h->s.prev_y) * t - sp * 0.5 - 0.25;
+    to[2] = h->s.prev_z + (h->s.z - h->s.prev_z) * t - s * 0.7 + c * 0.5 * cp;
+    body = ((double)e->s.prev_body_yaw + ((double)e->s.body_yaw - (double)e->s.prev_body_yaw) * t) * rad + 1.5707963267948966;
+    ox = cos(body) * (double)e->s.width * 0.4;
+    oz = sin(body) * (double)e->s.width * 0.4;
+    d[0] = (double)(float)(to[0] - (e->s.prev_x + (e->s.x - e->s.prev_x) * t + ox));
+    d[1] = (double)(float)(to[1] - (e->s.prev_y + (e->s.y - e->s.prev_y) * t));
+    d[2] = (double)(float)(to[2] - (e->s.prev_z + (e->s.z - e->s.prev_z) * t + oz));
+    x += ox; z += oz;
+    b->st.blend = R1P_PLAIN;
+    b->st.depth = R1Z_WRITE;
+    b->st.cull = false;
+    b->lighting = false;
+    b->overlay = 0;
+    b->tex = NULL;
+    for (int strip = 0; strip < 2; strip++) for (int i = 0; i < 24; i++) {
+        float p[4][3];
+
+        /* flat shading: a step has the colour of its far end */
+        if ((i + 1) % 2 == 0) r1b_color(b, 0.5f * 0.7f, 0.4f * 0.7f, 0.3f * 0.7f, 1);
+        else r1b_color(b, 0.5f, 0.4f, 0.3f, 1);
+        for (int k = 0; k < 4; k++) {
+            const int j = k < 2 ? i : i + 1;
+            const float f = (float)j / 24.0f;
+            const bool far = k == 1 || k == 2;
+            const double at = y + d[1] * (double)(f * f + f) * 0.5 + (double)((24.0f - (float)j) / 18.0f + 0.125f), up = strip == 0 ? (far ? 0.025 : 0.0) : (far ? 0.0 : 0.025);
+
+            p[k][0] = (float)(x + d[0] * (double)f + (far ? 0.025 : 0.0));
+            p[k][1] = (float)(at + up);
+            p[k][2] = (float)(z + d[2] * (double)f + (strip == 1 && far ? 0.025 : 0.0));
+        }
+        r1b_face(b, p, NULL, NULL);
+    }
+    r1b_color(b, 1, 1, 1, 1);
+    b->lighting = true;
+    b->st = keep;
+}
+
+/* RendererLivingEntity.renderName, Render.renderName and RenderItemFrame.renderName */
+static void r1e_name(R1Batch *b, const R1Scene *sc, const R1Ent *e, double x, double y, double z)
+{
+    const double d[3] = {e->s.x - sc->feet[0], e->s.y - sc->feet[1], e->s.z - sc->feet[2]}, dist = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    const bool living = e->s.kind == MC188_ENTITY_PLAYER || e->s.kind == MC188_ENTITY_MOB || (e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 78);
+    const bool sneak = e->s.sneaking && living;
+    const double far = sneak ? 32.0 : 64.0;
+
+    if (e->tag == R1T_NEVER || e->name[0] == '\0' || dist >= far * far) return;
+    if (e->tag != R1T_ALWAYS && (sc->no_gui || (e->s.invisible && !r1e_ghost(sc, e)) || e->s.rider_id >= 0)) return;
+    if (e->tag == R1T_POINTED && e->s.id != sc->pointed) return;
+    y += (double)e->s.height;
+    if (living && r1e_child(e)) y -= (double)(e->s.height / 2.0f);
+    if (!sneak && e->below[0] != '\0' && dist < 100.0) {
+        r1e_label(b, sc, e->below, x, y, z, false);
+        y += (double)(9.0f * 1.15f * 0.02666667f);
+    }
+    r1e_label(b, sc, e->name, x, y, z, sneak);
+}
+
+/* RenderManager.renderEntityStatic: the entity, its name, its leash, the shadow and the fire */
 static void r1e_entity(R1Batch *b, R1Scene *sc, const R1Ent *e)
 {
     static const R1Mob player = {0, "player", "player", "entity/steve", 0.5f, 1.0f}, stand = {78, "armor_stand", "stand", "entity/armorstand/wood", 0.0f, 1.0f};
     const R1Mob *mob = e->s.kind == MC188_ENTITY_PLAYER ? &player : e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 78 ? &stand : NULL;
-    double t = (double)sc->partial, x = e->s.prev_x + (e->s.x - e->s.prev_x) * t - sc->cam[0], y = e->s.prev_y + (e->s.y - e->s.prev_y) * t - sc->cam[1];
-    double z = e->s.prev_z + (e->s.z - e->s.prev_z) * t - sc->cam[2], dist = x * x + y * y + z * z;
-    int sky, blk;
+    const double t = (double)sc->partial, x = e->s.prev_x + (e->s.x - e->s.prev_x) * t - sc->cam[0], y = e->s.prev_y + (e->s.y - e->s.prev_y) * t - sc->cam[1];
+    const double z = e->s.prev_z + (e->s.z - e->s.prev_z) * t - sc->cam[2], d[3] = {e->s.x - sc->cam[0], e->s.y - sc->cam[1], e->s.z - sc->cam[2]};
+    const R1Cmd plain = {.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .lit = true, .cull = true, .cutoff = 0.1f};
+    const size_t before = b->n;
     float shadow = 0.0f, opaque = 1.0f;
 
     if (e->s.kind == MC188_ENTITY_LIGHTNING) return;
     if (e->s.kind == MC188_ENTITY_MOB) for (size_t i = 0; i < sizeof(R1_MOBS) / sizeof(R1_MOBS[0]); i++) if (R1_MOBS[i].type == e->s.type) mob = &R1_MOBS[i];
-    r1_light_at(sc->view, (int)floor(x + sc->cam[0]), (int)floor(y + sc->cam[1] + (double)(e->s.height * 0.85f)), (int)floor(z + sc->cam[2]), &sky, &blk);
-    if (e->s.burning) sky = blk = 15;
-    r1b_light(b, sky, blk);
-    sc->bright = r1_brightness(sc->view, x + sc->cam[0], y + sc->cam[1] + (double)(e->s.height * 0.85f), z + sc->cam[2], 0, 0);
+    r1e_light(b, sc, e);
     r1b_color(b, 1, 1, 1, 1);
     b->overlay = 0;
-    b->st = (R1Cmd){.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .lit = true, .cull = true, .cutoff = 0.1f};
+    b->st = plain;
     r1b_lights(b, &R1MTX_IDENT);
     if (mob != NULL) {
-        r1e_living(b, sc, e, mob, x, y, z);
+        if (e->bed >= 0) r1e_living(b, sc, e, mob, x, y, z);         /* without the bed getBedOrientationInDegrees throws */
         shadow = mob->shadow;
-        if (mob->type == 55 || mob->type == 62) shadow = 0.25f * (float)(e->meta[16] > 0 ? e->meta[16] : 1);
+        if (mob->type == 55) shadow = 0.25f * (float)(e->meta[16] > 0 ? e->meta[16] : 1);          /* RenderSlime; that of a magma cube stays */
+        if (mob->type == 120 && r1e_child(e)) shadow = 0.25f;
+        if (e->s.kind == MC188_ENTITY_MOB && r1e_child(e)) shadow *= 0.5f;
     } else if (!r1e_object(b, sc, e, x, y, z)) {
         float w = e->s.width / 2.0f;
 
@@ -36882,15 +37147,25 @@ static void r1e_entity(R1Batch *b, R1Scene *sc, const R1Ent *e)
         r1b_color(b, 1, 1, 1, 1);
         sc->boxes++;
     } else if (e->s.kind == MC188_ENTITY_XP_ORB || (e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 2)) { shadow = 0.15f; opaque = 0.75f; }
-    else if (e->s.kind == MC188_ENTITY_OBJECT && (e->s.type == 1 || e->s.type == 10 || e->s.type == 50 || e->s.type == 70)) shadow = 0.5f;
-    if (!e->s.invisible && shadow > 0.0f) r1e_shadow(b, sc, x, y, z, shadow, opaque);
-    b->st = (R1Cmd){.blend = R1P_PLAIN, .depth = R1Z_WRITE, .view = R1V_WORLD, .fog = R1F_WORLD, .lit = true, .cull = false, .cutoff = 0.1f};
-    if (e->s.burning) r1e_fire(b, sc, x, y, z, e->s.width, e->s.height);
-    if (e->tagged && e->name[0] != '\0' && !e->s.invisible && e->s.rider_id < 0) {
-        double far = e->s.sneaking ? 32.0 : 64.0;
+    else if (e->s.kind == MC188_ENTITY_OBJECT && (e->s.type == 1 || e->s.type == 10 || e->s.type == 50 || e->s.type == 51 || e->s.type == 70)) shadow = 0.5f;
+    b->st = plain;
+    if (e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 71) {
+        static const float out[4][2] = {{0.0f, 0.3f}, {-0.3f, 0.0f}, {0.0f, -0.3f}, {0.3f, 0.0f}};
 
-        if (dist < far * far) r1e_label(b, sc, e->name, x, y + (double)e->s.height, z, e->s.sneaking);
-    }
+        r1e_name(b, sc, e, x + (double)out[e->s.data & 3][0], y - 0.25, z + (double)out[e->s.data & 3][1]);
+    } else if (e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 10) {
+        double at[3] = {x, y, z};
+        float turn[2];
+
+        r1e_cart(sc, e, at, &turn[0], &turn[1]);
+        r1e_name(b, sc, e, at[0], at[1], at[2]);
+    } else if (e->s.kind != MC188_ENTITY_OBJECT || e->s.type != 70 || b->n > before) r1e_name(b, sc, e, x, y - (e->s.kind == MC188_ENTITY_PLAYER && e->s.sneaking && !e->local ? 0.125 : 0.0), z);
+    if (e->s.kind == MC188_ENTITY_MOB && e->s.leash_id >= 0) r1e_leash(b, sc, e, x, y, z);
+    if (!e->s.invisible && shadow > 0.0f) r1e_shadow(b, sc, x, y, z, shadow, (float)((1.0 - (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) / 256.0) * (double)opaque));
+    b->st = plain;
+    b->st.cull = false;
+    /* Entity.canRenderOnFire */
+    if (e->s.burning && !(e->s.kind == MC188_ENTITY_OBJECT && e->s.type == 70)) r1e_fire(b, sc, x, y, z, e->s.width, e->s.height);
 }
 
 /* The local player's view of the hand, ItemRenderer.renderItemInFirstPerson */
@@ -37013,7 +37288,7 @@ enum { R1_CHAT_LINES = 100, R1_TAB_MAX = 400, R1_SCORES = 512, R1_TEAMS = 256, R
 
 typedef struct { McUuid id; char name[24], display[160]; int mode, ping; char skin[64], cape[64]; bool slim; char *textures; } R1Tab;
 typedef struct { char owner[44], objective[20]; int value; } R1Score;
-typedef struct { char name[20], prefix[40], suffix[40], tag[36]; int color; bool used; } R1Team;
+typedef struct { char name[20], prefix[40], suffix[40], tag[36]; int color; bool used, ghosts; } R1Team;      /* ghosts: it sees its invisible players */
 typedef struct { char name[20], title[68]; bool hearts; } R1Objective;
 typedef struct { int x, y, z; char text[4][200]; } R1Sign;
 typedef struct { int x, y, z, open; float lid, prev; } R1Lid;
@@ -37249,6 +37524,7 @@ static void r1c_teams(R1Client *c, McReader *rd)
         r1c_string(rd, c->team[at].tag, sizeof(c->team[at].tag));
         if (!mc_reader_i8(rd, &color)) return;
         c->team[at].color = color;
+        c->team[at].ghosts = (flags & 2) != 0;
     }
     if (mode == 0 || mode == 3 || mode == 4) {
         int32_t n = 0;
@@ -38710,6 +38986,7 @@ typedef struct {
     const R1Ent *ent;
     size_t nent;
     const R1Ent *self;
+    int pointed;             /* the living thing or the item frame under the crosshair, -1 for none */
     const R1Cell *cell;
     int ncell;
     bool aimed;              /* a block under the crosshair that shows its outline */
@@ -39031,19 +39308,14 @@ static void r1_rain(R1Batch *b, const R1Frame *f)
     r1b_color(b, 1, 1, 1, 1);
 }
 
-/* Render.shouldRender: the frustum and isInRangeToRenderDist */
-static bool r1_entity_seen(const R1Mtx *world, const R1Frame *f, const R1Ent *e)
+/* Whether a box w wide and h high could show: a sphere around it and a little more, so nothing that shows is left out */
+static bool r1_box_seen(const R1Mtx *world, const R1Frame *f, const R1Ent *e, float w, float h)
 {
-    float t = f->env.partial, w = e->s.width, h = e->s.height, r, c[4];
-    double d[3] = {e->s.prev_x + (e->s.x - e->s.prev_x) * (double)t - f->pos[0], e->s.prev_y + (e->s.y - e->s.prev_y) * (double)t - f->pos[1], e->s.prev_z + (e->s.z - e->s.prev_z) * (double)t - f->pos[2]};
-    double size = (double)(w * 2.0f + h) / 3.0 * 64.0;
-    int type = e->s.kind == MC188_ENTITY_OBJECT ? e->s.type : 0;
+    const double t = (double)f->env.partial;
+    const double d[3] = {e->s.prev_x + (e->s.x - e->s.prev_x) * t - f->pos[0], e->s.prev_y + (e->s.y - e->s.prev_y) * t - f->pos[1], e->s.prev_z + (e->s.z - e->s.prev_z) * t - f->pos[2]};
+    const float r = sqrtf(w * w * 0.5f + h * h * 0.25f) + 2.0f;
+    float c[4];
 
-    if (type == 61 || type == 62 || type == 63 || type == 64 || type == 65 || type == 66 || type == 72 || type == 73 || type == 75 || type == 76 || type == 90) size *= 4.0;
-    if (type == 71 || type == 77 || type == 78) size = 1024.0;
-    if (size < 8.0) size = 8.0;
-    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > size * size) return false;
-    r = sqrtf(w * w * 0.5f + h * h * 0.25f) + 2.0f;
     for (int k = 0; k < 4; k++) c[k] = world->m[k] * (float)d[0] + world->m[4 + k] * ((float)d[1] + h * 0.5f) + world->m[8 + k] * (float)d[2] + world->m[12 + k];
     for (int a = 0; a < 2; a++) for (int s = -1; s <= 1; s += 2) {
         float n[3], len;
@@ -39053,6 +39325,37 @@ static bool r1_entity_seen(const R1Mtx *world, const R1Frame *f, const R1Ent *e)
         if (c[3] + (float)s * c[a] < -r * len) return false;
     }
     return true;
+}
+
+/* Entity.isInRangeToRender3d of every class: the distance at which it stops showing */
+static double r1_entity_range(const R1Ent *e)
+{
+    const int type = e->s.kind == MC188_ENTITY_OBJECT ? e->s.type : 0;
+    double edge = ((double)e->s.width * 2.0 + (double)e->s.height) / 3.0;
+
+    if (e->s.kind == MC188_ENTITY_PAINTING) for (size_t i = 0; i < sizeof(R1_ART) / sizeof(R1_ART[0]); i++) if (e->s.title != NULL && strcmp(R1_ART[i].name, e->s.title) == 0) edge = (double)(R1_ART[i].w + R1_ART[i].h + 1) / 48.0;
+    switch (type) {
+    case 60: return edge * 640.0;                                   /* renderDistanceWeight of arrows and players */
+    case 61: case 62: case 63: case 64: case 65: case 66: case 72: case 73: case 75: case 90: return edge * 256.0;
+    case 71: return 1024.0;
+    case 76: return 64.0;
+    case 77: return 32.0;
+    case 78: return edge == 0.0 ? 256.0 : edge * 256.0;             /* a marker has no box */
+    default: return e->s.kind == MC188_ENTITY_PLAYER ? edge * 640.0 : edge * 64.0;
+    }
+}
+
+/* Render.shouldRender, and RenderLiving's: a leash keeps its animal in sight */
+static bool r1_entity_seen(const R1Mtx *world, const R1Frame *f, const R1Ent *e)
+{
+    const double d[3] = {e->s.x - f->pos[0], e->s.y - f->pos[1], e->s.z - f->pos[2]}, far = r1_entity_range(e);
+
+    if (f->self != NULL && e->s.id == f->self->s.vehicle_id) return true;
+    if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < far * far && ((e->s.kind == MC188_ENTITY_MOB && e->s.type == 63) || r1_box_seen(world, f, e, e->s.width, e->s.height))) return true;
+    if (e->s.kind != MC188_ENTITY_MOB || e->s.leash_id < 0) return false;
+    if (f->self != NULL && f->self->s.id == e->s.leash_id) return r1_box_seen(world, f, f->self, 0.6f, 1.8f);
+    for (size_t i = 0; i < f->nent; i++) if (f->ent[i].s.id == e->s.leash_id) return r1_box_seen(world, f, &f->ent[i], f->ent[i].s.width, f->ent[i].s.height);
+    return false;
 }
 
 /* TileEntityRendererDispatcher: chests, signs, heads and banners */
@@ -39205,7 +39508,8 @@ static void r1_frame(R1Batch *b, const R1Frame *f, R1Out *out)
     double eye = f->pos[1] + (double)f->eye;
     int in = r1_inside(f->view, f->pos[0], eye, f->pos[2]), bx = (int)floor(f->pos[0]), by = (int)floor(f->pos[1]), bz = (int)floor(f->pos[2]);
     R1Mtx proj = r1_perspective(r1_fov(f, true, in), aspect), hand = r1_perspective(r1_fov(f, false, in), aspect), view = R1MTX_IDENT;
-    R1Scene sc = {.view = f->view, .cam = {f->pos[0], f->pos[1], f->pos[2]}, .eye = (double)f->eye, .partial = t, .ticks = c->ticks, .all = f->ent, .count = f->nent};
+    R1Scene sc = {.view = f->view, .cam = {f->pos[0], f->pos[1], f->pos[2]}, .eye = (double)f->eye, .partial = t, .ticks = c->ticks, .all = f->ent, .count = f->nent,
+        .dimension = f->env.dimension, .self = f->self, .feet = {c->pos[0], c->pos[1], c->pos[2]}, .was = {c->prev[0], c->prev[1], c->prev[2]}, .pointed = f->pointed, .no_gui = f->hud.hide, .spectator = f->hud.info.game_mode == 3};
     float gw = (float)b->gw, gh = (float)b->gh;
 
     (void)gw; (void)gh;
@@ -39325,15 +39629,17 @@ static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntitySt
         if (md.type <= 2) out->meta[i] = md.integer;
         else if (md.type == 3) { out->meta[i] = (int32_t)md.number; if (i == 6) out->health = md.number; }
         else if (md.type == 7 && i >= 11 && i <= 16) for (int k = 0; k < 3; k++) out->rot[i - 11][k] = md.numbers[k];
+        if (md.type == 3 && i == 19) out->knock = md.number;
         if (md.type == 5 && md.item != NULL && (i == 10 || i == 8)) r1i_stack(&out->gear[0], md.item);
         if (md.type == 4 && i == 2 && md.string.size > 0U) snprintf(out->name, sizeof(out->name), "%.*s", (int)md.string.size, (const char *)md.string.data);
     }
     out->age = s->ticks_existed;
-    out->tagged = true;
     if (s->kind == MC188_ENTITY_PLAYER) {
         int32_t at[3], st;
 
-        if (mc188_world_entity_bed(w, s->id, at)) out->bed = r1_id(st = mc188_world_get_block(w, at[0], at[1], at[2])) == 26 ? 1 + (st & 3) : 1;
+        out->tag = R1T_LIVING;
+
+        if (mc188_world_entity_bed(w, s->id, at)) out->bed = r1_id(st = mc188_world_get_block(w, at[0], at[1], at[2])) == 26 ? 1 + (st & 3) : s->death_time > 0 || out->health <= 0.0f ? 0 : -1;
     }
     if (s->kind == MC188_ENTITY_MOB) {
         float n = (float)s->ticks_existed, turn = fmodf(n * 0.13f + (float)s->id, 2.0f * (float)M_PI);
@@ -39345,14 +39651,29 @@ static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntitySt
         if (s->type == 64) out->anim = s->body_yaw;
     }
     if (s->kind == MC188_ENTITY_MOB || s->kind == MC188_ENTITY_OBJECT) {
-        /* Render.canRenderName: a custom name shows only when it is always visible; looking at it is not looked up */
-        out->tagged = (out->has >> 3 & 1U) != 0U && out->meta[3] != 0;
+        /* canRenderName: a mob shows its custom name under the crosshair only (EntityLivingBase.
+         * getAlwaysRenderNameTagForRender is false), an armour stand and a thing when the tag is always visible */
+        const bool always = (out->has >> 3 & 1U) != 0U && out->meta[3] != 0;
+
+        out->flip = r1e_hangs(out->name);
+        if (s->kind == MC188_ENTITY_OBJECT && s->type == 78 && always) {
+            /* ArmorStandRenderer.canRenderName asks for no name: without one it shows that of the entity */
+            const char *t = r1_lang(c->m, "entity.ArmorStand.name");
+
+            if (out->name[0] == '\0') snprintf(out->name, sizeof(out->name), "%s", t != NULL ? t : "Armor Stand");
+        }
+        if (out->name[0] != '\0') out->tag = s->kind == MC188_ENTITY_MOB ? R1T_POINTED : !always ? R1T_NEVER : R1T_ALWAYS;
         if (s->kind == MC188_ENTITY_MOB && (s->type == 63 || s->type == 64) && out->name[0] == '\0') {
             const char *t = r1_lang(c->m, s->type == 63 ? "entity.EnderDragon.name" : "entity.WitherBoss.name");
 
             snprintf(out->name, sizeof(out->name), "%s", t != NULL ? t : s->type == 63 ? "Ender Dragon" : "Wither");
         }
-        if (s->kind == MC188_ENTITY_OBJECT && s->type != 78) out->name[0] = '\0';
+        if (s->kind == MC188_ENTITY_OBJECT && s->type == 71) {
+            bool custom = false;
+
+            if (out->gear[0].id >= 0) r1i_name(c->m, &out->gear[0], out->name, sizeof(out->name), &custom);
+            out->tag = custom ? R1T_POINTED : R1T_NEVER;
+        }
     }
     if (s->kind == MC188_ENTITY_PLAYER) {
         const R1Tab *t = r1c_tab(c, &s->uuid, false);
@@ -39364,9 +39685,19 @@ static void r1_entity_read(R1Client *c, const Mc188World *w, const Mc188EntitySt
             snprintf(out->cape, sizeof(out->cape), "%s", t->cape);
             out->slim = t->slim;
             if (t->name[0] != '\0') r1c_team_name(c, t->name, out->name, sizeof(out->name));
-            /* RendererLivingEntity.canRenderName */
-            if (team != NULL && (strcmp(team->tag, "never") == 0 || (strcmp(team->tag, "hideForOtherTeams") == 0 && mine != NULL && mine != team)
-                || (strcmp(team->tag, "hideForOwnTeam") == 0 && mine == team))) out->name[0] = '\0';
+            /* RendererLivingEntity.canRenderName: with a team nothing else is asked */
+            if (team != NULL) out->tag = strcmp(team->tag, "never") == 0 || (strcmp(team->tag, "hideForOtherTeams") == 0 && mine != NULL && mine != team)
+                || (strcmp(team->tag, "hideForOwnTeam") == 0 && mine == team) ? R1T_NEVER : R1T_ALWAYS;
+            out->mate = team != NULL && team == mine && team->ghosts;
+            out->flip = r1e_hangs(t->name);
+            if (t->name[0] != '\0') {
+                /* RenderPlayer.renderOffsetLivingLabel */
+                const int at = r1c_objective(c, 2);
+                int points = 0;
+
+                for (int i = 0; i < c->nscore && at >= 0; i++) if (strcmp(c->score[i].objective, c->objective[at].name) == 0 && strcmp(c->score[i].owner, t->name) == 0) points = c->score[i].value;
+                if (at >= 0) snprintf(out->below, sizeof(out->below), "%d %s", points, c->objective[at].title);
+            }
         }
         /* EntityPlayer.updateCape */
         for (int k = 0; k < 3; k++) {
@@ -39417,17 +39748,24 @@ static void r1c_self(R1Client *c, const R1Tick *t, R1Ent *e)
     } else e->s.head_yaw = e->s.prev_head_yaw = e->s.body_yaw = e->s.prev_body_yaw = e->s.yaw;
     e->s.prev_swing_progress = c->prev_swing; e->s.swing_progress = c->swing;
     e->s.width = 0.6f; e->s.height = 1.8f;
+    e->s.eye_height = (c->mount.sleeping ? 0.2f : 1.62f) - (t->s.sneaking ? 0.08f : 0.0f);
     e->s.on_ground = t->s.on_ground; e->s.sneaking = t->s.sneaking; e->s.sprinting = t->s.sprinting;
     e->s.using_item = c->use_count > 0;
     e->s.ticks_existed = c->ticks;
     e->s.hurt_time = c->hurt_time; e->s.death_time = c->death_time;
     e->s.vehicle_id = c->mount.vehicle_id;
-    e->s.rider_id = -1;
+    e->s.rider_id = e->s.leash_id = -1;
     e->local = true;
     e->bed = c->mount.sleeping ? 1 + c->bed : 0;
     e->health = t->info.health;
     e->s.burning = (c->flags & 1) != 0;
     e->s.invisible = (c->flags & 32) != 0;
+    {
+        const R1Team *team = r1c_team_of(c, c->user);
+
+        e->mate = team != NULL && team->ghosts;
+        e->flip = r1e_hangs(c->user);
+    }
     if (tab != NULL) {
         snprintf(e->skin, sizeof(e->skin), "%s", tab->skin);
         snprintf(e->cape, sizeof(e->cape), "%s", tab->cape);
@@ -39556,11 +39894,13 @@ static R1Ent *r1d_add(R1Demo *d, Mc188EntityKind kind, int type, double x, doubl
     e->s.x = e->s.prev_x = x; e->s.z = e->s.prev_z = z;
     e->s.y = e->s.prev_y = 64.0;
     e->s.width = w; e->s.height = h;
+    e->s.eye_height = kind == MC188_ENTITY_PLAYER ? 1.62f : h * 0.85f;
+    e->s.leash_id = e->s.fuse = -1;
     e->s.yaw = e->s.prev_yaw = e->s.head_yaw = e->s.prev_head_yaw = e->s.body_yaw = e->s.prev_body_yaw = 180.0f;
     e->s.ticks_existed = e->age = 30;
     e->s.vehicle_id = e->s.rider_id = -1;
     e->s.on_ground = true;
-    e->tagged = true;
+    e->tag = R1T_LIVING;
     for (int i = 0; i < 5; i++) e->gear[i].id = -1;
     return e;
 }
@@ -39687,7 +40027,7 @@ static void r1d_create(R1Demo *d, R188Scene *s, R1Client *c, const char *spec)
         e->s.max_health = 300.0f;
         e->health = 190.0f;
         snprintf(e->name, sizeof(e->name), "Wither");
-        e->tagged = false;
+        e->tag = R1T_NEVER;
     }
     if (r1d_word(spec, "mobs")) for (int i = 0; i < (int)sizeof(mobs); i++) {
         R1Ent *e = r1d_add(d, MC188_ENTITY_MOB, mobs[i], -9.0 + (double)(i % 7) * 3.0, (double)(i / 7) * 4.0, 0.8f, mobs[i] == 99 ? 2.7f : mobs[i] == 58 ? 2.9f : 1.6f);
@@ -39699,6 +40039,25 @@ static void r1d_create(R1Demo *d, R188Scene *s, R1Client *c, const char *spec)
         if (mobs[i] == 57) e->gear[0] = (R1Stack){.id = 283, .count = 1};
         if (mobs[i] == 56) e->s.y = e->s.prev_y = 67.0;
     }
+    if (r1d_word(spec, "leash")) {
+        R1Ent *knot = r1d_add(d, MC188_ENTITY_OBJECT, 77, -1.5, 4.5, 0.375f, 0.5f), *e;
+
+        knot->s.y = knot->s.prev_y = 64.5;
+        knot->s.eye_height = -0.0625f;
+        for (int i = 0; i < 3; i++) {
+            e = r1d_add(d, MC188_ENTITY_MOB, i == 0 ? 92 : i == 1 ? 91 : 52, -5.0 + (double)i * 2.6, 6.0 + (double)(i % 2), 0.9f, i == 2 ? 0.9f : 1.3f);
+            e->s.leash_id = knot->s.id;
+            if (i == 1) { snprintf(e->name, sizeof(e->name), "Dinnerbone"); e->flip = true; e->meta[16] = 3; e->has |= 1U << 16; }
+        }
+        for (int i = 0; i < 3; i++) {
+            e = r1d_add(d, MC188_ENTITY_OBJECT, 10, 4.5 + (double)i * 1.6, 5.5, 0.98f, 0.7f);
+            e->s.y = e->s.prev_y = 64.0625 + (i == 0 ? 0.0 : (double)i * 1.6 - 0.5);
+            e->s.data = i == 1 ? 3 : 0;
+            if (i == 1) e->s.fuse = 18;
+        }
+        e = r1d_add(d, MC188_ENTITY_OBJECT, 1, 2.0, 3.0, 1.5f, 0.6f);
+        e->meta[17] = 8; e->meta[18] = 1; e->knock = 20.0f;
+    }
     if (r1d_word(spec, "objects")) {
         static const int16_t kind[][2] = {{1, 0}, {10, 0}, {10, 1}, {50, 0}, {51, 0}, {60, 0}, {61, 0}, {63, 0}, {65, 0}, {66, 0}, {70, 12}, {71, 2}, {72, 0}, {73, 16421}, {77, 0}, {78, 0}, {90, 0}};
         R1Ent *e;
@@ -39709,7 +40068,7 @@ static void r1d_create(R1Demo *d, R188Scene *s, R1Client *c, const char *spec)
             if (kind[i][0] != 1 && kind[i][0] != 10 && kind[i][0] != 50 && kind[i][0] != 70 && kind[i][0] != 78) e->s.y = e->s.prev_y = 65.0;
             if (kind[i][0] == 78) { e->gear[3] = (R1Stack){.id = 307, .count = 1}; e->gear[4] = (R1Stack){.id = 86, .count = 1}; e->s.height = 1.975f; }
             if (kind[i][0] == 71) e->gear[0] = (R1Stack){.id = 264, .count = 1};
-            if (kind[i][0] == 50) e->s.ticks_existed = 62;
+            if (kind[i][0] == 50) e->s.fuse = 18;
         }
         e = r1d_add(d, MC188_ENTITY_XP_ORB, 0, -9.0, 13.0, 0.5f, 0.5f); e->s.data = 300;
         e = r1d_add(d, MC188_ENTITY_PAINTING, 0, -5.0, 14.0, 0.5f, 0.5f); e->s.data = 2; e->s.title = "Skeleton"; e->s.y = e->s.prev_y = 66.0;
@@ -47899,15 +48258,19 @@ static void v188_on_packet(void *userdata, McState state, int32_t id, const unsi
     f.ent = list;
     f.nent = count;
     f.self = &me;
+    f.pointed = -1;
     f.cell = cell;
     f.ncell = ncell;
     if (session != NULL) {
         Mc188Hit hit = {0};
         int32_t at[3], stage;
 
-        if (i->game_mode != 3 && mc188_player_pick(mc188_session_player(session), t, &hit) && hit.type == MC188_HIT_BLOCK) {
-            f.aimed = true;
-            f.aim[0] = hit.x; f.aim[1] = hit.y; f.aim[2] = hit.z;
+        if (mc188_player_pick(mc188_session_player(session), t, &hit)) {
+            if (hit.type == MC188_HIT_BLOCK && i->game_mode != 3) {
+                f.aimed = true;
+                f.aim[0] = hit.x; f.aim[1] = hit.y; f.aim[2] = hit.z;
+            }
+            for (size_t k = 0; k < count && hit.type == MC188_HIT_ENTITY; k++) if (list[k].s.id == hit.entity_id && (list[k].s.max_health > 0.0f || (list[k].s.kind == MC188_ENTITY_OBJECT && list[k].s.type == 71))) f.pointed = hit.entity_id;
         }
         if (mc188_player_break_state(mc188_session_player(session), at, &stage)) { memcpy(f.crack, at, sizeof(f.crack)); f.crack_stage = stage; }
         for (int k = 0; k < 9; k++) r1i_stack(&f.hud.hotbar[k], mc188_player_inventory_slot(mc188_session_player(session), k));

@@ -281,6 +281,7 @@ static void check_entity(Replay *r, char *cursor)
     expect_float(r, "prev_swing_progress", s.prev_swing_progress, &cursor);
     expect_float(r, "width", s.width, &cursor);
     expect_float(r, "height", s.height, &cursor);
+    expect_float(r, "eye_height", s.eye_height, &cursor);
     int32_t bed[3];
     expect_int(r, "flags", (s.on_ground ? 1 : 0) | (s.burning ? 2 : 0) | (s.sneaking ? 4 : 0)
         | (s.sprinting ? 8 : 0) | (s.using_item ? 16 : 0) | (s.invisible ? 32 : 0)
@@ -292,6 +293,7 @@ static void check_entity(Replay *r, char *cursor)
     expect_float(r, "max_health", s.max_health, &cursor);
     expect_int(r, "vehicle_id", s.vehicle_id, &cursor);
     expect_int(r, "rider_id", s.rider_id, &cursor);
+    expect_int(r, "fuse", s.fuse, &cursor);
 #ifdef MC188_ENTITY_INTERNALS
     const Mc47Ent *n = mc47_listed_entity(r->world, index);
     expect_box(r, n->e.box, &cursor);

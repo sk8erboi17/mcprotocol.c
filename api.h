@@ -4165,13 +4165,14 @@ typedef struct {
     float head_yaw, prev_head_yaw, body_yaw, prev_body_yaw;
     float limb_swing, limb_swing_amount, prev_limb_swing_amount;
     float swing_progress, prev_swing_progress;
-    float width, height;
+    float width, height, eye_height;
     bool on_ground, burning, sneaking, sprinting, using_item, invisible;
     int32_t ticks_existed, hurt_time;
     int32_t death_time; /* deathTime; of an ender dragon its deathTicks */
     float max_health;   /* 0 for what is no EntityLivingBase; metadata 6 is the health */
     int32_t vehicle_id, rider_id; /* -1 for none */
     int32_t leash_id; /* EntityLiving.getLeashedToEntity, or -1 */
+    int32_t fuse; /* of primed TNT and of a lit minecart with TNT, otherwise -1 */
     bool is_dead;
 } Mc188EntityState;
 
