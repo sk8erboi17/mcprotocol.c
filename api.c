@@ -127319,7 +127319,7 @@ struct Mc47Entity {
 /* What Entity.moveEntity worked out, for mc47_entity_moved */
 typedef struct {
     double from_x, from_y, from_z, y;
-    bool hit_x, hit_y, hit_z;
+    bool hit_x, hit_y, hit_z, edge;
     int32_t below, below_x, below_y, below_z;
 } Mc47Moved;
 
@@ -127740,7 +127740,7 @@ static void mc47_move_entity(Mc188World *w, Mc47Entity *e, double x, double y, d
 
     if (e->player == NULL) {
         const Mc47Moved moved = {
-            from_x, from_y, from_z, y, wanted_x != x, wanted_y != y, wanted_z != z,
+            from_x, from_y, from_z, y, wanted_x != x, wanted_y != y, wanted_z != z, edge,
             below, below_x, below_y, below_z
         };
         mc47_entity_moved(w, e, &moved);
@@ -132972,7 +132972,9 @@ static void mc47_ent_touch_block(Mc188World *w, Mc47Ent *n, int32_t state)
 {
     Mc47Entity *e = &n->e;
     switch (state >> 4) {
-    case MC47_ID_WEB: /* setInWeb */
+    case MC47_ID_WEB: /* setInWeb, which spiders and the wither ignore */
+        if (e->type == MC47_E_SPIDER || e->type == MC47_E_CAVE_SPIDER
+            || e->type == MC47_E_WITHER) break;
         e->in_web = true;
         e->fall_distance = 0.0F;
         break;
@@ -133011,20 +133013,35 @@ static void mc47_set_fire(Mc47Ent *n, int32_t ticks)
     if (n->fire < ticks) n->fire = ticks;
 }
 
+/* Entity.canBePushed */
+static bool mc47_can_be_pushed(const Mc47Entity *e)
+{
+    if (e->player != NULL) return !e->player->dead;
+    const Mc47Ent *n = mc47_cent(e);
+    if (e->type == MC47_E_BOAT || mc47_is(n, MC47_T_MINECART)) return true;
+    if (e->type == MC47_E_BAT || e->type == MC47_E_ARMOR_STAND) return false;
+    if (e->type == MC47_E_HORSE) return e->rider == NULL;
+    return mc47_is(n, MC47_T_LIVING) && !n->dead;
+}
+
 /* The boxes World.getCollidingBoundingBoxes takes from entities: boats stop
- * everything, and everything stops a boat. Minecarts do not move here. */
+ * everything, and everything stops a boat. Only pistons move a minecart here,
+ * and what can be pushed stops it. */
 static void mc47_entity_boxes(Mc188World *w, Mc47Entity *e, const Mc188Aabb *mask,
     Mc47BoxList *list)
 {
     Mc47Entities *s = w->entity_state;
     const bool boat = e->type == MC47_E_BOAT;
-    if (s->boats == 0U && !boat) return;
+    const bool cart = e->player == NULL && mc47_is(mc47_ent(e), MC47_T_MINECART);
+    if (s->boats == 0U && !boat && !cart) return;
     const Mc188Aabb near = mc47_aabb_expand(*mask, 0.25, 0.25, 0.25);
     mc47_entities_in_box(w, e, &near, &s->found);
     for (size_t i = 0; i < s->found.count; i++) {
         const Mc47Entity *o = s->found.items[i];
         if (!mc47_aabb_intersects(&o->box, mask)) continue;
-        if (boat || o->type == MC47_E_BOAT) mc47_boxes_add(w, list, &o->box);
+        if (boat || o->type == MC47_E_BOAT || (cart && mc47_can_be_pushed(o))) {
+            mc47_boxes_add(w, list, &o->box);
+        }
     }
 }
 
@@ -133043,8 +133060,8 @@ static void mc47_entity_moved(Mc188World *w, Mc47Entity *e, const Mc47Moved *m)
                 mc47_floor(e->y) - 1, mc47_floor(e->z))) != MC47_MAT_WATER) {
             e->fall_distance = (float)((double)e->fall_distance - m->y);
         }
-    } else {
-        if (mc47_is(n, MC47_T_LIVING) && e->type != MC47_E_GHAST && !mc47_is_in_water(w, n)) {
+    } else if (e->type != MC47_E_GHAST && e->type != MC47_E_BAT) {
+        if (mc47_is(n, MC47_T_LIVING) && !mc47_is_in_water(w, n)) {
             (void)mc47_ent_water(w, n);
         }
         if (e->on_ground) {
@@ -133062,7 +133079,7 @@ static void mc47_entity_moved(Mc188World *w, Mc47Entity *e, const Mc47Moved *m)
         if (!slime) e->motion_y = 0.0;
         else if (e->motion_y < 0.0) e->motion_y = -e->motion_y;
     }
-    if (!mc47_is(n, MC47_T_NO_WALK) && e->riding == NULL) {
+    if (!mc47_is(n, MC47_T_NO_WALK) && !m->edge && e->riding == NULL) {
         const double dx = e->x - m->from_x, dz = e->z - m->from_z;
         const double dy = m->below >> 4 == MC47_ID_LADDER ? e->y - m->from_y : 0.0;
         if (e->on_ground) {
@@ -133088,6 +133105,7 @@ static void mc47_entity_moved(Mc188World *w, Mc47Entity *e, const Mc47Moved *m)
     mc47_ent_block_collisions(w, n);
 
     const bool wet = e->in_water;
+    const int32_t resistance = e->type == MC47_E_PLAYER ? -20 : -1; /* -fireResistance */
     const Mc188Aabb inner = mc47_aabb_contract(e->box, 0.001, 0.001, 0.001);
     if (mc47_fire_in_box(w, &inner)) {
         if (!mc47_is(n, MC47_T_IMMUNE)) (void)mc47_attack(w, e, MC47_HURT_FIRE, 1.0F, NULL);
@@ -133096,12 +133114,12 @@ static void mc47_entity_moved(Mc188World *w, Mc47Entity *e, const Mc47Moved *m)
             if (n->fire == 0) mc47_set_fire(n, 160);
         }
     } else if (n->fire <= 0) {
-        n->fire = -1;
+        n->fire = resistance;
     }
     if (wet && n->fire > 0) {
         (void)mc47_random_float(&n->rand);
         (void)mc47_random_float(&n->rand);
-        n->fire = -1;
+        n->fire = resistance;
     }
 }
 
@@ -133483,8 +133501,10 @@ static void mc47_living_move(Mc188World *w, Mc47Ent *n)
     if (e->type == MC47_E_GHAST) mc47_ghast_move(w, e);
     /* EntityArmorStand without gravity */
     if (e->type == MC47_E_ARMOR_STAND && (mc47_watch_int(n, 10) & 2) != 0) return;
+    if (e->type == MC47_E_HORSE) e->step_height = 0.5F; /* felt when a piston moves it */
     if (e->type == MC47_E_HORSE && e->rider != NULL && mc47_is_living(e->rider)
         && mc47_horse_saddled(n)) {
+        e->step_height = 1.0F;
         e->prev_yaw = e->rider->yaw;
         mc47_set_rotation(e, e->rider->yaw, e->rider->pitch * 0.5F);
         n->head_yaw = n->body_yaw = e->yaw;
@@ -134936,7 +134956,8 @@ static Mc47Ent *mc47_ent_alloc(Mc188World *w, const Mc47Type *type, int32_t id, 
     n->hang_side = -1;
     n->tile_x = n->tile_y = n->tile_z = -1;
     n->in_tile = -1;
-    n->e.step_height = mc47_is(n, MC47_T_LIVING) && type->type != MC47_E_PLAYER ? 0.6F : 0.0F;
+    n->e.step_height = type->type == MC47_E_ENDERMAN ? 1.0F
+        : mc47_is(n, MC47_T_LIVING) && type->type != MC47_E_PLAYER ? 0.6F : 0.0F;
     n->e.flying = type->type == MC47_E_SQUID; /* isPushedByWater is false */
     n->e.width = 0.6F;
     n->e.height = 1.8F;
@@ -135713,6 +135734,14 @@ static bool mc47_spawn_painting(Mc188World *w, McReader *reader, McError *error)
     n->hang_y = at.y;
     n->hang_z = at.z;
     n->hang_side = side & 3;
+    /* EntityPainting's constructor asks onValidSurface for every art: its
+     * searches for boxes are what stays, in the bounds of the blocks there. */
+    for (size_t i = 0; i < sizeof(arts) / sizeof(arts[0]); i++) {
+        n->hang_width = arts[i].width;
+        n->hang_height = arts[i].height;
+        mc47_hanging_box(n);
+        mc47_colliding_boxes(w, &n->e, &n->e.box, &w->scratch);
+    }
     n->hang_width = arts[art].width;
     n->hang_height = arts[art].height;
     n->e.prev_yaw = n->e.yaw = (float)(n->hang_side * 90);
@@ -136443,6 +136472,10 @@ static void mc47_piston_launch(Mc188World *w, const Mc47Piston *t, float progres
     for (size_t i = 0; i < found->count; i++) {
         Mc47Entity *e = found->items[i];
         if (e->player != NULL) e->flying = e->player->flying;
+        else if (e->type == MC47_E_PLAYER) e->sneaking = mc47_flag(mc47_ent(e), 1);
+        /* EntityHanging.moveEntity does nothing on the client. */
+        else if (mc47_is(mc47_ent(e), MC47_T_HANGING)
+            && !(t->state >> 4 == MC47_ID_SLIME && t->extending)) continue;
         mc47_piston_push(w, t, distance, e);
     }
 }

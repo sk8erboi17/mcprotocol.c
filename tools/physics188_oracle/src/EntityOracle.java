@@ -31,6 +31,7 @@ import net.minecraft.entity.item.EntityEnderCrystal;
 import net.minecraft.entity.item.EntityFireworkRocket;
 import net.minecraft.entity.passive.EntityHorse;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.init.Blocks;
 import net.minecraft.init.Items;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -41,8 +42,11 @@ import net.minecraft.network.PacketBuffer;
 import net.minecraft.network.play.client.C0BPacketEntityAction;
 import net.minecraft.network.play.server.S06PacketUpdateHealth;
 import net.minecraft.network.play.server.S08PacketPlayerPosLook;
+import net.minecraft.tileentity.TileEntity;
+import net.minecraft.tileentity.TileEntityPiston;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
+import net.minecraft.util.EnumFacing;
 import net.minecraft.util.ReportedException;
 import net.minecraft.util.Rotations;
 import net.minecraft.world.WorldSettings;
@@ -126,7 +130,8 @@ public final class EntityOracle {
         Client188.dimension = random.nextInt(8) == 0 ? 1 : 0;
         this.client = new Client188();
         this.theme = random.nextInt(10);
-        this.oriented = chance(0.15);
+        this.pistons = chance(0.25);
+        this.oriented = pistons || chance(0.15);
         out.println("case " + seed);
         int[] far = {0, 0, 0, 0, 100, -100, 4096, -70000, 1234567, -8388608};
         baseX = far[random.nextInt(far.length)];
@@ -179,6 +184,72 @@ public final class EntityOracle {
      */
     private final boolean oriented;
 
+    /** A world with pistons that S24 moves: they push whatever stands there. */
+    private final boolean pistons;
+    private final List<BlockPos> engines = new ArrayList<BlockPos>();
+    private static int pushes, pushed, launched;
+
+    private void engine() {
+        BlockPos at = new BlockPos(baseX + random.nextInt(11) - 5, baseY - 1 + random.nextInt(4), baseZ + random.nextInt(11) - 5);
+        EnumFacing f = EnumFacing.getFront(chance(0.4) ? 1 : random.nextInt(6));
+        int length = random.nextInt(5);
+        for (int i = 1; i <= 3; i++) {
+            BlockPos p = at.offset(f, i);
+            block(p.getX(), p.getY(), p.getZ(), i > length ? 0 : chance(0.5) ? id("slime") << 4 : chance(0.7) ? 16 : pick());
+        }
+        block(at.getX(), at.getY(), at.getZ(), (chance(0.6) ? 29 : 33) << 4 | f.getIndex());
+        engines.add(at);
+    }
+
+    private void pistonEvent() throws Exception {
+        BlockPos at = engines.get(random.nextInt(engines.size()));
+        int state = client.getRaw(at.getX(), at.getY(), at.getZ());
+        EnumFacing f = EnumFacing.getFront((state & 7) % 6);
+        if (state >> 4 != 29 && state >> 4 != 33) {
+            if (chance(0.3)) {
+                engine();
+            }
+            return;
+        }
+        if (chance(0.5)) { /* somebody stands before it */
+            PacketBuffer data = buffer();
+            BlockPos to = at.offset(f, 1 + random.nextInt(3));
+            data.writeVarIntToBuffer(anyId());
+            data.writeInt((int) Math.floor((to.getX() + random.nextDouble()) * 32.0));
+            data.writeInt((int) Math.floor((to.getY() + (chance(0.5) ? 0.0 : near(1.0))) * 32.0));
+            data.writeInt((int) Math.floor((to.getZ() + random.nextDouble()) * 32.0));
+            data.writeByte(random.nextInt(256));
+            data.writeByte(random.nextInt(256));
+            data.writeBoolean(chance(0.5));
+            send(0x18, data);
+        }
+        PacketBuffer data = buffer();
+        data.writeBlockPos(at);
+        data.writeByte((state & 8) != 0 ? 1 : 0);
+        data.writeByte(f.getIndex());
+        data.writeVarIntToBuffer(state >> 4);
+        send(0x24, data);
+        pushes++;
+    }
+
+    /** How much of the pushing the cases reach, told on stderr. */
+    private void countPushed() {
+        for (TileEntity t : client.world.tickableTileEntities) {
+            if (!(t instanceof TileEntityPiston) || !t.hasWorldObj() || t.isInvalid()) {
+                continue;
+            }
+            TileEntityPiston p = (TileEntityPiston) t;
+            BlockPos at = p.getPos(); /* not the box of the block: asking for it can change the bounds of its type */
+            AxisAlignedBB box = new AxisAlignedBB(at.getX(), at.getY(), at.getZ(), at.getX() + 1, at.getY() + 1, at.getZ() + 1);
+            int there = client.world.getEntitiesWithinAABBExcludingEntity(client.player, box).size();
+            if (p.getPistonState().getBlock() == Blocks.slime_block && p.isExtending()) {
+                launched += there;
+            } else {
+                pushed += there;
+            }
+        }
+    }
+
     private static boolean remembersRays(int state) {
         Block block = Block.getBlockById(state >> 4);
         return block instanceof BlockStairs || block instanceof BlockChest || block instanceof BlockEnderChest
@@ -197,6 +268,9 @@ public final class EntityOracle {
     private void block(int x, int y, int z, int state) {
         if (y < 0 || y > 255 || !client.world.getChunkFromBlockCoords(new BlockPos(x, 0, z)).isLoaded()) {
             return;
+        }
+        if (pistons && client.getRaw(x, y, z) >> 4 == 36) {
+            return; /* a raw write would leave the moving block behind; PistonOracle has those */
         }
         client.setRaw(x, y, z, state);
         out.println("B " + x + " " + y + " " + z + " " + state);
@@ -257,6 +331,9 @@ public final class EntityOracle {
         }
         for (int i = random.nextInt(theme == 1 ? 12 : 3); i > 0; i--) {
             bed();
+        }
+        for (int i = pistons ? 2 + random.nextInt(8) : 0; i > 0; i--) {
+            engine();
         }
     }
 
@@ -1278,6 +1355,14 @@ public final class EntityOracle {
             } else {
                 client.player.clearItemInUse();
             }
+            if (pistons) {
+                for (double left = events * 0.6; left > 0.0; left -= 1.0) {
+                    if (chance(left)) {
+                        pistonEvent();
+                    }
+                }
+                countPushed();
+            }
             reseed();
             out.println("I " + keys + " " + bits(yaw) + " " + bits(pitch) + " " + (using ? 1 : 0));
             try {
@@ -1328,6 +1413,7 @@ public final class EntityOracle {
         }
         out.println("end");
         out.flush();
+        System.err.println("pistons " + pushes + ", entities before a moving block " + pushed + ", before slime " + launched);
         for (Map.Entry<String, Integer> e : THROWN.entrySet()) {
             System.err.println("thrown " + e.getValue() + " " + e.getKey());
         }

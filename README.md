@@ -869,8 +869,9 @@ oracle feeds random packets to the vanilla handlers and, through a real
 The rest of the client's tick is there too, each part with its own random
 cases against the vanilla classes:
 
-- moving pistons and what they push (`mc188_world_moving_blocks`,
-  `make piston188-fuzz`);
+- moving pistons (`mc188_world_moving_blocks`, `make piston188-fuzz`) and
+  everything they push, entities of the server included
+  (`make entity188-fuzz`);
 - every entity of the world, riding, boats, horses, leashes and beds
   (`mc188_world_entity_at`, `mc188_player_mount`, `make entity188-fuzz`);
 - what the crosshair points at (`mc188_player_pick`, `make aim188-fuzz`);
