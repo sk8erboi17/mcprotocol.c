@@ -27,8 +27,8 @@ Reproduce the vanilla 1.8.8 client (protocol 47) 1:1 beside 26.3 (protocol 777):
 The bug fixed in `a632249` came in with `3851807`, so the commits between the two
 crash in `make test-medium-traces`. Do not bisect across them without the fix.
 
-**Suites on `a632249`:** `test-medium-traces` passes. The full run of all eight was
-still going when this was written; see the last section.
+**Suites on `a632249`:** six of eight pass. The other two were not run to the end;
+see the last section.
 
 The long fuzz runs (pistons, inventory, session, aim, physics) have **not** been
 repeated on the commits after `1beeaef`.
@@ -169,4 +169,10 @@ local helpers that are not in this repository: `freeze.sh`, `fuzzall.sh` (zsh) a
 
 ## Last full run of the suites
 
-Started on `a632249`, not finished yet.
+On `a632249`. Passed: `generate-check`, `test-exports`, `test-medium-traces`, `test`,
+`test-high`, `test-high-render`. Stopped on request during `test-sanitize`, with no
+failure up to there. `render188-oracle-check` was not started. Run both first:
+
+```sh
+make test-sanitize render188-oracle-check
+```
