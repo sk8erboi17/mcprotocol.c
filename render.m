@@ -41231,6 +41231,10 @@ typedef struct {
     int vsync;           /* --vsync: keep the display's frame cap */
     int fullscreen;      /* --fullscreen: start in native full screen */
     const char *record;  /* --record PREFIX: write PREFIXnnn.png for every frame after the scene settles */
+    const char *live;    /* --live PREFIX: headless recording that keeps running until SIGINT/SIGTERM or --live-max */
+    const char *live_raw; /* --live-raw PATH: write raw RGBA frames to PATH (a file or FIFO) instead of PNGs */
+    double live_fps;     /* --live-fps N: frames per second written (default 20) */
+    double live_max;     /* --live-max S: stop after S seconds (0 = until a signal) */
     float record_step;   /* --record-step DEG: yaw added after every recorded frame */
     int record_count;    /* --record-count N */
     float record_dx, record_dz; /* --record-walk DX,DZ: camera moved by this many blocks after every recorded frame */
@@ -41252,6 +41256,7 @@ typedef struct {
     const char *open_screen; /* dev: --open chat|pause|tab: starts with that screen (tab: Tab held) */
     const char *chat_text;   /* dev: --chat-text TEXT: the text typed in the chat input of --open chat */
     int chat_enter;          /* dev: --chat-enter: press Enter in the chat screen once in the world */
+    int auto_close;          /* dev: --auto-close: close any server-opened container screen */
     const char *send[8];     /* dev: --send TEXT (repeatable): sent as chat or command once in the world */
     int nsend;
     int hurt;                /* dev: --hurt N pins the local hurtTime (with --tick/--partial), -1 = off */
@@ -42139,6 +42144,7 @@ static NSString *high_client_id(void)
 - (void)renderToPass:(MTLRenderPassDescriptor *)pass width:(NSUInteger)w height:(NSUInteger)h
              drawable:(id<MTLDrawable>)drawable commandBuffer:(id<MTLCommandBuffer>)cb;
 - (int)runScreenshot;
+- (int)runLive;
 - (void)uploadAtlas:(id<MTLCommandBuffer>)cb;
 - (void)uploadGlyphs:(id<MTLCommandBuffer>)cb;
 - (int)runAudit;
@@ -47173,6 +47179,16 @@ static bool high_inventory_action(McSession *session, int32_t player, McEntityAc
         [self injectFakeMenu];
     }
     if (opt.chat_enter && hcScreen == HC_SCREEN_CHAT && gotPosition && ticks > 40) [self hcApplyKey:HC_K_ENTER shift:NO word:NO];
+    if (opt.auto_close && gotPosition && session != NULL) {
+        McInventory *cinv = mc_session_inventory(session);
+        McMenuInfo minfo;
+
+        memset(&minfo, 0, sizeof(minfo));
+        if (cinv != NULL) {
+            mc_inventory_menu(cinv, &minfo);
+            if (minfo.menu_type != MC_MENU_INVENTORY) [self closeScreen];
+        }
+    }
     if (hcSendDone < opt.nsend && gotPosition && ticks > 30 + 10 * hcSendDone) {
         [self hcSend:opt.send[hcSendDone]];
         hcSendDone++;
@@ -47442,6 +47458,139 @@ static bool high_inventory_action(McSession *session, int32_t player, McEntityAc
         opt.screenshot, (unsigned long)w, (unsigned long)h, rendered, (unsigned long)sections.count,
         curState.x, curState.y, curState.z, (double)yaw, (double)pitch);
     return 0;
+}
+
+/* ---- live headless recording: frames to PREFIXnnnnn.png until a signal ---- */
+
+static volatile sig_atomic_t liveStop = 0;
+
+static void live_signal(int sig)
+{
+    (void)sig;
+    liveStop = 1;
+}
+
+- (int)runLive
+{
+    NSUInteger w = (NSUInteger)opt.width, h = (NSUInteger)opt.height;
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:colorFormat
+        width:w height:h mipmapped:NO];
+    double runStart = now_seconds();
+    double deadline = now_seconds() + 90.0 + (double)opt.wait;
+    double settled = 0.0;
+    double fps = opt.live_fps > 0.0 ? opt.live_fps : 20.0;
+    double started = 0.0, nextFrame = 0.0;
+    int written = 0, rc = 0;
+    uint8_t *pixels;
+    FILE *rawf = NULL;
+    size_t i;
+
+    cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    cd.storageMode = MTLStorageModeShared;
+    id<MTLTexture> color = [device newTextureWithDescriptor:cd];
+    if (!color) return 1;
+    id<MTLTexture> depth = [self newDepthForColor:color];
+    if (!depth) return 1;
+    MTLRenderPassDescriptor *pass = [self passForColor:color depth:depth];
+    pixels = malloc(w * h * 4U);
+    if (pixels == NULL) return 1;
+    for (;;) {
+        id<MTLCommandBuffer> cb;
+        int pending;
+
+        @autoreleasepool {
+            if (disconnected) {
+                fprintf(stderr, "render: %s\n", disconnectReason);
+                free(pixels);
+                return 1;
+            }
+            if (liveStop) break;
+            if (started == 0.0 && now_seconds() > deadline) {
+                fprintf(stderr, "render: no scene after 90 s (joined %d, position %d, sections %lu)\n",
+                    joined, gotPosition, (unsigned long)sections.count);
+                free(pixels);
+                return 1;
+            }
+            if (started != 0.0 && opt.live_max > 0.0
+                && now_seconds() - started >= opt.live_max) break;
+            cb = [self frameWithPass:pass width:w height:h drawable:nil];
+            [cb commit];
+            if (started == 0.0) {
+                /* wait for the scene to be meshed, as runScreenshot does */
+                [cb waitUntilCompleted];
+                pending = atomic_load(&inflight) + (ncands - candCursor) + (int)held.count;
+                [resultLock lock];
+                pending += (int)results.count;
+                [resultLock unlock];
+                if (gotPosition && pending == 0 && ticks > 40
+                    && now_seconds() - runStart >= (double)opt.wait) {
+                    if (settled == 0.0) settled = now_seconds();
+                } else {
+                    settled = 0.0;
+                }
+                if (settled != 0.0 && now_seconds() - settled > 0.5) {
+                    if (opt.live_raw != NULL) {
+                        rawf = fopen(opt.live_raw, "wb");
+                        if (rawf == NULL) {
+                            fprintf(stderr, "render: cannot open %s\n", opt.live_raw);
+                            free(pixels);
+                            return 1;
+                        }
+                    }
+                    started = now_seconds();
+                    nextFrame = started;
+                    if (opt.live_raw != NULL) {
+                        fprintf(stderr, "render: live raw RGBA to %s (%lux%lu, %.1f fps)\n",
+                            opt.live_raw, (unsigned long)w, (unsigned long)h, fps);
+                    } else {
+                        fprintf(stderr, "render: live recording to %snnnnn.png (%lux%lu, %.1f fps)\n",
+                            opt.live, (unsigned long)w, (unsigned long)h, fps);
+                    }
+                }
+                usleep(settled != 0.0 ? 20000 : 5000);
+                continue;
+            }
+            {
+                char rpath[1200];
+                [cb waitUntilCompleted];
+                [color getBytes:pixels bytesPerRow:w * 4U fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+                for (i = 0; i < w * h; i++) {
+                    uint8_t t = pixels[i * 4U];
+                    pixels[i * 4U] = pixels[i * 4U + 2U];
+                    pixels[i * 4U + 2U] = t;
+                    pixels[i * 4U + 3U] = 255;
+                }
+                if (rawf != NULL) {
+                    if (fwrite(pixels, 1U, (size_t)w * (size_t)h * 4U, rawf)
+                        != (size_t)w * (size_t)h * 4U) {
+                        fprintf(stderr, "render: raw write failed\n");
+                        rc = 1;
+                        break;
+                    }
+                } else {
+                    snprintf(rpath, sizeof(rpath), "%s%05d.png", opt.live, written);
+                    if (hpng_write(rpath, pixels, (int)w, (int)h) != 0) {
+                        fprintf(stderr, "render: cannot write %s\n", rpath);
+                        rc = 1;
+                        break;
+                    }
+                }
+                written++;
+                nextFrame += 1.0 / fps;
+                {
+                    double now = now_seconds();
+                    if (nextFrame < now) nextFrame = now;
+                    else if (nextFrame - now > 0.001) usleep((useconds_t)((nextFrame - now) * 1e6));
+                }
+            }
+        }
+    }
+    fprintf(stderr, "render: live wrote %d frames in %.1f s (%.1f fps)\n", written,
+        started != 0.0 ? now_seconds() - started : 0.0,
+        started != 0.0 && now_seconds() > started && written > 0 ? (double)written / (now_seconds() - started) : 0.0);
+    if (rawf != NULL) fclose(rawf);
+    free(pixels);
+    return rc;
 }
 
 /* ---- block audit of the loaded world ---- */
@@ -49355,6 +49504,8 @@ static void usage(const char *prog)
         "          [--perspective 0|1|2]  (0 first person, 1 third person back, 2 third person front)\n"
         "          [--no-hud] [--wait S] [--inventory] [--hotbar 1-9] [--mouse X,Y] [--fov DEG]\n"
         "          [--tick N] [--partial F]  (HUD, inventory screen, cursor, hand animation frame)\n"
+        "       --live PREFIX or --live-raw PATH [--live-fps N] [--live-max S]  (record --connect or --scene)\n"
+        "       --auto-close closes server-opened containers in 26.3\n"
         "       --f3 (or --debug) starts with the F3 debug screen on; F3 toggles it in the window\n"
         "       --version 1.8.8 plays as a 1.8.8 client (default 26.3). [--assets188 DIR] the 1.8.8 assets (./assets188),\n"
         "          [--jar188 PATH] the 1.8.8 client jar for what they lack: GUI, sky, armour, language (default $MC188_JAR\n"
@@ -49418,6 +49569,10 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--vsync") == 0) opt.vsync = 1;
         else if (strcmp(a, "--fullscreen") == 0) opt.fullscreen = 1;
         else if (strcmp(a, "--record") == 0 && more) opt.record = argv[++i];
+        else if (strcmp(a, "--live") == 0 && more) opt.live = argv[++i];
+        else if (strcmp(a, "--live-raw") == 0 && more) opt.live_raw = argv[++i];
+        else if (strcmp(a, "--live-fps") == 0 && more) opt.live_fps = (double)atof(argv[++i]);
+        else if (strcmp(a, "--live-max") == 0 && more) opt.live_max = (double)atof(argv[++i]);
         else if (strcmp(a, "--record-step") == 0 && more) opt.record_step = (float)atof(argv[++i]);
         else if (strcmp(a, "--record-count") == 0 && more) opt.record_count = atoi(argv[++i]);
         else if (strcmp(a, "--record-walk") == 0 && more) {
@@ -49431,6 +49586,7 @@ int main(int argc, char **argv)
         else if (strcmp(a, "--screen") == 0 && more) opt.screen_dev = argv[++i];
         else if (strcmp(a, "--auto") == 0 && more) opt.autoscript = argv[++i];
         else if (strcmp(a, "--chat-enter") == 0) opt.chat_enter = 1;
+        else if (strcmp(a, "--auto-close") == 0) opt.auto_close = 1;
         else if (strcmp(a, "--chat-text") == 0 && more) opt.chat_text = argv[++i];
         else if (strcmp(a, "--send") == 0 && more && opt.nsend < 8) opt.send[opt.nsend++] = argv[++i];
         else if (strcmp(a, "--pk") == 0 && more && opt.npkspec < 16) opt.pkspec[opt.npkspec++] = argv[++i];
@@ -49453,8 +49609,9 @@ int main(int argc, char **argv)
     }
     g_argc = argc;
     g_argv = argv;
+    if (opt.live_raw != NULL && opt.live == NULL) opt.live = "live_";
     if (opt.v188 && opt.audit != NULL) { fprintf(stderr, "render: --audit is for 26.3\n"); return 2; }
-    if (opt.host == NULL && opt.scene == NULL && (opt.audit != NULL || (opt.screenshot != NULL && opt.screen_dev == NULL))) {
+    if (opt.host == NULL && opt.scene == NULL && (opt.audit != NULL || opt.live != NULL || (opt.screenshot != NULL && opt.screen_dev == NULL))) {
         usage(argv[0]);
         return 2;
     }
@@ -49482,7 +49639,7 @@ int main(int argc, char **argv)
             if (![engine start188]) { [engine shutdown]; return 1; }
         } else if (opt.host == NULL) {
             [engine hmShow:HM_SC_SERVERS];
-        } else if (opt.screenshot == NULL && opt.audit == NULL && opt.record == NULL) {
+        } else if (opt.screenshot == NULL && opt.audit == NULL && opt.record == NULL && opt.live == NULL) {
             /* ConnectScreen first, the connection is made once it has been drawn */
             [engine hmShow:HM_SC_CONNECT];
             snprintf(engine->hmUi.status, sizeof(engine->hmUi.status), "%s", hc_label("connect.connecting", "Connecting to the server..."));
@@ -49494,6 +49651,16 @@ int main(int argc, char **argv)
         if (opt.audit != NULL) {
             int rc = [engine runAudit];
 
+            [engine shutdown];
+            return rc;
+        }
+        if (opt.live != NULL) {
+            int rc;
+
+            liveStop = 0;
+            signal(SIGINT, live_signal);
+            signal(SIGTERM, live_signal);
+            rc = [engine runLive];
             [engine shutdown];
             return rc;
         }
