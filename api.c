@@ -4260,7 +4260,9 @@ static bool mc_reader_join_death_location(McReader *reader, int protocol,
 /* Current and previous game mode after the world identity of Join Game and
  * Respawn. Through 26.2 they are a Byte and a signed Byte (-1 = none); 26.3
  * (777) writes a VarInt and an optional VarInt (0 = none, else mode + 1).
- * Valid values never need a second VarInt byte. */
+ * Vanilla maps out-of-range ids through ByIdMap.continuous(..., ZERO): the
+ * current mode falls back to SURVIVAL, and a present previous mode does the
+ * same (a proxy translating an older server's -1 writes that value). */
 static bool mc_reader_game_modes(McReader *reader, int protocol,
     uint8_t *game_mode, bool *hardcore, int8_t *previous)
 {
@@ -4268,13 +4270,14 @@ static bool mc_reader_game_modes(McReader *reader, int protocol,
         int32_t current = -1;
         int32_t prior = -1;
         if (!mc_reader_varint(reader, &current)
-            || !mc_reader_varint(reader, &prior)
-            || current < 0 || current > 3 || prior < 0 || prior > 4) {
+            || !mc_reader_varint(reader, &prior)) {
             if (reader != NULL) reader->failed = true;
             return false;
         }
+        if (current < 0 || current > 3) current = 0;
         *game_mode = (uint8_t)current;
-        *previous = (int8_t)(prior - 1);
+        /* Check the encoded value before subtracting, including INT32_MIN. */
+        *previous = prior >= 0 && prior <= 4 ? (int8_t)(prior - 1) : 0;
         return true;
     }
     return mc_reader_join_game_mode(reader, false, game_mode, hardcore)
@@ -133510,7 +133513,7 @@ static void mc47_living_base_update(Mc188World *w, Mc47Ent *n)
     if (mc47_entity_alive(e)) {
         if (!mc47_eyes_in_water(w, e)) {
             n->watch[1].value.integer = 300;
-        } else if (!mc47_is(n, MC47_T_BREATHES) 
+        } else if (!mc47_is(n, MC47_T_BREATHES)
                 && !n->effects[MC47_EFFECT_WATER_BREATHING].active) {
             /* decreaseAirSupply; a golem holds its breath */
             n->watch[1].value.integer = e->type == MC47_E_IRON_GOLEM ? old_air
