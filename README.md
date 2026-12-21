@@ -7,15 +7,15 @@ protocol tools and raw servers.
 wire codecs. The application decides which packets to send and what their
 contents mean.
 
-The API has levels. The LOW level, which is everything up to the
-[MEDIUM level](#medium-level-the-263-local-player) section of this README,
-is protocol only and covers every supported release. The MEDIUM level is for
-Minecraft 26.3 (protocol 777). It simulates the vanilla client's own
-player, with the same physics as the real 26.3 client, bit for bit; the same
-player physics exist for
-[Minecraft 1.8.8](#188-the-client-of-protocol-47) too. A HIGH
-level (pathfinding and other behaviours) is reserved and not written yet.
-Crafting, combat and other gameplay stay with the application.
+LOW covers the wire protocol for every supported release. MEDIUM simulates
+the vanilla client for [26.3](#medium-level-the-263-local-player) (protocol
+777) and [1.8.8](#188-the-client-of-protocol-47) (protocol 47). Both run in
+the same [Metal client](#high-level-a-metal-client-prototype-macos) on macOS.
+The application still decides what the player does.
+
+Both client ports are works in progress. See
+[what is still missing](#what-is-still-missing) for unsupported actions,
+rendering differences and gaps in test coverage.
 
 ## Features
 
@@ -757,11 +757,9 @@ active backend is available through `mc_client_backend` and
 
 ## MEDIUM level: the 26.3 local player
 
-`api.h` has three sections, each under its own banner. `LOW LEVEL` is
-everything described above. `MEDIUM LEVEL` is for protocol 777
-(Minecraft 26.3), with a second section for the 1.8.8 player physics
-([below](#188-the-player-physics-of-protocol-47)). `HIGH LEVEL` is reserved. MEDIUM is built on LOW and
-adds these objects:
+MEDIUM builds on LOW. The [1.8.8 client](#188-the-client-of-protocol-47)
+has its own types and functions in `api.h`. The 26.3 client uses the
+following objects.
 
 - `McWorld` is the client's copy of the level. It holds the 26.3 chunk
   sections (palette and packed bits, as in vanilla), block changes, the
@@ -830,10 +828,10 @@ packet can arrive on the recorded tick. A firework rocket's flight time is
 random on the server, so the bot sets the rocket's `LifeTime` to the
 recorded one.
 
-Not covered: protocol versions other than 777 and 47 (they stay LOW only),
-riding vehicles,
-moving pistons, shulker box lids, and simulating other entities beyond the
-collision the player needs.
+These traces cover the local player. [Vehicles](#vehicles-and-riding-medium)
+and [other entities](#entities-attacks-and-interaction-medium) have separate
+tests. The 26.3 simulation still lacks movement caused by pistons and shulker
+box lids. Protocols other than 777 and 47 have LOW support only.
 
 ### 1.8.8: the client of protocol 47
 
@@ -900,11 +898,8 @@ The oracle starts every operation of both sides from the same random seed:
 vanilla's own seeds come from the clock. `mc188_world_set_seed` and
 `mc188_player_set_random_seed` are there for that.
 
-Not covered yet: the JSON of a sign line that nobody edits, which goes back as
-it came while vanilla writes it anew (the same for what a vanilla server sends),
-Thorns on the armour of another player, the spectator's teleport menu, and the
-sounds and particles, which the library only counts as far as they move the
-random numbers.
+See [1.8.8 limitations](#minecraft-188) for the remaining differences
+between the library, the Metal client and vanilla.
 
 ### Using a session
 
@@ -1657,11 +1652,55 @@ layer; the bot therefore disconnects the observer before the map scenario.
 
 ### What is still missing
 
-MEDIUM does not port everything the vanilla 26.3 client does. Whatever is
-on this list is either refused with `MC_ERROR_INVALID_STATE` before a packet
-leaves, or sent without a client-side prediction so that the server's own
-updates decide. Neither gives a wrong prediction; the sections above have the
-details and the counts.
+#### Minecraft 1.8.8
+
+The library handles movement, windows, item use and entity state. Some of
+that state still has no corresponding screen or effect in the Metal client.
+
+| Area | Remaining work |
+| --- | --- |
+| Connection | The Metal client rejects `--premium` and declines server resource packs. |
+| Screens | Creative inventory tabs, the player preview, and controls for anvils, enchanting tables, villagers and beacons are missing. The library reports requests for books and command blocks through `mc188_player_screen_request`, but the client never opens those screens. |
+| Spectator mode | The teleport menu is missing. The renderer does not switch the camera to the server's `view_entity`. |
+| Entities | Fishing lines and mobs inside spawners (including minecarts) are missing. Other players' bows always show the last draw stage. The renderer ignores `entityShadows`. The library does not expose arrow shake or the initial angle of a floating item. |
+| World | Lightning, the visible world border, map contents and banner patterns are missing. Translucent blocks still need sorting within each section. |
+| Effects | There is no sound playback. The renderer draws digging particles only. The library advances the random sequence for some other effects. |
+| Gameplay | Thorns on another player's armour is missing. Untouched sign lines retain the incoming JSON spelling, while vanilla serializes them again. |
+
+**Known rendering difference.** With seed 51 the frame test compares 283,559
+quads and reports one mismatch. A shadow under the Giant has opacity 0.44
+instead of vanilla's 0.18. The terrain comparison passes all 440 sections.
+To reproduce it with the [1.8.8 reference](#regenerating-data-and-traces)
+and extracted assets in `assets188/assets/minecraft/`, run
+
+```sh
+make render188-oracle-check RENDER188_ORACLE="51 440 25"
+```
+
+**Verification still needed.** The frame test does not compare face culling,
+the alpha cutoff or depth writes. Check the dragon's wings and death effect,
+the enchanting table book, and frame rate on screen. The packet and physics
+tests still need cases for piston lighting, sign editing via S36 in the
+session test and boats crossing chunk boundaries in the aiming test.
+Live checks on a vanilla server should cover terrain, containers, items,
+mobs, pistons and sleeping in third person. The renderer's section scan
+(`-[High188 scan]`) still needs profiling.
+
+#### Minecraft 26.3
+
+For unsupported block actions, MEDIUM either returns
+`MC_ERROR_INVALID_STATE` before sending a packet or waits for the server's
+update without predicting the result. The committed traces distinguish
+these outcomes from simulation errors.
+
+| Recorded interaction | Exact matches | Refused | Left to server | Skipped after a reference exception |
+| --- | ---: | ---: | ---: | ---: |
+| Use on a block or place a block | 2,946 | 939 | 0 | 8 |
+| Break a block or hit it first | 2,223 | 0 | 677 | 0 |
+
+Run `make tests/medium_place_test && ./tests/medium_place_test` to replay
+both sets. These counts describe the recorded cases. They do not measure
+how often each outcome occurs during normal play.
 
 Use of an item on a block:
 
@@ -1689,8 +1728,7 @@ Block placement:
   comparators and most redstone torch placements are refused.
 - A placement, toggle or bucket beside a neighbour that reacts in a way the
   engine does not compute: redstone wire, fire, vines, tripwire, a chest
-  that joins. Fences, bars, walls, stairs and fence gates are computed. Of
-  the 3893 recorded clicks 939 are refused for one of these reasons.
+  that joins. Fences, bars, walls, stairs and fence gates are computed.
 - A block with its own use (chest, furnace, button, lever, bed, cake)
   clicked with an item in a hand, unless the result is a plain toggle.
 
@@ -1714,21 +1752,24 @@ Items, entities and vehicles:
 - Entities under the crosshair are not targeted by a use on a block, mobs
   other than boats, shulkers, happy ghasts and players are not obstacles for
   a placement, and sounds are not produced.
+- Remote projectile prediction omits hits on entities, clipping at the world
+  border and the return of a trident. Fishing hooks and experience orbs
+  follow server updates.
 
-LOW level:
+**Metal client.** Server resource packs can supply assets, but their core
+shaders do not run. A custom text shader that selects one frame of an
+animated glyph may therefore show the whole strip. Capes, elytra and some
+[player poses](#f5-camera-and-the-player-model) are missing. In first person,
+maps appear as ordinary items. The spyglass scope, charged crossbow pose
+and spear animations are missing. Several block entities, including
+chests and shulker boxes, use simplified geometry.
 
-- On protocol 776 and later the reply to `select_known_packs` repeats the
-  server's list. Vanilla answers with the packs it has itself (`minecraft`
-  `core` and the built-in feature packs, at its own version), so against a
-  server that lists any other pack the reply differs from vanilla's.
-  Protocols 766 to 775 answer with an empty selection.
+#### Protocol negotiation (LOW)
 
-HIGH client (`render.m`), known defects that are open:
-
-- Core shaders shipped in a server resource pack are not run. A pack that
-  crops or animates glyphs in its text shader (a strip of frames per glyph)
-  shows the whole strip.
-- Capes, elytra and the remaining player animation gaps listed in the HIGH section.
+On protocol 776 and later, the reply to `select_known_packs` repeats the
+server's full list. Vanilla selects the packs it has locally, including
+`minecraft:core` and its built-in feature packs at the matching version.
+Protocols 766 to 775 send an empty selection.
 
 ### Regenerating data and traces
 
@@ -1819,16 +1860,21 @@ checks the predictions and sends.
 
 ## HIGH level: a Metal client (prototype, macOS)
 
-`render.m` (one file, Objective-C) is a first-person renderer on top of the
-MEDIUM API: it connects to a 26.3 server with `McSession`, meshes the loaded
-chunks from the real blockstates and models, and draws them with Metal. It is
-not part of `api.c`, `make test` or the Linux CI.
+The Metal client in `render.m` uses `McSession` for 26.3 (default) and
+`Mc188Session` for 1.8.8. The renderer is separate from the library and has
+its own tests on macOS.
 
-    make high-data      # once: block state table from the 26.3 server jar
-    make high           # builds build/high (macOS only)
+    make high-data      # once for 26.3, using the server jar
+    make high
     build/high --connect 127.0.0.1:25565 --name Bot --assets /path/to/assets
+    build/high --version 1.8.8 --connect 127.0.0.1:25565 --name Bot --assets188 ./assets188 --jar188 ../mcprotocol-ref/1.8.8/client.jar
 
-**Microsoft sign-in.** HIGH links the [online-mode account module](#online-mode-accounts-optional-module)
+For 1.8.8, extract the client assets under `assets188/assets/minecraft/`.
+The jar supplies extra textures and language data. Use `--scene blocks,rain`
+to try an offline scene. See [1.8.8 limitations](#minecraft-188) before
+connecting to a server.
+
+**Microsoft sign-in (26.3 only).** HIGH links the [online-mode account module](#online-mode-accounts-optional-module)
 and needs OpenSSL 3 or newer and libcurl. Run `build/high --name Bot` and choose
 **Premium** in the server list. Enter this client's approved Microsoft Entra
 application ID or set `MC_AUTH_CLIENT_ID` before launch. The app must support
@@ -1940,6 +1986,12 @@ stack of the item entity shrinking by the amount of `take_item_entity`.
 `tools/item_oracle/run.sh` runs the real classes into `tests/fixtures/item/item.txt`
 and `tests/high_item_test.c` compares the numbers.
 
+**Headless recording.** With `--connect` or `--scene`, use `--live PREFIX`
+for numbered PNG files or `--live-raw PATH` for raw RGBA frames in a file
+or FIFO. The default rate is 20 fps. Set `--live-fps N` to change it and
+`--live-max S` to stop after S seconds. Otherwise recording continues until
+SIGINT or SIGTERM. On 26.3, `--auto-close` closes server-opened containers.
+
 Dev flags: `--size WxH`, `--fov DEG`, `--hotbar N`, `--inventory`,
 `--mouse X,Y` (hover and tooltip), `--hold wasdjkclr` (l/r hold attack/use),
 `--sign "a|b|c|d"` (1.8.8 without a window: the lines of a placed sign),
@@ -1977,18 +2029,11 @@ is used), there is no UI for the two font options, a `.hex` line that is invalid
 Java loader fails the whole file), glyphs wider than 16 pixels are not drawn, and the
 obfuscated style picks from all glyphs of the same advance with a hash, not Java's random.
 
-Not done or approximate: the spear use and stab animations
-(`SpearAnimations`), maps in hand (drawn as plain items), the spyglass scope
-overlay, the charged crossbow pose, off-hand use and swing (the swing is always
-the main hand), haste/fatigue swing speed, bobHurt and bobView (damage tilt and walking bob of the hands), the screen-space
-perspective of the hand is exact only to the cell size (large faces are cut
-into cells), the hand uses a painter order instead of a depth buffer, the
-use-item state is driven from an item table (food needs hunger, bows need no
-arrows) because MEDIUM does not expose it, durability bars, the
-`gui_light: front` shading of flat items in hand, stacks of dropped items drawn
-as one copy, entities other than players and dropped items are boxes, particles, sound, biome colours (plains
-tints only), day/night, block entities (chests, signs, beds), the equipped
-armor on entities.
+First-person swings use the main hand and a fixed six-tick duration, even
+with haste or mining fatigue. The hand renderer subdivides large faces for
+perspective and uses painter order for visibility. Walking bob, durability
+bars and front lighting for flat items in hand are incomplete. See the
+[26.3 limitations](#minecraft-263) for other outstanding differences.
 
 **Block audit.** `build/high --connect H:P --audit REPORT.txt` connects, waits for
 the chunks around the player and writes a report with, for every distinct block state

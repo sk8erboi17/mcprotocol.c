@@ -28,6 +28,17 @@ tests/medium_*_test
 # Mojang assets copied from the local 26.3 client: never committed
 /assets/
 /assets188/
+
+# Local client settings, server history and captures
+/options.txt
+/servers.dat
+/servers.dat_old
+/screenshots/
+/logs/
+
+# Linked development checkouts
+/.claude/worktrees/
+
 tests/high_mesh_test
 tests/high_text_test
 tests/high_font_test
