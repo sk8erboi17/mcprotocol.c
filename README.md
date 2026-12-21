@@ -7,13 +7,15 @@ protocol tools and raw servers.
 wire codecs. The application decides which packets to send and what their
 contents mean.
 
-The API has levels. The LOW level, which is everything up to the
-[MEDIUM level](#medium-level-the-263-local-player) section of this README,
-is protocol only and covers every supported release. The MEDIUM level is for
-Minecraft 26.3 (protocol 777) only. It simulates the vanilla client's own
-player, with the same physics as the real 26.3 client, bit for bit. A HIGH
-level (pathfinding and other behaviours) is reserved and not written yet.
-Crafting, combat and other gameplay stay with the application.
+LOW covers the wire protocol for every supported release. MEDIUM simulates
+the vanilla client for [26.3](#medium-level-the-263-local-player) (protocol
+777) and [1.8.8](#188-the-client-of-protocol-47) (protocol 47). Both run in
+the same [Metal client](#high-level-a-metal-client-prototype-macos) on macOS.
+The application still decides what the player does.
+
+Both client ports are works in progress. See
+[what is still missing](#what-is-still-missing) for unsupported actions,
+rendering differences and gaps in test coverage.
 
 ## Features
 
@@ -620,6 +622,7 @@ separate module on OpenSSL 3 or newer (libcrypto) and libcurl. It is not part of
 ```sh
 make auth        # build/mc_login
 make test-auth   # tests/auth_test: key exchange, cipher, server hash, token files
+make test-high-account  # macOS AppKit sign-in, simulated services and encrypted loopback peer
 ```
 
 The sign-in is Microsoft's device code flow followed by Xbox Live, XSTS,
@@ -754,10 +757,9 @@ active backend is available through `mc_client_backend` and
 
 ## MEDIUM level: the 26.3 local player
 
-`api.h` has three sections, each under its own banner. `LOW LEVEL` is
-everything described above. `MEDIUM LEVEL` is for protocol 777
-(Minecraft 26.3) only. `HIGH LEVEL` is reserved. MEDIUM is built on LOW and
-adds these objects:
+MEDIUM builds on LOW. The [1.8.8 client](#188-the-client-of-protocol-47)
+has its own types and functions in `api.h`. The 26.3 client uses the
+following objects.
 
 - `McWorld` is the client's copy of the level. It holds the 26.3 chunk
   sections (palette and packed bits, as in vanilla), block changes, the
@@ -826,9 +828,78 @@ packet can arrive on the recorded tick. A firework rocket's flight time is
 random on the server, so the bot sets the rocket's `LifeTime` to the
 recorded one.
 
-Not covered: other protocol versions (they stay LOW only), riding vehicles,
-moving pistons, shulker box lids, and simulating other entities beyond the
-collision the player needs.
+These traces cover the local player. [Vehicles](#vehicles-and-riding-medium)
+and [other entities](#entities-attacks-and-interaction-medium) have separate
+tests. The 26.3 simulation still lacks movement caused by pistons and shulker
+box lids. Protocols other than 777 and 47 have LOW support only.
+
+### 1.8.8: the client of protocol 47
+
+`Mc188World` and `Mc188Player` are a C port of what the vanilla 1.8.8 client
+runs for its own player every tick (`EntityPlayerSP.onUpdate` down to
+`Entity.moveEntity`), with the serverbound packets it sends. They live in
+`api.c` beside the 26.3 code and share nothing with it but the math helpers:
+one program can run both. `mc_physics_by_name("1.8.8")` and
+`mc_physics_by_name("26.3")` return the same small interface for either.
+
+The port keeps the client's quirks, because servers and anticheats see them:
+the mutable block bounds that anvils and chests share, the order in which a
+Java `HashSet` sums attribute modifiers, a player that stops for good when the
+chunk it stands in is unloaded.
+
+`tools/physics188_oracle` is the proof. It runs Mojang's own 1.8.8 client
+classes without a window: a real `WorldClient`, `EntityPlayerSP` and
+`NetHandlerPlayClient`. It plays random worlds, keys and server packets
+(teleports, velocity, explosions, effects, attributes, abilities, chunk
+loading, world borders, boats, death) and records every tick.
+`make physics188-fuzz` replays them on `api.c` and compares position, motion,
+rotation, bounding box, fall distance, flags and packet bytes, bit for bit:
+20,000 cases of 200 ticks by default. `make test-medium-traces` replays 40
+committed cases and needs no Java.
+
+`Mc188Session` is the connection: an `McClient` on protocol 47 whose packets
+update a world (terrain, light, biomes, border, time) and the player before
+they reach the callbacks, and whose tick is the client's `runTick`. The same
+oracle feeds random packets to the vanilla handlers and, through a real
+`NetworkManager`, plays a scripted server on 127.0.0.1;
+`make session188-fuzz` compares the world, the player and every frame sent.
+
+The rest of the client's tick is there too, each part with its own random
+cases against the vanilla classes:
+
+- moving pistons (`mc188_world_moving_blocks`, `make piston188-fuzz`) and
+  everything they push, entities of the server included
+  (`make entity188-fuzz`);
+- every entity of the world, riding, boats, horses, leashes and beds
+  (`mc188_world_entity_at`, `mc188_player_mount`, `make entity188-fuzz`);
+- what the crosshair points at (`mc188_player_pick`, `make aim188-fuzz`);
+- the player's inventory and every window, creative included
+  (`mc188_player_window_click`), and the two mouse buttons: breaking,
+  placing, using items and entities (`mc188_player_update_controller`, then
+  `mc188_player_handle_input`; a session calls both);
+- what a renderer draws of the player (`mc188_player_view`): the arm's swing,
+  the body, the legs, the bobbing and leaning of the view, the cape, the colour
+  of a portal, the zoom of a bow or of speed, the item in the hand;
+- the screen that is up (`mc188_player_screen`): the windows, the inventory,
+  the game over screen and the bed's follow from the packets, and the
+  application says when its chat or its menu is (`mc188_player_show_screen`).
+  A click on a book or a command block asks for one
+  (`mc188_player_screen_request`);
+- the sign editor (`MC188_SCREEN_SIGN`), which the server opens with S36: the
+  sign and its four lines (`mc188_player_sign`), and what is typed
+  (`mc188_player_set_sign_line`). However the screen goes, C12 takes the lines
+  to the server.
+
+`make inventory188-fuzz` proves the last four: it runs the real
+`Minecraft.runTick` with random keys, clicks and packets, and compares the
+packets, the world, the stacks, the entities and that view after every tick.
+
+The oracle starts every operation of both sides from the same random seed:
+vanilla's own seeds come from the clock. `mc188_world_set_seed` and
+`mc188_player_set_random_seed` are there for that.
+
+See [1.8.8 limitations](#minecraft-188) for the remaining differences
+between the library, the Metal client and vanilla.
 
 ### Using a session
 
@@ -1581,11 +1652,55 @@ layer; the bot therefore disconnects the observer before the map scenario.
 
 ### What is still missing
 
-MEDIUM does not port everything the vanilla 26.3 client does. Whatever is
-on this list is either refused with `MC_ERROR_INVALID_STATE` before a packet
-leaves, or sent without a client-side prediction so that the server's own
-updates decide. Neither gives a wrong prediction; the sections above have the
-details and the counts.
+#### Minecraft 1.8.8
+
+The library handles movement, windows, item use and entity state. Some of
+that state still has no corresponding screen or effect in the Metal client.
+
+| Area | Remaining work |
+| --- | --- |
+| Connection | The Metal client rejects `--premium` and declines server resource packs. |
+| Screens | Creative inventory tabs, the player preview, and controls for anvils, enchanting tables, villagers and beacons are missing. The library reports requests for books and command blocks through `mc188_player_screen_request`, but the client never opens those screens. |
+| Spectator mode | The teleport menu is missing. The renderer does not switch the camera to the server's `view_entity`. |
+| Entities | Fishing lines and mobs inside spawners (including minecarts) are missing. Other players' bows always show the last draw stage. The renderer ignores `entityShadows`. The library does not expose arrow shake or the initial angle of a floating item. |
+| World | Lightning, the visible world border, map contents and banner patterns are missing. Translucent blocks still need sorting within each section. |
+| Effects | There is no sound playback. The renderer draws digging particles only. The library advances the random sequence for some other effects. |
+| Gameplay | Thorns on another player's armour is missing. Untouched sign lines retain the incoming JSON spelling, while vanilla serializes them again. |
+
+**Known rendering difference.** With seed 51 the frame test compares 283,559
+quads and reports one mismatch. A shadow under the Giant has opacity 0.44
+instead of vanilla's 0.18. The terrain comparison passes all 440 sections.
+To reproduce it with the [1.8.8 reference](#regenerating-data-and-traces)
+and extracted assets in `assets188/assets/minecraft/`, run
+
+```sh
+make render188-oracle-check RENDER188_ORACLE="51 440 25"
+```
+
+**Verification still needed.** The frame test does not compare face culling,
+the alpha cutoff or depth writes. Check the dragon's wings and death effect,
+the enchanting table book, and frame rate on screen. The packet and physics
+tests still need cases for piston lighting, sign editing via S36 in the
+session test and boats crossing chunk boundaries in the aiming test.
+Live checks on a vanilla server should cover terrain, containers, items,
+mobs, pistons and sleeping in third person. The renderer's section scan
+(`-[High188 scan]`) still needs profiling.
+
+#### Minecraft 26.3
+
+For unsupported block actions, MEDIUM either returns
+`MC_ERROR_INVALID_STATE` before sending a packet or waits for the server's
+update without predicting the result. The committed traces distinguish
+these outcomes from simulation errors.
+
+| Recorded interaction | Exact matches | Refused | Left to server | Skipped after a reference exception |
+| --- | ---: | ---: | ---: | ---: |
+| Use on a block or place a block | 2,946 | 939 | 0 | 8 |
+| Break a block or hit it first | 2,223 | 0 | 677 | 0 |
+
+Run `make tests/medium_place_test && ./tests/medium_place_test` to replay
+both sets. These counts describe the recorded cases. They do not measure
+how often each outcome occurs during normal play.
 
 Use of an item on a block:
 
@@ -1613,8 +1728,7 @@ Block placement:
   comparators and most redstone torch placements are refused.
 - A placement, toggle or bucket beside a neighbour that reacts in a way the
   engine does not compute: redstone wire, fire, vines, tripwire, a chest
-  that joins. Fences, bars, walls, stairs and fence gates are computed. Of
-  the 3893 recorded clicks 939 are refused for one of these reasons.
+  that joins. Fences, bars, walls, stairs and fence gates are computed.
 - A block with its own use (chest, furnace, button, lever, bed, cake)
   clicked with an item in a hand, unless the result is a plain toggle.
 
@@ -1638,28 +1752,24 @@ Items, entities and vehicles:
 - Entities under the crosshair are not targeted by a use on a block, mobs
   other than boats, shulkers, happy ghasts and players are not obstacles for
   a placement, and sounds are not produced.
+- Remote projectile prediction omits hits on entities, clipping at the world
+  border and the return of a trident. Fishing hooks and experience orbs
+  follow server updates.
 
-LOW level:
+**Metal client.** Server resource packs can supply assets, but their core
+shaders do not run. A custom text shader that selects one frame of an
+animated glyph may therefore show the whole strip. Capes, elytra and some
+[player poses](#f5-camera-and-the-player-model) are missing. In first person,
+maps appear as ordinary items. The spyglass scope, charged crossbow pose
+and spear animations are missing. Several block entities, including
+chests and shulker boxes, use simplified geometry.
 
-- On protocol 776 and later the reply to `select_known_packs` repeats the
-  server's list. Vanilla answers with the packs it has itself (`minecraft`
-  `core` and the built-in feature packs, at its own version), so against a
-  server that lists any other pack the reply differs from vanilla's.
-  Protocols 766 to 775 answer with an empty selection.
+#### Protocol negotiation (LOW)
 
-HIGH client (`render.m`), known defects that are open:
-
-- Entities of the previous world stay on screen after a server switch (a new
-  login without a remove for each entity): the tables of remote players and
-  of entity models are not cleared at login or at a respawn into another
-  dimension, while the entity flags are, so invisible armor stands of the old
-  world show up as visible ones. The engine below drops them correctly.
-- Core shaders shipped in a server resource pack are not run. A pack that
-  crops or animates glyphs in its text shader (a strip of frames per glyph)
-  shows the whole strip.
-- The client does not sign in with a Microsoft account: the online-mode
-  module (`auth/mc_auth.c`) is not called from it.
-- Capes, elytra, armor and held item rendering as listed in the HIGH section.
+On protocol 776 and later, the reply to `select_known_packs` repeats the
+server's full list. Vanilla selects the packs it has locally, including
+`minecraft:core` and its built-in feature packs at the matching version.
+Protocols 766 to 775 send an empty selection.
 
 ### Regenerating data and traces
 
@@ -1667,6 +1777,9 @@ Nothing from Minecraft is committed, neither jars nor decompiled code. The
 tools read a reference tree next to the checkout,
 `../mcprotocol-ref/26.3/`. It holds `client.jar`, `server.jar` and
 `classpath.txt` (the client jar and its libraries). The tools need Java 25.
+The 1.8.8 tools read `../mcprotocol-ref/1.8.8/`, which
+`tools/physics188_ref/setup.sh` prepares from Mojang's own `client.jar`
+(SHA-1 checked) with MCP names, and use Java 8 when it is installed.
 
 | What | How | Check without Java |
 | --- | --- | --- |
@@ -1690,6 +1803,13 @@ tools read a reference tree next to the checkout,
 | Placement and break oracle (`tests/fixtures/world/place.trace`, `mcworld 1` kind `place`; `tests/fixtures/world/break.trace`, kind `break`) | `tools/place_oracle/run.sh` writes both; `make place-oracle-check` runs it twice and compares (needs Java) | `make test-medium` (`tests/medium_place_test.c`) |
 | Live placement check | `make live-place` (local vanilla server, port 25570) | — |
 | State oracle (`tests/fixtures/state/*.trace`, `mcstate 1`: chat, tab list, scoreboard, teams, boss bars, advancements, recipes, stats, maps, commands) | `tools/state_oracle/run.sh`; `make state-oracle-check` compares (needs Java) | `make test-medium` (`tests/medium_state_test.c`) |
+| 1.8.8 block table (`schema/derived/188-block-physics.json` and the `GENERATED-47` region of `api.c`) | `tools/physics188_extractor/run.sh` | `make generate-check` |
+| 1.8.8 client traces (`tests/fixtures/physics188/`) | `tools/physics188_oracle/fixture.sh`; `make physics188-oracle-check` compares, `make physics188-fuzz` runs new random cases | `make test-medium-traces` |
+| 1.8.8 light table (`schema/derived/188-light.json` and the `GENERATED-47-LIGHT` region of `api.c`) | `tools/physics188_extractor/light.sh` | `make generate-check` |
+| 1.8.8 packet traces (`tests/fixtures/{chunk,player,session}188/`) | `tools/physics188_oracle/session.sh fixture`; `make physics188-oracle-check` compares, `make session188-fuzz` runs new random cases | `make test-medium-traces` |
+| 1.8.8 piston, entity and aim traces (`tests/fixtures/{piston,entity,aim}188/`) | `tools/physics188_oracle/pistons.sh fixture`, `entity_fixture.sh` and `aim.sh fixture`; `make piston188-oracle-check`, `entity188-oracle-check` and `aim188-oracle-check` compare | `make test-medium-traces` |
+| 1.8.8 item table (`schema/derived/188-items.json` and the `GENERATED-47-ITEM` region of `api.c`) | `tools/items188_extractor/run.sh` | `make generate-check` |
+| 1.8.8 window and hand traces (`tests/fixtures/inventory188/`) | `tools/physics188_oracle/inventory.sh fixture`; `make inventory188-oracle-check` compares, `make inventory188-fuzz` runs new random cases | `make test-medium-traces` |
 | Live state check | `make live-state` (local vanilla server, port 25572, two bots) | — |
 
 `make live-physics` builds `tools/live/physics_live.c`, a bot on
@@ -1740,14 +1860,36 @@ checks the predictions and sends.
 
 ## HIGH level: a Metal client (prototype, macOS)
 
-`render.m` (one file, Objective-C) is a first-person renderer on top of the
-MEDIUM API: it connects to a 26.3 server with `McSession`, meshes the loaded
-chunks from the real blockstates and models, and draws them with Metal. It is
-not part of `api.c`, `make test` or the Linux CI.
+The Metal client in `render.m` uses `McSession` for 26.3 (default) and
+`Mc188Session` for 1.8.8. The renderer is separate from the library and has
+its own tests on macOS.
 
-    make high-data      # once: block state table from the 26.3 server jar
-    make high           # builds build/high (macOS only)
+    make high-data      # once for 26.3, using the server jar
+    make high
     build/high --connect 127.0.0.1:25565 --name Bot --assets /path/to/assets
+    build/high --version 1.8.8 --connect 127.0.0.1:25565 --name Bot --assets188 ./assets188 --jar188 ../mcprotocol-ref/1.8.8/client.jar
+
+For 1.8.8, extract the client assets under `assets188/assets/minecraft/`.
+The jar supplies extra textures and language data. Use `--scene blocks,rain`
+to try an offline scene. See [1.8.8 limitations](#minecraft-188) before
+connecting to a server.
+
+**Microsoft sign-in (26.3 only).** HIGH links the [online-mode account module](#online-mode-accounts-optional-module)
+and needs OpenSSL 3 or newer and libcurl. Run `build/high --name Bot` and choose
+**Premium** in the server list. Enter this client's approved Microsoft Entra
+application ID or set `MC_AUTH_CLIENT_ID` before launch. The app must support
+personal Microsoft accounts and public client flows. Use **Apri Microsoft**
+and confirm the device code in the browser with the account that owns Java
+Edition. The client uses the verified Minecraft name and UUID.
+
+Sign-in replaces the single saved profile shared with `build/mc_login`. Access
+and refresh tokens are stored in `~/.config/mcprotocol/account.json` (mode
+0600), with the public application ID in `client-id` alongside it.
+`XDG_CONFIG_HOME` overrides `~/.config`. Choose **Premium** and the saved
+profile or launch with `--premium` to reuse it. Expired tokens are refreshed
+before connecting. A missing or invalid profile stops a Premium connection.
+**Account → Torna offline** restores the original `--name` and keeps the
+saved profile. Without `--premium`, a fresh launch starts offline.
 
 Mojang assets are never committed: `--assets DIR` (or `./assets`, or
 `$MC_ASSETS`) must hold `minecraft/{blockstates,models,textures}` extracted from
@@ -1761,7 +1903,23 @@ the bitmap fonts and the missing-glyph box for the rest. Click the
 window to capture the mouse; WASD, Space, Shift (sneak), Ctrl (sprint), left and
 right click (attack/use), Esc releases the mouse, Cmd-Q quits. F3 toggles the
 debug screen (also while the mouse is free; on a laptop keyboard it may need
-Fn). Dev flags:
+Fn). The sidebar follows the active scoreboard objective, including team
+overrides, styled names and number formats. It shows up to 15 visible rows.
+
+Third-person players use the active hand and equipment reported by the
+server. Bow and crossbow draw stages advance at 20 game ticks per second.
+The renderer also shows blocking, trident, spyglass, horn, brush, eating and
+drinking poses. A spyglass follows the head while in use.
+
+The window uses the saved `enableVsync` and `maxFps` settings in `options.txt`.
+A frame limit of 260 means unlimited. Use `--vsync` to force display
+synchronization or `--fullscreen` to start in native full screen. A worker
+waits for the next Metal drawable so the main thread can handle input.
+At most one request is outstanding. Windowed mode with VSync off uses two
+drawables. Native full screen and VSync use three. F3 reports rendered frames
+per second, which can exceed the physical refresh rate.
+
+Dev flags:
 `--stats` (one line per second: fps, CPU and GPU ms, mesh ms per section),
 `--screenshot out.png --frames N` (offscreen, no window; with `--stats` it prints
 a summary of the N measured frames), `--f3` (or `--debug`: start with the debug
@@ -1807,8 +1965,9 @@ interpolation) and `FirstPersonHandsAndItemsRenderer` for both hands: equip,
 swing, eating and drinking, bow, trident, crossbow loading, shield and blocking
 poses, brush, bundle, spin attack, `display.firstperson_*` transforms (left hand
 flipped like `ItemTransform.apply`), the camera lag rotation (`xBob`/`yBob`), the
-real arm and sleeve cubes of the 26.3 player model with the skin (default
-`steve`, `--skin alex:slim`, `--left-handed`), the 70 degree hand projection
+real arm and sleeve cubes of the 26.3 player model with the same default skin
+and arm width as F5 (`--skin alex:slim` overrides the arm, `--left-handed`
+switches hands), the 70 degree hand projection
 with near plane clipping, entity lighting with the world lights and the
 lightmap at the eye. The transforms are checked against Mojang's code:
 `tools/hands_oracle/run.sh` runs the real `FirstPersonHandsAndItemsRenderer`
@@ -1827,8 +1986,15 @@ stack of the item entity shrinking by the amount of `take_item_entity`.
 `tools/item_oracle/run.sh` runs the real classes into `tests/fixtures/item/item.txt`
 and `tests/high_item_test.c` compares the numbers.
 
+**Headless recording.** With `--connect` or `--scene`, use `--live PREFIX`
+for numbered PNG files or `--live-raw PATH` for raw RGBA frames in a file
+or FIFO. The default rate is 20 fps. Set `--live-fps N` to change it and
+`--live-max S` to stop after S seconds. Otherwise recording continues until
+SIGINT or SIGTERM. On 26.3, `--auto-close` closes server-opened containers.
+
 Dev flags: `--size WxH`, `--fov DEG`, `--hotbar N`, `--inventory`,
 `--mouse X,Y` (hover and tooltip), `--hold wasdjkclr` (l/r hold attack/use),
+`--sign "a|b|c|d"` (1.8.8 without a window: the lines of a placed sign),
 `--no-hud`, `--fake-menu chest|bigchest|furnace|crafting|dispenser|hopper`,
 `--tick N --partial F` (pin the hand animation: the swing at tick N, or with
 `--use eat|drink|bow|block|brush|trident|crossbow` that use animation with N
@@ -1837,6 +2003,12 @@ text in every font style, for screenshots). `make test-high` runs the
 mesher, text (F3: glyph metrics, text-to-quads, F3 lines), font, HUD and player model unit tests (`tests/high_mesh_test.c`, `tests/high_text_test.c`, `tests/high_font_test.c`, `tests/high_hud_test.c`, `tests/high_model_test.c`
 include `render.m` with `RENDER_NO_METAL`, so they need no GPU; the HUD tests
 need the assets for the model checks).
+
+On macOS, `make test-high-render` renders fixed-tick scenes offscreen with
+Metal and the local assets. It simulates contention for the chunk mesher
+and compares pixels for dropped items, pickups, the first-person arm and
+F1. It also checks player name visibility after a passenger disappears.
+Set `HIGH_RENDER_OUT` to an existing directory to keep the PNGs.
 
 Fonts (region `text` of `render.m`, `HFont`): the font is built from `font/default.json` of
 the assets like vanilla's `FontManager`: `reference` providers (include files), the `uniform`
@@ -1857,18 +2029,11 @@ is used), there is no UI for the two font options, a `.hex` line that is invalid
 Java loader fails the whole file), glyphs wider than 16 pixels are not drawn, and the
 obfuscated style picks from all glyphs of the same advance with a hash, not Java's random.
 
-Not done or approximate: the spear use and stab animations
-(`SpearAnimations`), maps in hand (drawn as plain items), the spyglass scope
-overlay, the charged crossbow pose, off-hand use and swing (the swing is always
-the main hand), haste/fatigue swing speed, bobHurt and bobView (damage tilt and walking bob of the hands), the screen-space
-perspective of the hand is exact only to the cell size (large faces are cut
-into cells), the hand uses a painter order instead of a depth buffer, the
-use-item state is driven from an item table (food needs hunger, bows need no
-arrows) because MEDIUM does not expose it, durability bars, the
-`gui_light: front` shading of flat items in hand, stacks of dropped items drawn
-as one copy, entities other than players and dropped items are boxes, particles, sound, biome colours (plains
-tints only), day/night, block entities (chests, signs, beds), the equipped
-armor on entities.
+First-person swings use the main hand and a fixed six-tick duration, even
+with haste or mining fatigue. The hand renderer subdivides large faces for
+perspective and uses painter order for visibility. Walking bob, durability
+bars and front lighting for flat items in hand are incomplete. See the
+[26.3 limitations](#minecraft-263) for other outstanding differences.
 
 **Block audit.** `build/high --connect H:P --audit REPORT.txt` connects, waits for
 the chunks around the player and writes a report with, for every distinct block state
@@ -1913,7 +2078,8 @@ Every tracked player (and the local one in third person) is drawn with the real
 `PlayerModel` layout: head, hat, body, jacket, arms, sleeves, legs and pants as
 cuboids with the vanilla UV mapping, wide or slim, from
 `textures/entity/player/{wide,slim}/*.png` in the assets (the skins live in the
-block atlas). Offline players get `DefaultPlayerSkin` from the UUID hash; there is
+block atlas). The local player uses the authenticated UUID when signed in
+and the offline UUID otherwise. Players get `DefaultPlayerSkin` from the UUID hash. There is
 no skin server lookup, so every player wears one of the 18 default skins, and the
 skin parts mask (`set_entity_data`) decides which overlay layers show. The
 animation is ported from the real classes and runs at 20 Hz with the partial
@@ -1921,8 +2087,9 @@ tick: `HumanoidModel.setupAnim` (walk swing, sneak, riding, swimming, crawling,
 fall flying head, item/bow/crossbow/block/spyglass/horn/brush arm poses, attack
 swing, arm sway), `WalkAnimationState`, `LivingEntity` body and head turn,
 `SwingState` (swing_animation), swim amount, the `LivingEntityRenderer` and
-`AvatarRenderer` transforms and the entity light. A held item shows as the item
-arm pose only; the item itself is not drawn on a player model.
+`AvatarRenderer` transforms and the entity light. Both hands render equipped
+items. Player riding poses follow MEDIUM's current mount state so a removed
+or replaced vehicle releases the rider without a separate passenger update.
 
 `tools/model_oracle` runs the real 26.3 classes (numbers only, nothing of Mojang's
 code is copied) and writes `tests/fixtures/model/model.trace`: the model parts and
@@ -1933,10 +2100,8 @@ and the default skin of 65 UUIDs. `tests/high_model_test.c` compares the C port 
 it (animation exact to the last float bit, camera to 1e-6);
 `sh tools/model_oracle/run.sh --check` verifies the fixture is current.
 
-Not ported: capes and elytra, armor and held item rendering, the item
-animations of spears and tridents beyond the arm pose, other entity models, name
-tags, the hurt tint, the sleeping pose (the player is hidden while in bed),
-frozen shaking, and the mount seat offsets.
+Remaining gaps include capes and elytra, the sleeping pose (the player is
+hidden while in bed), frozen shaking and mount seat offsets.
 
 ## Verification
 
@@ -1961,7 +2126,7 @@ per-area unit tests: math, world, block data, movement, fluids and the local
 player. Every MEDIUM slot is implemented, so `test-medium` sets the
 `MC_*_REQUIRE_PHYSICS` switches and a test that finds a slot still a stub
 fails instead of skipping. `test-medium-traces` replays the 61 O1/O2
-physics traces bit for bit. `test-medium-fp-contract` checks that a build
+physics traces and the 40 committed cases of the 1.8.8 client bit for bit. `test-medium-fp-contract` checks that a build
 that contracts into FMA is refused. `test-medium-inventory` runs the unit
 tests of item data, component hashes, inventory, menus, the hand keys and
 light. `test-medium-inventory-traces` replays the 112 inventory traces

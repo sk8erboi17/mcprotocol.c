@@ -32,7 +32,7 @@ FUZZ_FLAGS = -O1 -g -std=c11 $(WARNINGS) -UNDEBUG -fno-omit-frame-pointer \
 MEDIUM_TESTS = medium_math medium_world medium_move medium_travel \
 	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
 	medium_entity medium_remote medium_vehicle \
-	medium_place medium_state
+	medium_place medium_state medium_188 medium_188_aim
 MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 # These tests `#include "api.c"` to reach its static internals. Each one is a
 # single translation unit: linking api.c again would define every public
@@ -40,12 +40,19 @@ MEDIUM_TEST_BINARIES = $(addprefix tests/,$(addsuffix _test,$(MEDIUM_TESTS)))
 MEDIUM_INTERNAL_TESTS = medium_math medium_world medium_move \
 	medium_fluid medium_local_player medium_blockdata medium_world_interaction \
 	medium_entity medium_remote medium_vehicle \
-	medium_place
+	medium_place medium_188_aim
 MEDIUM_INTERNAL_BINARIES = \
 	$(addprefix tests/,$(addsuffix _test,$(MEDIUM_INTERNAL_TESTS)))
+# What the packets do, against traces of the vanilla 1.8.8 client.
+MEDIUM_188_SESSION_BINARIES = tests/medium_188_chunk_test \
+	tests/medium_188_player_test tests/medium_188_session_test
 MEDIUM_LINKED_BINARIES = \
 	$(filter-out $(MEDIUM_INTERNAL_BINARIES),$(MEDIUM_TEST_BINARIES)) \
-	tests/medium_trace_test tests/medium_fp_contract_test
+	tests/medium_trace_test tests/medium_188_trace_test $(MEDIUM_188_SESSION_BINARIES) \
+	tests/medium_188_piston_test \
+	tests/medium_188_entity_test \
+	tests/medium_188_inventory_test \
+	tests/medium_fp_contract_test
 # The inventory unit tests include api.c too (single translation units); the
 # two trace runners use only api.h and link api.c.
 MEDIUM_INVENTORY_TESTS = medium_itemdata medium_hash medium_inventory \
@@ -55,14 +62,14 @@ MEDIUM_INVENTORY_TEST_BINARIES = \
 MEDIUM_INVENTORY_TRACE_BINARIES = tests/medium_inventory_trace_test \
 	tests/medium_light_trace_test
 
-.PHONY: auth test-auth
+.PHONY: auth test-auth test-high-account test-high-render
 .PHONY: all clean high-fonts shared benchmark benchmark-codec benchmark-network \
 	benchmark-baseline coverage coverage-matrix generate generate-check \
 	test test-unit test-codec test-stream test-generated test-schema test-amalgamation \
 	test-packets test-item-components test-scoreboard test-player-projection test-envelope test-canonical test-golden test-replay test-property test-connect-profile test-session test-session-transfer test-session-wire session-oracle-check \
 	test-differential test-exports test-asan test-ubsan test-sanitize \
 	test-medium test-medium-traces test-medium-fp-contract live-physics live-equip render-compare \
-	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check remote-oracle-check vehicle-oracle-check live-entity live-remote live-place place-oracle-check live-state state-oracle-check live-join-remote \
+	test-medium-inventory test-medium-inventory-traces live-inventory live-world world-oracle-check entity-oracle-check remote-oracle-check vehicle-oracle-check physics188-fuzz physics188-oracle-check aim188-fuzz aim188-oracle-check piston188-fuzz piston188-oracle-check render188-oracle-check live-entity live-remote live-place place-oracle-check live-state state-oracle-check live-join-remote session188-fuzz entity188-fuzz entity188-oracle-check inventory188-fuzz inventory188-oracle-check \
 	fuzz-build fuzz-smoke check high high-data test-high
 
 all: libmcprotocol.a
@@ -111,6 +118,10 @@ generate:
 	$(PYTHON) tools/world_gen.py --api-source api.c
 	$(PYTHON) tools/entity_gen.py --api-source api.c
 	$(PYTHON) tools/place_gen.py --api-source api.c
+	$(PYTHON) tools/physics188_gen.py --api-source api.c
+	$(PYTHON) tools/render188_gen.py --source render.m
+	$(PYTHON) tools/light188_gen.py --api-source api.c
+	$(PYTHON) tools/items188_gen.py --api-source api.c
 
 generate-check:
 	$(PYTHON) tools/schema_compiler.py \
@@ -123,6 +134,10 @@ generate-check:
 	$(PYTHON) tools/world_gen.py --api-source api.c --check
 	$(PYTHON) tools/entity_gen.py --api-source api.c --check
 	$(PYTHON) tools/place_gen.py --api-source api.c --check
+	$(PYTHON) tools/physics188_gen.py --api-source api.c --check
+	$(PYTHON) tools/render188_gen.py --source render.m --check
+	$(PYTHON) tools/light188_gen.py --api-source api.c --check
+	$(PYTHON) tools/items188_gen.py --api-source api.c --check
 	@if [ -f "$(SCHEMA_PROTOCOL_JSON)" ]; then \
 		$(PYTHON) tools/schema_compiler.py \
 			--protocol-json "$(SCHEMA_PROTOCOL_JSON)" \
@@ -198,8 +213,8 @@ test-generated: tests/generated_test
 test-schema:
 	$(PYTHON) tests/schema_compiler_test.py
 
-# MEDIUM (protocol 777 physics): per-area unit tests and the O1/O2 trace
-# replay. Both are part of `test`. Every slot is implemented, so a probe
+# MEDIUM (protocol 777 and 47 physics): per-area unit tests and the trace
+# replays. Both are part of `test`. Every slot is implemented, so a probe
 # that finds a stub fails instead of printing SKIP.
 MEDIUM_REQUIRE_PHYSICS = MC_WORLD_REQUIRE_PHYSICS=1 MC_MOVE_REQUIRE_PHYSICS=1 \
 	MC_TRAVEL_REQUIRE_PHYSICS=1 MC_FLUID_REQUIRE_PHYSICS=1 \
@@ -215,14 +230,38 @@ test-medium: $(MEDIUM_TEST_BINARIES)
 # exactly this many traces: a trace that disappears, or one added without
 # updating its count here, fails the suite.
 MEDIUM_PHYSICS_TRACES = 61
+MEDIUM_188_CASES = 40
+PISTON_188_CASES = 40
+MEDIUM_188_CHUNK_CASES = 4
+MEDIUM_188_PLAYER_CASES = 20
+MEDIUM_188_SESSION_CASES = 10
+MEDIUM_188_ENTITY_CASES = 40
+MEDIUM_188_INVENTORY_CASES = 230
 MEDIUM_INVENTORY_TRACES = 112
 MEDIUM_LIGHT_TRACES = 20
 # The runners read MC_TRACE_DIR and MC_TRACE_FILTER; empty means unset.
 MEDIUM_TRACE_ENV = MC_TRACE_DIR= MC_TRACE_FILTER=
 
-test-medium-traces: tests/medium_trace_test
+test-medium-traces: tests/medium_trace_test tests/medium_188_trace_test \
+		tests/medium_188_piston_test $(MEDIUM_188_SESSION_BINARIES) \
+		tests/medium_188_entity_test \
+		tests/medium_188_inventory_test
 	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_PHYSICS_TRACES) \
 		./tests/medium_trace_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_188_CASES) \
+		./tests/medium_188_trace_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(PISTON_188_CASES) \
+		./tests/medium_188_piston_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_188_CHUNK_CASES) \
+		./tests/medium_188_chunk_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_188_PLAYER_CASES) \
+		./tests/medium_188_player_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_188_SESSION_CASES) \
+		./tests/medium_188_session_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_188_ENTITY_CASES) \
+		./tests/medium_188_entity_test
+	$(MEDIUM_TRACE_ENV) MC_TRACE_EXPECT=$(MEDIUM_188_INVENTORY_CASES) \
+		./tests/medium_188_inventory_test
 
 # MEDIUM inventory, containers, offhand and light: the per-slot unit tests
 # and the mcinv/mclight trace replay. Every slot is implemented, so a test
@@ -379,6 +418,69 @@ remote-oracle-check:
 # Same for the vehicle oracle (tests/fixtures/world/vehicle.trace).
 vehicle-oracle-check:
 	sh tools/vehicle_oracle/run.sh --check
+
+# The vanilla 1.8.8 client against api.c on random cases, and its committed
+# fixture (tests/fixtures/physics188). Needs Java and the 1.8.8 reference that
+# tools/physics188_ref/setup.sh prepares; not in `test`.
+PHYSICS188_FUZZ ?= 1 20000 200 4
+physics188-fuzz: tests/medium_188_trace_test
+	sh tools/physics188_oracle/fuzz.sh $(PHYSICS188_FUZZ)
+
+# The same for the packets: chunks and light, the local player, a connection.
+SESSION188_JOBS ?= 4
+session188-fuzz: $(MEDIUM_188_SESSION_BINARIES)
+	sh tools/physics188_oracle/session.sh fuzz chunk 1 2000 100 $(SESSION188_JOBS)
+	sh tools/physics188_oracle/session.sh fuzz player 1 20000 60 $(SESSION188_JOBS)
+	sh tools/physics188_oracle/session.sh fuzz session 1 2000 25 $(SESSION188_JOBS)
+
+physics188-oracle-check:
+	sh tools/physics188_oracle/fixture.sh --check
+	sh tools/physics188_oracle/session.sh fixture --check
+
+# The same client's ray traces and Minecraft.objectMouseOver.
+AIM188_FUZZ ?= 1 3000 3
+aim188-fuzz: tests/medium_188_aim_test
+	sh tools/physics188_oracle/aim.sh fuzz states $(AIM188_FUZZ)
+	sh tools/physics188_oracle/aim.sh fuzz worlds $(AIM188_FUZZ)
+	sh tools/physics188_oracle/aim.sh fuzz pick $(AIM188_FUZZ)
+
+aim188-oracle-check:
+	sh tools/physics188_oracle/aim.sh fixture --check
+
+# The same for pistons (tests/fixtures/piston188).
+PISTON188_FUZZ ?= 1 20000 200 4
+piston188-fuzz:
+	sh tools/physics188_oracle/pistons.sh fuzz $(PISTON188_FUZZ)
+
+piston188-oracle-check:
+	sh tools/physics188_oracle/pistons.sh fixture --check
+
+# render.m as 1.8.8 against the vanilla renderer: block models, sections, entities, held items. Needs Java,
+# the 1.8.8 reference and assets188/ (see tools/render188_gen/oracle.sh); not in `test`.
+RENDER188_ORACLE ?= 7 440 20
+render188-oracle-check: tests/high_188_oracle_test tests/high_188_frame_test
+	sh tools/render188_gen/oracle.sh $(RENDER188_ORACLE)
+
+# The same for entities, riding and beds (tests/fixtures/entity188).
+ENTITY188_FUZZ ?= 1 20000 100 3
+entity188-fuzz: tests/medium_188_entity_test
+	sh tools/physics188_oracle/entity_fuzz.sh $(ENTITY188_FUZZ)
+
+entity188-oracle-check:
+	sh tools/physics188_oracle/entity_fixture.sh --check
+
+# Same for the windows and the hands (tests/fixtures/inventory188).
+INVENTORY188_FUZZ ?= 1 20000 60 3
+inventory188-fuzz: tests/medium_188_inventory_test
+	sh tools/physics188_oracle/inventory.sh fuzz window $(INVENTORY188_FUZZ)
+	sh tools/physics188_oracle/inventory.sh fuzz dig $(INVENTORY188_FUZZ)
+	sh tools/physics188_oracle/inventory.sh fuzz place $(INVENTORY188_FUZZ)
+	sh tools/physics188_oracle/inventory.sh fuzz use $(INVENTORY188_FUZZ)
+	sh tools/physics188_oracle/inventory.sh fuzz touch $(INVENTORY188_FUZZ)
+
+inventory188-oracle-check:
+	sh tools/physics188_oracle/inventory.sh fixture --check
+
 # Live check of block placement and use on a block against a local vanilla
 # 26.3 server (tools/live/place_live.c). Own port and work directory. Not part
 # of `test`.
@@ -591,6 +693,8 @@ $(MEDIUM_LINKED_BINARIES) $(MEDIUM_INVENTORY_TRACE_BINARIES): \
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
 		-I. $< api.c -lz -o $@
 
+tests/medium_188_session_test: CFLAGS += -pthread
+
 $(MEDIUM_INTERNAL_BINARIES) $(MEDIUM_INVENTORY_TEST_BINARIES): \
 		tests/%: tests/%.c api.c api.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -UNDEBUG \
@@ -616,12 +720,32 @@ build/api_high.o: api.c api.h
 
 high: build/high
 
-build/high: render.m api.h build/api_high.o
+build/mc_auth_high.o: auth/mc_auth.c auth/mc_auth.h api.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(AUTH_CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -I. -c auth/mc_auth.c -o $@
+
+build/high: render.m api.h auth/mc_auth.h build/api_high.o build/mc_auth_high.o
 	@if [ "$$(uname -s)" != Darwin ]; then \
 		echo "make high needs macOS (Metal)" >&2; exit 1; fi
-	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -fobjc-arc -x objective-c \
-		-Wall -Wextra -Wshadow -I. render.m -x none build/api_high.o \
-		$(HIGH_FRAMEWORKS) -lcurl -lz -o $@
+	$(CC) $(CPPFLAGS) $(AUTH_CPPFLAGS) $(CFLAGS) -std=gnu11 -fobjc-arc -x objective-c \
+		-Wall -Wextra -Wshadow -I. render.m -x none build/api_high.o build/mc_auth_high.o \
+		$(HIGH_FRAMEWORKS) $(AUTH_LIBS) -lz -o $@
+
+# The AppKit account sheet with simulated HTTPS and an encrypted loopback server.
+build/high_account_test: tests/high_account_test.m tests/auth_test.c render.m api.h auth/mc_auth.h build/api_high.o build/mc_auth_high.o
+	$(CC) $(CPPFLAGS) $(AUTH_CPPFLAGS) -O0 -UNDEBUG -std=gnu11 -fobjc-arc -Wall -Wextra -I. \
+		tests/high_account_test.m build/api_high.o build/mc_auth_high.o $(HIGH_FRAMEWORKS) $(AUTH_LIBS) -lz -o $@
+
+test-high-account: build/high_account_test
+	./build/high_account_test
+
+# Offscreen Metal regression scenes. No window, network or account required.
+build/high_render_test: tests/high_render_test.m render.m api.h auth/mc_auth.h build/api_high.o build/mc_auth_high.o
+	$(CC) $(CPPFLAGS) $(AUTH_CPPFLAGS) -O1 -UNDEBUG -std=gnu11 -fobjc-arc -Wall -Wextra -I. \
+		tests/high_render_test.m build/api_high.o build/mc_auth_high.o $(HIGH_FRAMEWORKS) $(AUTH_LIBS) -lz -o $@
+
+test-high-render: build/high_render_test
+	HIGH_ASSETS="$(HIGH_ASSETS)" ./build/high_render_test
 
 # The Unifont data is not in client.jar: copy it from the local launcher asset store.
 high-fonts:
@@ -640,6 +764,18 @@ tests/high_mesh_test: tests/high_mesh_test.c render.m api.h build/api_high.o
 tests/high_text_test: tests/high_text_test.c render.m api.h build/api_high.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
 		tests/high_text_test.c build/api_high.o -lz -lm -o $@
+
+tests/high_188_test: tests/high_188_test.c render.m api.h build/api_high.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wshadow -I. -x c \
+		tests/high_188_test.c -x none build/api_high.o -lz -lm -o $@
+
+tests/high_188_oracle_test: tests/high_188_oracle_test.c render.m api.h build/api_high.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wshadow -I. -x c \
+		tests/high_188_oracle_test.c -x none build/api_high.o -lz -lm -o $@
+
+tests/high_188_frame_test: tests/high_188_frame_test.c render.m api.h build/api_high.o
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wshadow -I. -x c \
+		tests/high_188_frame_test.c -x none build/api_high.o -lz -lm -o $@
 
 tests/high_font_test: tests/high_font_test.c render.m api.h build/api_high.o tests/fixtures/font/unihex.txt
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 $(WARNINGS) -DRENDER_NO_METAL -I. \
@@ -699,7 +835,7 @@ tests/high_weather_test: tests/high_weather_test.c render.m api.h build/api_high
 		tests/high_weather_test.c build/api_high.o -lz -lm -o $@
 
 
-test-high: tests/high_font_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test tests/high_mesh_test tests/high_text_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_falling_test tests/high_sky_test tests/high_anim_test
+test-high: tests/high_font_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test tests/high_mesh_test tests/high_text_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_falling_test tests/high_sky_test tests/high_anim_test tests/high_188_test
 	@if [ "$$(uname -s)" != Darwin ]; then echo "SKIP test-high (macOS only)"; exit 0; fi
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_mesh_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_text_test
@@ -719,15 +855,17 @@ test-high: tests/high_font_test tests/high_feedback_test tests/high_weather_test
 	HIGH_ASSETS="$(HIGH_ASSETS)" ./tests/high_anim_test
 	python3 tools/particle_gen.py --check
 	./tests/high_particle_test
+	./tests/high_188_test
 
 clean:
-	rm -f build/high build/api_high.o tests/high_mesh_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_text_test tests/high_font_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_falling_test tests/high_sky_test tests/high_anim_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
+	rm -f build/high build/high_account_test build/high_render_test build/api_high.o build/mc_auth_high.o tests/high_mesh_test tests/high_hud_test tests/high_chat_test tests/high_menu_test tests/high_text_test tests/high_font_test tests/high_model_test tests/high_item_test tests/high_entity_test tests/high_projectile_test tests/high_falling_test tests/high_sky_test tests/high_anim_test tests/high_feedback_test tests/high_weather_test tests/high_particle_test tests/high_188_test tests/high_188_oracle_test tests/high_188_frame_test api.o libmcprotocol.a libmcprotocol.so libmcprotocol.dylib \
 		tests/api_test tests/codec_test tests/stream_test tests/typed_packet_test \
 		tests/scoreboard_test tests/item_component_test tests/player_projection_test tests/envelope_test tests/canonical_test tests/replay_test tests/property_test \
 		tests/generated_test tests/connect_profile_test tests/session_test \
 		tests/auth_test build/mc_login \
 		tests/session_transfer_test tests/session_wire_test \
 		$(MEDIUM_TEST_BINARIES) tests/medium_trace_test \
+		tests/medium_188_trace_test tests/medium_188_piston_test tests/medium_188_entity_test tests/medium_188_inventory_test $(MEDIUM_188_SESSION_BINARIES) \
 		tests/medium_fp_contract_test tests/medium_fp_contract_fast_test \
 		$(MEDIUM_INVENTORY_TEST_BINARIES) $(MEDIUM_INVENTORY_TRACE_BINARIES)
 	rm -rf build

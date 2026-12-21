@@ -2732,12 +2732,13 @@ McState mc_client_state(const McClient *client);
 McBackend mc_client_backend(const McClient *client);
 void mc_client_traffic(const McClient *client, McTraffic *traffic);
 
-/* ===================================================== * MEDIUM LEVEL - protocol 777 (26.3) only
+/* ===================================================== * MEDIUM LEVEL - protocol 777 (26.3)
  *
  * A bit-exact port of the vanilla 26.3 local player physics (LocalPlayer ->
  * Player -> LivingEntity -> Entity, VoxelShape collision, fluids) over a
- * world owned by the library. MEDIUM speaks exactly one protocol,
- * MC_MEDIUM_PROTOCOL; every other release stays LOW only.
+ * world owned by the library. This section speaks exactly one protocol,
+ * MC_MEDIUM_PROTOCOL. The 1.8.8 player physics (protocol 47) have their own
+ * section further down; every other release stays LOW only.
  *
  * Bit-exact results need IEEE binary32/binary64 arithmetic without excess
  * precision or contraction, so MEDIUM exists only when FLT_EVAL_METHOD == 0
@@ -2960,6 +2961,17 @@ int32_t mc_local_player_swing_count(const McLocalPlayer *player);
  * name the local player belongs to no team. name is at most 47 bytes. */
 bool mc_local_player_set_name(McLocalPlayer *player, const char *name);
 
+/* SetCamera points at an entity in this level. While attached, the view
+ * follows its interpolated feet and view angles. The renderer smooths eye
+ * height across camera changes. False means the local player's view. */
+typedef struct {
+    int32_t entity_id, type_id;
+    double x, y, z;
+    float eye_height, yaw, pitch;
+} McCameraView;
+
+bool mc_world_camera_view(const McWorld *world, float partial_tick, McCameraView *view);
+
 /* A client-side entity other than the local player, as the client holds it. */
 typedef struct {
     int32_t entity_id;
@@ -2980,6 +2992,7 @@ typedef struct {
     float y_rot_o, x_rot_o;          /* Entity.yRotO/xRotO */
     int32_t tick_count;              /* Entity.tickCount */
     bool predicted;                  /* the client runs this entity's Entity.tick (items, projectiles, TNT, falling blocks) */
+    bool passenger;                  /* currently riding another tracked entity */
 } McEntityState;
 
 bool mc_world_entity_state(const McWorld *world, int32_t entity_id,
@@ -2988,6 +3001,8 @@ bool mc_world_entity_state(const McWorld *world, int32_t entity_id,
 bool mc_world_entity_appearance(const McWorld *world, int32_t entity_id,
     float *scale, int32_t *glow_color);
 size_t mc_world_entity_count(const McWorld *world);
+/* Number of direct riders, including the local player. */
+uint32_t mc_world_entity_passenger_count(const McWorld *world, int32_t vehicle_id);
 
 /* True while a predicted block change at x/y/z waits for block_changed_ack
  * (BlockStatePredictionHandler.serverVerifiedStates). */
@@ -3072,6 +3087,7 @@ typedef struct {
     int32_t food, air_supply, max_air, xp_level, xp_total, ticks_frozen, game_mode;
     uint32_t effects;
     bool hardcore;
+    uint8_t armor; /* floor of the effective armor attribute */
 } McPlayerVitals;
 void mc_local_player_vitals(const McLocalPlayer *player, McPlayerVitals *vitals);
 /* Active use (0 main hand, 1 off hand) and the remaining duration in ticks. */
@@ -3098,6 +3114,10 @@ int mc_session_tick(McSession *session, const McPlayerInput *input,
     char *error, size_t error_size);
 McClient *mc_session_client(McSession *session);
 McWorld *mc_session_world(McSession *session);
+/* The world address stays the same across level changes. This counter starts
+ * at zero and advances before the packet callback on each play login and
+ * each dimension change. A respawn in the same level preserves it. */
+uint64_t mc_session_level_revision(const McSession *session);
 McLocalPlayer *mc_session_player(McSession *session);
 /* Application callbacks for the session client. on_packet sees every
  * received packet, in every state, right after the session applied it to
@@ -3618,6 +3638,14 @@ bool mc_client_state_score_at(const McClientState *state,
     const char *objective, size_t index, McScoreInfo *info);
 bool mc_client_state_score(const McClientState *state, const char *owner,
     const char *objective, McScoreInfo *info);
+/* Original NBT components for styled HUD text. A NULL owner selects the
+ * objective itself. Borrowed until the next scoreboard update or reset. */
+typedef struct {
+    McBytes display;
+    McBytes number_format;
+} McScoreboardStyle;
+bool mc_client_state_score_style(const McClientState *state, const char *owner,
+    const char *objective, McScoreboardStyle *style);
 /* Objective name shown in a slot, or NULL. */
 const char *mc_client_state_display_slot(const McClientState *state,
     int32_t slot);
@@ -3814,6 +3842,881 @@ bool mc_client_state_resource_pack_respond(McClientState *state,
 /* Whether the server enforces secure chat (login packet). */
 bool mc_client_state_enforces_secure_chat(const McClientState *state);
 
+/* ===================================================== * MEDIUM LEVEL - protocol 47 (1.8.8)
+ *
+ * A bit-exact port of what the vanilla 1.8.8 client runs for its own player
+ * every tick: EntityPlayerSP.onUpdate down to Entity.moveEntity, with the
+ * World and Block queries it reads (collision boxes that depend on the
+ * neighbours, liquids and their current, webs, slime, soul sand, ladders, the
+ * world border, unloaded chunks). It shares the floating-point requirements
+ * and the runtime probe of the 26.3 section above.
+ *
+ * A world and its players belong to one thread at a time.
+ * ============================================================ */
+
+#define MC188_PROTOCOL 47
+
+typedef struct Mc188World Mc188World;
+typedef struct Mc188Player Mc188Player;
+
+typedef struct {
+    double min_x, min_y, min_z;
+    double max_x, max_y, max_z;
+} Mc188Aabb;
+
+/* Worlds. A new world is all air with every chunk loaded. A block state is
+ * the raw 1.8.8 value, block id << 4 | metadata; get_block returns what the
+ * client reads, so 0 outside 0..255, in an unloaded chunk and for a value
+ * that is not a registered state (all unloaded chunks are one blank chunk: a
+ * block that a piston pushes into one shows in each of them, as in the client).
+ * set_block is the block change of S22 and S23: it fails outside the world, in
+ * an unloaded chunk and for a value over 16 bits.
+ *
+ * After the first set_chunk_loaded call only the chunks marked loaded are: a
+ * player over an unloaded one floats down at -0.1 per tick, as in the client.
+ * Loading or unloading a chunk empties it, as S21 does before its data. The
+ * client drops a player when the chunk it last ticked in is unloaded: it
+ * stands still and sends nothing until it is reset (a respawn), or until the
+ * session puts it back, which it tries every 30 ticks.
+ *
+ * set_border takes the border as it is this tick. The difficulty (S01, S07,
+ * S41; NORMAL, 2, at first) matters when it is 0, PEACEFUL: the client feeds
+ * itself. set_solid_entities copies the boxes of the boats, the only entities
+ * that are solid in 1.8.8 (leave out the one the player rides). A boat
+ * destroyed by S13 is still solid in the next tick: the player moves before
+ * the client drops it. */
+Mc188World *mc188_world_create(McError *error);
+void mc188_world_destroy(Mc188World *world);
+int32_t mc188_world_get_block(const Mc188World *world, int32_t x, int32_t y,
+    int32_t z);
+bool mc188_world_set_block(Mc188World *world, int32_t x, int32_t y, int32_t z,
+    int32_t state, McError *error);
+bool mc188_world_set_chunk_loaded(Mc188World *world, int32_t chunk_x,
+    int32_t chunk_z, bool loaded, McError *error);
+void mc188_world_set_difficulty(Mc188World *world, int32_t difficulty);
+/* BiomeGenBase ids by z << 4 | x of a chunk no packet brought; false when it is
+ * not loaded. Rain reads them. */
+bool mc188_world_set_chunk_biomes(Mc188World *world, int32_t chunk_x,
+    int32_t chunk_z, const uint8_t biomes[256]);
+void mc188_world_set_border(Mc188World *world, double center_x,
+    double center_z, double diameter);
+bool mc188_world_set_solid_entities(Mc188World *world, const Mc188Aabb *boxes,
+    size_t count, McError *error);
+
+/* 1.8.8 keeps one set of mutable bounds per block type, and anvils and chests
+ * collide with whatever bounds were computed last for their type, at any
+ * position: looking at a block, or drawing it, recomputes them. FRESH (the
+ * default) computes them for the block being collided with, which is what a
+ * client gets while one orientation is in sight. SHARED is the literal
+ * behaviour: they start as the block's constructor leaves them and change
+ * when a ray trace, a pick or a selection box meets the block, or
+ * touch_block_bounds (Block.setBlockBoundsBasedOnState) is called. */
+typedef enum {
+    MC188_BOUNDS_FRESH = 0,
+    MC188_BOUNDS_SHARED = 1
+} Mc188BoundsMode;
+
+void mc188_world_set_bounds_mode(Mc188World *world, Mc188BoundsMode mode);
+void mc188_world_touch_block_bounds(Mc188World *world, int32_t x, int32_t y,
+    int32_t z);
+
+/* The keys held this tick and where the mouse left the view (degrees, not
+ * wrapped). sprint is the sprint key; double-tapping forward works too. */
+typedef struct {
+    bool forward, backward, left, right, jump, sneak, sprint;
+    float yaw;
+    float pitch;
+    bool using_item; /* EntityPlayer.isUsingItem: eating, blocking, a bow */
+} Mc188Input;
+
+/* Positions are blocks, motion is blocks per tick. */
+typedef struct {
+    double x, y, z;
+    double motion_x, motion_y, motion_z;
+    float yaw, pitch;
+    float fall_distance;
+    bool on_ground;
+    bool sprinting;
+    bool sneaking;
+    bool flying;
+    bool collided_horizontally;
+    bool collided_vertically;
+    bool in_water;
+    bool in_web;
+} Mc188State;
+
+/* The player of a world, which outlives it. reset snaps it to a state (a
+ * spawn) and restarts every timer; attributes, effects and abilities other
+ * than flying are kept.
+ *
+ * tick is EntityPlayerSP.onUpdate: one 50 ms tick from the keys to the
+ * packets. The serverbound PLAY packets go to out in send order (0x03 to
+ * 0x06 movement, 0x0B entity action, 0x13 abilities); out may be NULL. It
+ * fails only for invalid arguments or when memory runs out, and then the
+ * state is not the vanilla one. */
+Mc188Player *mc188_player_create(Mc188World *world, McError *error);
+void mc188_player_destroy(Mc188Player *player);
+void mc188_player_reset(Mc188Player *player, const Mc188State *state);
+void mc188_player_state(const Mc188Player *player, Mc188State *state);
+Mc188Aabb mc188_player_box(const Mc188Player *player);
+bool mc188_player_tick(Mc188Player *player, const Mc188Input *input,
+    McPacketOutFn out, void *userdata, McError *error);
+
+/* What the server changes on the client's player.
+ *
+ * set_entity_id: the id of Join Game, sent in entity actions.
+ * teleport: S08PacketPlayerPosLook. flags 1 x, 2 y, 4 z, 8 yaw, 16 pitch are
+ *   relative; an absolute axis stops the motion on it. Answers with a 0x06
+ *   packet that carries the resulting position and on_ground false.
+ * velocity: S12PacketEntityVelocity, in 1/8000 block per tick.
+ * explosion: the motion of S27PacketExplosion, added to the player's.
+ * set_abilities: S39PacketPlayerAbilities (flags 1 invulnerable, 2 flying,
+ *   4 allow flying, 8 creative).
+ * set_health: S06PacketUpdateHealth. At 0 health the keys are not read, and
+ *   after 20 ticks the client stops ticking the player.
+ * set_effects: the effects that act on the client's movement: the Jump Boost
+ *   amplifier or -1 for none, and Blindness. Speed and Slowness arrive as
+ *   attribute modifiers.
+ * set_entity_flags: the entity flags of S1CPacketEntityMetadata; only the
+ *   sprinting bit (8) acts on the client's own player.
+ * set_depth_strider: the highest Depth Strider level worn.
+ * set_spectator: the spectator game mode. */
+void mc188_player_set_entity_id(Mc188Player *player, int32_t entity_id);
+void mc188_player_teleport(Mc188Player *player, double x, double y, double z,
+    float yaw, float pitch, uint8_t flags, McPacketOutFn out, void *userdata);
+void mc188_player_velocity(Mc188Player *player, int16_t x, int16_t y,
+    int16_t z);
+void mc188_player_explosion(Mc188Player *player, float x, float y, float z);
+void mc188_player_set_abilities(Mc188Player *player, uint8_t flags,
+    float fly_speed, float walk_speed);
+void mc188_player_set_health(Mc188Player *player, float health, int32_t food);
+void mc188_player_set_effects(Mc188Player *player,
+    int32_t jump_boost_amplifier, bool blindness);
+void mc188_player_set_entity_flags(Mc188Player *player, uint8_t flags);
+void mc188_player_set_depth_strider(Mc188Player *player, int32_t level);
+void mc188_player_set_spectator(Mc188Player *player, bool spectator);
+
+/* S20PacketEntityProperties for generic.movementSpeed: the base and the
+ * modifiers replace what the client had, its own sprint modifier included.
+ * Fails, changing nothing, for more than MC188_MAX_MODIFIERS, an operation
+ * over 2 or a repeated UUID. */
+#define MC188_MAX_MODIFIERS 32
+
+typedef struct {
+    uint64_t uuid_msb, uuid_lsb;
+    double amount;
+    uint8_t operation; /* 0 add, 1 add multiplied base, 2 multiply total */
+} Mc188Modifier;
+
+bool mc188_player_set_speed_attribute(Mc188Player *player, double base,
+    const Mc188Modifier *modifiers, size_t count);
+
+/* EntityPlayer.attackTargetEntityWithCurrentItem, as far as it moves the
+ * attacker: hitting while sprinting, or with Knockback, multiplies the
+ * horizontal motion by 0.6 and stops the sprint. The client applies it only
+ * when the target's attackEntityFrom returns true on its side: other players,
+ * boats, minecarts, end crystals and fireballs, never mobs. */
+void mc188_player_attack(Mc188Player *player, bool target_accepts,
+    int32_t knockback_level);
+
+/* ---- 1.8.8 items ---------------------------------------------------------
+ *
+ * ItemStack as the 1.8.8 wire carries it. id -1 is the empty slot. nbt is the
+ * named root tag, owned by the stack, NULL without one. read and write are
+ * PacketBuffer.readItemStackFromBuffer and writeItemStackToBuffer. */
+typedef struct {
+    int32_t id;
+    int32_t count;
+    int32_t damage; /* the metadata of a block item */
+    unsigned char *nbt;
+    size_t nbt_size;
+} Mc188ItemStack;
+
+void mc188_item_stack_init(Mc188ItemStack *stack);
+void mc188_item_stack_clear(Mc188ItemStack *stack);
+bool mc188_item_stack_copy(Mc188ItemStack *to, const Mc188ItemStack *from,
+    McError *error);
+bool mc188_item_stack_read(Mc188ItemStack *stack, McReader *reader,
+    McError *error);
+bool mc188_item_stack_write(const Mc188ItemStack *stack, McPacket *packet);
+
+/* ---- 1.8.8 world: packets, light, biomes ---------------------------------
+ *
+ * Feeds one clientbound PLAY packet to the world: blocks, chunks, light,
+ * border, time, block events, block entities and every entity other than the
+ * local player. Ids the world does not use are accepted and ignored. */
+bool mc188_world_apply_packet(Mc188World *world, int32_t packet_id,
+    const unsigned char *payload, size_t size, McError *error);
+/* World.getLightFor, 0..15. */
+int32_t mc188_world_light(const Mc188World *world, int32_t x, int32_t y,
+    int32_t z, bool sky);
+int32_t mc188_world_biome(const Mc188World *world, int32_t x, int32_t z);
+/* Changes whenever the blocks or the light of a 16x16x16 section do, for a
+ * renderer's mesh cache; 0 in an unloaded chunk. A chunk that comes back never
+ * repeats a value. Only the section itself counts: a mesh that also reads the
+ * blocks or the light next to it has to watch those sections too. */
+uint64_t mc188_world_section_revision(const Mc188World *world, int32_t section_x,
+    int32_t section_y, int32_t section_z);
+/* The NBT a packet gave the block entity at a position, or false: what S35
+ * carried, or for a sign Text1 to Text4 with the JSON lines of S33. Borrowed
+ * until the next packet. A flower pot without any holds the plant of its
+ * block's metadata (BlockFlowerPot.createNewTileEntity). */
+bool mc188_world_block_entity(const Mc188World *world, int32_t x, int32_t y,
+    int32_t z, McBytes *nbt);
+
+/* World.getWorldInfo. Rain and thunder are never interpolated in 1.8.8: the
+ * value of S2B is both the previous and the current one. thunder is the raw
+ * strength; World.getThunderStrength multiplies it by the rain. */
+typedef struct {
+    int32_t dimension; /* -1, 0, 1 */
+    bool has_sky, flat, hardcore;
+    int32_t difficulty;
+    int64_t age, time_of_day;
+    bool daylight_cycle;
+    float rain, thunder;
+    int32_t spawn_x, spawn_y, spawn_z;
+} Mc188WorldInfo;
+
+void mc188_world_info(const Mc188World *world, Mc188WorldInfo *info);
+
+/* WorldBorder as it is now: its sides, and while it moves (S44) the diameter
+ * it goes to, the milliseconds left and the speed in blocks per millisecond. */
+typedef struct {
+    double min_x, min_z, max_x, max_z;
+    double diameter, target_diameter, speed;
+    int64_t remaining;
+    int32_t warning_time, warning_distance;
+} Mc188Border;
+
+void mc188_world_border(const Mc188World *world, Mc188Border *border);
+
+/* The cracks other players make (S25): stage 0..9. Those not renewed for 400
+ * ticks go away. The local player's are in mc188_player_break_state. */
+typedef struct {
+    int32_t breaker_id;
+    int32_t x, y, z;
+    int32_t stage;
+} Mc188BlockBreak;
+
+size_t mc188_world_block_break_count(const Mc188World *world);
+bool mc188_world_block_break(const Mc188World *world, size_t index,
+    Mc188BlockBreak *progress);
+
+/* The client keeps repairing light around the players within its render
+ * distance, 2..32 chunks (12 at first). */
+void mc188_world_set_view_distance(Mc188World *world, int32_t chunks);
+/* For replays: the time the border moves by, in milliseconds (negative for the
+ * system clock, the default), and the seed of World.rand, which picks the
+ * block near a player that has its light checked each tick. */
+void mc188_world_set_clock(Mc188World *world, int64_t milliseconds);
+void mc188_world_set_random_seed(Mc188World *world, int64_t seed);
+
+/* World.updateEntities and WorldClient.tick: one tick of every entity in the
+ * client's list order, the local player among them, then of the block
+ * entities (moving pistons). player may be NULL. mc188_player_tick is the
+ * player's part alone. */
+bool mc188_world_tick(Mc188World *world, Mc188Player *player,
+    const Mc188Input *input, McPacketOutFn out, void *userdata, McError *error);
+
+/* World.addBlockEvent (S24): what the client does for a piston, a note block,
+ * a chest lid. Only pistons change a world: from then on the blocks they move
+ * are piston_extension (36), push the player, and are put down by the third
+ * mc188_world_tick. */
+bool mc188_world_block_event(Mc188World *world, int32_t x, int32_t y,
+    int32_t z, int32_t block_id, uint8_t data1, uint8_t data2, McError *error);
+
+/* TileEntityPiston: a block on the move, at the position it goes to. It is
+ * drawn (progress - 1) blocks along side when extending and (1 - progress)
+ * when not, progress being prev_progress + (progress - prev_progress) *
+ * partial_tick. head: the piston base itself, drawn still while its head comes
+ * back. */
+typedef struct {
+    int32_t x, y, z;
+    int32_t state;
+    int32_t side; /* where the piston faces, as in Mc188Hit */
+    bool extending;
+    bool head;
+    float prev_progress, progress;
+} Mc188MovingBlock;
+
+/* The number of moving blocks, in the order they tick; the first capacity of
+ * them go to blocks, which may be NULL. */
+size_t mc188_world_moving_blocks(const Mc188World *world, Mc188MovingBlock *blocks,
+    size_t capacity);
+
+/* ---- 1.8.8 entities ------------------------------------------------------ */
+typedef enum {
+    MC188_ENTITY_PLAYER = 0, /* S0C */
+    MC188_ENTITY_MOB,        /* S0F; type is the mob id */
+    MC188_ENTITY_OBJECT,     /* S0E; type is the object id */
+    MC188_ENTITY_XP_ORB,     /* S11; data is the value */
+    MC188_ENTITY_PAINTING,   /* S10; data is the side, title the name */
+    MC188_ENTITY_LIGHTNING   /* S2C */
+} Mc188EntityKind;
+
+/* An entity after its last tick. prev_* are the values one tick earlier: a
+ * renderer draws prev + (value - prev) * partial_tick. */
+typedef struct {
+    int32_t id;
+    Mc188EntityKind kind;
+    int32_t type;
+    int32_t data;
+    McUuid uuid;        /* players */
+    const char *title;  /* paintings, or NULL */
+    double x, y, z, prev_x, prev_y, prev_z;
+    double motion_x, motion_y, motion_z;
+    float yaw, pitch, prev_yaw, prev_pitch;
+    float head_yaw, prev_head_yaw, body_yaw, prev_body_yaw;
+    float limb_swing, limb_swing_amount, prev_limb_swing_amount;
+    float swing_progress, prev_swing_progress;
+    float width, height, eye_height;
+    bool on_ground, burning, sneaking, sprinting, using_item, invisible;
+    int32_t ticks_existed, hurt_time;
+    int32_t death_time; /* deathTime; of an ender dragon its deathTicks */
+    float max_health;   /* 0 for what is no EntityLivingBase; metadata 6 is the health */
+    int32_t vehicle_id, rider_id; /* -1 for none */
+    int32_t leash_id; /* EntityLiving.getLeashedToEntity, or -1 */
+    int32_t fuse; /* of primed TNT and of a lit minecart with TNT, otherwise -1 */
+    bool is_dead;
+} Mc188EntityState;
+
+size_t mc188_world_entity_count(const Mc188World *world);
+/* In the client's list order, without the local player. */
+bool mc188_world_entity_at(const Mc188World *world, size_t index,
+    Mc188EntityState *state);
+bool mc188_world_entity(const Mc188World *world, int32_t entity_id,
+    Mc188EntityState *state);
+
+/* One DataWatcher entry. type: 0 byte, 1 short, 2 int (integer), 3 float
+ * (number), 4 string, 5 item, 6 block position (integers), 7 rotation
+ * (numbers). Borrowed until the next packet. */
+typedef struct {
+    int32_t type;
+    int32_t integer, integers[3];
+    float number, numbers[3];
+    McBytes string;
+    const Mc188ItemStack *item;
+} Mc188Metadata;
+
+bool mc188_world_entity_metadata(const Mc188World *world, int32_t entity_id,
+    int32_t index, Mc188Metadata *value);
+/* slot 0 held item, 1 boots, 2 leggings, 3 chestplate, 4 helmet (S04); NULL
+ * when empty. */
+const Mc188ItemStack *mc188_world_entity_equipment(const Mc188World *world,
+    int32_t entity_id, int32_t slot);
+/* What the client animates of an entity by itself, before and after the last
+ * tick (a renderer draws before + (now - before) * partial_tick), with the
+ * counters that go with it. By class, 0 where nothing is said:
+ *   player         the point its cape follows: x, y, z
+ *   chicken        the turn of its wings, how far they open
+ *   slime, magma cube   how much it is squeezed
+ *   creeper        ticks since it was lit, 0..30
+ *   wolf           how far it tilts its head, how long it has been shaking;
+ *                  ticks 0: its fur is wet
+ *   horse          how far its head is down, how far it rears, how open its
+ *                  mouth is; ticks 0: since it began to wag its tail, 0 when still
+ *   squid          pitch, yaw, the point of its stroke (0..2 pi), the angle of
+ *                  its tentacles
+ *   guardian       its tail, how far its spikes are out; ticks 0: of its beam
+ *   wither         pitch of the head on its right and on its left, their yaw
+ *   ender dragon   the beat of its wings
+ *   sheep          ticks 0: left of the grass it eats, from 40
+ *   iron golem     ticks 0: left of its blow, from 10; ticks 1: of the rose
+ *   rabbit         ticks 0: of its jump; ticks 1: how many it takes, 0 for none */
+typedef struct {
+    double before[4], now[4];
+    int32_t ticks[2];
+} Mc188EntityPose;
+
+bool mc188_world_entity_pose(const Mc188World *world, int32_t entity_id,
+    Mc188EntityPose *pose);
+/* EntityDragon.ringBuffer: the yaw and the height an ender dragon had as many
+ * of its ticks ago. Its neck and its tail follow them. */
+#define MC188_DRAGON_TRAIL 32
+bool mc188_world_dragon_trail(const Mc188World *world, int32_t entity_id,
+    double trail[MC188_DRAGON_TRAIL][2]);
+/* Whom a guardian aims its beam at, whose a fishing hook is, or the crystal
+ * that heals an ender dragon; -1 for none. target, which may be NULL, is its
+ * state, kept even once it has left the world; zeros for the local player. */
+int32_t mc188_world_entity_target(const Mc188World *world, int32_t entity_id,
+    Mc188EntityState *target);
+/* The bed another player sleeps in (S0A), or false. */
+bool mc188_world_entity_bed(const Mc188World *world, int32_t entity_id,
+    int32_t bed[3]);
+/* Restarts Math.random and the java.util.Random of every entity, the ones
+ * that spawn later included. The vanilla client seeds them from the clock. */
+void mc188_world_set_seed(Mc188World *world, int64_t seed);
+
+/* What the local player rides or sleeps in. A bed leaves it awake with
+ * sleep_ticks over 0 while the screen fades in again. */
+typedef struct {
+    int32_t vehicle_id;     /* -1 for none */
+    bool jump_bar;          /* on a saddled horse: jump charges its leap */
+    float horse_jump_power; /* 0..1, the bar */
+    bool sleeping;
+    int32_t sleep_ticks;    /* 0..100 */
+    int32_t bed[3];
+} Mc188MountState;
+
+void mc188_player_mount(const Mc188Player *player, Mc188MountState *state);
+/* The "Leave Bed" button: C0B STOP_SLEEPING. The server answers with S0B. */
+void mc188_player_leave_bed(Mc188Player *player, McPacketOutFn out,
+    void *userdata);
+
+/* ---- 1.8.8 aim ------------------------------------------------------------ */
+typedef enum {
+    MC188_HIT_MISS = 0,
+    MC188_HIT_BLOCK,
+    MC188_HIT_ENTITY
+} Mc188HitType;
+
+/* MovingObjectPosition. side: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east.
+ * A field that is null in vanilla holds -1, or 0 for a position: an entity has
+ * no block and no side, an entity too far away to hit is a MISS without a
+ * side. */
+typedef struct {
+    Mc188HitType type;
+    int32_t x, y, z;
+    int32_t side;
+    double hit_x, hit_y, hit_z;
+    int32_t entity_id;
+} Mc188Hit;
+
+/* World.rayTraceBlocks. False when it returns null; hit is then a MISS without
+ * a side. Block bounds change as MC188_BOUNDS_SHARED says. */
+bool mc188_world_ray_trace(Mc188World *world, const double from[3],
+    const double to[3], bool stop_on_liquid, bool ignore_without_box,
+    bool return_last_uncollidable, Mc188Hit *hit);
+/* EntityRenderer.getMouseOver: Minecraft.objectMouseOver, false when it is null.
+ * partial_tick is 1 in the pick of Minecraft.runTick. The ray starts between
+ * the last two ticks; it follows the pitch of mc188_player_look at once, and
+ * the yaw only from the next tick, as the 1.8.8 client does (getLook reads
+ * rotationYawHead). A box of mc188_world_set_solid_entities has entity_id -1. */
+bool mc188_player_pick(Mc188Player *player, float partial_tick, Mc188Hit *hit);
+/* Entity.setAngles: the mouse left the view at these angles, between ticks. The
+ * next tick takes its own from the input. */
+void mc188_player_look(Mc188Player *player, float yaw, float pitch);
+/* PlayerControllerMP.setGameType, as far as the reach: 0 survival, 1 creative,
+ * 2 adventure, 3 spectator. */
+void mc188_player_set_game_mode(Mc188Player *player, int32_t game_mode);
+/* The box the client outlines around the aimed block: RenderGlobal's
+ * drawSelectionBox before it grows it by 0.002F and moves it to the camera.
+ * box is min x, y, z, max x, y, z. False where it draws nothing: air, or
+ * outside the world border. */
+bool mc188_world_selection_box(Mc188World *world, int32_t x, int32_t y,
+    int32_t z, double box[6]);
+
+/* ---- 1.8.8 player: packets, inventory ------------------------------------- */
+
+/* Feeds one clientbound PLAY packet to the local player: position, velocity,
+ * explosion, abilities, health, effects, attributes, metadata, game mode. The
+ * answers go to out. Ids the player does not use are accepted and ignored.
+ *
+ * Give S01, S07 and S27 to mc188_world_apply_packet first: the player spawns in
+ * the world they leave. S07, and the first S01, make a new player as vanilla
+ * does: attributes, effects, abilities, experience and inventory start over, the
+ * metadata is kept. A later S01 keeps the player but, unlike vanilla's, in the
+ * new world: there it goes on colliding with the world it left until an S07.
+ * Both bring GuiDownloadTerrain, which the first S08 closes.
+ *
+ * A packet finds the player looking where the mouse left the view: say it with
+ * mc188_player_look first. S08 turns him: take yaw and pitch from
+ * mc188_player_state before the next tick, or its input turns him back. */
+bool mc188_player_apply_packet(Mc188Player *player, int32_t packet_id,
+    const unsigned char *payload, size_t size, McPacketOutFn out,
+    void *userdata, McError *error);
+/* The profile id of Login Success; NULL for none. S38 carries the game mode
+ * that decides EntityPlayer.isSpectator under it: no clipping, no ladders. It
+ * also tells the player's own pets. */
+void mc188_player_set_uuid(Mc188Player *player, const McUuid *uuid);
+
+/* The packets' side of the player. The three timers count down in the tick;
+ * hearts blink while hurt_resistant_time / 3 is odd. */
+typedef struct {
+    int32_t entity_id;
+    int32_t game_mode; /* PlayerControllerMP.currentGameType, -1 for NOT_SET */
+    bool spectator;    /* EntityPlayer.isSpectator */
+    bool invulnerable, flying, allow_flying, creative;
+    float fly_speed, walk_speed;
+    float health, max_health, absorption;
+    int32_t food;
+    float saturation;
+    int32_t armor, air; /* air: 300 is full, bubbles show below */
+    float xp_progress;
+    int32_t xp_level, xp_total;
+    int32_t hurt_time, hurt_resistant_time, death_time;
+    uint8_t flags;      /* entity flags: 1 burning, 8 sprinting, 32 invisible */
+    uint8_t skin_parts;
+    int32_t arrows, score, potion_color;
+    bool potion_ambient, reduced_debug;
+    int32_t view_entity; /* whose eyes the client looks through (S43) */
+} Mc188PlayerInfo;
+
+void mc188_player_info(const Mc188Player *player, Mc188PlayerInfo *info);
+
+/* SharedMonsterAttributes the player has (S20), modifiers applied. */
+typedef enum {
+    MC188_MAX_HEALTH = 0,
+    MC188_KNOCKBACK_RESISTANCE,
+    MC188_MOVEMENT_SPEED,
+    MC188_ATTACK_DAMAGE,
+    MC188_ATTRIBUTES
+} Mc188Attribute;
+
+double mc188_player_attribute(const Mc188Player *player, Mc188Attribute attribute);
+
+/* PotionEffect, from S1D. id is Potion.id, 1..23: 3 haste, 4 mining fatigue,
+ * 16 night vision. An effect stays, at duration 0, until S1E takes it away.
+ * endless is a duration of 32767, shown as **:**. */
+#define MC188_EFFECT_IDS 23
+typedef struct {
+    int32_t id;
+    int32_t amplifier; /* -128..127, 0 is level I */
+    int32_t duration;  /* ticks */
+    bool particles, endless;
+} Mc188Effect;
+
+/* False when the effect is not active. */
+bool mc188_player_effect(const Mc188Player *player, int32_t id,
+    Mc188Effect *effect);
+/* In the order the inventory screen lists them. */
+size_t mc188_player_effect_count(const Mc188Player *player);
+bool mc188_player_effect_at(const Mc188Player *player, size_t index,
+    Mc188Effect *effect);
+
+/* InventoryPlayer, owned by the player: slots 0..8 hotbar, 9..35 main,
+ * 36..39 boots, leggings, chestplate, helmet. Slots are NULL when empty. The
+ * worn boots feed Depth Strider, the held item everything it acts on: until a
+ * slot is first set, by this call or by the server, Depth Strider is what
+ * mc188_player_set_depth_strider says. Stacks handed out here and below are
+ * the player's own: read them before the next call on the player. */
+#define MC188_INVENTORY_SLOTS 40
+const Mc188ItemStack *mc188_player_inventory_slot(const Mc188Player *player,
+    int32_t slot);
+bool mc188_player_set_inventory_slot(Mc188Player *player, int32_t slot,
+    const Mc188ItemStack *stack, McError *error);
+int32_t mc188_player_selected_slot(const Mc188Player *player);
+void mc188_player_set_selected_slot(Mc188Player *player, int32_t slot);
+const Mc188ItemStack *mc188_player_held_item(const Mc188Player *player);
+/* ItemStack.animationsToGo: ticks left, from 5, of the pop of a hotbar item
+ * that just arrived. */
+int32_t mc188_player_slot_animation(const Mc188Player *player, int32_t slot);
+/* Entity.rand of the player, seeded from the clock in vanilla: Unbreaking,
+ * Respiration and dropped items draw from it. */
+void mc188_player_set_random_seed(Mc188Player *player, int64_t seed);
+
+/* The open container. Window 0 is the player's own inventory, always there.
+ * type is the S2D string ("minecraft:chest", "EntityHorse", ...), title its
+ * chat JSON; both are borrowed until the window changes. */
+typedef struct {
+    int32_t window_id;
+    const char *type;
+    const char *title;
+    int32_t slot_count; /* the container's slots, then the player's 36 */
+    int32_t entity_id;  /* the horse, or -1 */
+} Mc188WindowInfo;
+
+void mc188_player_window(const Mc188Player *player, Mc188WindowInfo *info);
+
+/* Minecraft.currentScreen. The game over screen and the bed's are there
+ * whenever nothing else is and the player is dead or asleep. */
+typedef enum {
+    MC188_SCREEN_NONE = 0, /* the game has the keys and the mouse */
+    MC188_SCREEN_LOADING,  /* "Downloading terrain" */
+    MC188_SCREEN_WINDOW,   /* the one the server opened */
+    MC188_SCREEN_INVENTORY,
+    MC188_SCREEN_CREATIVE,
+    MC188_SCREEN_CHAT,     /* these two are the application's own */
+    MC188_SCREEN_MENU,
+    MC188_SCREEN_GAME_OVER,
+    MC188_SCREEN_BED,
+    MC188_SCREEN_SIGN      /* the editor the server opens for a new sign */
+} Mc188Screen;
+
+Mc188Screen mc188_player_screen(const Mc188Player *player);
+/* The application shows a screen of its own: CHAT, or MENU for what a portal
+ * leaves open (a menu, a book). NONE when it is gone, which does nothing if a
+ * window took its place meanwhile; NONE is also the Done button of the sign
+ * editor. The hands and the keys rest
+ * behind it, but what is being eaten or blocked with stays in use.
+ * INVALID_STATE while another screen is up. */
+bool mc188_player_show_screen(Mc188Player *player, Mc188Screen screen,
+    McPacketOutFn out, void *userdata, McError *error);
+/* GuiEditSign, which S36 brings up: the place of the sign and its four lines as
+ * chat JSON, borrowed until one is set or the screen goes; false without it.
+ * The server's own changes to that sign wait meanwhile. However the screen goes
+ * (show_screen NONE, a window, another dimension), C12 takes the lines to the
+ * server. */
+bool mc188_player_sign(const Mc188Player *player, int32_t position[3],
+    const char *lines[4]);
+/* A line becomes this plain UTF-8 text, in the world too. The screen of the
+ * client takes no more than 90 pixels of its font, and no section sign. */
+bool mc188_player_set_sign_line(Mc188Player *player, int32_t line,
+    const char *text, McError *error);
+/* NULL when empty. */
+const Mc188ItemStack *mc188_player_window_slot(const Mc188Player *player,
+    int32_t slot);
+const Mc188ItemStack *mc188_player_carried_item(const Mc188Player *player);
+/* S31: furnace and brewing progress, enchantment levels, beacon effects. 0 of
+ * an anvil is its cost, which the client computes. */
+int32_t mc188_player_window_property(const Mc188Player *player, int32_t index);
+/* PlayerControllerMP.windowClick: predicts Container.slotClick and sends C0E.
+ * slot -999 is outside the window; mode 0..6 as on the wire. Crafting grids,
+ * anvils and villagers show their result at once, as in the client. In the
+ * creative inventory (open_inventory) it is GuiContainerCreative's click, which
+ * sends C10 instead; slot 45 is its bin. */
+bool mc188_player_window_click(Mc188Player *player, int32_t slot,
+    int32_t button, int32_t mode, McPacketOutFn out, void *userdata,
+    McError *error);
+/* EntityPlayerSP.closeScreen: C0D, then window 0. */
+bool mc188_player_close_window(Mc188Player *player, McPacketOutFn out,
+    void *userdata, McError *error);
+/* The inventory key: C16, then the player's own inventory is the screen. In
+ * creative that is the creative inventory, which keeps the server's copy up to
+ * date with C10; on a horse the key only sends C0B. Nothing happens while a
+ * window is open. */
+bool mc188_player_open_inventory(Mc188Player *player, McPacketOutFn out,
+    void *userdata, McError *error);
+/* A click on an item of the creative inventory's tabs, NULL for an empty
+ * cell: mode 0 takes one or lets go, 1 takes a stack, 2 puts it in hotbar slot
+ * button, 3 picks it, 4 drops it. INVALID_STATE without that screen. */
+bool mc188_player_creative_take(Mc188Player *player,
+    const Mc188ItemStack *stack, int32_t button, int32_t mode,
+    McPacketOutFn out, void *userdata, McError *error);
+/* The buttons of the windows that have some; INVALID_STATE in another window.
+ * rename_item: the text of the anvil's field, cut to 30 characters, "" for the
+ *   item's own name (MC|ItemName). Placing an item does it by itself.
+ * enchant: option 0..2, when the client thinks it can be paid (C11).
+ * select_trade: the offer of a villager that is shown (MC|TrSel).
+ * choose_beacon: confirms two potion ids (MC|Beacon) and leaves the screen
+ *   without a C0D, as the client does. */
+bool mc188_player_rename_item(Mc188Player *player, const char *name,
+    McPacketOutFn out, void *userdata, McError *error);
+bool mc188_player_enchant(Mc188Player *player, int32_t option,
+    McPacketOutFn out, void *userdata, McError *error);
+bool mc188_player_select_trade(Mc188Player *player, int32_t index,
+    McPacketOutFn out, void *userdata, McError *error);
+bool mc188_player_choose_beacon(Mc188Player *player, int32_t primary,
+    int32_t secondary, McPacketOutFn out, void *userdata, McError *error);
+
+/* ---- 1.8.8 hands: PlayerControllerMP and the input of Minecraft.runTick ---- */
+
+/* One tick of input. The held states are keys; the counts are how many times
+ * a key or button went down since the last tick, as KeyBinding.isPressed
+ * counts them. hotbar is a slot 0..8 chosen this tick or -1. */
+typedef struct {
+    Mc188Input keys;
+    bool attack, use;
+    int32_t attack_presses, use_presses, pick_presses;
+    int32_t drop_presses;
+    bool drop_whole_stack;
+    int32_t hotbar;
+} Mc188SessionInput;
+
+/* PlayerControllerMP.updateController: sends C09 when the slot changed. */
+bool mc188_player_update_controller(Mc188Player *player, McPacketOutFn out,
+    void *userdata, McError *error);
+/* The key and mouse part of Minecraft.runTick: hotbar keys, dropping, the
+ * clicks (clickMouse, rightClickMouse, middleClickMouse), the held buttons
+ * (sendClickBlockToController, onStoppedUsingItem) and their two timers. hit
+ * is this tick's objectMouseOver.
+ *
+ * Two things a client changes besides the world and the stacks: a right click
+ * on a horse turns the player the way the horse looks, which the tick after it
+ * keeps whatever its input says, so read the view back from mc188_player_state;
+ * and a book, or a command block in creative mode, brings up a screen of the
+ * application's own (mc188_player_screen_request). That one counts as closed
+ * within the tick: the keys still to come are dropped, as they are when a screen
+ * opens, and attack has to be pressed again. To keep it up, show it.
+ *
+ * Behind a window, the loading screen, the game over screen and the bed's the
+ * hands do nothing. mc188_session_tick lets go of the movement keys there too. */
+bool mc188_player_handle_input(Mc188Player *player,
+    const Mc188SessionInput *input, const Mc188Hit *hit, McPacketOutFn out,
+    void *userdata, McError *error);
+/* What the last handle_input asked the application to show: the writable book in
+ * the hand, or a command block, of the world or of a minecart (entity_id, or
+ * -1). */
+typedef enum {
+    MC188_REQUEST_NONE = 0,
+    MC188_REQUEST_BOOK,
+    MC188_REQUEST_COMMAND_BLOCK
+} Mc188ScreenRequest;
+
+Mc188ScreenRequest mc188_player_screen_request(const Mc188Player *player,
+    int32_t position[3], int32_t *entity_id);
+/* The block being broken and its crack stage 0..9; false without one. */
+bool mc188_player_break_state(const Mc188Player *player, int32_t position[3],
+    int32_t *stage);
+/* PlayerControllerMP.curBlockDamageMP: the block breaks at 1. */
+float mc188_player_break_progress(const Mc188Player *player);
+/* EntityPlayer.getItemInUse and getItemInUseCount: the stack being eaten,
+ * drunk, drawn or blocked with, NULL without one. The count starts at
+ * getMaxItemUseDuration and goes on below 0 until the server ends it. */
+const Mc188ItemStack *mc188_player_item_in_use(const Mc188Player *player,
+    int32_t *ticks_left);
+/* FoodStats.getFoodLevel: a bitten cake counts before the server's S06. */
+int32_t mc188_player_food(const Mc188Player *player);
+
+/* What a renderer draws of the local player, besides where he is. prev_* are
+ * the values one tick earlier: draw prev + (value - prev) * partial_tick. The
+ * last three are EntityRenderer's and ItemRenderer's: handle_input moves them,
+ * the tick all the rest. fov is that of the eyes one looks through (S43). */
+typedef struct {
+    float swing_progress, prev_swing_progress; /* below prev: add 1 */
+    float body_yaw, prev_body_yaw;             /* renderYawOffset */
+    float head_yaw, prev_head_yaw;
+    float limb_swing, limb_swing_amount, prev_limb_swing_amount;
+    float walked, prev_walked; /* distanceWalkedModified: the view bobs with it */
+    float camera_yaw, prev_camera_yaw, camera_pitch, prev_camera_pitch;
+    float arm_yaw, prev_arm_yaw, arm_pitch, prev_arm_pitch; /* renderArmYaw */
+    float portal, prev_portal;   /* timeInPortal: 0..1, of a portal or of nausea */
+    double cape[3], prev_cape[3]; /* chasingPosX..Z */
+    float fov, prev_fov;         /* fovModifierHand: the angle is multiplied by it */
+    float equipped, prev_equipped; /* equippedProgress: 0 is below the screen */
+    const Mc188ItemStack *in_hand; /* itemToRender, or NULL */
+} Mc188PlayerView;
+
+void mc188_player_view(const Mc188Player *player, Mc188PlayerView *view);
+
+/* ---- 1.8.8 session --------------------------------------------------------
+ *
+ * An McClient on protocol 47 that feeds every PLAY packet to its world,
+ * player and inventory and sends what they produce: the 1.8.8 McSession, with
+ * the same return values.
+ *
+ * Poll until it returns 0, then tick, 20 times a second: Minecraft.runTick, the
+ * aim first, then the hands, the player and the rest of the world. Packets (S08)
+ * and ticks (a vehicle, a click on a horse) can turn the player: give the view
+ * to mc188_player_look before the poll and start the next input from the yaw
+ * and pitch of mc188_player_state. Behind a screen the mouse turns nothing. Ask
+ * for a respawn with mc_client_request_respawn. */
+typedef struct Mc188Session Mc188Session;
+
+typedef struct {
+    int32_t entity_id;
+    int32_t game_mode; /* 0 survival, 1 creative, 2 adventure, 3 spectator */
+    int32_t dimension; /* -1, 0, 1 */
+    int32_t difficulty;
+    bool hardcore;
+    int64_t world_age, time_of_day;
+    float rain, prev_rain, thunder, prev_thunder;
+    int32_t spawn_x, spawn_y, spawn_z;
+    float health, max_health, absorption;
+    int32_t food;
+    float saturation;
+    int32_t armor, air;
+    float xp_progress;
+    int32_t xp_level, xp_total;
+} Mc188SessionInfo;
+
+Mc188Session *mc188_session_create(char *error, size_t error_size);
+void mc188_session_destroy(Mc188Session *session);
+/* Returns in PLAY, before the S01. A session connects again after
+ * mc_client_disconnect(). */
+int mc188_session_connect(Mc188Session *session, const char *host,
+    uint16_t port, const char *username, char *error, size_t error_size);
+int mc188_session_poll(Mc188Session *session, uint32_t timeout_ms, char *error,
+    size_t error_size);
+int mc188_session_tick(Mc188Session *session, const Mc188SessionInput *input,
+    char *error, size_t error_size);
+McClient *mc188_session_client(Mc188Session *session);
+Mc188World *mc188_session_world(Mc188Session *session);
+Mc188Player *mc188_session_player(Mc188Session *session);
+/* Counts logins and dimension changes: the world is another one. */
+uint64_t mc188_session_level_revision(const Mc188Session *session);
+void mc188_session_info(const Mc188Session *session, Mc188SessionInfo *info);
+/* on_packet sees each packet after the world and the player had it: chat,
+ * titles, the tab list, scoreboards, maps and statistics are the
+ * application's. */
+void mc188_session_set_callbacks(Mc188Session *session,
+    const McCallbacks *callbacks, void *userdata);
+/* The "Downloading terrain" screen: from a login or a dimension change to the
+ * first S08. The tick reads no input meanwhile, nor at 0 health. */
+bool mc188_session_loading(const Mc188Session *session);
+/* C15PacketClientSettings, sent after each login and by this call in PLAY; the
+ * view distance reaches the world too. At first: en_US, 12 chunks, full chat
+ * with colors, every skin part. */
+int mc188_session_set_client_information(Mc188Session *session,
+    const McClientInformation *information, char *error, size_t error_size);
+
+/* S48: what the server list entry says about resource packs. PROMPT, the
+ * default, sends nothing until the application answers. ENABLED accepts at
+ * once, DISABLED declines. After an acceptance the application downloads the
+ * pack and reports LOADED or FAILED. The status goes out with the hash of the
+ * last S48; it fails without one. */
+typedef enum {
+    MC188_PACKS_PROMPT = 0,
+    MC188_PACKS_ENABLED,
+    MC188_PACKS_DISABLED
+} Mc188ResourcePacks;
+
+typedef enum {
+    MC188_PACK_LOADED = 0,
+    MC188_PACK_DECLINED,
+    MC188_PACK_FAILED,
+    MC188_PACK_ACCEPTED
+} Mc188ResourcePackStatus;
+
+void mc188_session_set_resource_packs(Mc188Session *session,
+    Mc188ResourcePacks policy);
+int mc188_session_resource_pack_status(Mc188Session *session,
+    Mc188ResourcePackStatus status, char *error, size_t error_size);
+
+/* ===================================================== * PHYSICS BY VERSION
+ *
+ * One selector, the version name, picks a protocol and its movement backend,
+ * so an application ticks either without branching:
+ *
+ *   const McPhysics *physics = mc_physics_by_name("1.8.8");  protocol 47
+ *   const McPhysics *physics = mc_physics_by_name("26.3");   protocol 777
+ *
+ * A backend covers the local player's movement only; the connection stays in
+ * McClient or McSession. Lookups return NULL for an unknown version.
+ * ============================================================ */
+
+typedef struct McPhysicsPlayer McPhysicsPlayer;
+typedef struct McPhysicsWorld McPhysicsWorld;
+
+/* 1.8.8 ignores attack and reads use as "using an item"; 26.3 reads sneak as
+ * its shift key. */
+typedef struct {
+    bool forward, backward, left, right, jump, sneak, sprint;
+    float yaw, pitch;
+    bool use, attack;
+} McPhysicsInput;
+
+/* pose and flags are 26.3 only (0 for 1.8.8). */
+typedef struct {
+    double x, y, z;
+    double motion_x, motion_y, motion_z;
+    double fall_distance;
+    float yaw, pitch;
+    bool on_ground, sprinting, sneaking;
+    bool collided_horizontally, collided_vertically;
+    int32_t pose;
+    uint32_t flags;
+} McPhysicsState;
+
+typedef struct {
+    const char *name;
+    int protocol;
+    McPhysicsWorld *(*world_create)(McError *error);
+    void (*world_destroy)(McPhysicsWorld *world);
+    bool (*world_set_block)(McPhysicsWorld *world, int32_t x, int32_t y,
+        int32_t z, int32_t state, McError *error);
+    int32_t (*world_get_block)(const McPhysicsWorld *world, int32_t x,
+        int32_t y, int32_t z);
+    McPhysicsPlayer *(*player_create)(McPhysicsWorld *world, McError *error);
+    void (*player_destroy)(McPhysicsPlayer *player);
+    void (*player_reset)(McPhysicsPlayer *player, const McPhysicsState *state);
+    void (*player_state)(const McPhysicsPlayer *player, McPhysicsState *state);
+    bool (*player_tick)(McPhysicsPlayer *player, const McPhysicsInput *input,
+        McPacketOutFn out, void *userdata, McError *error);
+} McPhysics;
+
+const McPhysics *mc_physics_by_name(const char *name);
+const McPhysics *mc_physics_by_protocol(int protocol);
 
 #endif /* MC_MEDIUM_AVAILABLE */
 

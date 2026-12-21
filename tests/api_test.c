@@ -1618,6 +1618,57 @@ static void clientbound_join_games_are_versioned(void)
         assert(dispatched.game_mode == decoded.game_mode);
     }
 
+    /* 26.3 reads the modes as a VarInt and an optional VarInt (0 = none,
+     * else mode + 1) and maps out-of-range ids to SURVIVAL like GameType. */
+    static const struct {
+        int32_t current, prior;
+        uint8_t expected_current;
+        int8_t expected_prior;
+    } modes[] = {
+        {3, -1, 3U, 0}, /* A proxy can send the old sentinel as a VarInt. */
+        {INT32_MIN, INT32_MIN, 0U, 0},
+        {INT32_MAX, INT32_MAX, 0U, 0},
+        {4, 5, 0U, 0},
+        {2, 4, 2U, 3},
+        {0, 0, 0U, -1},
+    };
+    for (size_t i = 0U; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        unsigned char storage[512] = {0};
+        McPacket packet;
+        mc_packet_init(&packet, storage, sizeof(storage));
+        assert(mc_packet_i32(&packet, 42));
+        assert(mc_packet_bool(&packet, true));
+        append_join_world_names(&packet);
+        assert(mc_packet_varint(&packet, 1));
+        assert(mc_packet_varint(&packet, 2));
+        assert(mc_packet_varint(&packet, 2));
+        assert(mc_packet_bool(&packet, false));
+        assert(mc_packet_bool(&packet, true));
+        assert(mc_packet_bool(&packet, false));
+        assert(mc_packet_varint(&packet, 0));
+        assert(mc_packet_string(&packet, "minecraft:overworld"));
+        assert(mc_packet_i64(&packet, INT64_C(123456789)));
+        assert(mc_packet_varint(&packet, modes[i].current));
+        assert(mc_packet_varint(&packet, modes[i].prior));
+        assert(mc_packet_bool(&packet, false));
+        assert(mc_packet_bool(&packet, true));
+        assert(mc_packet_bool(&packet, false));
+        assert(mc_packet_varint(&packet, 7));
+        assert(mc_packet_varint(&packet, -63));
+        assert(mc_packet_bool(&packet, true));
+        assert(mc_packet_bool(&packet, false));
+        assert(!packet.failed);
+        McReader reader;
+        McJoinGamePacket decoded = {0};
+        mc_reader_init(&reader, packet.data, packet.length);
+        assert(mc_reader_clientbound_join_game(&reader, 777, &decoded));
+        assert(mc_reader_remaining(&reader) == 0U);
+        assert(decoded.game_mode == modes[i].expected_current);
+        assert(decoded.previous_game_mode == modes[i].expected_prior);
+        assert(decoded.enforces_secure_chat == false);
+        assert(decoded.online_mode == true);
+    }
+
     unsigned char truncated[] = {0U, 0U, 0U};
     McReader reader;
     McJoinGamePacket decoded = {0};

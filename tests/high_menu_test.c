@@ -140,16 +140,22 @@ static void test_layout(void)
     hm_list_add(&u.servers, "Two", "two.example");
     hm_push(&u, HM_SC_SERVERS);
     n = hm_layout(&u, 640, 360, w);
-    check_int(n, 7, "seven buttons on the server list");
+    check_int(n, 8, "eight buttons on the server list");
     for (i = 0; i < n; i++) {
         if (w[i].id == HM_ID_JOIN) { found = 1; check(!w[i].active, "Join is disabled without a selection"); }
     }
     check(found, "join button");
+    HmAction a;
+    hm_mouse_down(&u, 320, 240, 40.0f, 16.0f, 10.0, &a);
+    check_int(a.kind, HM_ACT_ACCOUNT, "Premium opens without a selected server");
+    check_int(u.selected, -1, "Premium does not select a server");
+    u.premium = 1;
     u.selected = 1;
     n = hm_layout(&u, 640, 360, w);
     for (i = 0; i < n; i++) {
         if (w[i].id == HM_ID_JOIN) check(w[i].active, "Join is enabled with a selection");
         if (w[i].id == HM_ID_DELETE) check(w[i].active, "Delete is enabled with a selection");
+        if (w[i].id == HM_ID_ACCOUNT) check_str(w[i].label, "Account", "account switch after sign-in");
     }
     /* rows are 36 px, 305 wide, centred; the first one starts 2 px under the list top (33) */
     check_int(hm_servers_row_at(&u, 640, 360, 320.0f, 40.0f), 0, "row 0 hit");

@@ -462,6 +462,53 @@ static void check_attach(const char *line)
     attach_checks++;
 }
 
+/* A display can carry a seat that carries the local player. Only the root
+ * receives position packets. Each subsequent tick must place both riders. */
+static void test_nested_seat(void)
+{
+    McError error;
+    mc_error_clear(&error);
+    McWorld *world = mc_world_create(-64, 384, &error);
+    McLocalPlayer *player = world != NULL ? mc_local_player_create(world, &error) : NULL;
+    check(player != NULL, "nested scene created");
+    if (player == NULL) {
+        if (world != NULL) mc_world_destroy(world);
+        return;
+    }
+    player->sim = (uint8_t)MC777_SIM_PLAYER;
+    player->entity.id = TEST_PLAYER_ID;
+    int32_t display = -1, donkey = -1;
+    for (int32_t type = 0; type < 161; type++) {
+        const char *name = mc777_gen_inv_reg_entity_type[type];
+        if (strcmp(name, "minecraft:block_display") == 0) display = type;
+        if (strcmp(name, "minecraft:donkey") == 0) donkey = type;
+    }
+    const int32_t seat_id = 8;
+    check(display >= 0 && add_entity(player, 7, display, 1.0, 64.0, 2.0), "carrier added");
+    check(donkey >= 0 && add_entity(player, seat_id, donkey, 0.0, 0.0, 0.0), "seat added");
+    size_t root = mc777_world_entity_find(world, 7);
+    size_t seat = mc777_world_entity_find(world, seat_id);
+    if (root != SIZE_MAX && seat != SIZE_MAX) {
+        world->entities[seat].scale = 0.0625;
+        mc777_veh_set_passengers(world, 7, &seat_id, 1);
+        mc777_veh_set_passengers(world, seat_id, &player->entity.id, 1);
+        mc777_veh_position_rider(player);
+        Mc777Vec3 from = player->entity.position;
+        check(from.x == 1.0 && from.z == 2.0 && from.y > 63.4 && from.y < 64.0, "nested rider attachment");
+        mc777_world_entity_set_pos(world, root, 6.0, 62.0, -3.0);
+        mc777_veh_position_rider(player);
+        Mc777Vec3 to = player->entity.position;
+        check(to.x == 6.0 && to.z == -3.0 && to.y == from.y - 2.0, "nested rider follows moving root");
+        mc777_veh_set_passengers(world, 7, NULL, 0);
+        mc777_world_entity_set_pos(world, root, 16.0, 65.0, -7.0);
+        mc777_veh_position_rider(player);
+        check(player->entity.position.x == to.x && player->entity.position.z == to.z,
+            "detached seat stops following root");
+    }
+    mc_local_player_destroy(player);
+    mc_world_destroy(world);
+}
+
 /* a vehicle the player does not steer keeps the server's position; the one it steers ignores it */
 static void test_authority_packets(void)
 {
@@ -802,6 +849,7 @@ int main(void)
     fclose(file);
     check(cases >= 30, "the fixture holds the vehicle cases");
     check(attach_checks >= 150, "the fixture holds the attachment points of every entity type");
+    test_nested_seat();
     test_authority_packets();
     test_local_player_boat();
     if (failures != 0) {

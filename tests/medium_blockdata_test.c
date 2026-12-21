@@ -794,6 +794,7 @@ static const Mc777AttributeDef expected_attributes[MC777_ATTR_COUNT] = {
     {"minecraft:mining_efficiency", 24, 0.0, 0.0, 1024.0},
     {"minecraft:submerged_mining_speed", 34, 0.2, 0.0, 20.0},
     {"minecraft:attack_speed", 5, 4.0, 0.0, 1024.0},
+    {"minecraft:armor", 1, 0.0, 0.0, 30.0},
 };
 
 /* MobEffects.* in Mc777EffectId order: key, BuiltInRegistries.MOB_EFFECT id */
@@ -1175,10 +1176,10 @@ static void check_registries(void)
         CHECK(mc777_attribute_from_name(e->name + 10) == attribute, "attribute path %s", e->name + 10);
     }
     CHECK(mc777_attribute_def(MC777_ATTR_COUNT) == NULL, "attribute past the enum");
-    CHECK(mc777_attribute_from_registry_id(1) == -1 /* minecraft:armor */ && mc777_attribute_from_registry_id(-1) == -1
+    CHECK(mc777_attribute_from_registry_id(2) == -1 /* minecraft:armor_toughness */ && mc777_attribute_from_registry_id(-1) == -1
         && mc777_attribute_from_registry_id(EXPECTED_ATTRIBUTE_COUNT) == -1
         && mc777_attribute_from_registry_id(EXPECTED_ATTRIBUTE_COUNT - 1) == -1, "unmodelled attribute ids");
-    CHECK(mc777_attribute_from_name("minecraft:armor") == -1 && mc777_attribute_from_name(NULL) == -1
+    CHECK(mc777_attribute_from_name("minecraft:armor_toughness") == -1 && mc777_attribute_from_name(NULL) == -1
         && mc777_attribute_from_name("other:gravity") == -1 && mc777_attribute_from_name("") == -1,
         "unmodelled attribute names");
 

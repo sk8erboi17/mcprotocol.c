@@ -419,9 +419,82 @@ static void test_tab_name_styles(void)
         label.shared_flags = 0x22;
         hl_player_name(&label, state, NULL, 1, false);
         check(!label.name_visible && label.view_range == 0.5f, "invisible and crouching player");
+        check(!hl_player_body_visible(&label, false), "invisibility hides the body");
+        check(hl_player_body_visible(&label, true), "spectator sees invisible players");
+        label.friendly_invisible = true;
+        check(hl_player_body_visible(&label, false), "team can see invisible allies");
+        label.friendly_invisible = false;
+        label.shared_flags = 0;
+        label.team_visible = false;
+        hl_player_name(&label, state, NULL, 1, false);
+        check(!label.name_visible && hl_player_body_visible(&label, false), "hidden tag keeps visible body");
         hl_free(&label);
         hc_tab_free(&tab);
     }
+    mc_client_state_destroy(state);
+    mc_world_destroy(world);
+}
+
+static void test_sidebar(void)
+{
+    unsigned char bytes[256];
+    McPacket p;
+    McError error = {0};
+    McClientState *state = mc_client_state_create(&error);
+    McWorld *world = mc_world_create(-64, 384, &error);
+    HcSidebar board = {0};
+    const unsigned char title[] = {10, 8,0,4,'t','e','x','t',0,3,'H','u','b', 1,0,4,'b','o','l','d',1,0};
+    const unsigned char blank[] = {8,0,0};
+    const unsigned char fixed[] = {8,0,2,'O','K'};
+    const char *entry = "\xC2\xA7\xC2\x81\xC2\xA7" "b";
+    mc_client_state_set_world(state, world);
+    mc_packet_init(&p, bytes, sizeof(bytes));
+    mc_packet_string(&p, "board"); mc_packet_u8(&p, 0);
+    mc_packet_bytes(&p, title, sizeof(title)); mc_packet_varint(&p, 0);
+    mc_packet_bool(&p, true); mc_packet_varint(&p, 0); /* blank by default */
+    check(mc_client_state_apply_packet(state, MC_STATE_PLAY, 108, bytes, p.length, &error), "sidebar objective");
+    mc_packet_init(&p, bytes, sizeof(bytes));
+    mc_packet_varint(&p, 14); mc_packet_string(&p, "board"); /* aqua team only */
+    check(mc_client_state_apply_packet(state, MC_STATE_PLAY, 100, bytes, p.length, &error), "team sidebar");
+    mc_packet_init(&p, bytes, sizeof(bytes));
+    mc_packet_string(&p, "group"); mc_packet_u8(&p, 0);
+    mc_packet_bytes(&p, blank, sizeof(blank));
+    mc_packet_bytes(&p, (const unsigned char[]){8,0,2,'A','B'}, 5);
+    mc_packet_bytes(&p, (const unsigned char[]){8,0,1,'C'}, 4);
+    mc_packet_varint(&p, 0); mc_packet_varint(&p, 0);
+    mc_packet_bool(&p, true); mc_packet_varint(&p, 11); mc_packet_u8(&p, 0);
+    mc_packet_varint(&p, 2); mc_packet_string(&p, "Viewer"); mc_packet_string(&p, entry);
+    check(mc_world_apply_packet(world, 111, bytes, p.length, &error), "sidebar team");
+    for (int i = 0; i < 20; i++) {
+        char owner[24];
+        snprintf(owner, sizeof(owner), "row%d", i);
+        const char *names[] = {"#hidden", entry, "Zulu", "alpha"};
+        mc_packet_init(&p, bytes, sizeof(bytes));
+        mc_packet_string(&p, i < 4 ? names[i] : owner);
+        mc_packet_string(&p, "board"); mc_packet_varint(&p, i == 3 ? 98 : 100 - i);
+        mc_packet_bool(&p, i == 2);
+        if (i == 2) mc_packet_bytes(&p, title, sizeof(title));
+        mc_packet_bool(&p, i == 1 || i == 3);
+        if (i == 1) { mc_packet_varint(&p, 2); mc_packet_bytes(&p, fixed, sizeof(fixed)); }
+        if (i == 3) { mc_packet_varint(&p, 1); mc_packet_bytes(&p, title, sizeof(title)); }
+        check(mc_client_state_apply_packet(state, MC_STATE_PLAY, 112, bytes, p.length, &error), "sidebar score");
+    }
+    memset(bytes, 0, sizeof(bytes)); /* packet buffer reuse */
+    hc_sidebar_collect(&board, state, "Other");
+    check(!board.active, "team slot is private to the team");
+    hc_sidebar_collect(&board, state, "Viewer");
+    check(board.active && board.n == 15 && board.title.nsp && (board.title.sp[0].fl & HC_BOLD), "styled sidebar title and limit");
+    check(board.rows[0].name.s && !strcmp(board.rows[0].name.s, "ABC"), "prefix and suffix around invisible UTF-8 owner");
+    check(board.rows[0].score.s && !strcmp(board.rows[0].score.s, "OK"), "fixed number override");
+    check(board.rows[1].name.s && !strcmp(board.rows[1].name.s, "alpha"), "case-insensitive tie break");
+    check(board.rows[1].score.nsp && (board.rows[1].score.sp[0].fl & HC_BOLD), "styled number override");
+    check(!board.rows[2].score.len && board.rows[2].name.s && !strcmp(board.rows[2].name.s, "Hub"), "display override and blank score");
+    mc_packet_init(&p, bytes, sizeof(bytes));
+    mc_packet_string(&p, "board"); mc_packet_u8(&p, 1);
+    check(mc_client_state_apply_packet(state, MC_STATE_PLAY, 108, bytes, p.length, &error), "remove objective");
+    hc_sidebar_collect(&board, state, "Viewer");
+    check(!board.active && !board.n && !board.title.s, "removed sidebar cleared");
+    hc_sidebar_free(&board);
     mc_client_state_destroy(state);
     mc_world_destroy(world);
 }
@@ -478,6 +551,8 @@ static void test_shot_buttons(void)
     memset(&c, 0, sizeof(c));
     hc_chat_add_shot_buttons(&c, "/tmp/x.png", 0);
     check(c.n == 1 && c.line[0].nbtn == 2, "the screenshot line has two buttons");
+    for (int i = 0; i < c.line[0].t.nsp; i++)
+        check(c.line[0].t.sp[i].font == NULL, "screenshot buttons use the default font");
     check(hc_chat_button_at(&c, gh, 6.0f, (float)(eb - 4), &path) == HC_SHOT_COPY && path != NULL &&
         strcmp(path, "/tmp/x.png") == 0, "a click on [Copy]");
     check(hc_chat_button_at(&c, gh, 4.0f + (float)hc_text_width_range(&c.line[0].t, 0, 8) + 2.0f, (float)(eb - 4), &path) == HC_SHOT_OPEN,
@@ -486,6 +561,22 @@ static void test_shot_buttons(void)
         "a click between the buttons");
     check(hc_chat_button_at(&c, gh, 6.0f, (float)(eb + 3), &path) == HC_SHOT_NONE, "a click below the line");
     hc_chat_free(&c);
+}
+
+static void test_player_sprite(void)
+{
+    const uint8_t bytes[] = {10, 10,0,6,'p','l','a','y','e','r', 11,0,2,'i','d', 0,0,0,4,
+        0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,7, 0, 1,0,3,'h','a','t',0, 0};
+    HcText text, copy;
+
+    check(hc_component_decode(bytes, sizeof(bytes), &text, NULL), "decode player sprite");
+    hc_text_put(&text, "A", 1, HC_NOCOLOR, 0);
+    check_int(text.nsp, 2, "player font does not leak to next run");
+    hc_text_sub(&text, 0, 3, 0, &copy);
+    check(copy.nsp == 1 && copy.sp[0].face == -8, "wrapped face keeps profile and hat flag");
+    check_int(hc_text_width(&copy), 8, "26.3 PlayerGlyphProvider advance");
+    hc_text_free(&copy);
+    hc_text_free(&text);
 }
 
 int main(void)
@@ -508,11 +599,13 @@ int main(void)
         hud_font_init();
         check(hud_font_ready, "font loads");
         test_oracle();
+        test_player_sprite();
         test_log();
         test_edit();
         test_pause();
         test_tab();
         test_tab_name_styles();
+        test_sidebar();
         test_shot_buttons();
         hm_destroy(m);
     }

@@ -1509,6 +1509,68 @@ static void t10_session_observe_state(void *userdata, McState previous,
     if (current == MC_STATE_PLAY) observer->reached_play = true;
 }
 
+/* A proxy can send a second login for a different lobby with the same
+ * dimension key. A death in the current level is not a level change. */
+static void t10_test_level_switch(void)
+{
+    char error[256] = {0};
+    McSession *session = mc_session_create(error, sizeof(error));
+    CHECK(session != NULL && mc_session_level_revision(session) == 0U);
+    McWorld *world = mc_session_world(session);
+    McLocalPlayer *player = mc_session_player(session);
+    T10Bytes body = {{0}, 0U};
+    t10_login_packet(&body, 12, 0, "test:hub", 0);
+    mc777_session_handle_packet(session, MC_STATE_PLAY, 50, body.bytes, body.size);
+    CHECK(!session->failed && mc_session_level_revision(session) == 1U);
+    player->local.last_sent_input.shift = true;
+    player->local.key_presses.shift = true;
+    player->local.was_sprinting = true;
+    player->entity.ticks_frozen = 80;
+    player->entity.vehicle_id = 123;
+    player->entity.is_passenger = true;
+    CHECK(mc_local_player_set_name(player, "LobbyTest"));
+    CHECK(mc_local_player_set_option(player, "autoJump", 1));
+    t10_login_packet(&body, 13, 0, "test:hub", 0);
+    mc777_session_handle_packet(session, MC_STATE_PLAY, 50, body.bytes, body.size);
+    CHECK(!session->failed && mc_session_level_revision(session) == 2U);
+    CHECK(mc_session_world(session) == world);
+    CHECK(!player->local.key_presses.shift);
+    CHECK(!player->local.was_sprinting && player->entity.ticks_frozen == 0);
+    CHECK(!player->entity.is_passenger && player->entity.vehicle_id == -1);
+    CHECK(strcmp(player->local.ent.name, "LobbyTest") == 0 && player->local.options.auto_jump);
+
+    /* Hold Shift through the switch, then release it in the new lobby. */
+    T10Capture capture = {0};
+    player->local.out = t10_capture;
+    player->local.out_userdata = &capture;
+    player->local.key_presses.shift = true;
+    mc777_lp_send_changes(player);
+    CHECK(capture.count == 0U);
+    player->local.has_client_loaded = true;
+    t10_place(player, 0.5, 64.0, 0.5, 0.0F, 0.0F, true, false);
+    mc777_lp_send_changes(player);
+    mc777_lp_send_changes(player);
+    CHECK(capture.count == 1U && t10_packet_hex(&capture.packets[0], 43, "20"));
+    player->local.key_presses.shift = false;
+    mc777_lp_send_changes(player);
+    CHECK(capture.count == 2U && t10_packet_hex(&capture.packets[1], 43, "00"));
+    player->local.out = NULL;
+    player->local.out_userdata = NULL;
+
+    body.size = 0U;
+    t10_spawn_info(&body, 0, "test:hub", 0);
+    t10_put_u8(&body, 0U);
+    mc777_session_handle_packet(session, MC_STATE_PLAY, 84, body.bytes, body.size);
+    CHECK(!session->failed && mc_session_level_revision(session) == 2U);
+    body.size = 0U;
+    t10_spawn_info(&body, 0, "test:arena", 0);
+    t10_put_u8(&body, 0U);
+    mc777_session_handle_packet(session, MC_STATE_PLAY, 84, body.bytes, body.size);
+    CHECK(!session->failed && mc_session_level_revision(session) == 3U);
+    mc_session_destroy(session);
+    puts("ok level switch and held sneak");
+}
+
 static void t10_test_session(bool move_live)
 {
     char error[256] = {0};
@@ -1641,6 +1703,7 @@ int main(void)
 
     t10_test_send_position();
     t10_test_send_changes();
+    t10_test_level_switch();
     t10_test_teleport(math_live, move_live);
     t10_test_calculate_absolute(math_live);
     t10_test_velocity(move_live, world_live);

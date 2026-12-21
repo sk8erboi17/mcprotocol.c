@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>mcprotocol.c — Launcher</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="shell">
+    <!-- Hero -->
+    <header class="hero">
+      <div class="logo">▦</div>
+      <h1>mcprotocol<span>.c</span></h1>
+      <p class="tagline">client multiversione · fisica intercambiabile · protocollo accoppiato</p>
+    </header>
+
+    <!-- Scheda principale -->
+    <section class="card">
+      <!-- Selezione versione (fisica + protocollo) -->
+      <div class="field">
+        <span class="label">Versione &amp; fisica</span>
+        <div class="versions" id="versions">
+          <button class="version is-selected" data-version="1.8.8" data-proto="47">
+            <span class="v-name">1.8.8</span>
+            <span class="v-meta">protocollo 47 · fisica classica</span>
+          </button>
+          <button class="version" data-version="26.3" data-proto="777">
+            <span class="v-name">26.3</span>
+            <span class="v-meta">protocollo 777 · fisica moderna</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Nome giocatore -->
+      <div class="field">
+        <span class="label">Nome giocatore</span>
+        <input id="name" type="text" value="KhaydoBot" spellcheck="false" autocomplete="off">
+      </div>
+
+      <!-- Server -->
+      <div class="row">
+        <div class="field grow">
+          <span class="label">Server</span>
+          <input id="host" type="text" value="45.138.200.200" spellcheck="false">
+        </div>
+        <div class="field port">
+          <span class="label">Porta</span>
+          <input id="port" type="number" value="25565">
+        </div>
+      </div>
+
+      <button id="launch" class="launch">
+        <span>Avvia</span>
+        <span class="proto-badge" id="proto-badge">protocollo 47</span>
+      </button>
+    </section>
+
+    <!-- Console -->
+    <section class="console">
+      <div class="console-head">
+        <span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span>
+        <span class="console-title">console</span>
+        <span class="console-state" id="state">pronto</span>
+      </div>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <script>
+    const log = document.getElementById('log');
+    const launch = document.getElementById('launch');
+    const protoBadge = document.getElementById('proto-badge');
+    const state = document.getElementById('state');
+    const versionButtons = Array.from(document.querySelectorAll('.version'));
+
+    let selected = '1.8.8';
+
+    function line(text) {
+      log.textContent += text + '\n';
+      log.scrollTop = log.scrollHeight;
+    }
+
+    versionButtons.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        versionButtons.forEach((b) => b.classList.remove('is-selected'));
+        btn.classList.add('is-selected');
+        selected = btn.dataset.version;
+        protoBadge.textContent = 'protocollo ' + btn.dataset.proto;
+        state.textContent = 'pronto';
+      });
+    });
+
+    launch.addEventListener('click', () => {
+      state.textContent = 'in esecuzione';
+      line('» avvio ' + selected + ' …');
+      window.mc.launch(
+        document.getElementById('name').value,
+        selected,
+        document.getElementById('host').value,
+        parseInt(document.getElementById('port').value, 10)
+      );
+    });
+
+    window.onConsole = (text) => line(text);
+    window.onDone = () => { state.textContent = 'pronto'; };
+  </script>
+</body>
+</html>
